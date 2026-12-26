@@ -361,10 +361,22 @@ pub(super) fn queue(
     let tempo = speed(settings);
     let volume = level(settings);
     let mut vf = p.scale();
-    let mut tail = format!("setpts@media_pts='{}'", pts_expression(tempo));
+    // Rescale before changing tempo. Some containers use one tick per
+    // source frame, which cannot represent fractional playback speeds.
+    // Quantise once in the filter graph rather than relying on the output
+    // muxer's late-frame duplication heuristic.
+    let mut tail = format!("settb=AVTB,setpts@media_pts='{}',fps=fps={}:round=near",
+        pts_expression(tempo),p.fps);
     let mut af = format!(
         "aresample=48000:async=1000:first_pts=0,atempo@media_tempo={tempo},volume@media_volume={volume:.3},alimiter=limit=0.97:level=disabled:latency=1,asetpts=N/SR/TB"
     );
+    if media["live"] != true {
+        // Pace both tracks before encoding. A full OS pipe is still a
+        // hard bound, but should not be the normal way to throttle workers.
+        // The limit is the stall recovery window, not additional buffering.
+        tail.push_str(",realtime=limit=8");
+        af.push_str(",arealtime=limit=8");
+    }
     if let Some(control) = control {
         tail.push_str(&control.video_filter());
         af.push_str(&control.audio_filter());
@@ -444,6 +456,9 @@ mod tests {
             "subtitle":{"kind":"external","path":"C:\\Tom's [v1], file.srt"}}), p);
         assert!(args.contains(&"0:a:2".to_owned()));
         let filter = option(&args, "-vf");
+        assert!(filter.contains("settb=AVTB,setpts@media_pts"));
+        assert!(filter.contains("fps=fps=60:round=near,realtime=limit=8"));
+        assert!(option(&args,"-af").ends_with(",arealtime=limit=8"));
         assert!(filter.contains(r"C\\:/Tom\\\'s \[v1\]\, file.srt"));
         assert!(filter.contains("setpts=PTS+2.500/TB"));
         let args = make(json!({"combinedUrl":"https://example.test/a","subtitle":{"kind":"embedded","index":1,"bitmap":true}}), p);
@@ -453,5 +468,7 @@ mod tests {
         assert!(args.contains(&"0:a:0".to_string()));
         let args = make(json!({"videoUrl":"https://example.test/v","hasAudio":false}), p);
         assert!(args.contains(&"1:a:0".to_string()));
+        let args = make(json!({"combinedUrl":"https://example.test/live","live":true}), p);
+        assert!(!args.join(" ").contains("realtime=limit"));
     }
 }

@@ -100,7 +100,7 @@ fn publish(staged: TempPath, destination: &Path, replace: bool) -> Result<Option
         ensure!(std::io::copy(&mut old, &mut out)? == len, "Копирование прежней версии прервано.");
         out.sync_all()?;
     }
-    staged.persist(destination).map_err(|e| e.error)?;
+    bundle::replace(staged, destination)?;
     Ok(Some(backup))
 }
 

@@ -267,7 +267,7 @@ impl Library {
     pub fn thumbnail_path(&self, uri: &str) -> Option<PathBuf> {
         let path = queue::thumb_file(&self.0.layout.data, uri)?;
         let stem = path.file_stem()?.to_str()?;
-        if !queue::safe_id(stem) || !path.parent()?.symlink_metadata().ok()?.is_dir() {
+        if !queue::safe_id(stem) || !storage::ordinary_dir(path.parent()?) {
             return None;
         }
         path.symlink_metadata().ok()?.is_file().then_some(path)

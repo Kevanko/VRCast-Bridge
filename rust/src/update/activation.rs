@@ -61,12 +61,17 @@ static START: OnceLock<Gate> = OnceLock::new();
 pub(super) fn enabled() -> bool {
     cfg!(windows) && !cfg!(any(debug_assertions, test, feature = "qa"))
         && env::var("VRCAST_OFFLINE").as_deref() != Ok("1")
-        && env::var("VRCAST_NO_UPDATE").as_deref() != Ok("1")
         && version(NUMBER).is_some()
 }
 
 pub(super) fn active() -> Option<Install> {
     START.get().filter(|_| enabled()).map(|g| g.install.clone())
+}
+
+/// Disabling network updates must not skip the installed launcher, payload
+/// checks or local setup of the bundled capture programs.
+pub(super) fn update_source() -> Option<Install> {
+    active().filter(|_| env::var("VRCAST_NO_UPDATE").as_deref() != Ok("1"))
 }
 
 fn pointer(root: &Path, file: &str) -> Option<String> {

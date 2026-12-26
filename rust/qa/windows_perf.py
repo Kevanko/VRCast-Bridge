@@ -40,6 +40,11 @@ UI.FindWindowW.restype = wt.HWND
 UI.GetForegroundWindow.restype = wt.HWND
 UI.WindowFromPoint.restype = wt.HWND
 UI.GetAncestor.restype = wt.HWND
+KERNEL = c.WinDLL("kernel32", use_last_error=True)
+KERNEL.OpenProcess.argtypes = (wt.DWORD, wt.BOOL, wt.DWORD)
+KERNEL.OpenProcess.restype = wt.HANDLE
+KERNEL.CloseHandle.argtypes = (wt.HANDLE,)
+KERNEL.QueryProcessCycleTime.argtypes = (wt.HANDLE, c.POINTER(c.c_ulonglong))
 MIB = 1024 * 1024
 
 
@@ -199,6 +204,19 @@ def tree(root):
     return [root, *root.children(recursive=True)]
 
 
+def cycles(pid):
+    # Independent of the VM's timing granularity. Compare only on the same VM.
+    handle = KERNEL.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return None
+    try:
+        value = c.c_ulonglong()
+        if KERNEL.QueryProcessCycleTime(handle, c.byref(value)):
+            return value.value
+    finally:
+        KERNEL.CloseHandle(handle)
+
+
 def measure(proc, mode, seconds, title):
     def stats():
         cpu = private = rss = uss = 0
@@ -218,6 +236,8 @@ def measure(proc, mode, seconds, title):
     # Compare CPU from the same surviving process set and expose churn.
     samples = []
     cores = {}
+    ticks = {}
+    cycle_costs = Counter()
     costs = Counter()
     totals = 0
     start = time.perf_counter()
@@ -227,10 +247,15 @@ def measure(proc, mode, seconds, title):
                 key = (p.pid, p.create_time())
                 t = p.cpu_times()
                 now = t.user+t.system
+                tick = cycles(p.pid)
+                name = p.name().lower()
+                if tick is not None:
+                    cycle_costs[name] += max(0, tick-ticks.get(key, tick))
+                    ticks[key] = tick
                 if key in cores:
                     used = max(0, now-cores[key])
                     totals += used
-                    costs[p.name().lower()] += used
+                    costs[name] += used
                 cores[key] = now
             except (psutil.NoSuchProcess, psutil.AccessDenied):
                 pass
@@ -246,6 +271,9 @@ def measure(proc, mode, seconds, title):
                   tree_rss_mib=round(statistics.median(v[2] for v in samples), 2),
                   tree_uss_mib=round(statistics.median(v[3] for v in samples), 2),
                   single_core_pct=round(100*totals/elapsed, 2),
+                  mcycles_s=round(sum(cycle_costs.values())/(elapsed*1e6), 2),
+                  mcycles_s_by_name={n: round(v/(elapsed*1e6), 2) for n,v in cycle_costs.items()},
+                  sampled_cycle_pids=len(ticks),
                   by_name={name: round(100*used/elapsed, 2) for name, used in costs.items() if used>.001},
                   processes=dict(sample[-1]), unique_pids=len(cores))
     print("PERF", json.dumps(result, sort_keys=True))
@@ -286,14 +314,22 @@ def stream_profile(url, title, root):
             if p.name().lower() == "ffmpeg.exe":
                 args = p.cmdline()
                 # Only expose numeric/enum encoder switches, no paths or destinations.
-                allowed = {"-preset", "-threads", "-c:v", "-b:v", "-r", "-g", "-maxrate", "-bufsize", "-tune"}
-                settings.append({k: v for k,v in zip(args,args[1:]) if k in allowed
-                                 and v.replace("_","").replace(".","").isalnum() and len(v)<=20})
+                allowed = {"-preset", "-threads", "-c:v", "-b:v", "-r", "-g", "-maxrate", "-bufsize", "-tune",
+                           "-thread_queue_size", "-filter_threads", "-filter_complex_threads", "-readrate"}
+                props = {k: v for k,v in zip(args,args[1:]) if k in allowed
+                         and v.replace("_","").replace(".","").isalnum() and len(v)<=20}
+                props.update(priority=p.nice().name, threads=p.num_threads(),
+                             pinned=os.path.samefile(ROOT / "ffmpeg.exe", p.exe()), read_realtime="-re" in args,
+                             pacing=[tag for tag in ("realtime", "arealtime", "fps=", "aresample", "scale=")
+                                     if any(tag in arg for arg in args)])
+                settings.append(props)
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             pass
     print("PROFILE", title, track, "fps", round(fps,2), "video_kbps", round(rate,1),
           "keyframes", sum("K" in pkt["flags"] for pkt in frames), "encoder", settings)
     assert track["codec_name"]=="h264" and track["height"]>0 and fps>0
+    assert settings and all(s["pinned"] for s in settings)
+    return pts[-1],time.perf_counter()
 
 
 def session(executable, title, env):
@@ -335,9 +371,20 @@ def session(executable, title, env):
         click_button(hwnd, proc.pid)
         time.sleep(6)
         assert button(hwnd) < 30, "Broadcast did not start"
-        stream_profile(url, title, proc)
+        p0,t0 = stream_profile(url, title, proc)
         samples["live"] = measure(proc, "live", 18, title)
         assert samples["live"]["processes"].get("ffmpeg.exe")
+        p1,t1 = stream_profile(url, title, proc)
+        UI.ShowWindow(hwnd, 6)
+        time.sleep(2)
+        assert UI.IsIconic(hwnd)
+        samples["minimized"] = measure(proc, "minimized", 12, title)
+        p2,t2 = stream_profile(url, title, proc)
+        print("PACE",title,"wall_s",round(t2-t0,2),"video_s",round(p2-p0,2),
+              "visible",round((p1-p0)/(t1-t0),3),"minimized",round((p2-p1)/(t2-t1),3))
+        assert max(abs((p1-p0)-(t1-t0)),abs((p2-p1)-(t2-t1)))<2.5
+        adjust(hwnd)
+        assert button(hwnd) < 30, "Broadcast interrupted when minimized"
         click_button(hwnd, proc.pid)
         time.sleep(6)
         assert button(hwnd) >= 30, "Broadcast did not stop"
@@ -380,9 +427,9 @@ def main():
                 errors.append(f"{key} {tag}: {type(error).__name__}")
         if len(results) != 2:
             break
-        for phase in ["idle", "live", "returned"]:
+        for phase in ["idle", "live", "minimized", "returned"]:
             print("CHANGE", tag, phase, {field: round(results["gpui"][phase][field]-results["published"][phase][field], 2)
-                  for field in ("tree_uss_mib", "tree_private_mib", "single_core_pct")})
+                  for field in ("tree_uss_mib", "tree_private_mib", "single_core_pct", "mcycles_s")})
     assert not errors, errors
 
 

@@ -1133,3 +1133,43 @@ fn media_resolution_handles_missing_codec_hints_and_combined_or_split_variants()
     assert!(combined["videoUrl"].is_null() && combined["audioUrl"].is_null());
     assert!(sources::format_media(&json!({"url":source,"acodec":"none","vcodec":"none"}), &item).is_err());
 }
+
+#[test]
+fn public_metadata_never_leaks_signed_streams_or_replaces_user_fields() {
+    let source = "https://example.invalid/watch";
+    let blank = json!({"title":source,"sourceUrl":source,"thumbnail":"","duration":null});
+    let data = json!({
+        "title":"Episode", "duration":"70", "hasVideo":true,"hasAudio":true,
+        "thumbnail":"https://img.example.org/image.jpg",
+        "combinedUrl":"https://cdn.example.org/temporary", "headers":{"Referer":"synthetic"}
+    });
+    let changes = Value::Object(sources::supplement(&blank, &data));
+    assert_eq!(changes["title"], "Episode");
+    assert_eq!(changes["duration"].as_f64(), Some(70.));
+    assert_eq!(changes["thumbnail"], "https://img.example.org/image.jpg");
+    assert!(changes.get("headers").is_none());
+    assert!(changes.get("combinedUrl").is_none());
+    let saved = json!({"title":"My custom title", "duration":60, "thumbnail":"https://img.example.org/custom.png",
+        "hasVideo":true,"hasAudio":true});
+    assert!(sources::supplement(&saved, &data).is_empty());
+}
+
+#[test]
+fn migrating_a_uuid_cache_only_moves_the_owned_source_file() {
+    let root = fixture();
+    let id = storage::id();
+    let old = root.path().join(&id);
+    fs::create_dir(&old).unwrap();
+    fs::write(old.join("source.mp4"), [4u8; 2048]).unwrap();
+    fs::write(old.join("source.family.mp4"), b"keep original").unwrap();
+    let mut entry = row(2);
+    entry["id"] = json!(id);
+    let key = cache::key(entry["sourceUrl"].as_str().unwrap());
+    let disk = cache::scan(root.path().to_owned(), &json!({}), &[entry], &Default::default(), false);
+    assert!(disk.ready.contains(&key));
+    assert!(root.path().join(&key).join("source.mp4").is_file());
+    assert!(!old.join("source.mp4").exists());
+    assert_eq!(fs::read(old.join("source.family.mp4")).unwrap(), b"keep original");
+    cache::scan(root.path().to_owned(), &json!({}), &[], &Default::default(), true);
+    assert_eq!(fs::read(old.join("source.family.mp4")).unwrap(), b"keep original");
+}

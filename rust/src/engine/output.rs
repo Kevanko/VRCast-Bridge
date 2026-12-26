@@ -129,7 +129,7 @@ impl ServerConfig {
              rtmp: no\nhls: no\nwebrtc: no\nsrt: no\nmoq: no\napi: no\nmetrics: no\npprof: no\nplayback: no\n\
              authInternalUsers:\n- user: any\n  permissions:\n  - action: read\n\
              - user: vrcast\n  pass: '{password}'\n  ips: ['127.0.0.1']\n  permissions:\n  - action: publish\n\
-             paths:\n  live: {{}}\n",
+             pathDefaults:\n  useAbsoluteTimestamp: true\npaths:\n  live: {{}}\n",
             rtp + 1, rtp + 2, rtp + 3
         )
     }
@@ -359,6 +359,7 @@ mod tests {
             assert!(file.contains("rtpAddress: 127.0.0.1:4702"));
             assert!(file.contains("rtcpAddress: 127.0.0.1:4703"));
             assert!(file.contains("ips: ['127.0.0.1']"));
+            assert!(file.contains("pathDefaults:\n  useAbsoluteTimestamp: true"));
             assert!(file.contains("paths:\n  live: {}"));
         }
     }

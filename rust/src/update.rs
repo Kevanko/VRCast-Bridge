@@ -67,7 +67,7 @@ impl Updater {
     pub fn new(data: PathBuf) -> Self {
         activation::service_ready();
         let update = Self(Arc::new(Inner {
-            data, source: activation::active(),
+            data, source: activation::update_source(),
             state:Mutex::new(State { status:empty(), available:None }),
             operation:tokio::sync::Mutex::new(()),
             changed:broadcast::channel(8).0,

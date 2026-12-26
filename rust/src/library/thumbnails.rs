@@ -174,14 +174,14 @@ fn read(path: &Path) -> Result<RgbaImage> {
 
 fn cache_dir(data: &Path, create: bool) -> Result<PathBuf> {
     let thumbs = data.join("thumbs");
-    ensure!(thumbs.symlink_metadata()?.is_dir(), "Неверный каталог обложек.");
+    ensure!(super::storage::ordinary_dir(&thumbs), "Неверный каталог обложек.");
     let dir = thumbs.join("remote");
     if create && let Err(error) = fs::create_dir(&dir)
         && error.kind() != std::io::ErrorKind::AlreadyExists
     {
         return Err(error.into());
     }
-    ensure!(dir.symlink_metadata()?.is_dir(), "Неверный каталог кэша обложек.");
+    ensure!(super::storage::ordinary_dir(&dir), "Неверный каталог кэша обложек.");
     Ok(dir)
 }
 

@@ -231,23 +231,22 @@ fn onsets(values:impl Iterator<Item=bool>, rate:f64) -> Vec<f64> {
 }
 
 async fn decoded(tools:&Tools,label:&str,ts:&[u8]) -> Result<()> {
-    let command = || {
-        let mut cmd = tools.ffmpeg();
-        cmd.args(ffmpeg::base()).args(["-threads","1","-f","mpegts","-i","pipe:0"]);
-        cmd
-    };
-    let mut video = command();
-    video.args(["-map","0:v:0","-an","-vf","crop=32:32:iw/4:ih/2,scale=8:8,fps=30:start_time=0,format=gray",
-        "-threads","1","-pix_fmt","gray","-f","rawvideo","pipe:1"]);
-    let mut sound = command();
-    sound.args(["-map","0:a:0","-vn","-af","aresample=48000:async=1:first_pts=0",
-        "-ac","1","-ar","48000","-f","s16le","pipe:1"]);
-    let (video,sound) = tokio::try_join!(ffmpeg::collect(video,Some(ts),15),ffmpeg::collect(sound,Some(ts),15))?;
-    ensure!(video.status.success() && sound.status.success(),"A/V decoding failed");
-    let flashes = onsets(video.stdout.chunks_exact(64).map(|p|p[32]>190),30.);
-    let tones = onsets(sound.stdout.chunks_exact(480).map(|s|s.chunks_exact(2)
+    // Both output streams must use the same demuxer. Mapping video and
+    // audio separately can remove a different leading offset from each
+    // track, especially when an RTSP viewer joins in the middle of a GOP.
+    let mut cmd = tools.ffmpeg();
+    cmd.args(ffmpeg::base()).args(["-loglevel","quiet","-nostats","-threads","1",
+        "-copyts","-start_at_zero","-f","mpegts","-i","pipe:0",
+        "-map","0:v:0","-an","-vf","crop=32:32:iw/4:ih/2,scale=8:8,fps=30:start_time=0,format=gray",
+        "-threads","1","-pix_fmt","gray","-f","rawvideo","pipe:1",
+        "-map","0:a:0","-vn","-af","aresample=48000:async=1:first_pts=0",
+        "-ac","1","-ar","48000","-f","s16le","pipe:2"]);
+    let output = ffmpeg::collect(cmd,Some(ts),15).await?;
+    ensure!(output.status.success() && output.stdout.len()%64==0 && output.stderr.len()%2==0,"A/V decoding failed");
+    let flashes = onsets(output.stdout.chunks_exact(64).map(|p|p[32]>190),30.);
+    let tones = onsets(output.stderr.chunks_exact(480).map(|s|s.chunks_exact(2)
         .any(|v|i16::from_le_bytes([v[0],v[1]]).unsigned_abs()>1200)),200.);
-    let end = (video.stdout.len() as f64/64./30.).min(sound.stdout.len() as f64/2./48000.);
+    let end = (output.stdout.len() as f64/64./30.).min(output.stderr.len() as f64/2./48000.);
     let mut differences = Vec::new();
     for tone in tones.iter().copied().filter(|v|*v>0.25 && *v < end-0.1) {
         let nearest = flashes.iter().min_by(|a,b|(**a-tone).abs().total_cmp(&(**b-tone).abs()))

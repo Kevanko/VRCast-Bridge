@@ -252,10 +252,20 @@ fn cache_keys(root: &Path, queue: &[Value]) -> HashSet<String> {
     for item in queue.iter().filter(|v| v["local"] != true) {
         let Some(id) = item["id"].as_str().filter(|s| legacy.remove(*s)) else { continue };
         let Some(source) = item["sourceUrl"].as_str() else { continue };
-        let from = root.join(id);
         let name = key(source);
         let to = root.join(&name);
-        if !keys.contains(&name) && ordinary_dir(&from) && !to.exists() && fs::rename(from, to).is_ok() {
+        if !keys.contains(&name) && !to.exists()
+            && let Some(file) = checked_media_path(root, id)
+            && let Some(filename) = file.file_name()
+            && fs::create_dir(&to).is_ok()
+        {
+            if fs::rename(&file, to.join(filename)).is_err() {
+                let _ = fs::remove_dir(&to);
+                continue;
+            }
+            // Only our media file moves. Unknown siblings in a legacy
+            // directory stay where the user left them.
+            let _ = fs::remove_dir(root.join(id));
             keys.insert(name);
         }
         if legacy.is_empty() { break; }

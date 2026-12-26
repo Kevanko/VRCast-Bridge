@@ -79,10 +79,6 @@ pub(super) fn ensure_dir(path: &Path) -> Result<()> {
 }
 
 pub(super) fn open_file(path: &Path) -> Result<File> {
-    open_regular(path, false)
-}
-
-fn open_regular(path: &Path, _replaceable: bool) -> Result<File> {
     let meta = fs::symlink_metadata(path)?;
     ensure!(meta.is_file() && ordinary(&meta), "Ожидается обычный файл обновления.");
     let mut options = OpenOptions::new();
@@ -90,11 +86,8 @@ fn open_regular(path: &Path, _replaceable: bool) -> Result<File> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::{
-            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        };
-        let share = FILE_SHARE_READ | if _replaceable { FILE_SHARE_DELETE } else { 0 };
-        options.share_mode(share).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ};
+        options.share_mode(FILE_SHARE_READ).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
     let file = options.open(path)?;
     let meta = file.metadata()?;
@@ -104,11 +97,7 @@ fn open_regular(path: &Path, _replaceable: bool) -> Result<File> {
 
 pub(super) fn small(path: &Path) -> Result<Vec<u8>> {
     let mut bytes = vec![];
-    // A bootstrap may be reading current.txt just as the child commits.
-    // Permit atomic replacement of pointers only, never executable images.
-    let pointer = path.file_name().and_then(|v| v.to_str())
-        .is_some_and(|s| matches!(s, "current.txt" | "previous.txt" | "install.txt"));
-    open_regular(path, pointer)?.take(1025).read_to_end(&mut bytes)?;
+    open_file(path)?.take(1025).read_to_end(&mut bytes)?;
     ensure!(bytes.len() <= 1024, "Метка обновления слишком велика.");
     Ok(bytes)
 }
@@ -117,8 +106,26 @@ pub(super) fn write(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut temp = tempfile::NamedTempFile::new_in(path.parent().context("Нет папки приложения.")?)?;
     temp.write_all(bytes)?;
     temp.as_file_mut().sync_all()?;
-    temp.persist(path).map_err(|e| e.error)?;
-    Ok(())
+    replace(temp.into_temp_path(), path)
+}
+
+/// A bootstrap reader or Windows file indexer can hold the destination for
+/// a few milliseconds. Retry only the atomic rename, preserving the old file
+/// and the exact already-flushed temporary bytes (as in launcher/Layout.cs).
+pub(super) fn replace(mut temp: tempfile::TempPath, path: &Path) -> Result<()> {
+    let mut retries = 0u32;
+    loop {
+        match temp.persist(path) {
+            Ok(()) => return Ok(()),
+            Err(error) if cfg!(windows) && retries < 5
+                && matches!(error.error.raw_os_error(), Some(5 | 32 | 33)) => {
+                temp = error.path;
+                std::thread::sleep(std::time::Duration::from_millis(40u64 << retries));
+                retries += 1;
+            }
+            Err(error) => return Err(error.error.into()),
+        }
+    }
 }
 
 fn file_hash(reader: &mut impl Read, length: u64) -> Result<String> {
@@ -445,15 +452,19 @@ pub(super) mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn pending_pointer_read_cannot_block_commit_or_loosen_program_locks() -> Result<()> {
+    fn pending_pointer_read_can_finish_while_committing_without_loosening_program_locks() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let current = dir.path().join("current.txt");
         write(&current, b"0.63.5")?;
-        let mut reader = open_regular(&current, true)?;
+        let mut reader = open_file(&current)?;
+        let pending = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(90));
+            let mut snapshot = String::new();
+            reader.read_to_string(&mut snapshot).unwrap();
+            snapshot
+        });
         write(&current, b"0.64.0")?;
-        let mut snapshot = String::new();
-        reader.read_to_string(&mut snapshot)?;
-        assert_eq!(snapshot, "0.63.5");
+        assert_eq!(pending.join().unwrap(), "0.63.5");
         assert_eq!(small(&current)?, b"0.64.0");
         let image = dir.path().join(EXE);
         fs::write(&image, b"synthetic")?;

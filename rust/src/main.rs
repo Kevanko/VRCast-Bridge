@@ -31,6 +31,7 @@ use painting::{Hit,Role};
 
 struct Bridge {
     ui:Ui,
+    software:bool,
     handle:FocusHandle,
     hits:Vec<Hit>,
     inputs:BTreeMap<String,edit::Edit>,
@@ -54,6 +55,7 @@ impl Bridge {
         window.focus(&handle,cx);
         let tray=desktop.as_ref().and_then(|d|tray::Tray::attach(window,cx,d.tray.clone()));
         let mut bridge=Self{
+            software:window.gpu_specs().is_none_or(|gpu|gpu.is_software_emulated),
             ui:Ui::default(),handle,hits:vec![],inputs:BTreeMap::new(),edit_line:None,
             scroll_limits:BTreeMap::new(),preview:None,pictures:BTreeMap::new(),started:Instant::now(),
             desktop,tray,setup:install.as_ref().map(setup::Setup::new),notice_timer:None,tooltip:None,

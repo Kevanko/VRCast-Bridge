@@ -243,17 +243,21 @@ pub(super) fn set_tracks(item: &mut Value, ext: &[Value], body: &Value) -> Resul
 pub(super) async fn thumbnail(layout: &Layout, item: &Value, source: &Path) -> Result<String> {
     let id = item["id"].as_str().filter(|id| safe_id(id)).context("Некорректный номер ролика.")?;
     let dir = layout.data.join("thumbs");
+    ensure!(super::storage::ordinary_dir(&dir), "Неверная папка обложек.");
     let file = tempfile::Builder::new().suffix(".jpg").tempfile_in(&dir)?.into_temp_path();
     let mut cmd = layout.command("ffmpeg")?;
     cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-threads", "1", "-filter_threads", "1",
         "-protocol_whitelist", "file,pipe"]);
     let video = item["hasVideo"] != false;
     if video {
-        let at = number(&item["duration"]).filter(|v| *v > 0.).map_or(0.0, |time| (time / 3.).min(1.));
+        let at = number(&item["duration"]).filter(|v| *v > 0.).map_or(0.0, |time| {
+            if item["anime"] == true { time * 0.4 } else { (time / 3.).min(1.) }
+        });
         cmd.args(["-ss", &format!("{at:.3}")]);
     }
     cmd.arg("-i").arg(source)
-        .args(["-an", "-map", if video { "0:V:0" } else { "0:v:0" }, "-frames:v", "1", "-vf", "scale=320:-2",
+        .args(["-an", "-map", if video { "0:V:0" } else { "0:v:0" }, "-frames:v", "1", "-vf",
+            "scale=w='min(320,iw)':h='min(180,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
             "-threads", "1", "-q:v", "4", "-y"])
         .arg(&file);
     output(&mut cmd, 16, 1024, "Нет доступной обложки.").await?;

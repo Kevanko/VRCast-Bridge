@@ -110,6 +110,7 @@ impl Bridge{
             let hidden=self.tray.as_ref().is_some_and(crate::tray::Tray::hidden);
             let view=View{
                 visible:!hidden && w.is_visible(),active:!hidden && w.is_window_active(),
+                software:self.software,
                 preview:self.ui.prefs.preview,screen:self.ui.tab==Tab::Screen,
                 sound:!self.ui.prefs.muted,log:self.ui.panel==Panel::Logs,
             };

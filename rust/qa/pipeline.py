@@ -133,10 +133,16 @@ def run():
         app.click('previewToggle')
         app.click('item:')
         app.wait('private file ready', lambda f, s: s['hasLocal'] and s['frame'] and s['paused'] and not s['running'])
-        app.wait('audio and sidecar selectors', lambda f,s: 'trackAudio' in f['rects'] and 'enableSidecar' in f['rects'])
+        # 0.62.6 automatically selects the best matching file on first import.
+        app.wait('audio and automatic sidecar', lambda f,s: 'trackAudio' in f['rects']
+                 and 'trackSubtitle' in f['rects'] and s['subtitles']=='external')
         app.click('trackAudio')
         app.click('option:1')
         app.wait('second audio selected on pause',lambda f,s:s['track']==1 and not s['tracksPending'] and s['paused'])
+        app.click('trackSubtitle')
+        app.click('option:0')
+        app.wait('automatic subtitle off',lambda f,s:s['subtitles'] is None
+                 and not s['tracksPending'] and 'enableSidecar' in f['rects'])
         app.click('enableSidecar')
         app.wait('adjacent subtitle enabled',lambda f,s:s['subtitles']=='external' and not s['tracksPending'])
         app.click('subStyle:large')

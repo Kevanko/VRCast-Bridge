@@ -30,6 +30,7 @@ pub struct Reply {
 pub struct View {
     pub visible:bool,
     pub active:bool,
+    pub software:bool,
     pub preview:bool,
     pub screen:bool,
     pub sound:bool,
@@ -283,6 +284,12 @@ async fn snapshots(service:Service,updater:Updater,mut view:watch::Receiver<View
             state["playback"]["paused"]=state["localPreview"]["paused"].clone();
         }
         let active=state["running"]==true || state["localPreview"]["paused"]==false && current.active;
+        // A software compositor otherwise redraws the entire client four times
+        // per second just to advance one counter. Replies, media transitions,
+        // pointer input and actual preview frames remain event-driven.
+        let cadence=if !current.active || (current.software && !current.preview && !current.screen){
+            1000
+        }else{250};
         if current.log && let Ok(logs)=service.request("GET","/api/logs",Value::Null).await{
             state["logs"]=logs["lines"].clone();
         }
@@ -294,7 +301,7 @@ async fn snapshots(service:Service,updater:Updater,mut view:watch::Receiver<View
                 sleep(Duration::from_millis(if active{80}else{24})).await;
                 while updates.try_recv().is_ok(){}
             }
-            _=sleep(Duration::from_millis(if current.active{250}else{1000})),if active=>{}
+            _=sleep(Duration::from_millis(cadence)),if active=>{}
             event=releases.recv()=>if matches!(event,Err(tokio::sync::broadcast::error::RecvError::Closed)){break;},
             changed=view.changed()=>if changed.is_err(){break;},
         }
