@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock, atomic::AtomicU64};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use storage::{Layout, write_json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Mutex as AsyncMutex, broadcast};
@@ -38,12 +38,15 @@ struct Store {
 }
 
 impl Store {
-    fn snapshot(&self) -> Snapshot {
-        let keys = self.lists.queue.iter().map(|row| {
-            let item_id = row["id"].as_str().unwrap_or_default().to_owned();
-            let key = (row["local"] != true).then(|| cache::key(row["sourceUrl"].as_str().unwrap_or_default()));
-            (item_id, key)
-        }).collect();
+    fn snapshot(&self, previous: Option<&Snapshot>) -> Snapshot {
+        let keys = match previous {
+            Some(old) if Arc::ptr_eq(&old.queue, &self.lists.queue) => old.keys.clone(),
+            _ => Arc::new(self.lists.queue.iter().map(|row| {
+                let item_id = row["id"].as_str().unwrap_or_default().to_owned();
+                let key = (row["local"] != true).then(|| cache::key(row["sourceUrl"].as_str().unwrap_or_default()));
+                (item_id, key)
+            }).collect()),
+        };
         Snapshot {
             config: self.config.clone(),
             public_config: config::public(&self.config),
@@ -101,7 +104,7 @@ struct Snapshot {
     public_config: Value,
     collections: Value,
     queue: Arc<Vec<Value>>,
-    keys: Vec<(String, Option<String>)>,
+    keys: Arc<Vec<(String, Option<String>)>>,
 }
 
 impl Snapshot {
@@ -150,7 +153,7 @@ impl Library {
         let lists = Collections::open(&layout.data, &config["loopMode"])?;
         if let Some(mode) = lists.mode() { config["loopMode"] = mode.clone(); }
         let store = Store { layout: layout.clone(), config, lists, _profile: profile };
-        let snapshot = Arc::new(store.snapshot());
+        let snapshot = Arc::new(store.snapshot(None));
         let client = Client::builder().user_agent("VRCast-Bridge")
             .connect_timeout(Duration::from_secs(8))
             .timeout(Duration::from_secs(25))
@@ -190,19 +193,44 @@ impl Library {
         self.snapshot().config.clone()
     }
 
+    /// O(1) immutable queue access for the player, native list and transport.
+    pub fn queue(&self) -> Arc<Vec<Value>> {
+        self.snapshot().queue.clone()
+    }
+
+    /// The caller can retain its previous queue when Arc::ptr_eq is true.
+    /// This keeps position, volume and delivery events cheap on large lists.
+    pub fn status_summary(&self) -> Value {
+        self.summary(&self.snapshot())
+    }
+
     pub fn status(&self) -> Value {
         let snap = self.snapshot();
+        let mut status = self.summary(&snap);
+        status["queue"] = Value::Array(snap.queue.as_ref().clone());
+        status
+    }
+
+    fn summary(&self, snap: &Snapshot) -> Value {
         let (disk, cache) = {
             let state = self.0.cache.lock().unwrap();
             (state.disk.free_space(), state.status(&self.0.layout, &snap.config, &snap.keys))
         };
-        let mut status = json!({
-            "config": snap.public_config, "collections": snap.collections, "cache": cache, "disk": disk,
-            "tools": &*self.0.tools.lock().unwrap(), "toolDownloads": {},
-            "parsers": &*self.0.parsers.lock().unwrap()
-        });
-        status["queue"] = Value::Array(snap.queue.as_ref().clone());
+        let mut status = json!({"toolDownloads": {}});
+        status["config"] = snap.public_config.clone();
+        status["collections"] = snap.collections.clone();
+        status["cache"] = cache;
+        status["disk"] = disk;
+        status["tools"] = self.0.tools.lock().unwrap().clone();
+        status["parsers"] = self.0.parsers.lock().unwrap().clone();
         status
+    }
+
+    fn added(&self, value: Value) -> Value {
+        let mut response = json!({});
+        response["added"] = value;
+        response["status"] = self.status();
+        response
     }
 
     pub fn refresh_tools(&self) {
@@ -220,8 +248,9 @@ impl Library {
             let mut store = shared.store.lock().unwrap();
             let before = store.lists.revision;
             let result = apply(&mut store);
-            if before != store.lists.revision || shared.snapshot.read().unwrap().config != store.config {
-                let snapshot = Arc::new(store.snapshot());
+            let old = shared.snapshot.read().unwrap().clone();
+            if before != store.lists.revision || old.config != store.config {
+                let snapshot = Arc::new(store.snapshot(Some(&old)));
                 *shared.snapshot.write().unwrap() = snapshot;
                 let _ = shared.events.send(());
             }
@@ -260,7 +289,7 @@ impl Library {
         self.change(move |store| store.append(rows, &active)).await?;
         self.schedule_repair();
         self.warm_queue();
-        Ok(json!({"added": items, "status": self.status()}))
+        Ok(self.added(Value::Array(items)))
     }
 
     async fn collections(&self, method: &str, path: &str, body: Value) -> Result<Value> {
@@ -375,7 +404,7 @@ impl Library {
                     Ok(count)
                 }).await?;
                 self.schedule_repair();
-                Ok(json!({"added": count, "status": self.status()}))
+                Ok(self.added(json!(count)))
             }
             ("POST", "/api/queue/move") => {
                 self.change(move |store| store.edit_queue(|items| {
@@ -528,17 +557,21 @@ impl Library {
             Ok(())
         }).await?;
         self.schedule_repair();
-        Ok(json!({"added": added, "status": self.status()}))
+        Ok(self.added(Value::Array(added)))
     }
 }
 
 fn upload_name(raw: &str) -> Result<String> {
     let last = raw.rsplit(['/', '\\']).next().unwrap_or_default();
     let safe = last.replace(|c: char| c.is_control() || "<>:\"|?*".contains(c), "_");
-    let mut name = safe.trim();
-    while name.encode_utf16().count() > 120 {
-        name = &name[name.chars().next().unwrap().len_utf8()..];
+    let safe = safe.trim();
+    let (mut start, mut units) = (safe.len(), 0);
+    for (index, ch) in safe.char_indices().rev() {
+        units += ch.len_utf16();
+        if units > 120 { break; }
+        start = index;
     }
+    let name = &safe[start..];
     ensure!(queue::media_file(Path::new(name)), "Нужен видео- или аудиофайл (mp4, mkv, webm, mov, mp3 и т. п.).");
     Ok(name.to_owned())
 }

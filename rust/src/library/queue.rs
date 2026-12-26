@@ -138,13 +138,16 @@ pub(super) fn normalize(raw: &Value, fresh: bool) -> Option<Value> {
 
 pub(super) fn normalize_list(items: &[Value], fresh: bool) -> Vec<Value> {
     let mut seen = HashSet::new();
+    // Untrusted imports stop once the first overflow is known. Existing
+    // profiles from versions without a limit retain every valid entry.
+    let limit = if fresh { MAX_ITEMS + 1 } else { usize::MAX };
     items.iter().filter_map(|raw| {
         let mut item = normalize(raw, fresh)?;
         if !seen.insert(item["id"].as_str()?.to_owned()) {
             item["id"] = json!(id());
         }
         Some(item)
-    }).collect()
+    }).take(limit).collect()
 }
 
 pub(super) fn imported(body: &Value) -> Result<Vec<Value>> {

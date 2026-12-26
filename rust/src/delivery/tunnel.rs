@@ -1,0 +1,806 @@
+//! Pool selection, generation-safe verification, failover and rate control.
+//! Only worker-owned child processes are replaced during recovery.
+use std::collections::{BTreeMap, VecDeque};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinSet;
+use tokio::time::{Instant, sleep_until};
+
+use super::{
+    Air, Demand, Options, Task, Update, media::{self, Budget, Failure, Sample},
+    network::{self, Reach, Route}, now_ms, number,
+    provider::{self, Provider}, servers, speed::{self, Speed}, string,
+};
+
+fn secs(n: u64) -> Duration { Duration::from_secs(n) }
+fn ms(n: u64) -> Duration { Duration::from_millis(n) }
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Settings {
+    preferred: Option<Provider>,
+    routes: Vec<Route>,
+    speeds: Value,
+    own_server: String,
+    testing: bool,
+}
+
+impl Settings {
+    pub fn new(config: &Value, routes: Vec<Route>, reach: &Reach, testing: bool) -> Self {
+        let own = servers::list(config).iter().find(|s|
+            reach.get(string(&s["id"])).is_some_and(|p| p.reachable));
+        Self {
+            preferred: Provider::ALL.into_iter().find(|p| p.key() == string(&config["tunnelProvider"])),
+            speeds: config["tunnelSpeeds"].clone(), routes, testing,
+            own_server: own.map(|s| string(&s["name"]).to_owned()).unwrap_or_default(),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq)]
+pub(super) struct Status {
+    state: &'static str,
+    provider: Option<Provider>,
+    base: String,
+    serves: Option<bool>,
+    metrics: Value,
+    error: String,
+    speeds: Value,
+    options: Vec<Value>,
+    watch: Value,
+    events: VecDeque<Value>,
+    pub bind: Route,
+    pub budget: u32,
+    ttfb: u32,
+}
+
+impl Default for Status {
+    fn default() -> Self {
+        Self {
+            state: "idle", provider: None, base: String::new(), serves: None,
+            metrics: Value::Null, error: String::new(), options: vec![], speeds: json!({}),
+            watch: json!({"state":"checking","service":"","url":"","since":0,"lastProbeAt":0,
+                "lastError":"","changedAt":0,"previousUrl":"","reason":"","friendsReason":"","ownServerOffer":""}),
+            events: VecDeque::new(), bind: None, budget: 0, ttfb: 0,
+        }
+    }
+}
+
+impl Status {
+    pub fn unavailable() -> Self {
+        Self { state: "error", error: "Компоненты публичной ссылки не найдены.".into(), ..Self::default() }
+    }
+
+    pub fn failed(&self) -> bool { self.state == "error" || self.serves == Some(false) }
+
+    pub fn offset(&self) -> f64 { media::offset(self.budget, self.ttfb) }
+
+    pub fn public(&self, test: &Value, config: &Value) -> Value {
+        let mut speeds = config["tunnelSpeeds"].clone();
+        if !speeds.is_object() { speeds = json!({}); }
+        for p in Provider::ALL {
+            if let Some(value) = self.speeds.get(p.key()) { speeds[p.key()] = value.clone(); }
+            let measured = number(&test["results"][p.key()]["kbps"]);
+            if measured > 0 { speeds[p.key()] = measured.into(); }
+        }
+        let url = if self.base.is_empty() { String::new() } else { format!("{}/stream/live.m3u8", self.base) };
+        json!({
+            "state":self.state, "provider":self.provider.map(Provider::name).unwrap_or_default(),
+            "ready":!url.is_empty() && self.serves == Some(true),
+            "verifying":!url.is_empty() && self.serves.is_none(),
+            "serves":self.serves,"metrics":self.metrics,"error":self.error,
+            "expiresInMinutes":(self.provider == Some(Provider::Pinggy)).then_some(60),
+            "url":url, "speeds":speeds,"test":test,"options":self.options,
+        })
+    }
+
+    pub fn describe(&self, delivery: &mut Value) {
+        let mut watch = self.watch.clone();
+        if self.failed() && self.base.is_empty() {
+            watch["state"] = "failed".into();
+            watch["lastError"] = self.error.clone().into();
+        }
+        if matches!(string(&watch["state"]), "recovering" | "failed")
+            && !string(&watch["friendsReason"]).is_empty() {
+            delivery["friendsReason"] = watch["friendsReason"].clone();
+        }
+        delivery["tunnel"] = watch;
+        delivery["tunnelEvents"] = json!(self.events);
+    }
+
+    fn event(&mut self, mut value: Value) {
+        if self.events.len() >= 6 { self.events.pop_front(); }
+        value["at"] = now_ms().into();
+        self.events.push_back(value);
+    }
+
+    fn watch_state(&mut self, state: &str) {
+        if self.watch["state"] == state { return; }
+        let before = self.watch["state"].clone();
+        self.watch["state"] = state.into();
+        self.event(json!({"type":"state","state":state,"was":before,"service":self.watch["service"]}));
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage { Starting, Verifying, Ready, Failed }
+
+impl Stage {
+    fn name(self) -> &'static str {
+        match self { Self::Starting => "starting", Self::Verifying => "verifying", Self::Ready => "ready", Self::Failed => "failed" }
+    }
+}
+
+struct Slot {
+    serial: u64,
+    stage: Stage,
+    bind: Route,
+    base: String,
+    started: Instant,
+    metrics_port: Option<u16>,
+    error: String,
+    speed: Speed,
+    process: Option<Task>,
+    ping: Option<Task>,
+    ping_at: Option<Instant>,
+    ping_fails: u8,
+    measurement: Option<Task>,
+    measured: bool,
+    retry: Option<Instant>,
+    crashes: u32,
+    bad_protocol: u8,
+    quic: bool,
+}
+
+impl Slot {
+    fn new(serial: u64, bind: Route) -> Self {
+        Self {
+            serial, stage: Stage::Starting, bind, base:String::new(), started:Instant::now(),
+            metrics_port:None, error:String::new(), speed:Speed::default(),
+            process:None, ping:None, ping_at:None, ping_fails:0, measurement:None, measured:false,
+            retry:None, crashes:0, bad_protocol:0, quic:false,
+        }
+    }
+}
+
+enum Event {
+    Verifying(Provider, u64),
+    Ready(Provider, u64, String, Option<u16>),
+    Failed(Provider, u64, provider::Error),
+    Speed(Provider, u64, Option<Speed>),
+    Ping(Provider, u64, Result<(), Failure>),
+    Video(u64, Air, Result<Sample, Failure>),
+    Demand(u64, Air, Option<Speed>, bool),
+}
+
+struct Pool {
+    opts: Options,
+    settings: Settings,
+    air: Air,
+    tx: mpsc::Sender<Event>,
+    slots: BTreeMap<Provider, Slot>,
+    status: Status,
+    serial: u64,
+    active_epoch: u64,
+    deadline: Option<Instant>,
+    hold: Option<(Provider, Instant)>,
+    previous: Option<(Provider, String, &'static str)>,
+    recovery: VecDeque<(Provider, Instant)>,
+    pause_until: Option<Instant>,
+    grace: Instant,
+    video_at: Option<Instant>,
+    video_job: Option<Task>,
+    video_fails: u32,
+    demand_job: Option<Task>,
+    last_request: Option<Demand>,
+    next_demand: Instant,
+    budget: Budget,
+}
+
+impl Pool {
+    fn new(opts: Options, settings: Settings, air: Air, tx: mpsc::Sender<Event>) -> Self {
+        Self {
+            opts, settings, air, tx, slots:BTreeMap::new(),
+            status:Status { state:"starting", ..Status::default() },
+            serial:0, active_epoch:0, deadline:None, hold:None, previous:None,
+            recovery:VecDeque::new(), pause_until:None, grace:Instant::now(), video_at:None,
+            video_job:None, video_fails:0, demand_job:None, last_request:None,
+            next_demand:Instant::now(), budget:Budget::default(),
+        }
+    }
+
+    fn start(&mut self, p: Provider, bind: Route) {
+        if !p.available(&self.opts.tools) { return; }
+        self.serial += 1;
+        let serial = self.serial;
+        let mut slot = Slot::new(serial, bind);
+        if let Some(prev) = self.slots.remove(&p) {
+            slot.crashes = prev.crashes;
+            slot.bad_protocol = prev.bad_protocol;
+            slot.quic = prev.quic;
+        }
+        let fallback = p == Provider::Cloudflare && bind.is_none()
+            && self.settings.routes.len() > 1 && slot.crashes == 0;
+        let (opts, tx, quic) = (self.opts.clone(), self.tx.clone(), slot.quic);
+        slot.process = Some(Task(tokio::spawn(async move {
+            let open = async {
+                let mut session = provider::launch(&opts, p, bind, quic, fallback).await?;
+                let _ = tx.send(Event::Verifying(p, serial)).await;
+                provider::verify(&opts, &mut session).await?;
+                let _ = tx.send(Event::Ready(p, serial, session.base.clone(), session.metrics_port)).await;
+                session.wait().await;
+                Err::<(), _>(provider::Error { message:"Сервис оборвал соединение", retry:false, startup:false })
+            }.await;
+            if let Err(failure) = open { let _ = tx.send(Event::Failed(p, serial, failure)).await; }
+        })));
+        self.slots.insert(p, slot);
+    }
+
+    fn boot(&mut self) {
+        let bind = self.settings.routes[0];
+        for p in Provider::ALL {
+            if p != Provider::Pinggy || self.settings.preferred == Some(p) { self.start(p, bind); }
+        }
+        self.ensure_fallback();
+    }
+
+    fn ensure_fallback(&mut self) {
+        if !self.slots.contains_key(&Provider::Pinggy)
+            && (self.settings.preferred == Some(Provider::Pinggy)
+                || self.slots.values().all(|slot| slot.stage == Stage::Failed)) {
+            self.start(Provider::Pinggy, self.settings.routes[0]);
+        }
+    }
+
+    fn options(&mut self) {
+        self.status.options = self.slots.iter().map(|(p, slot)| json!({
+            "key":p.key(),"name":p.name(),"state":slot.stage.name(),"kbps":slot.speed.kbps,
+            "error":slot.error,"outside":false,"active":Some(*p) == self.status.provider,
+        })).collect();
+        self.status.budget = self.budget.kbps;
+    }
+
+    fn choose(&mut self) {
+        let now = Instant::now();
+        if let Some((held, until)) = self.hold {
+            if now < until && self.slots.get(&held).is_none_or(|s| s.stage != Stage::Ready) { return; }
+            self.hold = None;
+        }
+        if let Some(selected) = self.settings.preferred
+            && let Some(slot) = self.slots.get(&selected) {
+            if slot.stage == Stage::Ready {
+                if self.status.provider != Some(selected) { self.activate(selected); }
+                return;
+            }
+            if slot.stage != Stage::Failed { self.deadline = None; return; }
+        }
+        if self.status.provider.is_some() { return; }
+        let best = self.slots.iter().filter(|(_, s)| s.stage == Stage::Ready)
+            .max_by_key(|(p, s)| {
+                let kbps = if s.speed.kbps > 0 { s.speed.kbps } else { number(&self.settings.speeds[p.key()]) };
+                (kbps, std::cmp::Reverse(**p))
+            }).map(|(p, _)| *p);
+        let Some(p) = best else {
+            self.deadline = None;
+            if self.slots.values().all(|s| s.stage == Stage::Failed) {
+                self.status.state = "error";
+                self.status.error = if let Some(p) = self.settings.preferred {
+                    format!("«{}» не отвечает. Выберите «Авто» или другой туннель.", p.name())
+                } else { "Не удалось подключить ни один публичный канал. Проверьте интернет или выберите другую сетевую карту.".into() };
+                self.status.watch_state("failed");
+            } else {
+                self.status.state = "starting";
+                self.status.error.clear();
+            }
+            return;
+        };
+        let pending = self.slots.values().any(|s| matches!(s.stage, Stage::Starting | Stage::Verifying));
+        if pending && self.previous.is_none() && now < *self.deadline.get_or_insert(now + secs(10)) { return; }
+        self.activate(p);
+    }
+
+    fn reset_probes(&mut self) {
+        self.active_epoch += 1;
+        self.video_job = None;
+        self.demand_job = None;
+        self.video_at = None;
+        self.last_request = None;
+        self.next_demand = Instant::now();
+        self.video_fails = 0;
+        self.status.metrics = Value::Null;
+        self.status.serves = None;
+        self.status.ttfb = 0;
+        self.budget = Budget::default();
+    }
+
+    fn deactivate(&mut self, reason: &'static str) {
+        if let Some(p) = self.status.provider.take() {
+            self.previous = Some((p, std::mem::take(&mut self.status.base), reason));
+        }
+        self.reset_probes();
+        self.status.state = "starting";
+        self.status.bind = None;
+        self.status.error.clear();
+        self.status.watch["service"] = "".into();
+        self.status.watch["url"] = "".into();
+        self.status.watch_state("recovering");
+    }
+
+    fn activate(&mut self, p: Provider) {
+        if self.status.provider.is_some() { self.deactivate("switched"); }
+        self.reset_probes();
+        let slot = self.slots.get_mut(&p).expect("selected existing slot");
+        let (name, base, speed) = (p.name(), slot.base.clone(), slot.speed);
+        self.status.provider = Some(p);
+        self.status.bind = slot.bind;
+        self.status.base = base.clone();
+        self.status.state = "verifying";
+        self.status.error.clear();
+        self.status.ttfb = speed.ttfb;
+        self.budget = Budget::from_speed(speed.kbps, speed.ttfb);
+        self.status.watch["service"] = name.into();
+        self.status.watch["url"] = base.clone().into();
+        self.status.watch["since"] = now_ms().into();
+        self.status.watch["lastError"] = "".into();
+        self.status.watch["ownServerOffer"] = "".into();
+        self.status.watch_state("recovering");
+        self.grace = Instant::now() + secs(15);
+        self.pause_until = None;
+        self.deadline = None;
+        self.hold = None;
+        self.video_at = self.air.ready.then(|| Instant::now() + ms(800));
+        slot.ping_at = Some(Instant::now() + ms(1500));
+        slot.ping_fails = 0;
+        if let Some((from, old, reason)) = self.previous.take() && old != base {
+            let reason = match reason {
+                "restarted" if from != p => "switched",
+                "switched" if from == p => "restarted",
+                other => other,
+            };
+            let old_name = from.name();
+            let text = match reason {
+                "switched" => format!("Сервис «{old_name}» перестал пропускать трафик, ссылка переключена на «{name}» — адрес другой."),
+                "restarted" => format!("Ссылка «{name}» перестала открываться у друзей, я подключил её заново — адрес другой."),
+                "expired" => format!("Время ссылки «{old_name}» вышло, она обновилась — адрес другой."),
+                _ => format!("Сервис «{old_name}» оборвал соединение, ссылка получила новый адрес."),
+            };
+            self.status.watch["reason"] = reason.into();
+            self.status.watch["friendsReason"] = text.into();
+            self.status.watch["previousUrl"] = old.clone().into();
+            self.status.watch["changedAt"] = now_ms().into();
+            self.status.event(json!({"type":"url-changed","service":name,"url":base,
+                "previousUrl":old,"reason":reason,"changedAt":now_ms()}));
+        }
+    }
+
+    fn failed(&mut self, p: Provider, error: provider::Error, recovery: Option<&'static str>) {
+        let Some(slot) = self.slots.get_mut(&p) else { return };
+        if slot.stage == Stage::Failed { return; }
+        let was_ready = slot.stage == Stage::Ready;
+        slot.stage = Stage::Failed;
+        slot.error = error.message.into();
+        slot.process = None;
+        slot.measurement = None;
+        slot.ping = None;
+        slot.ping_at = None;
+        let immediate = p == Provider::Cloudflare && error.retry && slot.bind.is_none()
+            && self.settings.routes.len() > 1 && slot.crashes == 0;
+        slot.crashes = slot.crashes.saturating_add(1);
+        if p == Provider::Cloudflare && error.startup {
+            slot.bad_protocol += 1;
+            if slot.bad_protocol >= 2 { slot.quic = !slot.quic; slot.bad_protocol = 0; }
+        }
+        if !was_ready || error.retry {
+            slot.bind = network::next(&self.settings.routes, slot.bind);
+        }
+        let delay = if immediate { ms(0) }
+            else if recovery == Some("restarted") { ms(500) }
+            else if slot.crashes > 2 { secs(60) }
+            else if p == Provider::Pinggy { secs(3) } else { secs(10) };
+        slot.retry = Some(Instant::now() + delay);
+        if self.status.provider == Some(p) {
+            let expiry = p == Provider::Pinggy && slot.started.elapsed() > secs(55 * 60);
+            self.deactivate(recovery.unwrap_or(if expiry { "expired" } else { "dropped" }));
+        }
+    }
+
+    fn recover(&mut self) {
+        let Some(p) = self.status.provider else { return };
+        let now = Instant::now();
+        if self.pause_until.is_some_and(|until| now < until) { return; }
+        self.recovery.retain(|(_, at)| at.elapsed() < secs(600));
+        let local = self.recovery.iter().filter(|(provider, _)| *provider == p).count();
+        let can_switch = self.slots.iter().any(|(other, slot)| *other != p && slot.stage == Stage::Ready);
+        let extra = !self.slots.contains_key(&Provider::Pinggy) && Provider::Pinggy.available(&self.opts.tools);
+        if self.recovery.len() >= 6 || (local >= 2 && !can_switch && !extra) {
+            self.pause_until = Some(now + secs(120));
+            self.status.watch_state("failed");
+            self.status.state = "error";
+            self.status.serves = Some(false);
+            self.status.error = "Ссылка пока не открывается у друзей. Восстанавливаю автоматически.".into();
+            self.status.watch["friendsReason"] = self.status.error.clone().into();
+            self.status.watch["ownServerOffer"] = self.settings.own_server.clone().into();
+            self.status.event(json!({"type":"failed","service":p.name(),"reason":"исчерпаны попытки восстановления, пауза"}));
+            return;
+        }
+        self.recovery.push_back((p, now));
+        let restart = local < 2;
+        if restart { self.hold = Some((p, now + secs(45))); }
+        else if !can_switch && extra { self.start(Provider::Pinggy, self.settings.routes[0]); }
+        self.status.event(json!({"type":"action","kind":if restart { "restart" } else { "switch" },"service":p.name()}));
+        self.failed(p, provider::Error { message:"Ссылка перестала отдавать поток", retry:true, startup:false },
+            Some(if restart { "restarted" } else { "switched" }));
+    }
+
+    fn ping(&mut self, p: Provider, result: Result<(), Failure>) {
+        let active = self.status.provider == Some(p);
+        let now = Instant::now();
+        let Some(slot) = self.slots.get_mut(&p) else { return };
+        if slot.stage != Stage::Ready { return; }
+        slot.ping = None;
+        slot.ping_at = Some(now + if active && self.pause_until.is_none() { secs(15) } else { secs(45) });
+        if active { self.status.watch["lastProbeAt"] = now_ms().into(); }
+        match result {
+            Ok(()) => {
+                slot.ping_fails = 0;
+                if active && self.status.serves == Some(true) {
+                    self.status.watch["lastError"] = "".into();
+                    self.status.watch_state("ok");
+                }
+            }
+            Err(error) => {
+                if active {
+                    self.status.watch["lastError"] = error.message.into();
+                    if now < self.grace || self.pause_until.is_some_and(|until| now < until) { return; }
+                }
+                slot.ping_fails = slot.ping_fails.saturating_add(1);
+                if !active {
+                    if slot.ping_fails >= 2 {
+                        self.failed(p, provider::Error { message:"Запасная ссылка не отвечает", retry:false, startup:false }, None);
+                    }
+                    return;
+                }
+                let threshold = if error.definitive { 2 } else { 3 };
+                if slot.ping_fails > threshold { self.recover(); }
+                else {
+                    if slot.ping_fails == threshold { slot.ping_at = Some(now + secs(2)); }
+                    self.status.watch_state("checking");
+                }
+            }
+        }
+    }
+
+    fn video(&mut self, sampled: Air, result: Result<Sample, Failure>) {
+        self.video_job = None;
+        let now = Instant::now();
+        let stable = self.air.running && !self.air.paused && self.air == sampled;
+        match result {
+            Ok(mut sample) => {
+                if stable { self.budget.observe(sampled.rate, sample.elapsed_ms, sample.duration, sample.bytes, false); }
+                let Some(p) = self.status.provider else { return };
+                let speed = self.slots[&p].speed;
+                if speed.kbps > 0 { sample.metrics["throughputMbps"] = speed.mbps().into(); }
+                self.status.metrics = sample.metrics;
+                self.status.serves = Some(true);
+                self.status.error.clear();
+                self.status.state = "ready";
+                self.status.watch["lastError"] = "".into();
+                self.status.watch["ownServerOffer"] = "".into();
+                self.status.watch_state("ok");
+                self.pause_until = None;
+                self.video_fails = 0;
+                self.next_demand = self.next_demand.max(now + ms(2500));
+                self.video_at = Some(now + if self.budget.streak > 0 { secs(4) } else if self.air.running { secs(30) } else { secs(120) });
+            }
+            Err(error) => {
+                if stable && error.timeout_duration.is_some() {
+                    self.budget.observe(sampled.rate, 9000, error.timeout_duration, 0, true);
+                }
+                self.video_fails = self.video_fails.saturating_add(1);
+                let delay = ms(1500 * (1 << (self.video_fails - 1).min(5))).min(secs(30));
+                self.video_at = Some(now + delay);
+                if self.video_fails == 1 && self.status.serves == Some(true) { return; }
+                self.status.serves = Some(false);
+                self.status.metrics = Value::Null;
+                self.status.state = "error";
+                self.status.error = format!("{}: {}", self.status.provider.map(Provider::name).unwrap_or_default(), error.message);
+                self.status.watch["lastError"] = error.message.into();
+                self.status.watch_state("checking");
+                if self.video_fails >= 3 && self.air.ready { self.recover(); }
+            }
+        }
+    }
+
+    fn handle(&mut self, event: Event) {
+        match &event {
+            Event::Verifying(p, serial) | Event::Ready(p, serial, ..) | Event::Failed(p, serial, _)
+            | Event::Speed(p, serial, _) | Event::Ping(p, serial, _) => {
+                if self.slots.get(p).is_none_or(|s| s.serial != *serial || s.stage == Stage::Failed) { return; }
+            }
+            Event::Video(epoch, ..) | Event::Demand(epoch, ..) => {
+                if *epoch != self.active_epoch || self.status.provider.is_none() { return; }
+            }
+        }
+        match event {
+            Event::Verifying(p, _) => {
+                if let Some(slot) = self.slots.get_mut(&p) { slot.stage = Stage::Verifying; }
+            }
+            Event::Ready(p, _, base, port) => {
+                if let Some(slot) = self.slots.get_mut(&p) {
+                    slot.stage = Stage::Ready;
+                    slot.base = base;
+                    slot.metrics_port = port;
+                    slot.bad_protocol = 0;
+                    slot.crashes = 0;
+                    slot.ping_at = Some(Instant::now() + secs(45));
+                }
+            }
+            Event::Failed(p, _, failure) => self.failed(p, failure, None),
+            Event::Ping(p, _, response) => self.ping(p, response),
+            Event::Speed(p, _, speed) => {
+                let Some(slot) = self.slots.get_mut(&p) else { return };
+                slot.measurement = None;
+                if self.air.running || self.settings.testing { return; }
+                let Some(speed) = speed.filter(|s| s.kbps > 50) else { return };
+                slot.speed = speed;
+                let old = number(&self.settings.speeds[p.key()]);
+                self.status.speeds[p.key()] = if old != 0 { old.midpoint(speed.kbps).into() } else { speed.kbps.into() };
+                if self.status.provider == Some(p) {
+                    self.budget = Budget::from_speed(speed.kbps, speed.ttfb);
+                    self.status.ttfb = speed.ttfb;
+                    if self.status.metrics.is_object() { self.status.metrics["throughputMbps"] = speed.mbps().into(); }
+                }
+            }
+            Event::Video(_, sampled, result) => self.video(sampled, result),
+            Event::Demand(_, sampled, speed, expiring) => {
+                self.demand_job = None;
+                if sampled != self.air { return; }
+                if let Some(speed) = speed.filter(|s| !s.buffered && s.kbps > 0
+                    && (s.kbps as f64) < (sampled.rate as f64 + 128.0) * 1.1) {
+                    self.budget.kbps = (speed.kbps as f64 * 0.75 - 128.0).round().max(600.0) as u32;
+                    self.budget.streak = 0;
+                } else if expiring { self.earlier(ms(1500)); }
+            }
+        }
+    }
+
+    fn earlier(&mut self, delay: Duration) {
+        let at = Instant::now() + delay;
+        self.video_at = Some(self.video_at.map_or(at, |old| old.min(at)));
+    }
+
+    fn demand(&mut self, sample: Demand) {
+        if self.status.serves != Some(true) || !self.air.running || self.air.paused || !self.air.ready
+            || self.air.rate <= 600 || self.video_job.is_some() || self.demand_job.is_some() || self.video_fails != 0 {
+            return;
+        }
+        let previous = self.last_request.replace(sample);
+        if self.air.rate >= 4500 && previous.is_none_or(|s| sample.observed_at.saturating_sub(s.observed_at) > 30_000) {
+            self.earlier(secs(6));
+        }
+        if Instant::now() < self.next_demand || !media::behind(previous, sample) { return; }
+        self.next_demand = Instant::now() + secs(10);
+        let expiring = sample.latest.saturating_sub(sample.id) >= 6;
+        let (tx, opts, air, epoch) = (self.tx.clone(), self.opts.clone(), self.air.clone(), self.active_epoch);
+        let base = self.status.base.clone();
+        self.demand_job = Some(Task(tokio::spawn(async move {
+            let sample = speed::short(&opts, &base).await.ok();
+            let _ = tx.send(Event::Demand(epoch, air, sample, expiring)).await;
+        })));
+    }
+
+    fn set_air(&mut self, air: Air) {
+        let previous = std::mem::replace(&mut self.air, air);
+        if self.air.running != previous.running || self.air.revision != previous.revision
+            || self.air.paused != previous.paused || self.air.source != previous.source {
+            self.next_demand = Instant::now();
+            self.last_request = None;
+            self.budget.streak = 0;
+            self.demand_job = None;
+            if self.air.running && self.air.ready { self.earlier(secs(6)); }
+        }
+        if self.air.ready != previous.ready {
+            self.active_epoch += 1;
+            self.video_job = None;
+            self.demand_job = None;
+            self.video_fails = 0;
+            self.video_at = None;
+            if self.status.provider.is_some() {
+                self.status.state = "verifying";
+                self.status.serves = None;
+                self.status.metrics = Value::Null;
+                self.status.error.clear();
+                if self.air.ready { self.earlier(ms(100)); }
+            }
+        }
+    }
+
+    fn tick(&mut self) {
+        let now = Instant::now();
+        let due: Vec<_> = self.slots.iter().filter(|(_, s)| s.retry.is_some_and(|at| at <= now))
+            .map(|(p,s)| (*p, s.bind)).collect();
+        for (p, bind) in due {
+            self.start(p, if self.settings.routes.contains(&bind) { bind } else { self.settings.routes[0] });
+        }
+        self.ensure_fallback();
+        self.choose();
+        for (&p, slot) in &mut self.slots {
+            if slot.stage != Stage::Ready { continue; }
+            let serial = slot.serial;
+            if slot.ping_at.is_some_and(|at| at <= now) && slot.ping.is_none() {
+                let (client, tx, base, port) = (self.opts.client.clone(), self.tx.clone(), slot.base.clone(), slot.metrics_port);
+                slot.ping_at = None;
+                slot.ping = Some(Task(tokio::spawn(async move {
+                    let result = media::ping(&client, &base, port).await;
+                    let _ = tx.send(Event::Ping(p, serial, result)).await;
+                })));
+            }
+            if self.air.running || self.settings.testing {
+                if slot.measurement.take().is_some() { slot.measured = false; }
+            } else if !slot.measured {
+                let (opts, tx, base) = (self.opts.clone(), self.tx.clone(), slot.base.clone());
+                slot.measured = true;
+                slot.measurement = Some(Task(tokio::spawn(async move {
+                    let speed = speed::measure(&opts, &base).await.ok();
+                    let _ = tx.send(Event::Speed(p, serial, speed)).await;
+                })));
+            }
+        }
+        if self.air.ready && self.status.provider.is_some() && self.video_at.is_some_and(|at| at <= now) {
+            self.video_at = None;
+            if self.video_job.is_none() {
+                let (client, tx, air, epoch) = (self.opts.client.clone(), self.tx.clone(), self.air.clone(), self.active_epoch);
+                let hls = format!("{}/stream/live.m3u8", self.status.base);
+                self.video_job = Some(Task(tokio::spawn(async move {
+                    let result = media::video(&client, &hls).await;
+                    let _ = tx.send(Event::Video(epoch, air, result)).await;
+                })));
+            }
+        }
+        self.options();
+    }
+
+    fn next(&self) -> Instant {
+        let video = if self.air.ready && self.status.provider.is_some() { self.video_at } else { None };
+        self.slots.values().flat_map(|slot| [slot.ping_at, slot.retry])
+            .chain([video, self.deadline, self.hold.map(|h| h.1)])
+            .flatten().min().unwrap_or_else(|| Instant::now() + secs(3600))
+    }
+}
+
+pub(super) async fn run(opts: Options, mut settings: watch::Receiver<Settings>, mut air: watch::Receiver<Air>,
+    mut demand: watch::Receiver<Demand>, output: mpsc::Sender<Update>, id: u64) {
+    let (tx, mut rx) = mpsc::channel(24);
+    let mut pool = Pool::new(opts, settings.borrow_and_update().clone(), air.borrow_and_update().clone(), tx);
+    let mut last = None;
+    pool.boot();
+    loop {
+        pool.tick();
+        if last.as_ref() != Some(&pool.status) {
+            last = Some(pool.status.clone());
+            if output.send(Update::Tunnel(id, Box::new(pool.status.clone()))).await.is_err() { break; }
+        }
+        let deadline = pool.next();
+        tokio::select! {
+            _ = sleep_until(deadline) => {}
+            Some(event) = rx.recv() => pool.handle(event),
+            changed = settings.changed() => {
+                if changed.is_err() { break; }
+                let next = settings.borrow_and_update().clone();
+                if pool.settings.preferred != next.preferred { pool.hold = None; }
+                pool.settings = next;
+            }
+            changed = air.changed() => {
+                if changed.is_err() { break; }
+                pool.set_air(air.borrow_and_update().clone());
+            }
+            changed = demand.changed() => {
+                if changed.is_err() { break; }
+                pool.demand(*demand.borrow_and_update());
+            }
+        }
+    }
+}
+
+async fn test_one(opts: Options, p: Provider, routes: Vec<Route>) -> (Provider, Option<Speed>) {
+    let limit = if p == Provider::Cloudflare { 2 } else { 1 };
+    for bind in routes.into_iter().take(limit) {
+        let Ok(mut session) = provider::launch(&opts, p, bind, false, limit == 2).await else { continue };
+        if provider::verify(&opts, &mut session).await.is_err() { continue; }
+        if let Ok(speed) = speed::measure(&opts, &session.base).await && speed.kbps > 50 {
+            return (p, Some(speed));
+        }
+    }
+    (p, None)
+}
+
+pub(super) async fn test_all(opts: Options, routes: Vec<Route>, tx: mpsc::Sender<Update>, id: u64) {
+    let mut tasks = JoinSet::new();
+    let mut report = json!({"running":true,"current":"all","results":{}});
+    for p in Provider::ALL.into_iter().filter(|p| p.available(&opts.tools)) {
+        tasks.spawn(test_one(opts.clone(), p, routes.clone()));
+    }
+    while let Some(joined) = tasks.join_next().await {
+        if let Ok((p, speed)) = joined {
+            report["current"] = p.key().into();
+            report["results"][p.key()] = match speed {
+                Some(speed) => json!({"kbps":speed.kbps, "ttfbMs":speed.ttfb}),
+                None => json!({"error":"Ссылка не отдаёт данные"}),
+            };
+            if tx.send(Update::Test(id, report.clone())).await.is_err() { return; }
+        }
+    }
+    report["running"] = false.into();
+    report["current"] = "".into();
+    let _ = tx.send(Update::Test(id, report)).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn pool() -> Pool {
+        let opts = Options::new(PathBuf::new(), PathBuf::new(), 8100, true).unwrap();
+        let settings = Settings::new(&json!({}), vec![None], &Reach::default(), false);
+        let (tx, _) = mpsc::channel(8);
+        let mut pool = Pool::new(opts, settings, Air { ready:true, ..Air::default() }, tx);
+        for (id, p) in [Provider::Cloudflare, Provider::Serveo].into_iter().enumerate() {
+            let mut slot = Slot::new(id as u64 + 1, None);
+            slot.stage = Stage::Ready;
+            slot.base = format!("https://{}.invalid", p.key());
+            slot.speed = Speed { kbps: if id == 0 { 3500 } else { 4500 }, ttfb:150, buffered:false };
+            pool.slots.insert(p, slot);
+        }
+        pool.choose();
+        pool
+    }
+
+    fn failure() -> Failure {
+        Failure { message:"Нет видеосегмента".into(), definitive:true, timeout_duration:None }
+    }
+
+    #[tokio::test]
+    async fn stale_probe_cannot_activate_a_different_link_even_after_same_url_reconnect() {
+        let mut pool = pool();
+        assert_eq!(pool.status.provider, Some(Provider::Serveo));
+        let before = pool.active_epoch;
+        pool.activate(Provider::Cloudflare);
+        pool.activate(Provider::Serveo);
+        pool.handle(Event::Video(before, pool.air.clone(), Err(failure())));
+        assert_eq!(pool.video_fails, 0);
+        assert!(pool.status.serves.is_none());
+        assert_eq!(pool.status.watch["reason"], "switched");
+    }
+
+    #[tokio::test]
+    async fn successful_ping_alone_cannot_restore_an_invalid_video() {
+        let mut pool = pool();
+        pool.status.serves = Some(true);
+        pool.video(pool.air.clone(), Err(failure()));
+        assert_eq!(pool.status.serves, Some(true));
+        pool.video(pool.air.clone(), Err(failure()));
+        assert_eq!(pool.status.serves, Some(false));
+        pool.ping(Provider::Serveo, Ok(()));
+        assert_eq!(pool.status.serves, Some(false));
+        pool.video(pool.air.clone(), Err(failure()));
+        assert!(pool.status.provider.is_none());
+        assert!(pool.hold.is_some());
+        assert!(pool.air.ready);
+    }
+
+    #[tokio::test]
+    async fn repeated_failures_switch_to_standby_and_quota_bounds_restarts() {
+        let mut pool = pool();
+        for _ in 0..2 { pool.recovery.push_back((Provider::Serveo, Instant::now())); }
+        pool.recover();
+        pool.choose();
+        assert_eq!(pool.status.provider, Some(Provider::Cloudflare));
+        for _ in 0..4 { pool.recovery.push_back((Provider::Serveo, Instant::now())); }
+        pool.recover();
+        assert_eq!(pool.status.watch["state"], "failed");
+        assert!(pool.pause_until.is_some());
+        assert_eq!(pool.status.provider, Some(Provider::Cloudflare));
+    }
+}

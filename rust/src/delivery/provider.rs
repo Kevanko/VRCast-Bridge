@@ -1,0 +1,209 @@
+//! Scoped child processes for the three 0.62.x tunnel providers.
+use std::net::Ipv4Addr;
+use std::sync::LazyLock;
+use std::time::Duration;
+
+use regex::Regex;
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::net::TcpListener;
+use tokio::process::Child;
+use tokio::sync::mpsc;
+use tokio::time::{sleep, timeout};
+
+use super::{Options, Task, Tools, media, network::{self, Bridge, Route}, process, ssh};
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub(super) enum Provider { Cloudflare, Serveo, Pinggy }
+
+impl Provider {
+    pub const ALL: [Provider; 3] = [Self::Cloudflare, Self::Serveo, Self::Pinggy];
+
+    pub fn key(self) -> &'static str {
+        match self { Self::Cloudflare => "cloudflare", Self::Serveo => "serveo", Self::Pinggy => "pinggy" }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self { Self::Cloudflare => "Cloudflare", Self::Serveo => "Serveo", Self::Pinggy => "Pinggy" }
+    }
+
+    pub fn available(self, tools: &Tools) -> bool {
+        match self {
+            Self::Cloudflare => tools.cloudflared.is_some(),
+            Self::Serveo => tools.plink.is_some() || tools.ssh.is_some(),
+            Self::Pinggy => tools.plink.is_some() || (!cfg!(windows) && tools.ssh.is_some()),
+        }
+    }
+
+    fn url(self, text: &str) -> Option<String> {
+        static PATTERNS: LazyLock<[Regex; 3]> = LazyLock::new(|| [
+            Regex::new(r"(?i)https://[a-z0-9-]+\.trycloudflare\.com(?:[\s/|]|$)").unwrap(),
+            Regex::new(r"(?i)https://[a-z0-9.-]+\.serveousercontent\.com(?:[\s/|]|$)").unwrap(),
+            Regex::new(r"(?i)https://[a-z0-9-]+\.free\.pinggy\.net(?:[\s/|]|$)").unwrap(),
+        ]);
+        let rule = &PATTERNS[match self { Self::Cloudflare => 0, Self::Serveo => 1, Self::Pinggy => 2 }];
+        let url = rule.find(text)?.as_str().trim_end_matches(|c: char| c.is_whitespace() || c == '/' || c == '|');
+        if !network::valid_host(&url[8..]) { return None; }
+        Some(url.to_ascii_lowercase())
+    }
+}
+
+pub(super) struct Session {
+    child: Child,
+    pub base: String,
+    pub metrics_port: Option<u16>,
+    _streams: [Task; 2],
+    _bridge: Option<Bridge>,
+}
+
+impl Session {
+    pub async fn wait(&mut self) { let _ = self.child.wait().await; }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Error {
+    pub message: &'static str,
+    pub retry: bool,
+    pub startup: bool,
+}
+
+impl Error {
+    fn open(message: &'static str) -> Self { Self { message, retry: false, startup: true } }
+    fn route(message: &'static str) -> Self { Self { message, retry: true, startup: true } }
+}
+
+fn edge_failure(text: &str) -> bool {
+    text.lines().any(|line| {
+        let line = line.to_ascii_lowercase();
+        let Some((_, detail)) = line.split_once("unable to establish connection with cloudflare edge") else {
+            return false;
+        };
+        ["tls handshake with edge error: eof", "tls handshake with edge error: unexpected eof",
+            "tls handshake timeout", "i/o timeout", "connection reset by peer", "forcibly closed by the remote host",
+            "connectex: a connection attempt failed", "network is unreachable"]
+            .iter().any(|needle| detail.contains(needle))
+    })
+}
+
+/// Keep draining output after registration without retaining the process's
+/// logs or unbounded buffers. A full stderr pipe can otherwise stall SSH.
+fn drain(mut source: impl AsyncRead + Unpin + Send + 'static, tx: mpsc::Sender<Vec<u8>>) -> Task {
+    Task(tokio::spawn(async move {
+        let mut bytes = vec![0; 4096];
+        loop {
+            let Ok(size) = source.read(&mut bytes).await else { break };
+            if size == 0 { break; }
+            if tx.send(bytes[..size].to_vec()).await.is_err() {
+                let _ = tokio::io::copy(&mut source, &mut tokio::io::sink()).await;
+                break;
+            }
+        }
+    }))
+}
+
+async fn registered(provider: Provider, mut rx: mpsc::Receiver<Vec<u8>>, allow_fallback: bool) -> Result<String, Error> {
+    let mut buffer = vec![];
+    let mut registered = provider != Provider::Cloudflare;
+    let mut address = None;
+    while let Some(chunk) = rx.recv().await {
+        buffer.extend_from_slice(&chunk);
+        if buffer.len() > 16384 { buffer.drain(..buffer.len() - 16384); }
+        let text = String::from_utf8_lossy(&buffer);
+        if address.is_none() { address = provider.url(&text); }
+        if !registered && text.to_ascii_lowercase().contains("registered tunnel connection") { registered = true; }
+        if registered && let Some(base) = address { return Ok(base); }
+        if !registered && allow_fallback && edge_failure(&text) {
+            return Err(Error::route("Нет связи с узлом Cloudflare"));
+        }
+    }
+    Err(Error::open("Процесс туннеля отключился до регистрации"))
+}
+
+pub(super) async fn launch(opts: &Options, provider: Provider, bind: Route, quic: bool, fallback: bool)
+    -> Result<Session, Error> {
+    if opts.offline { return Err(Error::open(super::DISABLED)); }
+    let mut bridge = None;
+    let mut metrics_port = None;
+    let mut command = if provider == Provider::Cloudflare {
+        let path = opts.tools.cloudflared.as_deref().ok_or_else(|| Error::open("Cloudflared не найден"))?;
+        let mut cmd = process(path);
+        cmd.args(["tunnel", "--no-autoupdate", "--protocol", if quic { "quic" } else { "http2" }]);
+        if let Some(ip) = bind {
+            cmd.args(["--edge-bind-address", &ip.to_string()]);
+            for edge in network::edge_ips(ip).await { cmd.args(["--edge", &format!("{edge}:7844")]); }
+        }
+        if let Ok(listener) = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await
+            && let Ok(addr) = listener.local_addr() {
+            metrics_port = Some(addr.port());
+            cmd.args(["--metrics", &addr.to_string()]);
+        }
+        cmd.args(["--url", &format!("http://127.0.0.1:{}", opts.port)]);
+        cmd
+    } else {
+        let pinggy = provider == Provider::Pinggy;
+        let (host, ssh_port) = if pinggy { ("a.pinggy.io", 443) } else { ("serveo.net", 22) };
+        let (peer, port) = if let Some(ip) = bind {
+            let forward = Bridge::open(host.into(), ssh_port, ip).await
+                .map_err(|_| Error::open("Не удалось открыть мост на выбранной карте"))?;
+            let port = forward.port;
+            bridge = Some(forward);
+            ("127.0.0.1", port)
+        } else { (host, ssh_port) };
+        ssh::tunnel_command(opts, host, peer, port, pinggy).await
+            .map_err(|_| Error::open("Не удалось подготовить SSH-соединение"))?
+    };
+    let mut child = command.spawn().map_err(|_| Error::open("Не удалось запустить туннель"))?;
+    let (tx, rx) = mpsc::channel(16);
+    let streams = [
+        drain(child.stdout.take().ok_or_else(|| Error::open("Туннель не отвечает"))?, tx.clone()),
+        drain(child.stderr.take().ok_or_else(|| Error::open("Туннель не отвечает"))?, tx),
+    ];
+    let base = timeout(Duration::from_secs(25), registered(provider, rx, fallback)).await
+        .map_err(|_| Error::route("Сервис не выдал адрес за 25 с"))??;
+    Ok(Session { child, base, metrics_port, _streams: streams, _bridge: bridge })
+}
+
+pub(super) async fn verify(opts: &Options, session: &mut Session) -> Result<(), Error> {
+    let until = tokio::time::Instant::now() + Duration::from_secs(40);
+    loop {
+        tokio::select! {
+            _ = session.child.wait() => return Err(Error {
+                message:"Процесс туннеля отключился во время проверки", retry:true, startup:false }),
+            _ = tokio::time::sleep_until(until) => return Err(Error {
+                message:"Ссылка не открылась за 40 с", retry:true, startup:false }),
+            result = media::ping(&opts.client, &session.base, session.metrics_port) => {
+                if result.is_ok() { return Ok(()); }
+            }
+        }
+        sleep(Duration::from_secs(2)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cloudflare_requires_service_domain_and_registration_not_just_any_url() {
+        let (tx, rx) = mpsc::channel(4);
+        tx.send(b"https://example.invalid https://bad.trycloudflare.com.other\n".to_vec()).await.unwrap();
+        tx.send(b"https://correct.tryclo".to_vec()).await.unwrap();
+        tx.send(b"udflare.com /\n Registered tunnel connection\n".to_vec()).await.unwrap();
+        drop(tx);
+        assert_eq!(registered(Provider::Cloudflare, rx, true).await.unwrap(), "https://correct.trycloudflare.com");
+        let (tx, rx) = mpsc::channel(2);
+        tx.send(b"https://not-yet.trycloudflare.com\n".to_vec()).await.unwrap();
+        drop(tx);
+        assert!(registered(Provider::Cloudflare, rx, true).await.is_err());
+    }
+
+    #[test]
+    fn only_a_transport_error_on_the_registration_line_requests_a_new_route() {
+        let prefix = "ERR Unable to establish connection with Cloudflare edge: ";
+        assert!(edge_failure(&format!("{prefix}TLS handshake with edge error: EOF")));
+        assert!(edge_failure(&format!("{prefix}read: connection reset by peer")));
+        assert!(!edge_failure(&format!("{prefix}x509: invalid certificate")));
+        assert!(!edge_failure(&format!("{prefix}denied\nERR request quick tunnel: i/o timeout")));
+        assert!(Provider::Serveo.url("https://a.serveousercontent.com/").is_some());
+        assert!(Provider::Pinggy.url("https://a.free.pinggy.net ").is_some());
+    }
+}
