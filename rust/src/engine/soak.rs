@@ -26,14 +26,19 @@ use super::*;
 struct Pressure {
     end: Arc<AtomicBool>,
     worker: Option<thread::JoinHandle<()>>,
+    tid: Option<u32>,
 }
 
 impl Pressure {
     fn new() -> Self {
         let end = Arc::new(AtomicBool::new(false));
         let done = end.clone();
+        let (sender, receiver) = std::sync::mpsc::channel();
         let worker = thread::spawn(move || {
             // Periodic competing work. Keep it bounded to one logical core.
+            let tid = fs::read_link("/proc/thread-self").ok()
+                .and_then(|path| path.file_name()?.to_str()?.parse::<u32>().ok());
+            let _ = sender.send(tid);
             let mut value = 9u64;
             while !done.load(Ordering::Relaxed) {
                 let started = Instant::now();
@@ -45,7 +50,7 @@ impl Pressure {
                 thread::sleep(Duration::from_millis(18));
             }
         });
-        Self { end, worker: Some(worker) }
+        Self { end, worker: Some(worker), tid: receiver.recv().ok().flatten() }
     }
 }
 
@@ -62,6 +67,9 @@ struct Cost {
     ticks: HashMap<u32,u64>,
     elapsed: f64,
     busy: u64,
+    load_tid: Option<u32>,
+    load_start: Option<u64>,
+    load_busy: u64,
     max_rss_kb: u64,
     max_children_kb: u64,
     max_media_processes: usize,
@@ -69,6 +77,15 @@ struct Cost {
 
 impl Cost {
     fn sample(&mut self) {
+        if let Some(tid) = self.load_tid
+            && let Ok(stat) = fs::read_to_string(format!("/proc/self/task/{tid}/stat"))
+            && let Some((_, fields)) = stat.rsplit_once(") ")
+        {
+            let ticks: u64 = fields.split_ascii_whitespace().skip(11).take(2)
+                .filter_map(|s|s.parse::<u64>().ok()).sum();
+            let first = *self.load_start.get_or_insert(ticks);
+            self.load_busy = ticks.saturating_sub(first);
+        }
         let mut ids = vec![std::process::id()];
         // Limit diagnostics to the test process and the encoder/server it owns.
         // FFprobe viewer processes are excluded from the broadcaster numbers.
@@ -105,7 +122,9 @@ impl Cost {
 
     fn detail(&self, hz: f64) -> String {
         let percent = 100. * self.busy as f64 / (hz * self.elapsed.max(0.01));
-        format!("cpu_core_pct={percent:.2} engine_peak_mib={:.1} helpers_peak_mib={:.1} peak_children={}",
+        let load = 100. * self.load_busy as f64 / (hz * self.elapsed.max(0.01));
+        format!("cpu_core_pct={percent:.2} simulated_load_pct={load:.2} broadcaster_core_pct={:.2} engine_peak_mib={:.1} helpers_peak_mib={:.1} peak_children={}",
+            percent - load,
             self.max_rss_kb as f64 / 1024., self.max_children_kb as f64 / 1024., self.max_media_processes)
     }
 }
@@ -271,6 +290,21 @@ impl Observer {
         println!("SOAK {tag} hls_segments={} ts_packets={} bytes={} edge_age_p99_ms={:.1} gap_video_ms={:.1} gap_audio_ms={:.1}",
             self.segments,self.packets,self.bytes,percentile(&self.ages,0.99)*1000.,max_gap(&self.video),max_gap(&self.audio));
     }
+
+    fn cadence(&self, tag: &str, fps: u32) -> Result<()> {
+        for (track, samples, step) in [
+            ("video",&self.video,transport::TICKS/i64::from(fps)),
+            ("audio",&self.audio,transport::AUDIO_TICKS),
+        ] {
+            let mut irregular = samples.windows(2).enumerate()
+                .filter_map(|(i,x)| (x[1]-x[0] != step).then_some((i,x[1]-x[0])));
+            let examples: Vec<_> = irregular.by_ref().take(6).collect();
+            let count = examples.len() + irregular.count();
+            println!("SOAK {tag} {track}_step_ticks={step} irregular={count} samples={} examples={examples:?}",samples.len());
+            ensure!(!samples.is_empty() && count == 0, "irregular {track} cadence at {examples:?}");
+        }
+        Ok(())
+    }
 }
 
 struct Sandbox {
@@ -322,6 +356,7 @@ async fn profile_run(tools: &Tools, media: &Value, height: u32, fps: u32, durati
     let mut events = engine.subscribe();
     let mut active = Cost::default();
     let pressure = Pressure::new();
+    active.load_tid = pressure.tid;
     let start = Instant::now();
     active.sample();
     let tcp = AbortOnDropHandle::new(tokio::spawn(Viewer::read(tools.clone(),sandbox.rtsp.clone(),"tcp",duration,start)));
@@ -418,6 +453,7 @@ async fn profile_run(tools: &Tools, media: &Value, height: u32, fps: u32, durati
     println!("SOAK {tag} active {} transitions={advances} edge_peak_ms={:.1} viewer_growth_delta_ms={:.1} busy_pct={:.1} quality={quality}",
         active.detail(hz),peak_lag*1000.,divergence*1000.,100.*f64::from(pending)/f64::from(samples));
     sandbox.close().await?;
+    hls.cadence(&tag,fps)?;
     tcp.check(duration)?;
     udp.check(duration)?;
     ensure!(advances > 0, "no pre-roll transition");

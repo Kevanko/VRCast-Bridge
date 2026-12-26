@@ -235,6 +235,11 @@ impl Still {
     pub fn start(&self, target: i64) -> Loop {
         Loop { still: self.clone(), offset: target, index: 0 }
     }
+
+    /// Already encoded stereo silence, available without starting FFmpeg.
+    pub fn silence(&self) -> Option<Frame> {
+        self.frames.iter().find(|(_, f)| !f.video).map(|(_, f)| f.clone())
+    }
 }
 
 pub(super) struct Loop {

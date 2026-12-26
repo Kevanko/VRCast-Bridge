@@ -189,7 +189,20 @@ impl Default for Mux {
 
 impl Mux {
     pub fn next(&self, frame_ticks: i64) -> i64 {
-        self.video.map_or(0, |v| v + frame_ticks).max(self.audio.map_or(0, |a| a + AUDIO_TICKS))
+        // A 12 second 48 kHz clip contains 562.5 AAC packets. Advancing
+        // both tracks to the end of the last padded packet adds a variable
+        // gap to every video cut. Keep the two cadence grids independent.
+        let sound = self.audio.map_or(0, |a| a + AUDIO_TICKS);
+        self.video.map_or(sound, |v| (v + frame_ticks).max(sound - TICKS / 10))
+    }
+
+    /// Return the slot on the continuous 1024-sample grid nearest to a new
+    /// encoder's timestamp. A previous frame can already own this slot when
+    /// a source changes, in which case writing it twice would delay the audio.
+    pub fn audio_slot(&self, desired: i64) -> Option<i64> {
+        let Some(last) = self.audio else { return Some(desired); };
+        let slots = (desired - last + AUDIO_TICKS / 2).div_euclid(AUDIO_TICKS);
+        (slots > 0).then_some(last + slots * AUDIO_TICKS)
     }
 
     pub fn emit(&mut self, frame: Frame, time: i64) -> Bytes {
@@ -245,6 +258,32 @@ impl AsRef<[u8]> for Frame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fractional_aac_tails_never_shift_the_next_video_frame() {
+        for period in [1500_i64, 3000] {
+            let mut mux = Mux::default();
+            let mut expected = 0;
+            for cut in 0..1024_i64 {
+                let target = mux.next(period);
+                assert_eq!(target, expected);
+                let duration = (7 + cut % 43) * period;
+                let mut relative = 0;
+                while relative < duration {
+                    if let Some(slot) = mux.audio_slot(target + relative) {
+                        assert!((slot - target - relative).abs() <= AUDIO_TICKS / 2);
+                        if let Some(previous) = mux.audio {
+                            assert_eq!(slot - previous, AUDIO_TICKS);
+                        }
+                        mux.audio = Some(slot);
+                    }
+                    relative += AUDIO_TICKS;
+                }
+                expected += duration;
+                mux.video = Some(expected - period);
+            }
+        }
+    }
 
     fn packet(id: u16, time: i64, key: bool) -> [u8; SIZE] {
         let mut bytes = [0xff; SIZE];

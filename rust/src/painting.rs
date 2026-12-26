@@ -146,9 +146,6 @@ impl Frame {
             self.border(area.inset(-3.,-3.),9.,2.,self.palette.accent_strong);
         }
     }
-    pub fn target(&mut self,id:&str,r:Rect) {
-        self.hit(id,r,Role::Button,true,"");
-    }
     pub fn focus_zoom(&self,id:&str,r:Rect) -> Rect {
         if self.pressed==id { r.zoom(r,0.96,0.) } else {r}
     }

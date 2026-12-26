@@ -188,8 +188,12 @@ impl Bridge {
         let p=f.palette;
         let r=l.player;
         let ui=&self.ui;
-        if f.midnight(){f.shadow(r,16.,40.,120.,-40.,rgba(0x6a3cff73));}
-        f.fill(r,16.,if f.midnight(){rgba(0x02030a73)}else{rgb(0)});
+        let idle=!ui.running() && self.preview.is_none();
+        if f.midnight() && !idle{f.shadow(r,16.,40.,120.,-40.,rgba(0x6a3cff73));}
+        f.fill(r,16.,match (f.midnight(),idle){
+            (true,true)=>rgba(0x02030a73),(true,false)=>rgb(0x010207),
+            (false,true)=>p.bg,(false,false)=>rgb(0),
+        });
         if ui.first(){
             f.mark("firstRun",r);
             f.dashed(r,16.,mix(rgb(0),p.bg,0.70),p.edge_strong);
@@ -229,6 +233,7 @@ impl Bridge {
         }else{
             self.placeholder(f,r);
         }
+        if idle && !ui.first(){f.border(r,16.,1.,p.edge);}
         if f.midnight(){f.border(r,16.,1.,rgba(0xc4d4ff1a));}
         if ui.running(){f.border(r,16.,2.,p.live);}
         let eye=r.at(r.w-42.,16.,26.,26.);

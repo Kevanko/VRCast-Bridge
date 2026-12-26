@@ -20,6 +20,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../public/index.html");
     println!("cargo:rerun-if-changed=../public/m/themes.css");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    bundle(&out);
     let html = fs::read_to_string("../public/index.html").unwrap();
     let mut sprites = BTreeMap::new();
     for symbol in html.split("<symbol id=\"i-").skip(1) {
@@ -72,17 +73,52 @@ fn main() {
         println!("cargo:rerun-if-changed={}", dir.display());
         let mut files = BTreeMap::new();
         for folder in fs::read_dir(dir).unwrap().flatten().filter(|p| p.path().is_dir()) {
+            let fixed=folder.path().join("400.ttf").is_file();
             for entry in fs::read_dir(folder.path()).unwrap().flatten() {
                 if entry.path().extension().is_some_and(|ext| ext == "ttf") {
-                    files.insert(folder.file_name(), (entry.path(), folder.path().join("OFL.txt")));
+                    if fixed && entry.file_name().to_string_lossy().contains("[wght]"){continue;}
+                    files.insert((folder.file_name(),entry.file_name()), (entry.path(), folder.path().join("OFL.txt")));
                 }
             }
         }
-        assert_eq!(files.len(), 10, "Incomplete original font set");
-        for (family, (font, license)) in files {
+        assert_eq!(files.keys().map(|(family,_)|family).collect::<std::collections::BTreeSet<_>>().len(),10,"Incomplete original font set");
+        for ((family,_), (font, license)) in files {
             writeln!(generated, "({family:?}, include_bytes!({font:?}), include_str!({license:?})),").unwrap();
         }
     }
     writeln!(generated, "];").unwrap();
     fs::write(out.join("artwork.rs"), generated).unwrap();
+}
+
+/// Versioned resources for the native bootstrap. Only explicitly named helper
+/// programs may enter the PE. Asset paths and the source tree are never packed.
+fn bundle(out:&std::path::Path){
+    println!("cargo:rerun-if-env-changed=VRCAST_BUNDLE");
+    let version=env!("CARGO_PKG_VERSION").as_bytes();
+    let mut buffer=b"VRCGPUI1".to_vec();
+    buffer.extend_from_slice(&u16::try_from(version.len()).unwrap().to_le_bytes());
+    buffer.extend_from_slice(version);
+    let mut files=BTreeMap::new();
+    if let Some(dir)=env::var_os("VRCAST_BUNDLE"){
+        let dir=PathBuf::from(dir);
+        for name in ["tools/VRCast.AudioCapture.exe","tools/VRCast.WindowCapture.exe","tools/plink.exe"]{
+            let path=dir.join(name);
+            if name=="tools/plink.exe" && !path.exists(){continue;}
+            println!("cargo:rerun-if-changed={}",path.display());
+            assert!(path.symlink_metadata().unwrap().is_file(),"Invalid resource {name}");
+            files.insert(name,path);
+        }
+    }
+    buffer.extend_from_slice(&u16::try_from(files.len()).unwrap().to_le_bytes());
+    for (name,path) in files{
+        let len=path.metadata().unwrap().len();
+        assert!(len>0 && len+buffer.len() as u64+64<=512*1024*1024);
+        let body=fs::read(path).unwrap();
+        assert!(body.starts_with(b"MZ") && body.len() as u64==len);
+        buffer.extend_from_slice(&u16::try_from(name.len()).unwrap().to_le_bytes());
+        buffer.extend_from_slice(name.as_bytes());
+        buffer.extend_from_slice(&len.to_le_bytes());
+        buffer.extend_from_slice(&body);
+    }
+    fs::write(out.join("native-bundle.bin"),buffer).unwrap();
 }

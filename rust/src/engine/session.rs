@@ -24,7 +24,7 @@ use super::{
     producer::{self, Failures, Loop, Message, Producer, Setup, Source, Still},
     profile::{self, Encoder, Limits, Profile, level, number, speed},
     screen::{self, Audio, Visibility},
-    transport::{Frame, Mux, TICKS},
+    transport::{AUDIO_TICKS, Frame, Mux, TICKS},
 };
 
 enum Signal {
@@ -231,7 +231,9 @@ impl Session {
         self.origin.get_or_insert_with(Instant::now);
         // Keep a single monotonic epoch through source and encoder changes.
         // Never add a per-handoff safety margin, which accumulates as delay.
-        self.mux.next(p.frame_ticks()).max(self.clock() - p.frame_ticks())
+        let next = self.mux.next(p.frame_ticks());
+        let clock = self.clock();
+        if clock - next > TICKS / 2 { clock - p.frame_ticks() } else { next }
     }
 
     fn fallback(&mut self) {
@@ -625,6 +627,28 @@ impl Session {
     }
 
     fn write(&mut self, time: i64, frame: Frame) {
+        if frame.video {
+            self.commit(time, frame);
+            return;
+        }
+        let Some(slot) = self.mux.audio_slot(time) else { return; };
+        // A source ending just before a picture boundary may be short by
+        // one AAC unit. Preserve the sample clock with known encoded silence.
+        // Never attempt an unbounded fill on a corrupted or stalled source.
+        if let Some(last) = self.mux.audio
+            && (2*AUDIO_TICKS..=5*AUDIO_TICKS).contains(&(slot-last))
+            && let Some(silence) = self.standby.as_ref().and_then(Still::silence)
+        {
+            let mut next = last + AUDIO_TICKS;
+            while next < slot {
+                self.commit(next, silence.clone());
+                next += AUDIO_TICKS;
+            }
+        }
+        self.commit(slot, frame);
+    }
+
+    fn commit(&mut self, time: i64, frame: Frame) {
         let key = frame.key;
         if key {
             let profile = self.still.as_ref().map(Loop::profile)

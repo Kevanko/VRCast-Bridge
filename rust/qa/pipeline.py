@@ -1,0 +1,158 @@
+"""Exercise the GPUI window and stream from a fresh hosted Linux desktop."""
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess as sp
+import time
+from urllib.request import build_opener, ProxyHandler
+
+from compare import Desktop, TMP, WINDOWS
+
+PROFILE = TMP / 'vrcast-ui-profile'
+
+
+def check_environment():
+    assert not WINDOWS and os.environ.get('GITHUB_ACTIONS') == 'true'
+    assert os.environ.get('RUNNER_ENVIRONMENT') == 'github-hosted'
+    assert os.environ.get('VRCAST_OFFLINE') == '1'
+    assert os.environ.get('VRCAST_NO_OPEN') == '1'
+
+
+def prepare():
+    PROFILE.mkdir(mode=0o700)
+    for name, pattern, freq in [('clip.mp4', 'testsrc2', 440), ('next.mp4', 'smptebars', 712)]:
+        sp.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', f'{pattern}=size=320x180:rate=30',
+                '-f', 'lavfi', '-i', f'sine=frequency={freq}:sample_rate=48000', '-t', '45',
+                '-codec:v', 'libx264', '-threads', '2', '-preset', 'ultrafast', '-g', '15',
+                '-codec:a', 'aac', str(PROFILE / name)], check=True)
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1', 0))
+        port = sock.getsockname()[1]
+    (PROFILE / 'config.json').write_text(json.dumps({
+        'port': port, 'outputMode': 'local', 'deliveryAuto': False, 'lanAccess': False,
+        'encoderMode': 'cpu', 'quality': '720p', 'mediaQuality': '720p', 'videoBitrate': 0,
+        'fps': 60, 'mediaFps': 60, 'theme': 'midnight', 'uiLang': 'ru',
+    }), encoding='utf-8')
+    return port
+
+
+def xdo(*args):
+    return sp.check_output(['xdotool', *[str(arg) for arg in args]], text=True, timeout=5).strip()
+
+
+class Live(Desktop):
+    def __init__(self):
+        env = dict(os.environ, VRCAST_DATA_DIR=str(PROFILE), VRCAST_TOOLS_DIR=str(PROFILE / 'tools'))
+        super().__init__('--pipeline-probe', env=env)
+        self.n = 0
+
+    def frame(self, **kw):
+        self.n += 1
+        return self.send(str(self.n), 1180, 760, 250, keep=True, **kw)
+
+    def wait(self, name, condition, timeout=14):
+        deadline = time.monotonic() + timeout
+        while True:
+            frame = self.frame()
+            state = frame['state']
+            if condition(frame, state):
+                print('passed', name, flush=True)
+                return frame
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f'{name} panel={frame["panel"]} state={state}')
+            time.sleep(.13)
+
+    def click(self, name, fraction=.5):
+        frame = self.frame()
+        matches = [key for key in frame['rects'] if key.startswith(name)] if name.endswith(':') else [name]
+        assert matches and matches[0] in frame['rects'], (name, frame['panel'], frame['state'])
+        x, y, w, h = frame['rects'][matches[0]]
+        left, top, width, height = self.bounds()
+        dx, dy = round(x+w*fraction), round(y+h*.5)
+        assert 0 < dx < width and 0 < dy < height, (name, dx, dy)
+        xdo('mousemove', left+dx, top+dy, 'click', '1')
+        time.sleep(.23)
+
+    def ready(self):
+        self.wait('service and viewer link', lambda f, s: s['startup'] and s['ready'])
+        window = xdo('search', '--onlyvisible', '--name', '^VRCast Bridge$').split()[-1]
+        xdo('windowfocus', '--sync', window)
+        self.wait('active window', lambda f, s: s['active'])
+
+    def measure(self, seconds):
+        self.process.cpu_percent()
+        time.sleep(seconds)
+        children = self.process.children(recursive=True)
+        media = [p for p in children if p.name() in ('ffmpeg', 'ffprobe')]
+        assert not media, 'idle encoder or decoder'
+        print('desktop idle (debug, Vulkan software renderer)', 'RSS_MiB', round(self.process.memory_info().rss / 1048576, 2),
+              'single_core_pct', self.process.cpu_percent(), 'child_count', len(children), flush=True)
+
+
+def run():
+    check_environment()
+    port = prepare()
+    app = Live()
+    try:
+        app.ready()
+        app.measure(6)
+        app.click('screenTab')
+        app.wait('screen navigation', lambda f, s: f['tab'] == 'Screen')
+        app.click('queueTab')
+        app.click('openSettings')
+        app.click('setLook')
+        app.wait('appearance tab', lambda f, s: f['section'] == 'setLook' and f['panel'] == 'Settings')
+        xdo('key', 'Escape')
+        app.wait('settings dismissed', lambda f, s: f['panel'] == 'None')
+        app.click('playerSettings')
+        app.click('eco')
+        app.wait('persist quality', lambda f, s: (s['height'],s['fps'],s['kbps']) == (480,30,1500) and not s['pending'])
+        xdo('key', 'Escape')
+        app.wait('quality dismissed', lambda f, s: f['panel'] == 'None')
+        app.frame(import_test_clip=True)
+        app.wait('two imported files', lambda f, s: s['queue'] == 2 and not s['running'])
+        app.click('previewToggle')
+        app.click('item:')
+        app.wait('private file ready', lambda f, s: s['hasLocal'] and s['frame'] and s['paused'] and not s['running'])
+        app.click('togglePause')
+        app.wait('local playback', lambda f, s: not s['paused'] and s['elapsed'] > .25 and not s['running'])
+        app.click('previewToggle')
+        app.wait('decoder closed', lambda f, s: not s['hasLocal'] and not s['frame'] and not s['preview'])
+        app.click('goLive')
+        app.wait('broadcast begins', lambda f, s: s['running'] and s['elapsed'] is not None and s['elapsed'] > .4)
+        viewer = build_opener(ProxyHandler({}))
+        with viewer.open(f'http://127.0.0.1:{port}/stream/live.m3u8',timeout=5) as response:
+            assert b'.ts' in response.read(65000)
+        app.click('togglePause')
+        app.wait('on-air pause', lambda f, s: s['paused'] and s['running'])
+        app.click('togglePause')
+        app.wait('on-air resume', lambda f, s: not s['paused'] and s['running'])
+        app.click('seekBar', .4)
+        app.wait('seek applied', lambda f, s: (s['elapsed'] or 0) > 15 and s['running'])
+        app.click('previewToggle')
+        app.wait('on-air preview', lambda f, s: s['frame'] and s['running'])
+        app.click('previewToggle')
+        app.wait('broadcast unaffected by monitor', lambda f, s: not s['frame'] and s['running'])
+        previous = app.frame()['state']['current']
+        app.click('nextTrack' if previous == 0 else 'previousTrack')
+        app.wait('change track', lambda f, s: s['running'] and s['current'] is not None and s['current'] != previous)
+        app.click('stopLive')
+        app.wait('stopped', lambda f, s: not s['running'] and not s['busy'])
+        app.measure(5)
+    finally:
+        app.stop()
+    app = Live()
+    try:
+        app.ready()
+        app.wait('profile after restart',lambda f,s: s['queue'] == 2 and s['kbps'] == 1500 and not s['running'])
+        app.click('showLogsBar')
+        app.wait('real logs panel',lambda f,s:f['panel'] == 'Logs')
+        app.click('closeLogs')
+        app.wait('logs dismissed',lambda f,s:f['panel'] == 'None')
+    finally:
+        app.stop()
+
+
+if __name__ == '__main__':
+    run()

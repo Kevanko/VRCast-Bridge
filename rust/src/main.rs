@@ -54,7 +54,7 @@ impl Bridge {
         bridge.ui.on_status(json!({"config":{},"queue":[],"running":false}));
         bridge.listen(window,cx);
         #[cfg(feature="qa")]
-        if std::env::args().any(|arg|arg=="--visual-probe"){
+        if std::env::args().any(|arg|matches!(arg.as_str(),"--visual-probe"|"--pipeline-probe")){
             bridge.probe=Some(probe::Probe::new());
             bridge.next_case(window,cx);
         }
@@ -101,6 +101,8 @@ impl Render for Bridge {
 }
 
 fn main() -> anyhow::Result<()> {
+    #[cfg(feature="qa")]
+    if std::env::args().any(|arg|arg=="--pipeline-probe"){probe::require_disposable_profile()?;}
     #[cfg(feature="qa")]
     let probe=std::env::args().any(|arg|arg=="--visual-probe");
     #[cfg(not(feature="qa"))]

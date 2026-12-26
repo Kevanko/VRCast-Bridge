@@ -43,9 +43,9 @@ REQUIRED = {
 
 
 class Desktop:
-    def __init__(self):
+    def __init__(self, mode='--visual-probe', env=None):
         exe = HERE.parent / 'target/debug' / ('vrcast-bridge.exe' if WINDOWS else 'vrcast-bridge')
-        self.p = sp.Popen([str(exe), '--visual-probe'], stdin=sp.PIPE, stdout=sp.PIPE,
+        self.p = sp.Popen([str(exe), mode], stdin=sp.PIPE, stdout=sp.PIPE, env=env,
                           text=True, encoding='utf-8', bufsize=1)
         self.process = psutil.Process(self.p.pid)
         self.frames = Queue()
@@ -59,8 +59,8 @@ class Desktop:
                 print(line.rstrip()[:350])
         self.frames.put(None)
 
-    def send(self, name, w, h, ms, keep=False):
-        self.p.stdin.write(json.dumps(dict(stem=name, actions=ACTIONS[name], w=w, h=h, ms=ms, keep=keep)) + '\n')
+    def send(self, name, w, h, ms, keep=False, **options):
+        self.p.stdin.write(json.dumps(dict(stem=name, actions=ACTIONS.get(name, []), w=w, h=h, ms=ms, keep=keep, **options)) + '\n')
         self.p.stdin.flush()
         try:
             frame = self.frames.get(timeout=40)

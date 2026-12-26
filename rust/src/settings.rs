@@ -1,5 +1,5 @@
 use crate::{
-    Bridge,artwork,edit::Edit,geometry::{Layout,Rect,rect},model::{Panel,string},painting::{Button,Frame,Role},
+    Bridge,artwork,edit::Edit,geometry::Rect,model::{Panel,string},painting::{Button,Frame,Role},
 };
 use gpui::{rgb,rgba};
 

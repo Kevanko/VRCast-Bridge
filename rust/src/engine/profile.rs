@@ -123,8 +123,9 @@ impl Profile {
         if explicit > 0 {
             rate = explicit;
         } else if server {
-            rate = rate.min(4500);
-            if server_budget > 0 { rate = rate.min(server_budget); }
+            // Until the first measurement, avoid saturating an unknown
+            // uplink. A measured server budget already includes headroom.
+            rate = rate.min(if server_budget > 0 { server_budget } else { 4500 });
             if let Some(cap) = limit.uplink { rate = rate.min(cap); }
         }
         if tunnel {
@@ -196,6 +197,12 @@ mod tests {
         assert_eq!(read(&config), (1080, 60, 8000));
         config["videoBitrate"] = json!(0);
         assert_eq!(read(&config), (480, 30, 1000));
+        config["remoteBudgetKbps"] = json!(0);
+        assert_eq!(read(&config), (1080, 60, 4500));
+        config["remoteBudgetKbps"] = json!(8500);
+        assert_eq!(read(&config), (1080, 60, 8000));
+        let limited = Limits { uplink:Some(2370), ..Default::default() };
+        assert_eq!(Profile::from_settings(&config, Encoder::Cpu, limited).bitrate, 2370);
         config["outputMode"] = json!("local");
         let mut limits = Limits::default();
         for expected in [(1080, 60), (1080, 30), (720, 30), (480, 30)] {

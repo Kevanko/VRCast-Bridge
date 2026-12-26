@@ -36,6 +36,26 @@ def fetch(family):
                 if attempt == 5:
                     raise
                 time.sleep(2 ** attempt)
+    if family in ('Golos Text', 'JetBrains Mono'):
+        from fontTools.ttLib import TTFont
+        from fontTools.varLib.instancer import instantiateVariableFont
+        # Some backends only select a variable font's default face. Supply
+        # separate faces at the weights used by the original stylesheet.
+        original = Path(os.environ['VRCAST_FONTS']) / folder / file
+        for weight, style in [(400,'Regular'), (500,'Medium'), (600,'SemiBold'), (700,'Bold')]:
+            font = TTFont(original)
+            instantiateVariableFont(font, {'wght': weight}, inplace=True)
+            names = font['name']
+            for record in list(names.names):
+                field = {1:family, 2:style, 4:f'{family} {style}',
+                         6:family.replace(' ','')+'-'+style, 16:family, 17:style}.get(record.nameID)
+                if field:
+                    names.setName(field, record.nameID, record.platformID, record.platEncID, record.langID)
+            font['OS/2'].usWeightClass = weight
+            font['OS/2'].fsSelection = (font['OS/2'].fsSelection & ~96) | (32 if weight == 700 else 64 if weight == 400 else 0)
+            font['head'].macStyle = (font['head'].macStyle & ~1) | int(weight == 700)
+            font.recalcTimestamp = False
+            font.save(original.with_name(f'{weight}.ttf'))
 
 
 if __name__ == '__main__':

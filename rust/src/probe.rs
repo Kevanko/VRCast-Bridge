@@ -5,6 +5,17 @@ use gpui::{Context,Window,px,size};
 use serde_json::{Value,json};
 use std::io::{BufRead,Write};
 
+pub fn require_disposable_profile()->anyhow::Result<()>{
+    use std::{env,path::PathBuf};
+    anyhow::ensure!(env::var("GITHUB_ACTIONS").as_deref()==Ok("true")
+        && env::var("RUNNER_ENVIRONMENT").as_deref()==Ok("github-hosted")
+        && env::var("VRCAST_OFFLINE").as_deref()==Ok("1"),"A hosted offline runner is required.");
+    let profile=PathBuf::from(env::var("VRCAST_DATA_DIR")?).canonicalize()?;
+    let temp=PathBuf::from(env::var("RUNNER_TEMP")?).canonicalize()?;
+    anyhow::ensure!(profile.starts_with(temp) && profile.ends_with("vrcast-ui-profile"),"Expected disposable profile.");
+    Ok(())
+}
+
 pub struct Probe{
     requests:async_channel::Receiver<Value>,
     pending:Option<(String,u32,u32,u8)>,
@@ -35,7 +46,12 @@ impl Bridge{
                     let stem=cmd["stem"].as_str().unwrap_or("idle").to_owned();
                     let desired=size(px(width as f32),px(height as f32));
                     if w.viewport_size()!=desired {w.resize(desired);}
-                    if cmd["keep"]!=true{
+                    if v.desktop.is_some(){
+                        if cmd["import_test_clip"]==true{
+                            let dir=vrcast_bridge::library::default_data_dir();
+                            v.request("POST","/api/queue/local",json!({"paths":[dir.join("clip.mp4"),dir.join("next.mp4")]}));
+                        }
+                    }else if cmd["keep"]!=true{
                         v.ui=Ui::default();
                         v.inputs.clear();
                         let status=serde_json::from_str(include_str!("../qa/idle.json")).unwrap();
@@ -61,7 +77,16 @@ impl Bridge{
             return;
         }
         let marks:std::collections::BTreeMap<_,_>=frame.marks.iter().map(|(k,r)|(k,[r.x,r.y,r.w,r.h])).collect();
-        let data=json!({"name":stem,"rects":marks,"theme":self.ui.prefs.theme,
+        let s=&self.ui.status;
+        let info=json!({"running":self.ui.running(),"ready":self.ui.ready(),"busy":self.ui.busy,
+            "queue":self.ui.queue().len(),"frame":self.preview.is_some(),"preview":self.ui.prefs.preview,
+            "hasLocal":!self.ui.local_preview.is_empty(),"paused":s["playback"]["paused"],
+            "elapsed":s["progress"]["elapsed"],"height":self.ui.quality().height,
+            "kbps":self.ui.quality().kbps,"fps":self.ui.quality().fps,"profile":s["performance"]["outputProfile"],
+            "current":self.ui.queue().iter().position(|q|q["id"]==s["currentId"]),
+            "active":w.is_window_active(),"visible":w.is_visible(),"pending":!self.ui.pending_config.is_null(),
+            "error":self.ui.notification.as_ref().is_some_and(|n|n.1),"startup":s["appVersion"].is_string()});
+        let data=json!({"name":stem,"rects":marks,"theme":self.ui.prefs.theme,"state":info,
             "focus":self.ui.focus,"section":self.ui.section,"panel":format!("{:?}",self.ui.panel),
             "tab":format!("{:?}",self.ui.tab),"dpi":w.scale_factor()});
         cx.on_next_frame(w,move|v,w,cx|{

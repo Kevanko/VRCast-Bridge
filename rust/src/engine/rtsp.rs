@@ -294,6 +294,26 @@ async fn wait_for_idr(input: &mut Receiver<Bytes>) -> Result<Frame> {
     }
 }
 
+#[derive(Default)]
+struct Backpressure {
+    consecutive: u8,
+}
+
+impl Backpressure {
+    fn sample(&mut self, backlog: f64, stats: &mut Stats) {
+        stats.backlog = backlog;
+        if backlog < 0.25 {
+            self.consecutive = 0;
+        } else {
+            self.consecutive += 1;
+            if self.consecutive >= 2 {
+                stats.congestion += 1;
+                self.consecutive = 0;
+            }
+        }
+    }
+}
+
 async fn publish(endpoint: &Endpoint, input: &mut Receiver<Bytes>, state: &State) -> Result<()> {
     let first = wait_for_idr(input).await?;
     let info = sdp(&first)?;
@@ -315,6 +335,10 @@ async fn publish(endpoint: &Endpoint, input: &mut Receiver<Bytes>, state: &State
     let wall = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
     let mut last_pts = origin;
     let mut measured = Instant::now();
+    let mut pressure = Backpressure::default();
+    let mut sampled_units = 0_u32;
+    let mut sampled_pts = origin;
+    let mut units_per_second = 80.;
     loop {
         let f = match next.take() {
             Some(frame) => frame,
@@ -344,6 +368,7 @@ async fn publish(endpoint: &Endpoint, input: &mut Receiver<Bytes>, state: &State
         if f.video { track.picture(&mut out, time, f.as_ref()); }
         else { track.audio(&mut out, time, f.as_ref())?; }
         last_pts = transport::unwrap(f.pts, last_pts);
+        sampled_units += 1;
         // Both sender reports use one origin; network jitter must not become
         // permanent AV skew in the viewer.
         let relative = Duration::from_secs_f64((last_pts - origin).max(0) as f64 / TICKS as f64);
@@ -351,7 +376,16 @@ async fn publish(endpoint: &Endpoint, input: &mut Receiver<Bytes>, state: &State
         timeout(Duration::from_secs(4), writer.write_all(&out)).await??;
         if measured.elapsed() >= Duration::from_millis(500) {
             measured = Instant::now();
-            update(state, |s| s.backlog = input.len() as f64 / 80.0);
+            let span = (last_pts - sampled_pts) as f64 / TICKS as f64;
+            if span > 0.25 {
+                // Access units are 30/60 video pictures plus 46.875 AAC
+                // packets each second. Avoid treating 60 fps as congestion.
+                units_per_second = (f64::from(sampled_units) / span).clamp(75., 110.);
+            }
+            sampled_units = 0;
+            sampled_pts = last_pts;
+            let backlog = input.len() as f64 / units_per_second;
+            update(state, |s| pressure.sample(backlog, s));
         }
     }
 }
@@ -406,6 +440,18 @@ pub(super) async fn run(raw: String, bind: Option<Ipv4Addr>, mut input: Receiver
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_single_write_spike_is_not_sustained_congestion() {
+        let mut stats = Stats::default();
+        let mut pressure = Backpressure::default();
+        for value in [0.32, 0.05, 0.28, 0.24, 0.45] { pressure.sample(value, &mut stats); }
+        assert_eq!(stats.congestion, 0);
+        pressure.sample(0.35, &mut stats);
+        assert_eq!(stats.congestion, 1);
+        pressure.sample(0., &mut stats);
+        assert_eq!(stats.backlog, 0.);
+    }
 
     #[test]
     fn credentials_are_never_part_of_the_public_uri() {

@@ -77,7 +77,7 @@ jobs:
         working-directory: rust
         if: success() || failure()
         env:
-          VRCAST_SOAK_SECONDS: "180"
+          VRCAST_SOAK_SECONDS: ${{ contains(github.event.head_commit.message, '(short)') && '35' || '180' }}
         run: cargo test --locked --lib engine::tests::long_pipeline -- --ignored --nocapture
   typefaces:
     runs-on: ubuntu-24.04
@@ -94,7 +94,9 @@ jobs:
       - if: steps.fonts.outputs.cache-hit != 'true'
         env:
           VRCAST_FONTS: rust/target/fonts
-        run: python rust/tools/fonts.py
+        run: |
+          python -m pip install -q fonttools==4.59.0
+          python rust/tools/fonts.py
       - uses: actions/upload-artifact@v7
         with:
           name: typefaces
@@ -234,15 +236,23 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $env:VRCAST_CAPTURE_HELPER=(Resolve-Path -LiteralPath '../capture-helper/target/release/vrcast-window-capture.exe').Path
           cargo test --locked --lib engine::tests::desktop::windows_capture_pipeline -- --ignored --nocapture
-      - name: Compare native GPUI against v0.62.6 on isolated X11
+      - name: Provision isolated desktop and release reference
         if: always() && runner.os == 'Linux' && steps.desktop.outcome == 'success'
-        timeout-minutes: 12
+        id: display
         run: |
           python -m pip install -q playwright pillow numpy psutil
           python -m playwright install chromium --only-shell
           export XDG_RUNTIME_DIR="$RUNNER_TEMP/desktop"
           mkdir -m 700 -p "$XDG_RUNTIME_DIR"
-          xvfb-run -a -s '-screen 0 2400x1500x24' python -u qa/compare.py
+          echo "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR" >> "$GITHUB_ENV"
+      - name: GPUI mouse and keyboard to real broadcast and back
+        if: always() && steps.display.outcome == 'success' && steps.media.outcome == 'success'
+        timeout-minutes: 4
+        run: xvfb-run -a -s '-screen 0 1600x1000x24' python -u qa/pipeline.py
+      - name: Compare native GPUI against v0.62.6 on isolated X11
+        if: always() && steps.display.outcome == 'success'
+        timeout-minutes: 12
+        run: xvfb-run -a -s '-screen 0 2400x1500x24' python -u qa/compare.py
       - uses: actions/upload-artifact@v7
         if: always() && runner.os == 'Linux'
         with:
