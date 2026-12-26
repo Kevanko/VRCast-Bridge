@@ -52,11 +52,12 @@ createServer((req, res) => {
     // Проверяем, что пустой JSON и пустая версия не подтверждают готовность.
     if (++probes === 1) return res.end('{}');
     if (probes === 2) return res.end('{"appVersion":" "}');
-    writeFileSync(join(process.env.VRCAST_DATA_DIR, 'version-ready'), '0.0.1');
+    // Пути в launcher.log обезличены. Проверяем окружение самого сервера.
+    writeFileSync(join(process.env.VRCAST_DATA_DIR, 'version-ready'), process.env.VRCAST_TOOLS_DIR || '');
   }
   res.end('{"appVersion":"0.0.1","running":false}');
 })
-  .listen(port, '127.0.0.1', () => console.log('FAKE-SERVER ' + (process.env.VRCAST_TOOLS_DIR || 'без tools')));
+  .listen(port, '127.0.0.1', () => console.log('FAKE-SERVER'));
 `;
 
 // Старая раскладка: инструменты и Node в данных, программа в runtime\<версия>.
@@ -338,7 +339,8 @@ test('откат на предыдущую версию новой раскла�
     const log = readFileSync(join(layout.data, 'logs', 'launcher.log'), 'utf8');
     assert.match(log, /FAKE-SERVER/);
     assert.ok(existsSync(join(layout.data, 'version-ready')), 'готовность только после ответа с версией');
-    assert.ok(log.includes(join(layout.program, 'tools')), 'сервер предыдущей версии получает папку tools рядом с программой');
+    const tools = readFileSync(join(layout.data, 'version-ready'), 'utf8');
+    assert.ok(tools === join(layout.program, 'tools'), 'сервер предыдущей версии получает папку tools рядом с программой');
     assert.equal(readFileSync(join(layout.program, 'current.txt'), 'utf8').trim(), '0.0.1', 'current остался на рабочей версии');
     assert.ok(existsSync(join(layout.program, 'app', '0.0.1')));
   } finally { layout.cleanup(); }
