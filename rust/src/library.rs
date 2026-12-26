@@ -10,6 +10,8 @@ mod media;
 #[cfg(windows)]
 mod private_windows;
 mod queue;
+#[cfg(all(test, any(windows, target_os = "linux")))]
+mod read_costs;
 mod recovery;
 mod sources;
 mod storage;
@@ -69,10 +71,17 @@ impl Store {
                 (item_id, key)
             }).collect())
         });
+        let (collections, catalog) = match previous {
+            Some(old) if old.list_revision == self.lists.revision =>
+                (old.collections.clone(), old.catalog.clone()),
+            _ => (Arc::new(self.lists.view(false)), Arc::new(self.lists.view(true))),
+        };
         Snapshot {
             config: self.config.clone(),
             public_config: config::public(&self.config),
-            collections: self.lists.view(false),
+            collections,
+            catalog,
+            list_revision: self.lists.revision,
             queue: self.lists.queue.clone(),
             keys,
             revisions,
@@ -147,7 +156,9 @@ struct Revisions {
 struct Snapshot {
     config: Value,
     public_config: Value,
-    collections: Value,
+    collections: Arc<Value>,
+    catalog: Arc<Value>,
+    list_revision: u64,
     queue: Arc<Vec<Value>>,
     keys: Arc<cache::QueueKeys>,
     revisions: Revisions,
@@ -255,6 +266,24 @@ impl Library {
         self.0.events.subscribe()
     }
 
+    /// Cancel detached readers and background probes even while desktop or
+    /// phone tasks retain a library handle. An atomic write already running
+    /// under the profile lease is allowed to finish.
+    pub fn shutdown(&self) {
+        self.0.cancel.cancel();
+        self.0.inspecting.close();
+        self.0.next_generation.fetch_add(1, Ordering::AcqRel);
+        self.0.next_watch.lock().unwrap().take();
+    }
+
+    async fn while_open<T>(&self, work: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+        tokio::select! {
+            biased;
+            _ = self.0.cancel.cancelled() => bail!("Медиатека закрыта."),
+            result = work => result,
+        }
+    }
+
     pub fn config(&self) -> Value {
         self.snapshot().config.clone()
     }
@@ -274,6 +303,12 @@ impl Library {
     /// not invalidate a prepared successor, even for a very large queue.
     pub fn playlist_revision(&self) -> u64 {
         self.0.snapshot.read().unwrap().revisions.playlist
+    }
+
+    /// Full collection summaries only. Reading this handle never waits for
+    /// a disk probe, acquires the profile writer or walks the active queue.
+    pub fn collections_view(&self) -> Arc<Value> {
+        self.0.snapshot.read().unwrap().catalog.clone()
     }
 
     /// Native save dialog. Resolve directory aliases before guarding the
@@ -327,7 +362,11 @@ impl Library {
 
     pub fn status(&self) -> Value {
         let snap = self.snapshot();
-        let mut status = self.summary(&snap);
+        self.status_for(&snap)
+    }
+
+    fn status_for(&self, snap: &Snapshot) -> Value {
+        let mut status = self.summary(snap);
         status["queue"] = Value::Array(snap.queue.as_ref().clone());
         status
     }
@@ -339,7 +378,7 @@ impl Library {
         };
         let mut status = json!({"toolDownloads": {}});
         status["config"] = snap.public_config.clone();
-        status["collections"] = snap.collections.clone();
+        status["collections"] = snap.collections.as_ref().clone();
         status["cache"] = cache;
         status["disk"] = disk;
         status["tools"] = self.0.tools.lock().unwrap().clone();
@@ -480,6 +519,9 @@ impl Library {
     }
 
     async fn collections(&self, method: &str, path: &str, body: Value) -> Result<Value> {
+        if method == "GET" && path.is_empty() {
+            return Ok(self.collections_view().as_ref().clone());
+        }
         if (method == "GET" && path == "folder") || (method == "POST" && path == "open-folder") {
             let folder = self.0.layout.data.join("collections");
             if method == "POST" && std::env::var_os("VRCAST_NO_OPEN").is_none() {
@@ -492,13 +534,12 @@ impl Library {
         let id = id.to_owned();
         let action = action.to_owned();
         let method = method.to_owned();
-        let (mut view, with_status, changed, removed) = self.change(move |store| {
+        let (with_status, changed, removed) = self.change(move |store| {
             let previous = store.lists.active.clone();
             let old_queue = store.lists.queue.clone();
             let name = body["name"].as_str().unwrap_or_default();
             let mut removed = false;
             let status = match (method.as_str(), id.as_str(), action.as_str()) {
-                ("GET", "", "") => false,
                 ("POST", "", "") => {
                     store.persist_active_mode()?;
                     store.lists.create(name, vec![], &store.config["loopMode"])?;
@@ -517,14 +558,16 @@ impl Library {
             };
             let changed = previous != store.lists.active || removed;
             let discarded = if removed { Some(old_queue) } else { None };
-            Ok((store.lists.view(true), status, changed, discarded))
+            Ok((status, changed, discarded))
         }).await?;
         if changed {
             self.schedule_repair();
             self.warm_queue();
         }
         if let Some(queue) = removed { self.drop_uploads(&queue).await; }
-        if with_status { view["status"] = self.status(); }
+        let snap = self.snapshot();
+        let mut view = snap.catalog.as_ref().clone();
+        if with_status { view["status"] = self.status_for(&snap); }
         Ok(view)
     }
 
@@ -579,6 +622,10 @@ impl Library {
     }
 
     pub async fn request(&self, method: &str, path: &str, body: Value) -> Result<Value> {
+        self.while_open(self.request_inner(method, path, body)).await
+    }
+
+    async fn request_inner(&self, method: &str, path: &str, body: Value) -> Result<Value> {
         let path = path.split('?').next().unwrap_or_default().trim_end_matches('/');
         let active = self.snapshot().active().to_owned();
         match (method, path) {
@@ -678,6 +725,10 @@ impl Library {
     /// Automatic progression is cancellable by dropping this future. No probe
     /// is detached, and a manual selection can still retry a failed source.
     pub async fn resolve_next(&self, current: &str) -> Result<Option<(String, Value)>> {
+        self.while_open(self.next_inner(current)).await
+    }
+
+    async fn next_inner(&self, current: &str) -> Result<Option<(String, Value)>> {
         let generation = {
             let mut slot = self.0.next_watch.lock().unwrap();
             slot.take();
@@ -723,7 +774,11 @@ impl Library {
         self.resolve_item(&snap, item).await
     }
 
-    async fn resolve_item(&self, snap: &Snapshot, mut item: Value) -> Result<Value> {
+    async fn resolve_item(&self, snap: &Snapshot, item: Value) -> Result<Value> {
+        self.while_open(self.resolve_inner(snap, item)).await
+    }
+
+    async fn resolve_inner(&self, snap: &Snapshot, mut item: Value) -> Result<Value> {
         if item["search"].is_string() && item["foundUrl"].is_null()
             && let Some(local) = sources::matching_file(&snap.queue, &item)
         {
@@ -801,6 +856,12 @@ impl Library {
     }
 
     pub async fn upload(
+        &self, name: &str, content_length: Option<u64>, reader: impl AsyncRead + Unpin,
+    ) -> Result<Value> {
+        self.while_open(self.receive_upload(name, content_length, reader)).await
+    }
+
+    async fn receive_upload(
         &self, name: &str, content_length: Option<u64>, mut reader: impl AsyncRead + Unpin,
     ) -> Result<Value> {
         let _slot = self.0.upload.try_lock().context("Дождитесь окончания загрузки предыдущего файла.")?;

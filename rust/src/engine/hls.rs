@@ -141,8 +141,12 @@ impl Segmenter {
         let mut published = false;
         if key {
             let origin = *self.origin_ms.get_or_insert_with(|| epoch().as_millis() as i128 - i128::from(pts / 90));
+            // A regular pair of 500 ms GOPs still gives a 1 s segment.
+            // At a seek or a queue cut the previous GOP can be shorter.
+            // Waiting for 750 ms there would join e.g. 700 + 500 ms and
+            // consume an extra 200 ms of a tunnel viewer's playout budget.
             if let Some(start) = self.first
-                && pts - start >= TICKS * 3 / 4
+                && pts - start > TICKS / 2
             {
                 let data = self.buffer.split().freeze();
                 let seconds = (pts - start) as f64 / TICKS as f64;
@@ -243,6 +247,25 @@ async fn serve(State(hls): State<Hls>, Path(name): Path<String>) -> Response {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_cut_between_gop_boundaries_cannot_extend_the_next_segment() {
+        for fps in [30,60] {
+            let step=TICKS/fps;
+            for cut in 1..fps {
+                let hls=Hls::default();
+                let mut mux=Segmenter::new(hls.clone());
+                mux.feed(0,true,&[0]);
+                mux.feed(TICKS/2,true,&[1]);
+                let split=TICKS/2+cut*step;
+                if cut>fps/2 { mux.feed(TICKS,true,&[2]); }
+                for i in 0..5 { mux.feed(split+i*TICKS/2,true,&[3+i as u8]); }
+                let ring=hls.0.read().unwrap();
+                assert!(ring.entries.iter().all(|s|s.seconds>0.5 && s.seconds<=1.));
+                assert!(ring.playlist(false).unwrap().contains("#EXT-X-TARGETDURATION:1"));
+            }
+        }
+    }
 
     #[test]
     fn playlists_roll_without_losing_inflight_requests() {

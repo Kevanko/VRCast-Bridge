@@ -19,6 +19,36 @@ pub const FONTS:[(&str,&str);9]=[
 ];
 
 impl Frame{
+    fn help_step(&mut self,area:Rect,index:usize,title:&str,body:&str)->f32{
+        let p=self.palette;
+        let h=20.15*self.scale;
+        self.label(area.row(0.,h).left(16.),&format!("{index}."),self.font,13.,400.,p.muted,TextAlign::Right);
+        let text=area.skip(20.);
+        let mut y=0.;
+        let mut x=0.;
+        for (part,weight,color) in [(title,600.,p.text),(body,400.,p.muted)]{
+            let translated=crate::language::translate(part,self.english);
+            let mut line=String::new();
+            for word in translated.split_whitespace(){
+                let next=if line.is_empty(){word.to_owned()}else{format!("{line} {word}")};
+                if self.measure(&next,13.,weight)>text.w-x && (!line.is_empty() || x>0.){
+                    if !line.is_empty(){
+                        self.verbatim(text.row(y,h).skip(x),&line,self.font,13.,weight,color,TextAlign::Left);
+                    }
+                    x=0.;
+                    y+=h;
+                    line=word.to_owned();
+                }else{line=next;}
+            }
+            if !line.is_empty(){
+                self.verbatim(text.row(y,h).skip(x),&line,self.font,13.,weight,color,TextAlign::Left);
+                x+=self.measure(&line,13.,weight)+self.measure(" ",13.,400.);
+            }
+        }
+        self.mark(&format!("help:{index}"),text.row(0.,y+h));
+        y+h
+    }
+
     fn setting(&mut self,r:Rect,width:f32,title:&str,note:&str,separator:bool)->Rect{
         let p=self.palette;
         if separator{self.fill(r.row(0.,1.),0.,p.edge);}
@@ -274,11 +304,9 @@ impl Bridge{
                     ("Вставьте ссылку один раз.","Пока программа открыта, адрес не меняется: можно переключать видео и экран, resync не нужен."),
                     ("Друзья не видят картинку?","Нажмите вверху «Только вы — исправить»: пока там так, ссылка открывается лишь на этом ПК и в вашей сети.")
                 ].iter().enumerate(){
-                    let row=b.row(y,110.);
-                    f.text(row.left(24.),&format!("{}.",i+1),14.,600.,p.muted);
-                    f.text(row.skip(24.).row(0.,22.),title,14.,700.,p.text);
-                    y+=22.+f.paragraph(row.skip(24.).row(22.,88.),body,14.,400.,22.,p.soft,false)+14.;
+                    y+=f.help_step(b.row(y,0.),i+1,title,body)+12.;
                 }
+                y-=12.;
             },
             _=>{ y=self.network_settings(f,b,y); },
         }

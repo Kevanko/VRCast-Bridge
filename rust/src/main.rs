@@ -105,7 +105,7 @@ impl Bridge {
 impl Render for Bridge {
     fn render(&mut self, window:&mut Window, cx:&mut Context<Self>) -> impl IntoElement {
         let ms=self.ui.panel_elapsed();
-        if self.ui.closing && (ms>=140. || cx.reduce_motion()){self.ui.open(Panel::None);}
+        if self.ui.closing && (ms>=140. || cx.reduce_motion()){self.ui.finish_close();}
         let animate=self.ui.panel!=Panel::None && ms<if self.ui.closing{140.}else if self.ui.panel.dialog(){180.}else{140.};
         let waiting=self.desktop.is_some() && self.ui.shared_queue.is_none();
         let starting=waiting && self.ui.data["startupError"].is_null();

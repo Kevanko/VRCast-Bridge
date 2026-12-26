@@ -213,6 +213,22 @@ pub(super) fn normalize(raw: &Value, fresh: bool) -> Option<Value> {
     Some(entry)
 }
 
+/// The JSON parser already allocated a row vector for a saved collection.
+/// Reuse its capacity and release each old row as soon as its normalized
+/// replacement is ready, rather than holding two complete 10k-item lists.
+pub(super) fn restore_owned(mut rows: Vec<Value>) -> Vec<Value> {
+    let mut seen = HashSet::with_capacity(rows.len());
+    rows.retain_mut(|raw| {
+        let Some(mut item) = normalize(raw, false) else { return false; };
+        if !seen.insert(item["id"].as_str().unwrap_or_default().to_owned()) {
+            item["id"] = json!(id());
+        }
+        *raw = item;
+        true
+    });
+    rows
+}
+
 pub(super) fn normalize_list(items: &[Value], fresh: bool) -> Vec<Value> {
     let mut seen = HashSet::new();
     // Untrusted imports stop once the first overflow is known. Existing

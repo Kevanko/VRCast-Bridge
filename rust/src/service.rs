@@ -689,6 +689,7 @@ impl Service{
     pub async fn shutdown(&self){
         if self.0.shutdown.is_cancelled(){return;}
         self.0.shutdown.cancel();
+        self.library().shutdown();
         self.0.phone.disconnect();
         self.interrupt();
         if let Some(listener)=self.0.local_server.lock().await.take(){listener.stop().await;}

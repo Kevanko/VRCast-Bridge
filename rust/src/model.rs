@@ -98,6 +98,7 @@ pub struct Ui {
     pub prefs:Preferences,
     pub tab:Tab,
     pub panel:Panel,
+    pub parent:Option<(Panel,String,bool)>,
     pub panel_since:Option<Instant>,
     pub closing:bool,
     pub section:String,
@@ -189,6 +190,17 @@ impl Ui {
         self.notification=Some((text.into(),error,Instant::now()));
     }
     pub fn open(&mut self,panel:Panel){
+        let nested=matches!((self.panel,panel),
+            (Panel::Settings,Panel::Confirm|Panel::Server|Panel::Logs|Panel::Update)
+            | (Panel::Collections,Panel::Confirm));
+        if nested{
+            self.parent=Some((self.panel,self.focus.clone(),self.keyboard));
+        }else if panel!=Panel::Select{
+            self.parent=None;
+        }
+        if panel==Panel::Settings && !matches!(self.panel,Panel::Select|Panel::Server){
+            self.scroll.remove("panelScroll");
+        }
         self.panel=panel;
         self.panel_since=Some(Instant::now());
         self.closing=false;
@@ -196,14 +208,24 @@ impl Ui {
         self.pressed.clear();
         self.hover.clear();
         if self.section.is_empty(){self.section="setNet".into();}
-        self.scroll.remove("panelScroll");
+    }
+    pub fn finish_close(&mut self){
+        if let Some((parent,focus,keyboard))=self.parent.take(){
+            self.panel=parent;
+            self.focus=focus;
+            self.keyboard=keyboard;
+            self.closing=false;
+            self.pressed.clear();
+            self.hover.clear();
+            self.panel_since=None;
+        }else{self.open(Panel::None);}
     }
     pub fn close(&mut self){
         if self.panel.dialog() && !self.closing && self.animation_ms.is_none(){
             self.closing=true;
             self.panel_since=Some(Instant::now());
         } else {
-            self.open(Panel::None);
+            self.finish_close();
         }
     }
     pub fn toggle(&mut self,id:&str){
@@ -220,6 +242,30 @@ impl Ui {
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn nested_settings_keep_the_scroll_position_and_return_focus(){
+        let mut ui=Ui::default();
+        ui.open(Panel::Settings);
+        ui.section="setApp".into();
+        ui.scroll.insert("panelScroll".into(),148.);
+        ui.focus="showLogs".into();
+        ui.keyboard=true;
+        ui.open(Panel::Logs);
+        ui.close();
+        assert!(ui.closing);
+        ui.finish_close();
+        assert_eq!(ui.panel,Panel::Settings);
+        assert_eq!(ui.section,"setApp");
+        assert_eq!(ui.focus,"showLogs");
+        assert!(ui.keyboard);
+        assert_eq!(ui.scroll["panelScroll"],148.);
+        ui.open(Panel::Select);
+        ui.open(Panel::Settings);
+        assert_eq!(ui.scroll["panelScroll"],148.);
+        ui.open(Panel::None);
+        ui.open(Panel::Settings);
+        assert!(!ui.scroll.contains_key("panelScroll"));
+    }
     #[test]
     fn quality_changes_only_the_chosen_field_and_synchronizes_sources(){
         for value in [0,1500,2500,4500,8000]{

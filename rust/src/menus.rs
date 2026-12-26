@@ -58,6 +58,24 @@ impl Frame {
 
 impl Bridge {
     pub fn overlay(&mut self,f:&mut Frame,l:Layout){
+        if let Some(parent)=self.ui.parent.as_ref().map(|p|p.0){
+            let top=std::mem::replace(&mut self.ui.panel,parent);
+            let closing=std::mem::take(&mut self.ui.closing);
+            let stamp=self.ui.panel_since.take();
+            let time=self.ui.animation_ms.take();
+            match parent{
+                Panel::Settings=>self.settings(f),
+                Panel::Collections=>self.collection_menu(f),
+                _=>{}
+            }
+            self.ui.panel=top;
+            self.ui.closing=closing;
+            self.ui.panel_since=stamp;
+            self.ui.animation_ms=time;
+            f.edit_line=None;
+            f.transform=Transition::rest();
+            f.clip=l.window;
+        }
         let ui=&self.ui;
         let p=f.palette;
         let ms=ui.panel_elapsed();
@@ -173,6 +191,10 @@ impl Bridge {
         }
         f.clip=l.window;
         f.transform=Transition::rest();
+        if self.ui.closing{
+            f.hits.clear();
+            f.edit_line=None;
+        }
     }
 
     fn quality_menu(&self,f:&mut Frame,l:Layout){

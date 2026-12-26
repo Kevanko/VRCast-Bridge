@@ -27,7 +27,7 @@ const RETRY_AFTER: Duration = Duration::from_secs(90);
 pub(super) struct Thumbnails {
     client: OnceLock<Client>,
     transfer: Semaphore,
-    decode: Semaphore,
+    decode: Arc<Semaphore>,
     loading: [AsyncMutex<()>; 32],
     failed: Mutex<HashMap<String, Instant>>,
     writes: AtomicUsize,
@@ -38,7 +38,9 @@ impl Default for Thumbnails {
         Self {
             client: OnceLock::new(),
             transfer: Semaphore::new(2),
-            decode: Semaphore::new(2),
+            // A single large 8 MP image can need 32 MiB for pixels. Overlap
+            // network I/O, but never allocate two such decode buffers.
+            decode: Arc::new(Semaphore::new(1)),
             loading: std::array::from_fn(|_| AsyncMutex::new(())),
             failed: Mutex::new(HashMap::new()),
             writes: AtomicUsize::new(0),
@@ -229,12 +231,17 @@ impl Library {
     /// Fetch only visible artwork. No profile writes, no alpha premultiplication,
     /// RGBA order and original aspect ratio inside 320×180, never enlarged.
     pub async fn load_thumbnail(&self, uri: &str) -> Result<RgbaImage> {
+        self.while_open(self.load_picture(uri)).await
+    }
+
+    async fn load_picture(&self, uri: &str) -> Result<RgbaImage> {
         let art = &self.0.thumbnails;
         ensure!(!uri.is_empty() && uri.len() <= 8192, "Неверная ссылка обложки.");
         if uri.starts_with("/thumbs/") {
-            let _slot = art.decode.acquire().await?;
+            let permit = art.decode.clone().acquire_owned().await?;
             let (lib, uri) = (self.clone(), uri.to_owned());
             return spawn_blocking(move || {
+                let _permit = permit;
                 read(&lib.thumbnail_path(&uri).context("Обложка ещё не создана.")?)
             }).await?;
         }
@@ -245,9 +252,12 @@ impl Library {
         let offline = std::env::var("VRCAST_OFFLINE").as_deref() == Ok("1");
         let retry = art.throttled(&key);
         let stale = {
-            let _slot = art.decode.acquire().await?;
+            let permit = art.decode.clone().acquire_owned().await?;
             let (data, hash) = (self.0.layout.data.clone(), key.clone());
-            match spawn_blocking(move || cached(&data, &hash)).await? {
+            match spawn_blocking(move || {
+                let _permit = permit;
+                cached(&data, &hash)
+            }).await? {
                 Some((image, fresh)) if fresh || offline || retry => return Ok(image),
                 Some((image, _)) => Some(image),
                 None => None,
@@ -259,10 +269,13 @@ impl Library {
             // a burst of completed requests could queue many 4 MiB buffers.
             let _request = art.transfer.acquire().await?;
             let bytes = download(art.client()?, url).await?;
-            let _slot = art.decode.acquire().await?;
+            let permit = art.decode.clone().acquire_owned().await?;
             let (data, hash) = (self.0.layout.data.clone(), key.clone());
             let clean = art.writes.fetch_add(1, Ordering::Relaxed) % 32 == 0;
             spawn_blocking(move || -> Result<RgbaImage> {
+                // spawn_blocking cannot be stopped mid-decode. The worker
+                // owns the permit, even if its requesting row scrolls away.
+                let _permit = permit;
                 let image = decode(&bytes)?;
                 let _ = save(&data, &hash, &image, clean);
                 Ok(image)
@@ -282,6 +295,21 @@ mod tests {
     use image::{Rgba, codecs::webp::WebPEncoder};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    #[tokio::test]
+    async fn shutdown_releases_thumbnail_waiters_with_a_saturated_decoder() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open(dir.path().into(), dir.path().join("tools")).unwrap();
+        let images = &lib.0.thumbnails;
+        assert_eq!(images.transfer.available_permits(), 2);
+        let permit = images.decode.clone().acquire_owned().await.unwrap();
+        assert_eq!(images.decode.available_permits(), 0);
+        let mut next = Box::pin(lib.load_thumbnail("/thumbs/fixture.png"));
+        assert!(futures_util::poll!(&mut next).is_pending());
+        lib.shutdown();
+        assert!(tokio::time::timeout(Duration::from_secs(1), next).await.unwrap().is_err());
+        drop(permit);
+        assert_eq!(images.decode.available_permits(), 1);
+    }
     fn image_bytes(w: u32, h: u32, webp: bool) -> Vec<u8> {
         let pixels = RgbaImage::from_pixel(w, h, Rgba([200, 150, 100, 145]));
         let mut bytes = vec![];

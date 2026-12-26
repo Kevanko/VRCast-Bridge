@@ -283,6 +283,11 @@ jobs:
       - name: Native tests
         id: unit
         run: cargo test --locked --all-targets --features qa -- --show-output
+      - name: Measure data access with up to 10000 entries in guest profiles
+        if: runner.environment == 'github-hosted' && contains(github.event.head_commit.message, '(library)')
+        env:
+          VRCAST_PROFILE_BENCH: ${{ runner.environment }}
+        run: cargo test --locked --lib library::tests::profile_library_read_costs -- --ignored --exact --nocapture
       - name: Install and verify every pinned tool into an empty guest profile
         if: runner.os == 'Windows' && runner.environment == 'github-hosted' && contains(github.event.head_commit.message, '(tools)')
         timeout-minutes: 12

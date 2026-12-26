@@ -351,11 +351,6 @@ impl Pool {
         self.activate(p);
         self.video(sampled, Ok(sample));
         self.status.watch["routeChange"] = "ready".into();
-        // Standby sessions opened through a different, explicitly deselected
-        // adapter must not silently win the next failover.
-        let spares: Vec<_> = self.slots.iter().filter_map(|(&k,s)|
-            (k != p && !self.settings.routes.contains(&s.bind)).then_some(k)).collect();
-        for key in spares { self.start(key, self.settings.routes[0]); }
     }
 
     fn boot(&mut self) {
@@ -383,7 +378,8 @@ impl Pool {
     }
 
     fn configure(&mut self, next: Settings) {
-        if self.settings.routes != next.routes && self.status.provider.is_some()
+        let changed_routes = self.settings.routes != next.routes;
+        if changed_routes && self.status.provider.is_some()
             && (self.settings.routes.first() != next.routes.first() || !next.routes.contains(&self.status.bind)) {
             self.trial_route(next.routes[0]);
         }
@@ -398,12 +394,25 @@ impl Pool {
             }
         }
         self.settings = next;
+        if changed_routes {
+            // Only the link already in use may keep the former adapter until
+            // a replacement is proven. A slow DNS reply from an old standby
+            // must never select the wrong interface after a failed handoff.
+            let stale: Vec<_> = self.slots.iter().filter_map(|(&p,slot)|
+                (Some(p) != self.status.provider && !self.settings.routes.contains(&slot.bind)).then_some(p))
+                .collect();
+            for p in stale {
+                self.slots.remove(&p);
+                self.start(p, self.settings.routes[0]);
+            }
+        }
     }
 
     fn choose(&mut self) {
         let now = Instant::now();
         if let Some((held, until)) = self.hold {
-            if now < until && self.slots.get(&held).is_none_or(|s| s.stage != Stage::Ready) { return; }
+            if now < until && self.slots.get(&held).is_none_or(|s|
+                !matches!(s.stage, Stage::Ready | Stage::AwaitingDns)) { return; }
             self.hold = None;
         }
         // A standby process that recovers in the background must not change
@@ -420,7 +429,14 @@ impl Pool {
                 self.manual_switch = false;
                 return;
             }
-            if !matches!(slot.stage, Stage::Failed | Stage::AwaitingDns) { self.deadline = None; return; }
+            // While another link is serving, do not forget a user's explicit
+            // switch just because the chosen connector is waiting for DNS.
+            // At initial boot or after an outage, a ready backup can win now.
+            if !matches!(slot.stage, Stage::Failed | Stage::AwaitingDns)
+                || (slot.stage == Stage::AwaitingDns && self.manual_switch && self.status.provider.is_some()) {
+                self.deadline = None;
+                return;
+            }
         }
         self.manual_switch = false;
         if self.status.provider.is_some() { return; }
@@ -614,7 +630,10 @@ impl Pool {
                     return;
                 }
                 let threshold = if error.definitive { 2 } else { 3 };
-                if slot.ping_fails > threshold { self.recover(); }
+                // A healthy public playlist + TS outrank an unavailable
+                // keepalive endpoint. When media is present, let its bounded
+                // retries decide, even if the last ping races the TS body.
+                if slot.ping_fails > threshold && !self.air.ready { self.recover(); }
                 else {
                     if slot.ping_fails == threshold { slot.ping_at = Some(now + secs(2)); }
                     self.status.watch_state("checking");
@@ -637,7 +656,9 @@ impl Pool {
             Ok(mut sample) => {
                 if stable { self.budget.observe(sampled.rate, sample.elapsed_ms, sample.duration, sample.bytes, false); }
                 let Some(p) = self.status.provider else { return };
-                let speed = self.slots[&p].speed;
+                let Some(slot) = self.slots.get_mut(&p) else { return };
+                slot.ping_fails = 0;
+                let speed = slot.speed;
                 if speed.kbps > 0 { sample.metrics["throughputMbps"] = speed.mbps().into(); }
                 self.status.metrics = sample.metrics;
                 self.status.serves = Some(true);
@@ -953,9 +974,13 @@ mod tests {
         pool.choose();
         assert!(pool.status.provider.is_none());
         assert!(pool.deadline.unwrap() <= Instant::now()+secs(10));
+        pool.hold = Some((primary, Instant::now()+secs(45)));
+        pool.choose();
+        assert!(pool.status.provider.is_none());
         pool.handle(Event::AwaitingDns(primary, serial));
         pool.choose();
         assert_eq!(pool.status.provider, Some(Provider::Serveo));
+        assert!(pool.hold.is_none());
         assert!(pool.slots[&primary].process.is_some());
         pool.handle(Event::Ready(primary,serial,"https://guest.invalid".into(),None));
         pool.choose();
@@ -986,6 +1011,9 @@ mod tests {
         let serving = pool.status.provider.unwrap();
         let original = pool.status.base.clone();
         let old_serial = pool.slots[&serving].serial;
+        let spare = Provider::Cloudflare;
+        let old_spare = pool.slots[&spare].serial;
+        assert_ne!(serving, spare);
         let old_epoch = pool.active_epoch;
         let old_budget = pool.budget.kbps;
         let original_settings = pool.settings.clone();
@@ -1007,6 +1035,9 @@ mod tests {
         assert_eq!(pool.active_epoch, old_epoch);
         assert_eq!(pool.budget.kbps, old_budget);
         assert_eq!(pool.slots[&serving].serial, old_serial);
+        pool.handle(Event::Ready(spare, old_spare, "https://retired.invalid".into(), None));
+        assert!(!pool.slots.contains_key(&spare));
+        assert_eq!(pool.status.base, original);
         pool.configure(original_settings);
         pool.configure(via_card);
         let accepted = pool.trial.as_ref().unwrap().1.serial;
@@ -1066,10 +1097,17 @@ mod tests {
         let mut settings = pool.settings.clone();
         settings.preferred = None;
         pool.configure(settings.clone());
+        pool.slots.get_mut(&Provider::Cloudflare).unwrap().stage = Stage::AwaitingDns;
         settings.preferred = Some(Provider::Cloudflare);
         pool.configure(settings);
         pool.choose();
+        assert_eq!(pool.status.provider, Some(Provider::Serveo));
+        assert_eq!(pool.active_epoch, epoch);
+        assert!(pool.manual_switch);
+        pool.slots.get_mut(&Provider::Cloudflare).unwrap().stage = Stage::Ready;
+        pool.choose();
         assert_eq!(pool.status.provider, Some(Provider::Cloudflare));
+        assert!(!pool.manual_switch);
     }
 
     #[tokio::test]
@@ -1107,6 +1145,32 @@ mod tests {
         assert_eq!(pool.video_at, retry);
         assert_eq!(pool.status.watch["state"], "checking");
         assert_eq!(pool.status.provider, Some(provider));
+    }
+
+    #[tokio::test]
+    async fn repeated_keepalive_failures_cannot_rotate_a_link_serving_public_video() {
+        let mut pool = pool();
+        let provider = pool.status.provider.unwrap();
+        let base = pool.status.base.clone();
+        let epoch = pool.active_epoch;
+        pool.grace = Instant::now();
+        pool.air.running = true;
+        pool.status.serves = Some(true);
+        for _ in 0..4 {
+            pool.ping(provider, Err(failure()));
+            assert_eq!(pool.status.provider, Some(provider));
+        }
+        pool.video(pool.air.clone(), Ok(Sample {
+            bytes: 188 * 128, duration: Some(1.0), elapsed_ms: 85, metrics: json!({}),
+        }));
+        assert_eq!(pool.status.watch["state"], "ok");
+        assert_eq!(pool.slots[&provider].ping_fails, 0);
+        assert!(pool.recovery.is_empty());
+        assert_eq!(pool.active_epoch, epoch);
+        assert_eq!(pool.status.base, base);
+        pool.air.ready = false;
+        for _ in 0..3 { pool.ping(provider, Err(failure())); }
+        assert!(pool.status.provider.is_none());
     }
 
     #[tokio::test]

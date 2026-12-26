@@ -129,6 +129,11 @@ impl Edge {
                 }
                 let now = chrono::Utc::now().timestamp_millis();
                 let ready = (now - pdt) as f64 / 1000. - len;
+                read.longest=read.longest.max(len);
+                if ready+len>START {
+                    println!("EDGE_LATE rate={} len_s={len:.3} bytes={} read_ms={} age_ms={:.1}",
+                        self.kbps,data.len(),before.elapsed().as_millis(),(ready+len)*1000.);
+                }
                 read.hls.segment(&data,i)?;
                 if read.hls.segments > 2 {
                     read.hls.ages.push(ready);
@@ -154,6 +159,7 @@ struct Playback {
     received: BTreeMap<u64,(f64,u64)>,
     raw: Vec<u8>,
     bursts:Vec<(u64,u32,f64)>,
+    longest:f64,
 }
 
 impl Playback {
@@ -186,8 +192,9 @@ impl Playback {
         let growth = percentile(&ages[ages.len()-k..],0.5) - percentile(&ages[..k],0.5);
         let missed = self.received.values().filter(|(age,_)| *age > START).count();
         let latest = self.received.values().map(|(age,_)|*age).fold(0.,f64::max);
-        println!("EDGE {label} age_median_ms={:.1} age_peak_ms={:.1} age_growth_ms={:.1} min_playout_margin_ms={:.1} over_offset={missed}",
-            percentile(ages,0.5)*1000.,percentile(ages,1.)*1000.,growth*1000.,(START-latest)*1000.);
+        println!("EDGE {label} age_median_ms={:.1} age_peak_ms={:.1} age_growth_ms={:.1} min_playout_margin_ms={:.1} over_offset={missed} longest_segment_s={:.3}",
+            percentile(ages,0.5)*1000.,percentile(ages,1.)*1000.,growth*1000.,(START-latest)*1000.,self.longest);
+        ensure!(self.longest<=1.,"overlong HLS segment");
         ensure!(missed == 0 && growth < 0.6, "delayed segments {missed}, age growth {growth:.3}s");
         Ok(())
     }

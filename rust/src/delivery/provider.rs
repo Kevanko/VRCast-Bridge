@@ -311,6 +311,52 @@ pub(super) async fn verify(opts: &Options, session: &mut Session, mut waiting: i
 mod tests {
     use super::*;
 
+    // The marker test waits for an explicit cancellation acknowledgement.
+    // A real route change instead drops a Task mid-request. Exercise that
+    // exact drop path against a bounded, inert child in the offline guest.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn cancelling_a_pending_connector_reaps_the_child_and_closes_the_socket() -> anyhow::Result<()> {
+        use std::{env, path::{Path, PathBuf}};
+        if env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
+            || env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
+            || env::var("VRCAST_OFFLINE").as_deref() != Ok("1")
+            || env::var("VRCAST_NO_TOOL_DOWNLOAD").as_deref() != Ok("1") {
+            return Ok(());
+        }
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let addr = listener.local_addr()?;
+        let opts = Options::new(PathBuf::new(), PathBuf::new(), addr.port(), true)?;
+        let mut child = process(Path::new("/usr/bin/sleep")).arg("10").spawn()?;
+        let proc_dir = PathBuf::from(format!("/proc/{}", child.id().unwrap()));
+        let (tx, _rx) = mpsc::channel(2);
+        let streams = [drain(child.stdout.take().unwrap(), tx.clone()), drain(child.stderr.take().unwrap(), tx)];
+        let mut session = Session {
+            child, base:format!("http://{addr}"), metrics_port:None, _streams:streams, _bridge:None,
+        };
+        let worker = Task(tokio::spawn(async move {
+            let _ = verify(&opts, &mut session, || {}).await;
+        }));
+        let (mut socket, _) = timeout(Duration::from_secs(2),listener.accept()).await??;
+        let mut request = vec![];
+        timeout(Duration::from_secs(2), async {
+            while !request.ends_with(b"\r\n\r\n") && request.len() <= 4096 {
+                if socket.read_buf(&mut request).await? == 0 { break; }
+            }
+            Ok::<_, std::io::Error>(())
+        }).await??;
+        assert!(request.starts_with(b"GET /stream/ping "));
+        assert!(proc_dir.try_exists()?);
+        drop(worker);
+        timeout(Duration::from_secs(2), async {
+            assert!(matches!(socket.read_u8().await.unwrap_err().kind(),
+                std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset));
+            while proc_dir.try_exists()? { sleep(Duration::from_millis(20)).await; }
+            Ok::<_, std::io::Error>(())
+        }).await??;
+        Ok(())
+    }
+
     #[test]
     fn only_a_registered_healthy_connector_waits_for_late_dns() {
         let mut name = PendingName::default();

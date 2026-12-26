@@ -3,7 +3,7 @@
 //! advance the active list, reorder playback or drop a source file.
 
 use super::config::{number, truncate};
-use super::queue::{MAX_ITEMS, normalize_list, valid_loop, valid_thumb};
+use super::queue::{MAX_ITEMS, restore_owned, valid_loop, valid_thumb};
 use super::recovery::Recovery;
 use super::storage::{id, now, suffixed};
 use anyhow::{Context, Result, bail, ensure};
@@ -300,7 +300,7 @@ impl Collections {
             _ => read_doc(&lists.path(&lists.active), &lists.active, &lists.recovery)?
                 .context("Не удалось прочитать активную коллекцию.")?,
         };
-        lists.queue = Arc::new(lists.restored(items(&doc)));
+        lists.queue = Arc::new(lists.restored(doc));
         Ok(lists)
     }
 
@@ -339,8 +339,9 @@ impl Collections {
         }
     }
 
-    fn restored(&self, raw: &[Value]) -> Vec<Value> {
-        let mut rows = normalize_list(raw, false);
+    fn restored(&self, mut doc: Value) -> Vec<Value> {
+        let Value::Array(raw) = doc["items"].take() else { return Vec::new(); };
+        let mut rows = restore_owned(raw);
         self.fill_episodes(&mut rows, &[]);
         rows
     }
@@ -459,7 +460,9 @@ impl Collections {
             }
             row
         }).collect::<Vec<_>>();
-        json!({"active": self.active, "collections": lists})
+        let mut view = json!({"active": self.active});
+        view["collections"] = Value::Array(lists);
+        view
     }
 
     fn load(&mut self, id: &str) -> Result<Value> {
@@ -545,30 +548,48 @@ impl Collections {
 
     pub fn duplicate(&mut self, id: &str) -> Result<()> {
         let at = self.at(id)?;
-        let source = self.load(id)?;
+        let mut source = self.load(id)?;
         let base = format!("{} копия", truncate(&self.entries[at].name, MAX_NAME - 7));
         let name = self.unique_name(&base, |_| false);
-        let doc = build(name, items(&source).to_vec(), &source["loopMode"]);
+        let Value::Array(items) = source["items"].take() else { unreachable!() };
+        let doc = build(name, items, &source["loopMode"]);
         self.insert(doc, at + 1, false)
     }
 
     pub fn rename(&mut self, id: &str, name: &str) -> Result<()> {
-        let mut doc = self.load(id)?;
-        doc["name"] = json!(self.unique_name(&clean_name(name)?, |e| e.id == id));
-        self.replace(doc)
+        let at = self.at(id)?;
+        let name = self.unique_name(&clean_name(name)?, |e| e.id == id);
+        if self.entries[at].name == name { return Ok(()); }
+        let path = self.path(id);
+        // A rename changes only the document header. Preserve row extensions
+        // and avoid replacing the shared playback queue just to edit a name.
+        let mut doc = if id == self.active {
+            match read_doc(&path, id, &self.recovery)? {
+                Some(doc) => doc,
+                None => self.load(id)?,
+            }
+        } else { self.load(id)? };
+        doc["name"] = json!(name);
+        doc["updatedAt"] = json!(now());
+        self.recovery.save(&path, &doc)?;
+        self.entries[at] = Entry::new(&self.data, &doc);
+        self.revision += 1;
+        Ok(())
     }
 
     pub fn activate(&mut self, id: &str) -> Result<()> {
         if id == self.active { return Ok(()); }
         let doc = self.load(id)?;
-        let queue = self.restored(items(&doc));
+        let queue = self.restored(doc);
         self.commit(self.entries.clone(), id)?;
         self.queue = Arc::new(queue);
         Ok(())
     }
 
     pub fn clear(&mut self, id: &str) -> Result<()> {
-        let mut doc = self.load(id)?;
+        let mut doc = if id == self.active {
+            self.entries[self.at(id)?].fields.clone()
+        } else { self.load(id)? };
         doc["items"] = json!([]);
         self.replace(doc)
     }
@@ -583,7 +604,7 @@ impl Collections {
         let new_active = if was_active { next[at.min(next.len() - 1)].id.clone() } else { self.active.clone() };
         let next_queue = if was_active && seed.is_none() {
             let doc = self.load(&new_active)?;
-            self.restored(items(&doc))
+            self.restored(doc)
         } else {
             Vec::new()
         };

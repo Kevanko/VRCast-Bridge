@@ -5,7 +5,7 @@
 use super::*;
 
 #[derive(Clone,Copy,PartialEq,Eq)]
-enum Layout { Together, AudioLater, VideoLater, Silent, Sound, Split }
+enum Layout { Together, AudioLater, AudioShort, VideoLater, Silent, Sound, Split }
 
 #[derive(Clone,Copy)]
 struct Case {
@@ -32,11 +32,15 @@ impl Case {
                 "-threads","2","-bf","0","-g","15"]);
         }
         if self.layout!=Layout::Silent {
-            let delay = if self.layout==Layout::AudioLater {"atrim=start=0.16,"} else {""};
+            let trim = match self.layout {
+                Layout::AudioLater => "atrim=start=0.16,",
+                Layout::AudioShort => "atrim=end=5.65,",
+                _ => "",
+            };
             let surround = if self.channels==6 {
                 ",pan=5.1|FL=c0|FR=c1|FC=c0|LFE=c1|BL=c0|BR=c1"
             } else {""};
-            cmd.args(["-map","0:a:0","-af",&format!("{delay}aresample={}{}",self.hz,surround),
+            cmd.args(["-map","0:a:0","-af",&format!("{trim}aresample={}{}",self.hz,surround),
                 "-ac",&self.channels.to_string(),"-ar",&self.hz.to_string(),"-c:a",self.pcm]);
         }
         cmd.arg("-y").arg(&path);
@@ -95,6 +99,10 @@ impl Case {
         let audio=audio.context("missing audio clock")?;
         let video=video.context("missing picture clock")?;
         let actual=(video-units[first].pts) as f64/transport::TICKS as f64;
+        if self.layout==Layout::AudioShort {
+            let count=units[first..].iter().filter(|f| f.video).count();
+            ensure!(count==180,"short audio truncated the picture to {count} frames");
+        }
         ensure!((audio-video).abs()<transport::TICKS/8,"tail desync in {}",self.name);
         ensure!((actual-6./self.tempo).abs()<0.20,"wrong duration {}: {actual:.3}",self.name);
         let mut cmd=tools.ffmpeg();
@@ -194,10 +202,6 @@ async fn switches(tools:&Tools,file:&Path,delays:[u64;3]) -> Result<()> {
     let skew=flashes.iter().zip(&tones).map(|(v,a)|(a-v).abs()*1000.).fold(0.,f64::max);
     println!("HANDOFF edits={switches} flashes_s={flashes:.3?} tones_s={tones:.3?} video_delta_ms={:.2} audio_delta_ms={:.2} peak_av_ms={skew:.2}",
         error(&flashes),error(&tones));
-    // Include the first marker of the successor. This also covers the
-    // boundary, rather than silently trimming either side of the change.
-    ensure!(flashes.len()==7 && tones.len()==7,"missing or repeated handoff marker");
-    ensure!(error(&flashes)<67. && error(&tones)<67. && skew<80.,"handoff repeated or skipped content");
     let mut cmd=tools.ffmpeg();
     cmd.args(ffmpeg::base()).args(["-threads","1","-f","mpegts","-i","pipe:0","-an","-vf",COUNTER_FILTER,
         "-fps_mode","passthrough","-threads","1","-pix_fmt","gray","-f","rawvideo","pipe:1"]);
@@ -210,6 +214,10 @@ async fn switches(tools:&Tools,file:&Path,delays:[u64;3]) -> Result<()> {
     println!("HANDOFF frames={} mismatches={} first_errors={:?} boundary={:?}",
         numbers.len(),mismatches.len(),&mismatches[..mismatches.len().min(8)],
         &numbers[175.min(numbers.len())..185.min(numbers.len())]);
+    // Include the first marker of the successor. Collect both diagnostics
+    // before enforcing either check, with no trimming around the boundary.
+    ensure!(flashes.len()==7 && tones.len()==7,"missing or repeated handoff marker");
+    ensure!(error(&flashes)<67. && error(&tones)<67. && skew<80.,"handoff repeated or skipped content");
     ensure!(numbers.len()>=195 && mismatches.is_empty(),"lost, repeated or shifted source frame");
     Ok(())
 }
@@ -233,6 +241,7 @@ pub(crate) async fn check() -> Result<()> {
         Case{name:"split",hz:44100,layout:Layout::Split,..base},
         Case{name:"no-video",hz:22050,channels:1,layout:Layout::Sound,..base},
         Case{name:"no-audio",fps:"30000/1001",layout:Layout::Silent,..base},
+        Case{name:"short-audio",layout:Layout::AudioShort,..base},
     ];
     let mut failures=Vec::new();
     for batch in cases.chunks(3) {

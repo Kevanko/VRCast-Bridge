@@ -246,7 +246,7 @@ impl Bridge{
     pub fn close_server(&mut self){
         self.ui.data["server"]=Value::Null;
         for key in ["serverRename","serverAddress","wipePassword"]{self.inputs.remove(key);}
-        self.ui.open(Panel::Settings);
+        if self.ui.parent.is_some(){self.ui.finish_close();}else{self.ui.open(Panel::Settings);}
         self.ui.panel_since=None;
     }
     pub fn server_action(&mut self,id:&str,cx:&mut Context<Self>){

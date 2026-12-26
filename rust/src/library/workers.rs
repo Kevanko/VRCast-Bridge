@@ -188,6 +188,7 @@ impl Library {
                 }
             }
             tokio::select! {
+                _ = self.0.cancel.cancelled() => return Ok(None),
                 _ = tokio::time::sleep_until(watch.after.into()) => {}
                 result = events.recv() => {
                     if matches!(result, Err(tokio::sync::broadcast::error::RecvError::Closed)) {
@@ -218,6 +219,7 @@ impl Library {
             let protected = state.lock().unwrap().protected();
             let disk = tokio::task::spawn_blocking(move ||
                 cache::scan(root, &snap.config, &snap.queue, &protected, clear)).await?;
+            if cancelled.is_cancelled() { return Ok(()); }
             state.lock().unwrap().set_disk(disk);
             let _ = events.send(());
             Ok(())

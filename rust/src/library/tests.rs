@@ -8,6 +8,85 @@ fn fixture() -> TempDir {
     tempfile::tempdir().unwrap()
 }
 
+#[test]
+#[cfg(any(windows, target_os = "linux"))]
+#[ignore = "Isolated GitHub-hosted large-library measurements only"]
+fn profile_library_read_costs() -> Result<()> {
+    super::read_costs::run()
+}
+
+#[test]
+fn opening_a_large_collection_view_takes_no_writer_and_reuses_all_rows() {
+    use futures_util::FutureExt;
+    let dir = fixture();
+    profile(&dir, "queue.json", Value::Array((0..1000).map(row).collect()));
+    let lib = open(&dir);
+    let snap = lib.snapshot();
+    let catalog = lib.collections_view();
+    let locked = lib.0.store.lock().unwrap();
+    assert_eq!(catalog.as_ref(), &locked.lists.view(true));
+    assert_eq!(catalog["collections"][0]["count"], 1000);
+    assert_eq!(catalog["collections"][0]["durationSec"], 60000);
+    for _ in 0..64 {
+        assert!(Arc::ptr_eq(&catalog, &lib.collections_view()));
+        assert!(Arc::ptr_eq(&snap.queue, &lib.queue()));
+        assert!(Arc::ptr_eq(&snap, &lib.snapshot()));
+        let response = lib.request("GET", "/api/collections", Value::Null).now_or_never()
+            .expect("A catalog read must be ready on the first poll without a profile writer").unwrap();
+        assert_eq!(&response, catalog.as_ref());
+        assert!(response.get("queue").is_none());
+    }
+}
+
+#[tokio::test]
+async fn catalog_is_shared_for_settings_but_refreshes_after_a_real_collection_edit() {
+    let dir = fixture();
+    let lib = open(&dir);
+    let old = lib.collections_view();
+    let rows = lib.queue();
+    let id = old["active"].as_str().unwrap();
+    lib.configure(json!({"uiScale":1.1})).await.unwrap();
+    assert!(Arc::ptr_eq(&old, &lib.collections_view()));
+    let result = call(&lib, "PATCH", &format!("/api/collections/{id}"), json!({"name":"New title"})).await;
+    let updated = lib.collections_view();
+    assert!(!Arc::ptr_eq(&old, &updated));
+    assert_eq!(updated.as_ref(), &result);
+    assert_eq!(updated["collections"][0]["name"], "New title");
+    assert_ne!(old["collections"][0]["name"], "New title");
+    assert!(Arc::ptr_eq(&rows, &lib.queue()));
+}
+
+#[tokio::test]
+async fn shutdown_cancels_waiting_upload_and_releases_the_partial_file_with_multiple_owners() {
+    struct Waiting(Option<tokio::sync::oneshot::Sender<()>>);
+    impl AsyncRead for Waiting {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>, _: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            if let Some(ready) = self.0.take() { let _ = ready.send(()); }
+            std::task::Poll::Pending
+        }
+    }
+    let dir = fixture();
+    let lib = open(&dir);
+    let held = lib.clone();
+    let (ready, waiting) = tokio::sync::oneshot::channel();
+    let mut upload = Box::pin(held.upload("synthetic.mp4", None, Waiting(Some(ready))));
+    tokio::select! {
+        result = &mut upload => panic!("Upload completed before receiving any bytes: {result:?}"),
+        result = waiting => result.unwrap(),
+    }
+    assert!(lib.0.upload.try_lock().is_err());
+    assert_eq!(fs::read_dir(dir.path().join("uploads")).unwrap().count(), 1);
+    lib.shutdown();
+    lib.shutdown();
+    assert!(tokio::time::timeout(Duration::from_secs(1), upload).await.unwrap().is_err());
+    assert!(lib.0.upload.try_lock().is_ok());
+    assert_eq!(fs::read_dir(dir.path().join("uploads")).unwrap().count(), 0);
+    assert!(lib.queue().is_empty());
+    assert!(held.request("POST", "/api/queue/import", json!([row(1)])).await.is_err());
+}
+
 fn open(dir: &TempDir) -> Library {
     Library::open(dir.path().to_owned(), dir.path().join("tools")).unwrap()
 }

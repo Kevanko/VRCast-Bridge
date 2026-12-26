@@ -180,6 +180,23 @@ def run():
         app.click('openSettings')
         app.click('setLook')
         app.wait('appearance tab', lambda f, s: f['section'] == 'setLook' and f['panel'] == 'Settings')
+        for theme in ('minimal-light', 'midnight'):
+            app.click('theme:' + theme)
+            app.wait('apply ' + theme, lambda f, s: f['theme'] == theme and not s['pending'])
+        for section in ('setHelp', 'setPhone', 'setDisk'):
+            app.click(section)
+            app.wait('navigate to ' + section, lambda f,s: f['section'] == section and f['panel'] == 'Settings')
+        app.click('cacheLimit')
+        app.wait('open disk options', lambda f,s: f['panel'] == 'Select')
+        app.escape()
+        app.wait('return to disk settings', lambda f,s: f['section'] == 'setDisk' and f['panel'] == 'Settings')
+        app.click('setApp')
+        app.click('appAdvancedSummary')
+        app.click('showLogs')
+        app.wait('nested log', lambda f,s: f['panel'] == 'Logs')
+        app.click('closeLogs')
+        app.wait('restore advanced settings', lambda f,s: f['panel'] == 'Settings'
+                 and f['section'] == 'setApp' and 'showLogs' in f['rects'])
         app.escape()
         app.wait('settings dismissed', lambda f, s: f['panel'] == 'None')
         app.click('playerSettings')
