@@ -401,6 +401,77 @@ async fn check_hls(base: &str) -> Result<()> {
     Ok(())
 }
 
+/// Run a second copy of this test harness with an isolated PATH. Do not
+/// mutate global environment variables while other tests are running.
+#[cfg(target_os="linux")]
+async fn first_launch(tools:&Tools) -> Result<()> {
+    let mut child=ffmpeg::command(std::env::current_exe()?);
+    child.args(["--exact","engine::tests::first_launch_child","--ignored","--nocapture"])
+        .env("VRCAST_TEST_FFMPEG",tools.path("ffmpeg"))
+        .env("VRCAST_TEST_MEDIAMTX",tools.path("mediamtx"))
+        .env("VRCAST_NO_GPU","1")
+        .env_remove("VRCAST_PORT").env_remove("VRCAST_RTSP_PORT")
+        .env("PATH",&tools.directory);
+    let output=ffmpeg::collect(child,None,40).await?;
+    let log=String::from_utf8_lossy(&output.stdout);
+    ensure!(output.status.success() && log.contains("FIRST_LAUNCH ready"),
+        "first-launch worker failed: {log} {}",String::from_utf8_lossy(&output.stderr));
+    if let Some(line)=log.lines().find(|line|line.contains("FIRST_LAUNCH ready")) {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+#[cfg(target_os="linux")]
+#[tokio::test(flavor="multi_thread",worker_threads=2)]
+#[ignore = "Only via the isolated child of live_pipeline"]
+async fn first_launch_child() -> Result<()> {
+    use std::{fs,os::unix::fs::symlink};
+    let Some(encoder)=std::env::var_os("VRCAST_TEST_FFMPEG") else { return Ok(()); };
+    let server=std::env::var_os("VRCAST_TEST_MEDIAMTX").context("no test media server")?;
+    let root=tempfile::tempdir()?;
+    let tools=Tools{data:root.path().to_owned(),directory:root.path().join("tools")};
+    fs::create_dir(&tools.directory)?;
+    let encoder_path=tools.path("ffmpeg");
+    let server_path=tools.path("mediamtx");
+    ensure!(encoder_path==tools.directory.join("ffmpeg") && server_path==tools.directory.join("mediamtx")
+        && !encoder_path.exists() && !server_path.exists(),"worker discovered unrelated tools");
+    let listener=TcpListener::bind("127.0.0.1:0").await?;
+    let config=settings(listener.local_addr()?.port());
+    let engine=Engine::new(tools.data,tools.directory,config.clone())?;
+    engine.configure(config.clone()).await?;
+    let state=engine.status();
+    ensure!(state["stream"]["ready"]==false && state["rtsp"]["available"]==false);
+    ensure!(engine.play("blocked".into(),json!({"combinedUrl":root.path().join("clip.mp4")}),0.).await.is_err());
+    // Both paths exist, neither component can launch yet. A retry must
+    // recover even though the configured filenames stay identical.
+    fs::write(&encoder_path,[])?;
+    fs::write(&server_path,[])?;
+    engine.configure(config.clone()).await?;
+    let failed=|v:&Value| v["rtsp"]["error"].as_str().is_some_and(|s|!s.is_empty());
+    wait_for(&engine,"incomplete tools",6,|v| failed(v) && v["stream"]["state"]=="offline").await?;
+    let start=Instant::now();
+    let ready=root.path().join("verified");
+    symlink(encoder,&ready)?;
+    fs::rename(&ready,&encoder_path)?;
+    engine.configure(config.clone()).await?;
+    let hls=wait_for(&engine,"partial HLS recovery",10,|v| failed(v) && v["stream"]["ready"]==true).await?;
+    ensure!(hls["stream"]["error"]=="" && hls["rtsp"]["live"]==false);
+    let staged=start.elapsed();
+    symlink(server,&ready)?;
+    fs::rename(&ready,&server_path)?;
+    engine.configure(config.clone()).await?;
+    let restored=wait_for(&engine,"RTSP recovery",15,|v| v["rtsp"]["live"]==true
+        && v["stream"]["ready"]==true && v["stream"]["latest"]!=hls["stream"]["latest"]).await?;
+    ensure!(restored["stream"]["error"]=="" && restored["rtsp"]["error"]=="");
+    engine.configure(config).await?;
+    ensure!(engine.status()["rtsp"]["live"]==true,"repeat refresh restarted a healthy listener");
+    engine.shutdown().await?;
+    println!("FIRST_LAUNCH ready absent -> incomplete -> HLS -> HLS+RTSP, hls_ms={} total_ms={} restarts=0",
+        staged.as_millis(),start.elapsed().as_millis());
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "CI VM with FFmpeg + ffprobe + MediaMTX 1.20.1"]
 async fn live_pipeline() -> Result<()> {
@@ -409,6 +480,8 @@ async fn live_pipeline() -> Result<()> {
     for name in ["ffmpeg", "ffprobe", "mediamtx"] {
         ensure!(tools.path(name).is_file(), "{name} missing from VM tools");
     }
+    #[cfg(target_os="linux")]
+    first_launch(&tools).await?;
     let file = dir.path().join("кино sample.mp4");
     synthesize(&tools, &file).await?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;

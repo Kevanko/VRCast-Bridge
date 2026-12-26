@@ -4,8 +4,9 @@
 use std::{
     collections::VecDeque,
     future::pending,
+    path::PathBuf,
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -28,8 +29,8 @@ use super::{
 };
 
 enum Signal {
-    Features(Features),
-    Hardware(Encoder),
+    Features(u64, Features),
+    Hardware(u64, Encoder),
     Standby(u64, Result<Still>),
     FirstStill(u64, Frame),
     Paused(u64, Result<Still>),
@@ -98,6 +99,8 @@ struct Session {
     window: Option<Worker>,
     probe: Option<Worker>,
     encoder_probe: Option<Worker>,
+    executable: Option<(PathBuf,u64,Option<SystemTime>)>,
+    tool_revision: u64,
     probed: bool,
     source_failures: Failures,
     quality: Quality,
@@ -105,6 +108,7 @@ struct Session {
     last_check: Instant,
     last_ready: (bool, bool, bool),
     last_segment_ms: u64,
+    standby_error: String,
     last_error: String,
 }
 
@@ -130,10 +134,11 @@ pub(super) async fn run(state: Arc<Shared>, settings: Value, mut commands: mpsc:
         preroll: None, frame: None, advanced: false, started: None, paused: false, frozen_source: None,
         first_still_pts: None, revision: 0,
         standby: None, still: None, still_generation: 0, build: None, freeze: None, pause_started: None,
-        controls: None, window: None, probe: None, encoder_probe: None, probed: false,
+        controls: None, window: None, probe: None, encoder_probe: None,
+        executable: None, tool_revision: 0, probed: false,
         source_failures: Failures::default(), quality: Quality::default(),
         retry: None, last_check: Instant::now(), last_ready: (false, false, false), last_segment_ms: 0,
-        last_error: String::new(),
+        standby_error: String::new(), last_error: String::new(),
     };
     session.state.hls.configure(&session.settings);
     session.prepare();
@@ -191,25 +196,46 @@ impl Session {
     fn event(&self, event: Event) { let _ = self.state.events.send(event); }
 
     fn prepare(&mut self) {
-        let p = self.profile();
         let tools = &self.state.tools;
         self.outputs.configure(tools, &self.settings);
-        if !self.probed && self.probe.is_none() && tools.path("ffmpeg").is_file() {
+        let path=tools.path("ffmpeg");
+        let executable=path.metadata().ok().filter(|m|m.is_file())
+            .map(|m|(path,m.len(),m.modified().ok()));
+        // The installer can add FFmpeg after startup, replace an incomplete
+        // file in place, or supersede an older copy found on PATH. Never
+        // reuse a failed hardware or filter probe for a different build.
+        if self.executable!=executable {
+            self.executable=executable;
+            self.tool_revision=self.tool_revision.wrapping_add(1);
+            self.still_generation=self.still_generation.wrapping_add(1);
+            self.build=None;
+            self.probe=None;
+            self.encoder_probe=None;
+            self.probed=false;
+            self.hardware=Encoder::Cpu;
+            self.gpu_failed=false;
+            self.features=Features::default();
+            self.standby_error.clear();
+        }
+        if self.executable.is_none() { return; }
+        let revision=self.tool_revision;
+        let p=self.profile();
+        if !self.probed && self.probe.is_none() {
             let tx = self.signals.clone();
             let tools = tools.clone();
             self.probe = Some(abort_on_drop(tokio::spawn(async move {
-                let _ = tx.send(Signal::Features(Features::detect(&tools).await));
+                let _ = tx.send(Signal::Features(revision, Features::detect(&tools).await));
             })));
         }
-        if self.encoder_probe.is_none() && profile::gpu_allowed(&self.settings) && tools.path("ffmpeg").is_file() {
+        if self.encoder_probe.is_none() && profile::gpu_allowed(&self.settings) {
             let tx = self.signals.clone();
             let tools = tools.clone();
             self.encoder_probe = Some(abort_on_drop(tokio::spawn(async move {
-                let _ = tx.send(Signal::Hardware(ffmpeg::detect_encoder(&tools).await));
+                let _ = tx.send(Signal::Hardware(revision, ffmpeg::detect_encoder(&tools).await));
             })));
         }
         if !self.standby.as_ref().is_some_and(|s| s.compatible(p))
-            && self.build.is_none() && tools.path("ffmpeg").is_file()
+            && self.build.is_none()
         {
             self.still_generation += 1;
             let generation = self.still_generation;
@@ -648,12 +674,12 @@ impl Session {
 
     fn signal(&mut self, event: Signal) {
         match event {
-            Signal::Features(features) => {
+            Signal::Features(revision, features) if revision==self.tool_revision => {
                 self.features = features;
                 self.probed = true;
                 self.probe = None;
             }
-            Signal::Hardware(encoder) => {
+            Signal::Hardware(revision, encoder) if revision==self.tool_revision => {
                 self.hardware = encoder;
                 if encoder != Encoder::Cpu && self.wanted.is_some() && !self.gpu_failed && profile::gpu_allowed(&self.settings) {
                     self.restart();
@@ -665,13 +691,14 @@ impl Session {
                     Ok(still) => {
                         let p = self.profile();
                         if still.compatible(p) {
+                            self.standby_error.clear();
                             self.standby = Some(still);
                             if !self.paused { self.fallback(); }
                         } else { self.prepare(); }
                     }
                     Err(error) => {
-                        self.last_error = error.to_string();
-                        self.quality.note("standby", &self.last_error);
+                        self.standby_error = error.to_string();
+                        self.quality.note("standby", &self.standby_error);
                     }
                 }
             }
@@ -842,7 +869,7 @@ impl Session {
     }
 
     fn monitor(&mut self) {
-        if self.standby.is_none() && self.build.is_none() && self.last_error.is_empty() {
+        if self.standby.is_none() && self.build.is_none() && self.last_error.is_empty() && self.standby_error.is_empty() {
             self.prepare();
         }
         let Some(playing) = self.playing.as_ref() else { return; };
@@ -981,11 +1008,12 @@ impl Session {
             "currentFreezeSec":q.freeze.map_or(0.,|t|t.elapsed().as_secs_f64()),
         });
         let health = self.state.hls.health();
+        let error=if self.last_error.is_empty() {&self.standby_error} else {&self.last_error};
         let stream = json!({
             "ready":health.ready(), "segmentCount":health.count, "latest":health.latest, "updatedAt":health.updated,
             "state":if health.ready() { "ready" } else if health.age.is_some_and(|age|age >= 4.) { "stalled" }
-                else if self.last_error.is_empty() { "starting" } else { "offline" },
-            "error":self.last_error,
+                else if error.is_empty() { "starting" } else { "offline" },
+            "error":error,
         });
         let desired = self.profile();
         let current = self.playing.as_ref().map_or(desired, |p| p.profile);

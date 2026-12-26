@@ -282,9 +282,15 @@ impl Bridge{
             f.button("addServerSubmit",b.row(y,36.).end(144.),"",if deploy{"Настроить"}else{"Подключить"},Button::Primary,!ui.busy,"");
             y+=46.;
         }
-        f.mark("serverHint",b.row(y,18.));
-        f.text(b.row(y,18.),"Есть свой VPS — подключите его, и ссылка перестанет меняться.",12.,400.,p.muted);
-        y+=46.;
+        let delivery=&ui.status["delivery"];
+        let route_change=delivery["routeChange"].as_str().unwrap_or_default();
+        let hint=if matches!(route_change,"checking"|"failed"|"ready"){
+            string(&delivery["friendsReason"],"")
+        }else{"Есть свой VPS — подключите его, и ссылка перестанет меняться."};
+        let hint_height=18.*(f.wrapped(hint,b.w,12.,400.).len().max(1) as f32);
+        f.mark("serverHint",b.row(y,hint_height));
+        f.paragraph(b.row(y,hint_height),hint,12.,400.,18.,if route_change=="failed"{p.cue}else{p.muted},false);
+        y+=28.+hint_height;
         let advanced=ui.expand.contains("serverAdvancedSummary");
         f.summary("serverAdvancedSummary",b.row(y,41.),"Дополнительно",advanced);
         y+=53.;

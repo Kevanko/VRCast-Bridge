@@ -279,6 +279,23 @@ async fn save(data:&Path,latest:&Preferences,saved:&mut Preferences)->Result<()>
     Ok(())
 }
 
+fn clock_interval(view:View,state:&Value)->u64{
+    // Transport commands, pointer input, transitions and video frames have
+    // their own wake-ups. Only throttle the background clock here.
+    if !view.active || state["playback"]["paused"]==true {return 1000;}
+    if view.preview {return 250;}
+    if view.software || view.screen || state["activeKind"]=="screen" {return 1000;}
+    let duration=state["progress"]["duration"].as_f64().unwrap_or_default();
+    // Even in a foreground window, advancing the playhead by a fraction
+    // of one physical pixel does not warrant a complete repaint.
+    let speed=state["playback"]["speed"].as_f64().unwrap_or(1.).clamp(0.25,4.);
+    match duration/speed {
+        length if length<=0. || length>900.=>1000,
+        length if length>240.=>500,
+        _=>250,
+    }
+}
+
 async fn snapshots(service:Service,updater:Updater,mut view:watch::Receiver<View>,out:Sender<Snapshot>){
     let mut updates=service.subscribe();
     let mut releases=updater.subscribe();
@@ -297,12 +314,7 @@ async fn snapshots(service:Service,updater:Updater,mut view:watch::Receiver<View
             state["playback"]["paused"]=state["localPreview"]["paused"].clone();
         }
         let active=state["running"]==true || state["localPreview"]["paused"]==false && current.active;
-        // A software compositor otherwise redraws the entire client four times
-        // per second just to advance one counter. Replies, media transitions,
-        // pointer input and actual preview frames remain event-driven.
-        let cadence=if !current.active || (current.software && !current.preview && !current.screen){
-            1000
-        }else{250};
+        let cadence=clock_interval(current,&state);
         if current.log && let Ok(logs)=service.request("GET","/api/logs",Value::Null).await{
             state["logs"]=logs["lines"].clone();
         }
@@ -539,6 +551,20 @@ fn open_folder(path:&Path)->Result<()>{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn progress_clock_tracks_duration_and_visibility_without_throttling_video(){
+        let mut view=View{active:true,visible:true,..Default::default()};
+        let media=|duration:f64,speed:f64|json!({"progress":{"duration":duration},"playback":{"speed":speed}});
+        assert_eq!(clock_interval(view,&media(75.,1.)),250);
+        assert_eq!(clock_interval(view,&media(1200.,1.)),1000);
+        assert_eq!(clock_interval(view,&media(1200.,2.)),500);
+        view.software=true;
+        assert_eq!(clock_interval(view,&media(75.,1.)),1000);
+        view.preview=true;
+        assert_eq!(clock_interval(view,&media(75.,1.)),250);
+        view.active=false;
+        assert_eq!(clock_interval(view,&media(75.,1.)),1000);
+    }
     #[test]
     fn bounded_json_reads_bom_and_rejects_trailing_or_excess_data()->Result<()>{
         let dir=tempfile::tempdir()?;

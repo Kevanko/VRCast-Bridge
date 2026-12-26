@@ -31,6 +31,18 @@ use serde_json::json;
 use vrcast_bridge::model::{self,Panel,Ui};
 use painting::{Hit,Role};
 
+fn software_renderer(specs:Option<gpui::GpuSpecs>)->bool{
+    specs.is_none_or(|gpu| {
+        if gpu.is_software_emulated {return true;}
+        // A remote or Hyper-V display can have a DXGI display adapter that
+        // does not advertise DXGI_ADAPTER_FLAG_SOFTWARE but still uses WARP.
+        let name=gpu.device_name.to_ascii_lowercase();
+        ["microsoft basic render driver","microsoft basic display adapter",
+            "microsoft hyper-v video","microsoft remote display adapter",
+            "llvmpipe","swiftshader"].iter().any(|adapter|name.contains(adapter))
+    })
+}
+
 struct Bridge {
     ui:Ui,
     software:bool,
@@ -59,7 +71,7 @@ impl Bridge {
         window.focus(&handle,cx);
         let tray=desktop.as_ref().and_then(|d|tray::Tray::attach(window,cx,d.tray.clone()));
         let mut bridge=Self{
-            software:window.gpu_specs().is_none_or(|gpu|gpu.is_software_emulated),
+            software:software_renderer(window.gpu_specs()),
             ambient:Default::default(),
             checks:Default::default(),
             ui:Ui::default(),handle,hits:vec![],inputs:BTreeMap::new(),edit_line:None,

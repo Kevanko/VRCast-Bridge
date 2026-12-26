@@ -228,23 +228,40 @@ pub(super) fn transport_category(error: &reqwest::Error) -> &'static str {
 }
 
 pub(super) async fn verify(opts: &Options, session: &mut Session) -> Result<(), Error> {
-    let until = tokio::time::Instant::now() + Duration::from_secs(40);
+    let standard = tokio::time::Instant::now() + Duration::from_secs(40);
     #[cfg(all(test, target_os = "linux"))]
-    let mut attempt = 0u8;
+    let (mut attempt, mut consecutive_dns) = (0u8, 0u8);
     loop {
+        let (until, message) = (standard, "Ссылка не открылась за 40 с");
+        // The optional hosted marker guest can retain a negative DNS answer
+        // for longer than the ordinary link deadline. Only a confirmed public
+        // lookup failure with an independently healthy connector qualifies.
+        // Normal apps, offline tests and any other failure keep the same cap.
+        #[cfg(all(test, target_os = "linux"))]
+        let (until, message) = if opts.marker_stop.is_some() && consecutive_dns >= 2 {
+            (standard + Duration::from_secs(35), "Публичное имя не стало доступно за 75 с")
+        } else { (until, message) };
+        #[cfg(all(test, target_os = "linux"))]
+        let (mut ready, mut dns) = (false, false);
         #[cfg(all(test, target_os = "linux"))]
         { attempt += 1; }
         tokio::select! {
             _ = session.child.wait() => return Err(Error {
                 message:"Процесс туннеля отключился во время проверки", retry:true, startup:false }),
-            _ = tokio::time::sleep_until(until) => return Err(Error {
-                message:"Ссылка не открылась за 40 с", retry:true, startup:false }),
+            _ = tokio::time::sleep_until(until) => return Err(Error { message, retry:true, startup:false }),
             result = media::check_ping(&opts.client, &session.base, session.metrics_port, true, |_step, _result| {
                 #[cfg(all(test, target_os = "linux"))]
                 if opts.marker_stop.is_some() {
                     match _result {
-                        Ok(status) => println!("CF-PING attempt={attempt} step={_step} http={status}"),
-                        Err(error) => println!("CF-PING attempt={attempt} step={_step} failure={}", transport_category(error)),
+                        Ok(status) => {
+                            if _step == "ready" { ready = status == 200; }
+                            println!("CF-PING attempt={attempt} step={_step} http={status}");
+                        }
+                        Err(error) => {
+                            let category = transport_category(error);
+                            dns = _step == "public" && category == "dns";
+                            println!("CF-PING attempt={attempt} step={_step} failure={category}");
+                        }
                     }
                 }
             }) => {
@@ -256,7 +273,14 @@ pub(super) async fn verify(opts: &Options, session: &mut Session) -> Result<(), 
                 }
             }
         }
-        sleep(Duration::from_secs(2).min(until.saturating_duration_since(tokio::time::Instant::now()))).await;
+        #[cfg(all(test, target_os = "linux"))]
+        {
+            consecutive_dns = if ready && dns { consecutive_dns.saturating_add(1) } else { 0 };
+            if consecutive_dns == 2 { println!("CF-PING dns_grace_seconds=35"); }
+        }
+        let now = tokio::time::Instant::now();
+        let interval = if now >= standard { 4 } else { 2 };
+        sleep(Duration::from_secs(interval).min(until.saturating_duration_since(now))).await;
     }
 }
 

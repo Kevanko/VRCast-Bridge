@@ -198,7 +198,9 @@ impl Bridge {
         let waiting=recovery || (!ready && d["mode"]!="local" && matches!(d["phase"].as_str(),Some("preparing"|"verifying")));
         let title=if recovery{"Восстанавливаю ссылку для друзей"}else if ready{"Друзья видят картинку"}
             else if waiting{"Готовлю ссылку для друзей"}else{"Друзья пока не видят картинку"};
-        let reason=string(&d["error"],string(&d["friendsReason"],""));
+        let reason=if matches!(d["routeChange"].as_str(),Some("checking"|"failed"|"ready")){
+            string(&d["friendsReason"],string(&d["error"],""))
+        }else{string(&d["error"],string(&d["friendsReason"],""))};
         let lines=f.wrapped(reason,390.,13.,400.).len() as f32;
         let show_fix=!ready&&!waiting;
         let quest=d["quest"]["available"]==true;

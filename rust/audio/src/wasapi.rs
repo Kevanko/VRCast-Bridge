@@ -21,10 +21,10 @@ use windows::Win32::Media::{
 };
 use windows::Win32::System::{
     Com::{
-        BLOB, CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, STGM_READ,
+        BLOB, CLSCTX_ALL, CoCreateInstance, CoTaskMemAlloc, CoTaskMemFree, STGM_READ,
         StructuredStorage::{
             PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0,
-            PropVariantClear, PropVariantToStringAlloc,
+            PropVariantToStringAlloc,
         },
     },
     Variant::VT_BLOB,
@@ -77,10 +77,8 @@ pub fn device_id(device: &IMMDevice) -> Result<String> {
 
 pub fn friendly_name(device: &IMMDevice) -> Result<String> {
     let store = unsafe { device.OpenPropertyStore(STGM_READ)? };
-    let mut prop = unsafe { store.GetValue(&PKEY_Device_FriendlyName)? };
-    let name = unsafe { PropVariantToStringAlloc(&prop) };
-    unsafe { let _ = PropVariantClear(&mut prop); }
-    unsafe { owned_string(name?) }
+    let prop = unsafe { store.GetValue(&PKEY_Device_FriendlyName)? };
+    unsafe { owned_string(PropVariantToStringAlloc(&prop)?) }
 }
 
 #[derive(Serialize)]
@@ -117,8 +115,8 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for Complete_Impl {
     }
 }
 
-fn process_client(pid: u32, stop: &Controls) -> Result<IAudioClient> {
-    let mut params = AUDIOCLIENT_ACTIVATION_PARAMS {
+fn activation_params(pid: u32) -> Result<PROPVARIANT> {
+    let params = AUDIOCLIENT_ACTIVATION_PARAMS {
         ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
         Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
             ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
@@ -126,22 +124,33 @@ fn process_client(pid: u32, stop: &Controls) -> Result<IAudioClient> {
             },
         },
     };
-    // This VT_BLOB references stack data for the activation call. It does
-    // not own the bytes, and must not be passed to PropVariantClear.
-    let activation = PROPVARIANT {
+    // windows-rs drops the outer PROPVARIANT with PropVariantClear, even
+    // though its inner union uses ManuallyDrop. A VT_BLOB must therefore
+    // own an allocation compatible with CoTaskMemFree on every exit path.
+    let size = size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>();
+    let payload = unsafe { CoTaskMemAlloc(size) }.cast::<AUDIOCLIENT_ACTIVATION_PARAMS>();
+    ensure!(!payload.is_null(), "Could not allocate process activation parameters.");
+    // SAFETY: this is a fresh, suitably aligned allocation of exactly size.
+    // Ownership transfers to the PROPVARIANT immediately after the write.
+    unsafe { payload.write(params); }
+    Ok(PROPVARIANT {
         Anonymous: PROPVARIANT_0 {
             Anonymous: ManuallyDrop::new(PROPVARIANT_0_0 {
                 vt: VT_BLOB,
                 Anonymous: PROPVARIANT_0_0_0 {
                     blob: BLOB {
-                        cbSize: size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32,
-                        pBlobData: ptr::from_mut(&mut params).cast(),
+                        cbSize: size as u32,
+                        pBlobData: payload.cast(),
                     },
                 },
                 ..Default::default()
             }),
         },
-    };
+    })
+}
+
+fn process_client(pid: u32, stop: &Controls) -> Result<IAudioClient> {
+    let activation = activation_params(pid)?;
     let (sender, receiver) = mpsc::sync_channel(1);
     let done: IActivateAudioInterfaceCompletionHandler = Complete(sender).into();
     let operation = unsafe {
@@ -412,6 +421,29 @@ pub fn capture(options: Options, controls: Arc<Controls>, out: impl Write) -> Re
 #[cfg(test)]
 mod hosted {
     use super::*;
+
+    #[test]
+    fn activation_blob_is_owned_copied_and_dropped_without_opening_audio() -> Result<()> {
+        for pid in 1..=64 {
+            let original = activation_params(pid)?;
+            let copy = original.clone();
+            ensure!(original.vt() == VT_BLOB && copy.vt() == VT_BLOB, "Missing activation payload.");
+            // SAFETY: the tags above discriminate the active union member.
+            let original_data = unsafe { original.Anonymous.Anonymous.Anonymous.blob.pBlobData };
+            let blob = unsafe { copy.Anonymous.Anonymous.Anonymous.blob };
+            assert_ne!(blob.pBlobData, original_data);
+            drop(original);
+            ensure!(!blob.pBlobData.is_null() && blob.cbSize as usize == size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>(),
+                "Unexpected size of the copied activation payload.");
+            // SAFETY: PropVariantCopy owns a separate byte-for-byte payload.
+            let params = unsafe { blob.pBlobData.cast::<AUDIOCLIENT_ACTIVATION_PARAMS>().read_unaligned() };
+            assert_eq!(params.ActivationType, AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK);
+            let request = unsafe { params.Anonymous.ProcessLoopbackParams };
+            assert_eq!(request.TargetProcessId, pid);
+            assert_eq!(request.ProcessLoopbackMode, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE);
+        }
+        Ok(())
+    }
 
     /// Dedicated nonpersistent render session. No endpoint volume, app
     /// route, default-device or AudioSrv configuration is ever changed.

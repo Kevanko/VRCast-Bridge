@@ -245,7 +245,11 @@ impl Outputs {
 
     pub fn configure(&mut self, tools: &Tools, settings: &Value) {
         let desired = ServerConfig::new(tools, settings).ok().filter(|s| s.program.is_file());
-        if self.local.as_ref().map(|s| &s.config) != desired.as_ref() {
+        // A failed executable can be replaced at exactly the same path by
+        // the component installer. Re-arm a terminated listener on refresh.
+        if self.local.as_ref().map(|s| &s.config) != desired.as_ref()
+            || self.local.as_ref().is_some_and(|s|s.task.is_finished())
+        {
             self.local = None;
             self.local = desired.map(|config| Server::launch(config, &self.tx));
         }

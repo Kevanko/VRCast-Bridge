@@ -283,6 +283,13 @@ jobs:
       - name: Native tests
         id: unit
         run: cargo test --locked --all-targets --features qa -- --show-output
+      - name: Install and verify every pinned tool into an empty guest profile
+        if: runner.os == 'Windows' && runner.environment == 'github-hosted' && contains(github.event.head_commit.message, '(tools)')
+        timeout-minutes: 12
+        env:
+          VRCAST_TOOL_CI: ${{ runner.environment }}
+          VRCAST_OFFLINE: '0'
+        run: cargo test --locked --lib library::download::tests::fresh_install_from_official_assets -- --ignored --exact --nocapture
       - name: Round trip between 0.62.6 and native profiles
         if: always() && steps.desktop.outcome == 'success'
         run: node qa/profile.mjs

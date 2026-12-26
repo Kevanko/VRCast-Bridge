@@ -394,6 +394,11 @@ impl Service{
         if let Some(obj)=routing.as_object_mut(){obj.remove("servers");obj.remove("remotePerformance");}
         merge(&mut status,routing);
         status["config"]["outputMode"]=status["delivery"]["mode"].clone();
+        if status["delivery"]["mode"]=="remote" && status["delivery"]["activeServerId"].is_string(){
+            // Reflect the publisher selected by failover, without rewriting the
+            // user's saved preference for the next launch.
+            status["config"]["activeServerId"]=status["delivery"]["activeServerId"].clone();
+        }
         status["config"]["port"]=self.port().into();
         status["appVersion"]=env!("CARGO_PKG_VERSION").into();
         status["port"]=self.port().into();

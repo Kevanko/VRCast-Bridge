@@ -164,6 +164,7 @@ struct Air {
     local_reconnects: u64,
     remote_live: bool,
     remote_url: String,
+    remote_bind: Route,
     remote_error: String,
     remote_reconnects: u64,
     pushing: bool,
@@ -190,6 +191,7 @@ impl Air {
             local_reconnects: rtsp["reconnects"].as_u64().unwrap_or(0),
             remote_live: remote["live"] == true, pushing: remote["pushing"] == true,
             remote_url: string(&remote["url"]).to_owned(),
+            remote_bind: string(&remote["bindAddress"]).parse().ok(),
             remote_error: string(&remote["error"]).to_owned(),
             remote_reconnects: remote["reconnects"].as_u64().unwrap_or(0),
             rejected: remote["channelRejected"] == true,
@@ -414,6 +416,15 @@ enum Update {
     Capacity(u64, Result<u32>),
 }
 
+#[derive(Clone, Copy)]
+enum RemoteStage { Checking, Publishing(Instant), Failed }
+
+struct RemoteChange {
+    id: String,
+    previous: network::Probe,
+    stage: RemoteStage,
+}
+
 struct Runner {
     opts: Options,
     config: Arc<Value>,
@@ -422,6 +433,7 @@ struct Runner {
     adapters: Vec<Adapter>,
     reach: Reach,
     attachment: Option<servers::Attachment>,
+    remote_change: Option<RemoteChange>,
     air: watch::Receiver<Air>,
     demand: watch::Receiver<Demand>,
     tx: mpsc::Sender<Update>,
@@ -445,7 +457,7 @@ impl Runner {
             .unwrap_or_else(|| (Mode::parse(&config), string(&config["activeServerId"]).to_owned()));
         Self {
             opts, config: Arc::new(config), revision: 0, active, adapters: Vec::new(),
-            reach: Reach::default(), attachment: None, air, demand, tx, rx,
+            reach: Reach::default(), attachment: None, remote_change: None, air, demand, tx, rx,
             adapters_job: None, probes: None,
             pool: None, pool_id: 0, tunnel: tunnel::Status::default(),
             test: json!({"running":false, "current":"", "results":{}}), test_id: 0,
@@ -509,7 +521,8 @@ impl Runner {
         let target = self.target();
         let reachable = self.reach.get(id).map(|s| s.reachable);
         let remote_url = target.map(servers::play_url).unwrap_or_default();
-        let current_remote = air.remote_url.is_empty() || air.remote_url == remote_url;
+        let current_remote = (air.remote_url.is_empty() || air.remote_url == remote_url)
+            && air.remote_bind == self.bind();
         let remote_live = air.remote_live && current_remote;
         rtsp["remote"] = if *mode == Mode::Remote {
             json!({"configured":target.is_some(), "live":remote_live,
@@ -542,9 +555,20 @@ impl Runner {
         let mut delivery = json!({
             "mode":mode.name(), "phase":phase, "ready":ready, "error":error,
             "auto":automatic(&self.config), "friendsCanSee":visible,
+            "activeServerId":id,
             "friendsReason":self.reason(visible), "quest":viewer::quest(*mode, hls, ready),
         });
         if *mode == Mode::Tunnel { self.tunnel.describe(&mut delivery); }
+        if *mode == Mode::Remote && let Some(change) = &self.remote_change {
+            let (stage, reason) = match change.stage {
+                RemoteStage::Checking => ("checking","Проверяю новый маршрут. Пока работает прежнее подключение."),
+                RemoteStage::Publishing(_) => ("checking","Проверяю публикацию по новому маршруту."),
+                RemoteStage::Failed if ready => ("failed","Новый маршрут не подошёл. Сохранил прежнее подключение."),
+                RemoteStage::Failed => ("failed","Новый маршрут не подошёл. Восстанавливаю прежнее подключение."),
+            };
+            delivery["routeChange"] = stage.into();
+            delivery["friendsReason"] = reason.into();
+        }
         let playback = match mode {
             Mode::Tunnel if !hls.is_empty() => hls,
             Mode::Remote if !remote_url.is_empty() => remote_url.as_str(),
@@ -609,7 +633,12 @@ impl Runner {
         if self.opts.offline || self.last_refresh.is_none() || self.probes.is_some()
             || servers::list(&self.config).is_empty() { return; }
         let tx = self.tx.clone();
-        let (config, reach, routes, rev) = (self.config.clone(), self.reach.clone(), self.routes(), self.revision);
+        let (config, mut reach, routes, rev) = (self.config.clone(), self.reach.clone(), self.routes(), self.revision);
+        if let Some(change) = &self.remote_change && matches!(change.stage, RemoteStage::Checking) {
+            // A remembered direct route must not override a new explicit
+            // selection of the system route (or another network card).
+            reach.remove(&change.id);
+        }
         self.probes = Some(Task(tokio::spawn(async move {
             let result = servers::probe_all(&config, &routes, reach).await;
             let _ = tx.send(Update::Probed(rev, result)).await;
@@ -654,7 +683,65 @@ impl Runner {
         self.tunnel = tunnel::Status::default();
     }
 
+    fn select_card(&mut self, next: &Value, same_server: bool) {
+        let routes = network::routes(next, &self.adapters);
+        let air = self.air.borrow();
+        let id = &self.active.1;
+        let previous = self.reach.remove(id);
+        self.reach.clear();
+        self.remote_change = None;
+        if same_server && self.active.0 == Mode::Remote && air.running && air.remote_live
+            && let Some(previous) = previous.filter(|p| p.reachable && p.bound == air.remote_bind) {
+            if previous.bound != routes[0] {
+                self.remote_change = Some(RemoteChange {
+                    id:id.clone(), previous:previous.clone(), stage:RemoteStage::Checking,
+                });
+            }
+            self.reach.insert(id.clone(), previous);
+        }
+    }
+
+    fn route_result(&mut self, reach: &mut Reach) {
+        let Some(change) = &mut self.remote_change else { return };
+        match change.stage {
+            RemoteStage::Checking => {
+                if let Some(result) = reach.get(&change.id).filter(|r| r.reachable) {
+                    if result.bound == change.previous.bound {
+                        self.remote_change = None;
+                    } else {
+                        // OPTIONS is necessary but does not confirm that the
+                        // publisher actually started on the selected card.
+                        change.stage = RemoteStage::Publishing(Instant::now() + Duration::from_secs(12));
+                    }
+                    return;
+                }
+                change.stage = RemoteStage::Failed;
+            }
+            RemoteStage::Publishing(_) => return,
+            RemoteStage::Failed => {}
+        }
+        reach.insert(change.id.clone(), change.previous.clone());
+    }
+
+    fn monitor_route(&mut self) {
+        let Some(change) = &mut self.remote_change else { return };
+        let air = self.air.borrow();
+        if !air.running || self.active.0 != Mode::Remote || self.active.1 != change.id {
+            self.remote_change = None;
+            return;
+        }
+        let RemoteStage::Publishing(deadline) = change.stage else { return };
+        let current = self.reach.get(&change.id).is_some_and(|p| p.bound == air.remote_bind);
+        if current && air.remote_live && !air.rejected {
+            self.remote_change = None;
+        } else if Instant::now() >= deadline || current && air.rejected {
+            self.reach.insert(change.id.clone(),change.previous.clone());
+            change.stage = RemoteStage::Failed;
+        }
+    }
+
     fn reconcile(&mut self) {
+        self.monitor_route();
         let running = self.air.borrow().running;
         if (!running || !automatic(&self.config))
             && let Some(next) = choice(&self.config, &self.reach, self.opts.tools.has_tunnel())
@@ -707,6 +794,9 @@ impl Runner {
             self.probes = None;
             self.revision += 1;
         }
+        let same_server = !changed_target
+            && servers::find(&self.config, &self.active.1) == servers::find(&config, &self.active.1);
+        if !same_server { self.remote_change = None; }
         if changed_card {
             if self.pool.is_some() && self.tunnel.confirmed() && self.air.borrow().running {
                 let new_routes = network::routes(&config, &self.adapters);
@@ -714,7 +804,7 @@ impl Runner {
             } else {
                 self.reset_pool();
             }
-            self.reach.clear();
+            self.select_card(&config, same_server);
             self.refresh();
         } else if server_change {
             self.reach.retain(|id, _| {
@@ -726,7 +816,7 @@ impl Runner {
         if !changed_card && let Some(proof) = attached {
             self.reach.insert(proof.id, proof.probe);
         }
-        if changed_card || changed_target || servers::find(&self.config, &self.active.1) != servers::find(&config, &self.active.1) {
+        if changed_card || !same_server {
             self.capacity = servers::Capacity::default();
         }
         self.config = Arc::new(config);
@@ -746,8 +836,10 @@ impl Runner {
                         self.cancel_test();
                         self.probes = None;
                         self.revision += 1;
-                        self.reach.retain(|_, old| routes.contains(&old.bound));
-                        if !routes.contains(&self.tunnel.bind) { self.reset_pool(); }
+                        self.reach.retain(|id, old| routes.contains(&old.bound)
+                            || self.remote_change.as_ref().is_some_and(|change| *id == change.id));
+                        if !routes.contains(&self.tunnel.bind)
+                            && !(self.tunnel.confirmed() && self.air.borrow().running) { self.reset_pool(); }
                     }
                 }
                 self.probe();
@@ -755,9 +847,10 @@ impl Runner {
                     self.refresh();
                 }
             }
-            Update::Probed(rev, reach) if rev == self.revision => {
+            Update::Probed(rev, mut reach) if rev == self.revision => {
                 self.probes = None;
                 let before = self.bind();
+                self.route_result(&mut reach);
                 self.reach = reach;
                 if before != self.bind() {
                     self.cancel_test();
@@ -786,7 +879,11 @@ impl Runner {
         loop {
             let mut configured = None;
             let mut measured = None;
+            let deadline = self.remote_change.as_ref().and_then(|change| match change.stage {
+                RemoteStage::Publishing(at) => Some(at), _ => None,
+            });
             tokio::select! {
+                _ = tokio::time::sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => {}
                 cmd = inbox.recv() => match cmd {
                     None | Some(Action::Shutdown) => break,
                     Some(Action::Configure(config, reply)) => {
@@ -885,6 +982,65 @@ mod tests {
         assert_eq!(view.public["linkReady"], false);
         assert_eq!(view.public["delivery"]["friendsCanSee"], false);
         assert_eq!(view.public["rtsp"]["remote"]["live"], false);
+    }
+
+    #[tokio::test]
+    async fn live_rtsp_switch_requires_the_new_publisher_and_can_return_to_the_old_route() {
+        let current = Air {
+            running:true, remote_live:true, pushing:true, remote_url:"rtspt://second.invalid:8554/live".into(),
+            ..Air::default()
+        };
+        let (sender, air) = watch::channel(current.clone());
+        let (_, demand) = watch::channel(Demand::default());
+        let mut original = profiles();
+        original["deliveryAuto"] = false.into();
+        original["outputMode"] = "remote".into();
+        let mut runner = Runner::new(isolated(), original.clone(), air, demand);
+        let ip = std::net::Ipv4Addr::LOCALHOST;
+        runner.adapters.push(Adapter{name:"guest".into(),address:ip,vpn:false,online:true,rtt_ms:3});
+        runner.reach.insert("two".into(),network::Probe{reachable:true,..Default::default()});
+        let mut requested = original.clone();
+        requested["remoteBindName"] = "guest".into();
+        requested["remoteBindAddress"] = ip.to_string().into();
+        requested["routeAuto"] = false.into();
+        let candidate = network::Probe {reachable:true,bound:Some(ip),next:Some(ip)};
+        for outcome in ["unreachable","rejected","expired","accepted"] {
+            runner.apply_config(requested.clone());
+            runner.reconcile();
+            let before = runner.snapshot();
+            assert_eq!(before.public["delivery"]["routeChange"], "checking");
+            assert_eq!(before.public["linkReady"], true);
+            assert_eq!(before.engine["remoteBindAddress"], "");
+            let mut replies = Reach::new();
+            if outcome != "unreachable" { replies.insert("two".into(),candidate.clone()); }
+            runner.update(Update::Probed(runner.revision,replies));
+            runner.reconcile();
+            if outcome != "unreachable" {
+                let pending = runner.snapshot();
+                assert_eq!(pending.engine["remoteBindAddress"], "127.0.0.1");
+                assert_eq!(pending.public["linkReady"], false);
+                assert_eq!(pending.public["delivery"]["friendsCanSee"],false);
+                sender.send_replace(Air {
+                    remote_bind:Some(ip), remote_live:outcome == "accepted", rejected:outcome == "rejected",
+                    ..current.clone()
+                });
+                if outcome == "expired" {
+                    runner.remote_change.as_mut().unwrap().stage = RemoteStage::Publishing(Instant::now());
+                }
+                runner.reconcile();
+            }
+            if outcome == "accepted" {
+                assert_eq!(runner.snapshot().engine["remoteBindAddress"], "127.0.0.1");
+                assert!(runner.remote_change.is_none());
+            } else {
+                assert_eq!(runner.snapshot().engine["remoteBindAddress"], "");
+                assert_eq!(runner.snapshot().public["delivery"]["routeChange"], "failed");
+                sender.send_replace(current.clone());
+                runner.apply_config(original.clone());
+                runner.reconcile();
+            }
+            assert_eq!(runner.snapshot().public["linkReady"], true, "{outcome}");
+        }
     }
 
     #[tokio::test]

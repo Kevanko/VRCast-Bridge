@@ -156,6 +156,14 @@ fn strong_tag(tag: &str) -> bool {
         && !tag[1..tag.len() - 1].contains(['"', '\r', '\n'])
 }
 
+fn official_host(url: &Url) -> bool {
+    url.scheme() == "https" && url.username().is_empty() && url.password().is_none()
+        && url.port_or_known_default() == Some(443) && url.fragment().is_none()
+        && matches!(url.host_str(), Some("api.github.com" | "github.com" |
+            "release-assets.githubusercontent.com" | "objects.githubusercontent.com" |
+            "github-releases.githubusercontent.com"))
+}
+
 fn verify(path: &Path, expected: &str) -> Result<()> {
     let mut file = BufReader::new(File::open(path)?);
     let mut hash = Sha256::new();
@@ -236,6 +244,12 @@ mod tests {
         release["assets"][0]["browser_download_url"] = json!(url);
         release["assets"][0]["digest"] = json!("sha256:truncated");
         assert!(asset_info(&ff, &release).is_err());
+        for location in ["http://github.com/x", "https://github.com.example.invalid/x",
+            "https://github.com:4567/x", "https://name@github.com/x", "https://github.com/x#tag"]
+        {
+            assert!(!official_host(&Url::parse(location).unwrap()));
+        }
+        assert!(official_host(&Url::parse("https://release-assets.githubusercontent.com/path?synthetic=1").unwrap()));
     }
 
     async fn serve(response: &'static [u8]) -> (Url, tokio::task::JoinHandle<String>) {
@@ -298,6 +312,101 @@ mod tests {
         task.await.unwrap();
         assert!(error.to_string().contains("Контрольная сумма"));
         assert!(progress.current.percent < 100);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "explicit official component installation on a disposable GitHub-hosted Windows runner"]
+    async fn fresh_install_from_official_assets() -> Result<()> {
+        use std::{env, fs, sync::Arc};
+        const TEST: &str = "library::download::tests::fresh_install_from_official_assets";
+        const REQUIRED: &[(&str, &str)] = &[
+            ("GITHUB_ACTIONS", "true"), ("RUNNER_ENVIRONMENT", "github-hosted"),
+            ("RUNNER_OS", "Windows"), ("GITHUB_REPOSITORY", "Kevanko/VRCast-Bridge"),
+            ("GITHUB_REF", "refs/heads/codex/rust-gpui"),
+            ("VRCAST_TOOL_CI", "github-hosted"), ("VRCAST_OFFLINE", "0"),
+        ];
+        for &(name, value) in REQUIRED {
+            ensure!(env::var(name).as_deref() == Ok(value), "Missing isolated tool test flag: {name}");
+        }
+        ensure!(matches!(env::var("GITHUB_EVENT_NAME").as_deref(), Ok("push" | "workflow_dispatch")),
+            "Unsupported tool-test event.");
+        let parent = PathBuf::from(env::var_os("RUNNER_TEMP").context("Missing runner scratch directory.")?);
+        ensure!(parent.is_absolute() && ordinary_dir(&parent), "Missing runner directory.");
+        if env::var_os("VRCAST_TOOL_FIXTURE").is_none() {
+            // Exercise the same public install path as a real launch. The
+            // child has no preinstalled tools on PATH and no runner tokens.
+            let tmp = tempfile::Builder::new().prefix("native-components-").tempdir_in(&parent)?;
+            let root = tmp.path();
+            let system = PathBuf::from(env::var_os("SystemRoot").context("Missing Windows root.")?);
+            let mut worker = std::process::Command::new(env::current_exe()?);
+            worker.env_clear().envs(REQUIRED.iter().copied())
+                .env("GITHUB_EVENT_NAME", env::var("GITHUB_EVENT_NAME")?)
+                .env("RUNNER_TEMP", &parent).env("VRCAST_TOOL_FIXTURE", root)
+                .env("VRCAST_DATA_DIR", root.join("profile")).env("VRCAST_TOOLS_DIR", root.join("tools"))
+                .env("SystemRoot", &system).env("windir", &system).env("PATH", system.join("System32"))
+                .env("APPDATA", root).env("LOCALAPPDATA", root).env("USERPROFILE", root)
+                .env("TMP", root).env("TEMP", root).current_dir(root)
+                .args(["--ignored", "--exact", TEST, "--nocapture"]);
+            ensure!(worker.status()?.success(), "Isolated tool installation failed.");
+            ensure!(root.join("verified").is_file(), "The isolated test did not run.");
+            return Ok(());
+        }
+
+        let root = PathBuf::from(env::var_os("VRCAST_TOOL_FIXTURE").unwrap());
+        ensure!(root.is_absolute() && root.parent() == Some(parent.as_path()) && ordinary_dir(&root)
+            && root.file_name().unwrap_or_default().to_string_lossy().starts_with("native-components-")
+            && root.canonicalize()?.parent() == Some(parent.canonicalize()?.as_path())
+            && default_data_dir() == root.join("profile")
+            && env::var_os("VRCAST_NO_TOOL_DOWNLOAD").is_none(),
+            "Unexpected installation fixture.");
+        let layout = Layout::new(default_data_dir(), root.join("tools"))?;
+        let specs = components();
+        ensure!(!layout.tools.exists() && !layout.data.exists(), "The profile must be new.");
+        ensure!(specs.iter().flat_map(|spec| spec.tools.iter()).all(|tool| layout.find_tool(tool).is_none()),
+            "Runner tools would mask a missing download.");
+        let notes = Arc::new(Mutex::new(Vec::new()));
+        let receive = notes.clone();
+        prepare_tools_with_progress(&layout.tools, move |event| {
+            receive.lock().unwrap().push(event);
+        }).await?;
+        {
+            let notes = notes.lock().unwrap();
+            ensure!(notes.last().is_some_and(|v| v["percent"] == 100), "Incomplete preparation progress.");
+            for spec in &specs {
+                ensure!(notes.iter().any(|v| v["label"] == spec.label && v["percent"] == 99),
+                    "No complete transfer observed for {}", spec.label);
+            }
+            println!("OFFICIAL COMPONENTS events={} checked_assets={}", notes.len(), specs.len());
+        }
+        let status = tools_status(&layout.data, &layout.tools);
+        for tool in specs.iter().flat_map(|spec| spec.tools.iter().copied()) {
+            let path = layout.tool(tool)?;
+            ensure!(path == layout.tools.join(executable(tool)), "Unexpected installed tool location.");
+            let size = path.symlink_metadata()?.len();
+            ensure!((1024..=MAX_BINARY).contains(&size), "Unexpected tool size.");
+            let mut header = [0u8; 2];
+            std::io::Read::read_exact(&mut File::open(&path)?, &mut header)?;
+            ensure!(&header == b"MZ", "Missing Windows executable header.");
+            let mut version = layout.command(tool)?;
+            match tool {
+                "ffmpeg" | "ffprobe" => { version.arg("-version"); }
+                "yt-dlp" => { version.args(["--ignore-config", "--no-update", "--version"]); }
+                _ => { version.arg("--version"); }
+            }
+            let bytes = output(&mut version, 30, 128 * 1024, "Version check failed.").await?;
+            ensure!(bytes.iter().any(u8::is_ascii_digit), "Missing version for {tool}");
+            println!("OFFICIAL COMPONENT {tool} bytes={size} version_probe=ok");
+        }
+        for key in ["ffmpeg", "ffprobe", "ytdlp", "mediamtx", "cloudflared"] {
+            ensure!(status[key] == true, "Missing component status for {key}");
+        }
+        prepare_tools_with_progress(&layout.tools, |_| panic!("Unexpected second download.")).await?;
+        let profile = super::super::Library::open(layout.data, layout.tools)?;
+        ensure!(profile.queue().is_empty(), "Expected an empty first-run queue.");
+        fs::write(root.join("verified"), b"ok")?;
+        println!("OFFICIAL COMPONENTS new_profile=ok second_prepare=offline");
+        Ok(())
     }
 }
 
@@ -498,7 +607,13 @@ pub async fn prepare_tools_with_progress(
     let guard = OpenOptions::new().create(true).read(true).write(true).truncate(false).open(lock)?;
     FileExt::try_lock_exclusive(&guard).context("Установка компонентов уже выполняется.")?;
     let client = Client::builder().user_agent("VRCast-Bridge").https_only(true)
-        .connect_timeout(Duration::from_secs(10)).read_timeout(Duration::from_secs(30)).build()?;
+        .connect_timeout(Duration::from_secs(10)).read_timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::custom(|redirect| {
+            if redirect.previous().len() >= 5 || !official_host(redirect.url()) {
+                return redirect.error("Адрес загрузки компонента не подтверждён.");
+            }
+            redirect.follow()
+        })).build()?;
     let mut errors = Vec::new();
     let mut progress = Progress::new(&on_progress);
     for component in missing {
