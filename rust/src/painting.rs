@@ -73,7 +73,7 @@ pub struct Frame {
     pub hits:Vec<Hit>,
     pub focus:String,
     pub hover:String,
-    pub pressed:String,
+    pub feedback:crate::motion::Feedback,
     pub window:Rect,
     pub keyboard:bool,
     pub english:bool,
@@ -103,7 +103,7 @@ impl Frame {
             palette:artwork::theme(theme), theme:theme.to_owned(), font:family,
             scale:scale.clamp(0.75,1.5)*boost, transform:Transition::rest(),
             clip:bounds, hits:Vec::with_capacity(48), window:bounds,
-            hover:String::new(),pressed:String::new(),focus:String::new(),keyboard:false,english:false,
+            hover:String::new(),feedback:Default::default(),focus:String::new(),keyboard:false,english:false,
             system:window.text_system().clone(),commands:Vec::with_capacity(200),
             edit_line:None,marks:Default::default(),pictures:Vec::new(),
         }
@@ -162,8 +162,21 @@ impl Frame {
             self.border(area.inset(-3.,-3.),9.,2.,self.palette.accent_strong);
         }
     }
-    pub fn focus_zoom(&self,id:&str,r:Rect) -> Rect {
-        if self.pressed==id { r.zoom(r,0.96,0.) } else {r}
+    pub fn heat(&self,id:&str)->f32{self.feedback.heat(id)}
+    pub fn press(&mut self,id:&str,r:Rect,scale:f32)->Transition {
+        let outer=self.transform;
+        let factor=self.feedback.scale(id,scale);
+        if factor==1.{return outer;}
+        // Compose a local scale with the panel's zoom about a different
+        // origin. The hit area stays fixed until the pointer is released.
+        let zoom=outer.zoom*factor;
+        let weight=(1.-outer.zoom)/(1.-zoom);
+        let anchor=rect(
+            outer.anchor.cx()*weight+r.cx()*(1.-weight),
+            outer.anchor.cy()*weight+r.cy()*(1.-weight),0.,0.);
+        self.transform=Transition{anchor,zoom,..outer};
+        self.mark(id,r);
+        outer
     }
     fn push(&mut self,op:Primitive){
         if self.clip.visible() && self.transform.alpha>0. {
@@ -340,52 +353,52 @@ impl Frame {
             self.plate(r,radius,p.bg,1.,if focused {p.accent} else if hot {mix(p.edge_strong,p.accent,0.45)} else {p.edge_strong});
         }
     }
-    pub fn button_bg(&mut self,r:Rect,radius:f32,hot:bool){
+    pub fn button_bg(&mut self,r:Rect,radius:f32,heat:f32){
         let p=self.palette;
         if self.midnight(){
-            self.fill(r,radius,if hot {rgba(0x9eacff17)}else{rgba(0x9eacff0a)});
-            self.hair(r,radius,hot);
+            self.fill(r,radius,mix(rgba(0x9eacff0a),rgba(0x9eacff17),heat));
+            self.hair(r,radius,heat>0.);
         }else{
-            self.plate(r,radius,if hot{p.raise}else{rgba(0)},1.,if hot{p.edge_strong}else{p.edge});
+            self.plate(r,radius,p.raise.opacity(heat),1.,mix(p.edge,p.edge_strong,heat));
         }
     }
-    pub fn primary_bg(&mut self,r:Rect,radius:f32,hot:bool){
+    pub fn primary_bg(&mut self,r:Rect,radius:f32,heat:f32){
         let p=self.palette;
         if self.midnight(){
+            let hot=heat>0.;
             self.shadow(r,radius,if hot {14.} else {10.},if hot {40.} else {30.},-8.,p.accent.opacity(if hot {0.85}else{0.7}));
             self.fill(r,radius,if hot{gradient(rgb(0xab89ff),rgb(0x8152ff))}else{gradient(rgb(0x9b74ff),rgb(0x7444f5))});
             self.border(r,radius,1.,rgba(0xd2c3ff59));
         } else {
-            self.fill(r,radius,if hot{p.accent_strong}else{p.accent});
+            self.fill(r,radius,mix(p.accent,p.accent_strong,heat));
         }
     }
     pub fn button(&mut self,id:&str,r:Rect,icon:&'static str,text:&str,style:Button,enabled:bool,tip:&str){
         self.hit(id,r,Role::Button,enabled,tip);
-        let r=self.focus_zoom(id,r);
-        let hot=enabled && self.hover==id;
+        let outer=self.press(id,r,0.96);
+        let heat=if enabled{self.heat(id)}else{0.};
         let p=self.palette;
-        let alpha=self.transform.alpha;
         if !enabled{self.transform.alpha*=0.5;}
         let (color,weight)=match style{
             Button::Plain=>{
-                if hot{self.fill(r,8.,p.raise);}
-                (if hot{p.text}else{p.soft},500.)
+                if heat>0.{self.fill(r,8.,p.raise.opacity(heat));}
+                (mix(p.soft,p.text,heat),500.)
             },
             Button::Normal=>{
-                self.button_bg(r,8.,hot);
-                (if hot{p.text}else{p.soft},500.)
+                self.button_bg(r,8.,heat);
+                (mix(p.soft,p.text,heat),500.)
             },
             Button::Primary=>{
-                self.primary_bg(r,8.,hot);
+                self.primary_bg(r,8.,heat);
                 (p.on_accent,700.)
             },
             Button::Danger=>{
-                self.plate(r,8.,p.live.opacity(if hot{0.18}else{0.1}),1.,p.live.opacity(if hot{1.}else{0.5}));
+                self.plate(r,8.,p.live.opacity(0.1+heat*0.08),1.,p.live.opacity(0.5+heat*0.5));
                 (p.live_text,600.)
             },
         };
         self.symbol_text(r,icon,if icon.is_empty(){0.}else{16.},text,13.,weight,color,color);
-        self.transform.alpha=alpha;
+        self.transform=outer;
     }
 }
 

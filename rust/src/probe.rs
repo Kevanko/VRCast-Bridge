@@ -21,6 +21,7 @@ pub struct Probe{
     pending:Option<(String,u32,u32,u8)>,
     renders:u64,
     pub updates:u64,
+    pub pointer_time:Option<f32>,
 }
 impl Probe{
     pub fn new()->Self{
@@ -31,7 +32,7 @@ impl Probe{
                 if tx.send_blocking(cmd).is_err(){break;}
             }
         });
-        Self{requests:rx,pending:None,renders:0,updates:0}
+        Self{requests:rx,pending:None,renders:0,updates:0,pointer_time:None}
     }
 }
 impl Bridge{
@@ -67,10 +68,15 @@ impl Bridge{
                         v.ui.prefs.ambient=fixture["ambient"]==true;
                         v.ui.data["tracks"]=fixture["tracks"].clone();
                         v.ui.on_status(status);
-                        v.ui.animation_ms=Some(cmd["ms"].as_f64().unwrap_or(250.) as f32);
+                        let time=cmd["ms"].as_f64().unwrap_or(250.) as f32;
+                        let pointer=fixture["pointer"].as_str().unwrap_or_default();
+                        v.probe.as_mut().unwrap().pointer_time=(!pointer.is_empty()).then_some(time);
+                        v.ui.animation_ms=Some(if pointer.is_empty(){time}else{250.});
                         for action in cmd["actions"].as_array().into_iter().flatten().filter_map(Value::as_str){
                             v.activate(action,w,cx);
                         }
+                        v.ui.hover=pointer.to_owned();
+                        if fixture["press"]==true {v.ui.pressed=pointer.to_owned();}
                     }
                     v.probe.as_mut().unwrap().pending=Some((stem,width,height,0));
                     cx.notify();

@@ -42,12 +42,14 @@ impl Frame {
             let width=widths.get(i).copied().unwrap_or(cell);
             let b=r.at(x,4.,width,r.h-8.);
             self.hit(id,b,Role::Button,true,label);
+            let outer=self.press(id,b,0.94);
             let on=id==selected;
             if on{
                 if self.midnight(){self.fill(b,7.,rgba(0x9eacff1f));self.hair(b,7.,true);}
                 else{self.fill(b,7.,p.sel);}
             }
-            self.center(b,label,13.,if on{600.}else{500.},if on||self.hover==id{p.text}else{p.muted});
+            self.center(b,label,13.,if on{600.}else{500.},if on{p.text}else{crate::painting::mix(p.muted,p.text,self.heat(id))});
+            self.transform=outer;
             x+=width+2.;
         }
     }

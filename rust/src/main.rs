@@ -12,6 +12,7 @@ mod language;
 mod links;
 mod media_ui;
 mod menus;
+mod motion;
 mod painting;
 mod secondary;
 mod settings;
@@ -47,6 +48,7 @@ struct Bridge {
     ui:Ui,
     software:bool,
     ambient:ambient::Ambient,
+    controls:motion::Controls,
     checks:links::Checks,
     handle:FocusHandle,
     hits:Vec<Hit>,
@@ -73,6 +75,7 @@ impl Bridge {
         let mut bridge=Self{
             software:software_renderer(window.gpu_specs()),
             ambient:Default::default(),
+            controls:Default::default(),
             checks:Default::default(),
             ui:Ui::default(),handle,hits:vec![],inputs:BTreeMap::new(),edit_line:None,
             scroll_limits:BTreeMap::new(),preview:None,pictures:BTreeMap::new(),started:Instant::now(),
@@ -105,7 +108,15 @@ impl Render for Bridge {
         let animate=self.ui.panel!=Panel::None && ms<if self.ui.closing{140.}else if self.ui.panel.dialog(){180.}else{140.};
         let waiting=self.desktop.is_some() && self.ui.shared_queue.is_none();
         let starting=waiting && self.ui.data["startupError"].is_null();
-        if window.is_visible() && self.ui.animation_ms.is_none() && !cx.reduce_motion() && (animate || starting) {
+        let is_button=|id:&str|self.ui.animation_ms.is_some() || (!id.is_empty() && self.hits.iter().any(|hit|
+            hit.id==id && hit.enabled && matches!(hit.role,Role::Button|Role::Row)));
+        let hover=if is_button(&self.ui.hover){&self.ui.hover[..]}else{""};
+        let press=if is_button(&self.ui.pressed){&self.ui.pressed[..]}else{""};
+        let frame_time=self.ui.animation_ms;
+        #[cfg(feature="qa")]
+        let frame_time=self.probe.as_ref().and_then(|p|p.pointer_time).or(frame_time);
+        let buttons=self.controls.tick(hover,press,Instant::now(),cx.reduce_motion(),frame_time);
+        if window.is_visible() && self.ui.animation_ms.is_none() && !cx.reduce_motion() && (animate || starting || buttons) {
             window.request_animation_frame();
         }
         self.push_view(window,cx);

@@ -37,7 +37,7 @@ impl Bridge{
         f.font=if cfg!(windows){"Segoe UI"}else{"Golos Text"};
         f.fill(f.window,0.,rgb(0x0e0c18));
         f.hover=self.ui.hover.clone();
-        f.pressed=self.ui.pressed.clone();
+        f.feedback=self.controls.current();
         f.focus=self.ui.focus.clone();
         f.keyboard=self.ui.keyboard;
         f.text(rect(20.,20.,480.,24.),"VRCast Bridge",16.,700.,ink);

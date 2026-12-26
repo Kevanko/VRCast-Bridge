@@ -74,21 +74,26 @@ impl Endpoint {
     }
 }
 
-fn nal_units(data: &[u8]) -> Vec<&[u8]> {
-    let mut list = Vec::new();
+fn nal_units(data: &[u8]) -> impl Iterator<Item=&[u8]> {
+    let mut cursor=data.iter().copied().enumerate();
     let mut start = None;
     let mut zeros = 0;
-    for (index, &b) in data.iter().enumerate() {
-        if b == 1 && zeros >= 2 {
-            if let Some(first) = start && first < index - zeros {
-                list.push(&data[first..index - zeros]);
+    std::iter::from_fn(move || {
+        for (index,b) in cursor.by_ref() {
+            if b==1 && zeros>=2 {
+                let end=index-zeros;
+                zeros=0;
+                if let Some(first)=start.replace(index+1) && first<end {
+                    return Some(&data[first..end]);
+                }
+            } else if b==0 {
+                zeros+=1;
+            } else {
+                zeros=0;
             }
-            start = Some(index + 1);
         }
-        if b == 0 { zeros += 1; } else { zeros = 0; }
-    }
-    if let Some(first) = start && first < data.len() { list.push(&data[first..]); }
-    list
+        start.take().filter(|first|*first<data.len()).map(|first|&data[first..])
+    })
 }
 
 pub(super) fn independent(data: &[u8]) -> bool {
@@ -106,9 +111,8 @@ pub(super) fn independent(data: &[u8]) -> bool {
 }
 
 fn sdp(frame: &Frame) -> Result<String> {
-    let units = nal_units(frame.as_ref());
-    let sps = units.iter().find(|nal| nal.len() >= 4 && nal[0] & 31 == 7).context("Нет SPS.")?;
-    let pps = units.iter().find(|nal| nal[0] & 31 == 8).context("Нет PPS.")?;
+    let sps = nal_units(frame.as_ref()).find(|nal| nal.len() >= 4 && nal[0] & 31 == 7).context("Нет SPS.")?;
+    let pps = nal_units(frame.as_ref()).find(|nal| nal[0] & 31 == 8).context("Нет PPS.")?;
     let profile = format!("{:02X}{:02X}{:02X}", sps[1], sps[2], sps[3]);
     let params = format!("{},{}", STANDARD.encode(sps), STANDARD.encode(pps));
     let id = rand::random::<u32>();
@@ -249,7 +253,7 @@ impl Track {
     }
 
     fn picture(&mut self, out: &mut BytesMut, time: u32, data: &[u8]) {
-        let mut units = nal_units(data).into_iter().filter(|n| n[0] & 31 != 9).peekable();
+        let mut units = nal_units(data).filter(|n| n[0] & 31 != 9).peekable();
         while let Some(nal) = units.next() {
             let last = units.peek().is_none();
             if nal.len() <= MAX_RTP {
@@ -281,9 +285,10 @@ impl Track {
         Ok(())
     }
 
-    fn sender_report(&mut self, out: &mut BytesMut, time: u32, ntp: Duration) {
+    fn sender_report(&mut self, out: &mut BytesMut, time: u32, wall: Duration, ticks:i64) {
         if self.last_report.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) { return; }
         self.last_report = Some(Instant::now());
+        let ntp=wall+Duration::from_secs_f64(ticks.max(0) as f64/TICKS as f64);
         out.extend_from_slice(&[b'$', self.channel + 1, 0, 28, 0x80, 200, 0, 6]);
         out.put_u32(self.ssrc);
         out.put_u32((ntp.as_secs() + 2_208_988_800) as u32);
@@ -340,6 +345,7 @@ async fn publish(endpoint: &Endpoint, input: &mut Receiver<Bytes>, state: &State
     let mut video = Track::new(0);
     let mut audio = Track::new(2);
     let mut out = BytesMut::with_capacity(64 * 1024);
+    let mut scratch=BytesMut::new();
     let mut next = Some(first);
     if input.len() > 25 {
         *input = input.resubscribe();
@@ -363,7 +369,7 @@ async fn publish(endpoint: &Endpoint, input: &mut Receiver<Bytes>, state: &State
                 };
                 match item {
                     Ok(bytes) => {
-                        let Some(frame) = transport::elementary(&bytes) else { continue; };
+                        let Some(frame) = transport::elementary_into(&bytes,std::mem::take(&mut scratch)) else { continue; };
                         frame
                     }
                     Err(RecvError::Lagged(_)) => {
@@ -382,24 +388,33 @@ async fn publish(endpoint: &Endpoint, input: &mut Receiver<Bytes>, state: &State
         if f.video { track.picture(&mut out, time, f.as_ref()); }
         else { track.audio(&mut out, time, f.as_ref())?; }
         last_pts = transport::unwrap(f.pts, last_pts);
+        scratch=f.recycle();
         sampled_units += 1;
         // Both sender reports use one origin; network jitter must not become
         // permanent AV skew in the viewer.
-        let relative = Duration::from_secs_f64((last_pts - origin).max(0) as f64 / TICKS as f64);
-        track.sender_report(&mut out, time, wall + relative);
+        track.sender_report(&mut out, time, wall, last_pts-origin);
         // A fully blocked socket cannot reach the periodic backlog sample.
         // Record the stall while the original write is still pending. Pin
         // that future so a partially written RTP packet is never duplicated.
-        let write = writer.write_all(&out);
-        tokio::pin!(write);
-        match timeout(Duration::from_millis(650), &mut write).await {
-            Ok(result) => result?,
-            Err(_) => {
-                update(state, |s| {
-                    s.backlog = input.len() as f64 / units_per_second;
-                    s.congestion += 1;
-                });
-                timeout(Duration::from_millis(3350), &mut write).await??;
+        // A healthy socket usually takes a complete unit immediately. Arm
+        // timeout machinery only for the unaccepted suffix, never resend it.
+        let accepted=match writer.try_write(&out) {
+            Ok(n)=>n,
+            Err(error) if error.kind()==std::io::ErrorKind::WouldBlock=>0,
+            Err(error)=>return Err(error.into()),
+        };
+        if accepted<out.len() {
+            let write = writer.write_all(&out[accepted..]);
+            tokio::pin!(write);
+            match timeout(Duration::from_millis(650), &mut write).await {
+                Ok(result) => result?,
+                Err(_) => {
+                    update(state, |s| {
+                        s.backlog = input.len() as f64 / units_per_second;
+                        s.congestion += 1;
+                    });
+                    timeout(Duration::from_millis(3350), &mut write).await??;
+                }
             }
         }
         if measured.elapsed() >= Duration::from_millis(500) {

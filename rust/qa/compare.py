@@ -23,6 +23,7 @@ HERE = reference.HERE
 TMP = Path(os.environ["RUNNER_TEMP"])
 WINDOWS = sys.platform == "win32"
 ACTIONS = {
+    'pressEco':['playerSettings'],
     'idle': [], 'quality': ['playerSettings'],
     'advanced': ['playerSettings', 'qualityAdvancedSummary'],
     'delivery': ['deliveryButton'], 'routes': ['deliveryButton', 'deliveryAdvancedSummary'],
@@ -37,6 +38,7 @@ ACTIONS = {
 for _case in reference.CASES:
     ACTIONS.setdefault(_case, [])
 REQUIRED = {
+    'pressEco':['playerMenu','eco'], 'hoverTile':['tileFile'], 'pressSettings':['openSettings'],
     'idle': ['brand-mark', 'linkbar', 'copyUrl', 'openSettings', 'screenTab', 'queueTab',
              'playerSettings', 'monitor', 'heroUrl', 'heroAdd', 'tileFile', 'tileScreen',
              'queue-empty', 'hintDeck', 'showLogsBar'],

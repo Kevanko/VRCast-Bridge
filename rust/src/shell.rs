@@ -9,6 +9,7 @@ const HINT:&str="Без этого плеер в мире не откроет с
 impl Bridge {
     pub fn startup_frame(&self,window:&Window,reduced:bool)->Frame{
         let mut f=Frame::new(window,"midnight","",1.);
+        f.feedback=self.controls.current();
         f.hover=self.ui.hover.clone();
         f.focus=self.ui.focus.clone();
         f.keyboard=self.ui.keyboard;
@@ -37,7 +38,7 @@ impl Bridge {
         let ui=&self.ui;
         let mut f=Frame::new(window,&ui.prefs.theme,&ui.prefs.font,ui.prefs.scale);
         f.english=crate::language::english(&ui.prefs.lang);
-        f.hover=ui.hover.clone();f.focus=ui.focus.clone();f.pressed=ui.pressed.clone();f.keyboard=ui.keyboard;
+        f.hover=ui.hover.clone();f.focus=ui.focus.clone();f.feedback=self.controls.current();f.keyboard=ui.keyboard;
         let (w,h)=(f.window.w,f.window.h);
         let mut l=Layout::new(w,h,0.);
         let deck_height=if ui.first() && !ui.prefs.hide_hint{
@@ -154,11 +155,14 @@ impl Bridge {
             let width=if other {44.} else {63.+if !f.english && f.font=="Golos Text" && f.scale==1.{138.}else{f.measure("Остановить показ",15.,700.)}};
             let stop=rect(end-width,row.cy()-22.,width,44.);
             f.hit("stopLive",stop,Role::Button,true,"Остановить показ");
-            if f.midnight(){f.button_bg(stop,12.,f.hover=="stopLive");}
-            else{f.plate(stop,12.,p.live.opacity(if f.hover=="stopLive"{0.18}else{0.1}),1.,p.live.opacity(0.5));}
+            let outer=f.press("stopLive",stop,0.96);
+            let heat=f.heat("stopLive");
+            if f.midnight(){f.button_bg(stop,12.,heat);}
+            else{f.plate(stop,12.,p.live.opacity(0.1+heat*0.08),1.,p.live.opacity(0.5));}
             let x=if other{stop.cx()-4.5}else{stop.x+23.};
             f.fill(rect(x,stop.cy()-4.5,9.,9.),4.5,p.live);
             if !other{f.text(stop.skip(40.),"Остановить показ",15.,700.,p.live_text);}
+            f.transform=outer;
             end=stop.x-if other{10.}else{0.};
         }
         if !running || other{
@@ -168,8 +172,9 @@ impl Bridge {
             let go=rect(end-width,row.cy()-22.,width,44.);
             let enabled=!ui.busy && (screen || !ui.queue().is_empty()) && (running || ui.ready());
             f.hit("goLive",go,Role::Button,enabled,if other{"Эфир не прервётся: зрители сразу увидят новый источник"}else{label});
-            let b=f.focus_zoom("goLive",go);
-            if enabled{f.primary_bg(b,12.,f.hover=="goLive");}else{
+            let b=go;
+            let outer=f.press("goLive",b,0.96);
+            if enabled{f.primary_bg(b,12.,f.heat("goLive"));}else{
                 f.fill(b,12.,p.raise);
                 if f.midnight(){f.hair(b,12.,false);}
             }
@@ -178,6 +183,7 @@ impl Bridge {
             let text=b.skip(49.).trim(25.);
             f.mark("goLiveLabel",text.centered(text.w,15.*f.scale));
             f.text(text.inset(-2.,0.),label,15.,700.,ink);
+            f.transform=outer;
             end=go.x;
         }
         let task=state["toolDownloads"].as_object().and_then(|o|o.values().find(|t|t["state"]=="work"));
@@ -215,7 +221,7 @@ impl Bridge {
             let width=(34.+f.measure(&label,14.,600.)).min(available);
             let r=rect(end-width-10.,row.cy()-18.,width,36.);
             f.hit("updateButton",r,Role::Button,!installing,&label);
-            f.button_bg(r,10.,f.hover=="updateButton");
+            f.button_bg(r,10.,f.heat("updateButton"));
             if !f.midnight(){f.border(r,10.,1.,p.accent);}
             if width<80.{f.icon(r,"refresh",16.,p.accent_strong);}
             else{f.center(r.inset(10.,0.),&label,14.,600.,p.text);}
@@ -280,10 +286,12 @@ impl Bridge {
         for (id,icon,label,tab,x) in [("queueTab","note","Видео",Tab::Queue,4.),("screenTab","display","Экран",Tab::Screen,106.)]{
             let b=tabs.at(x,4.,100.,32.);
             f.hit(id,b,Role::Button,true,label);
+            let outer=f.press(id,b,0.96);
             let active=self.ui.tab==tab;
             if active{f.fill(b,8.,p.sel);}
-            let color=if active||f.hover==id{p.text}else{p.muted};
+            let color=if active{p.text}else{mix(p.muted,p.text,f.heat(id))};
             f.symbol_text(b,icon,16.,label,14.,if active{600.}else{500.},color,if active{p.accent_strong}else{color});
+            f.transform=outer;
         }
         let perf=&self.ui.status["performance"];
         let active=if self.ui.running(){&perf["outputProfile"]}else{&perf["desiredProfile"]};
@@ -294,12 +302,14 @@ impl Bridge {
         let width=(if label=="720p · 60" && f.scale==1.{57.}else{f.measure(&label,13.,600.)})+extra+52.;
         let b=l.toolbar.end(width).centered(width,40.);
         f.hit("playerSettings",b,Role::Button,true,"Что уходит в эфир");
-        f.button_bg(b,10.,f.hover=="playerSettings");
+        let outer=f.press("playerSettings",b,0.96);
+        f.button_bg(b,10.,f.heat("playerSettings"));
         if !small{f.text(b.col(15.,extra),"Качество",13.,500.,p.muted);}
         let text=b.skip(15.+extra).trim(37.);
         f.mark("qualityLabel",text.centered(text.w,13.*f.scale));
         f.text(text.inset(-1.,0.),&label,13.,600.,p.text);
         f.icon(b.col(width-29.,14.),"chevron",14.,p.muted);
+        f.transform=outer;
         self.check_toggle(f,l,b);
     }
 
@@ -333,9 +343,11 @@ impl Bridge {
             let submit=form.end(46.+if f.english || f.scale!=1.{f.measure("Добавить",15.,500.)}else{72.});
             self.inputs.entry("heroUrl".into()).or_default().paint(f,"heroUrl",form.trim(submit.w+8.),"Ссылка на видео, плейлист или аниме",15.);
             f.hit("heroAdd",submit,Role::Button,true,"Добавить");
-            let b=f.focus_zoom("heroAdd",submit);
-            f.button_bg(b,12.,f.hover=="heroAdd");
-            f.center(b,"Добавить",15.,500.,p.soft);
+            let outer=f.press("heroAdd",submit,0.96);
+            let heat=f.heat("heroAdd");
+            f.button_bg(submit,12.,heat);
+            f.center(submit,"Добавить",15.,500.,mix(p.soft,p.text,heat));
+            f.transform=outer;
             let tiles=hero.row(title_height+84.,tile_height);
             f.mark("hero-tiles",tiles);
             let tile_width=(tiles.w-12.)/2.;
@@ -344,12 +356,14 @@ impl Bridge {
                 ("tileScreen",tiles.end(tile_width),"display","Экран","Монитор или окно программы")
             ]{
                 f.hit(id,tile,Role::Button,true,sub);
-                let r=f.focus_zoom(id,tile);
-                let hot=f.hover==id;
-                f.dashed(r,14.,if hot{p.surface}else{rgba(0)},if hot{p.accent_line}else{p.edge_strong});
+                let r=tile;
+                let outer=f.press(id,r,0.96);
+                let heat=f.heat(id);
+                f.dashed(r,14.,p.surface.opacity(heat),mix(p.edge_strong,p.accent_line,heat));
                 f.icon(r.row(19.,24.),icon,24.,p.accent_strong);
                 f.center(r.row(49.,21.*f.scale),title,15.,600.,p.text);
                 f.center(r.row(55.+21.*f.scale,16.8*f.scale),sub,12.,400.,p.muted);
+                f.transform=outer;
             }
         }else if let Some(image)=&self.preview{
             f.image(r,16.,image.clone(),false);

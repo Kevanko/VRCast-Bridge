@@ -18,7 +18,13 @@ PUBLIC = (HERE / '../../public').resolve()
 sys.path.insert(0, str(HERE.parent / 'tools'))
 from fonts import paths, FAMILIES
 
+POINTER = {
+    'hoverTile': ('tileFile', '#tileFile', False),
+    'pressSettings': ('openSettings', '#openSettings', True),
+    'pressEco': ('eco', '[data-preset="eco"]', True),
+}
 CASES = {
+    'hoverTile': [], 'pressSettings': [], 'pressEco': ['#playerSettings'],
     'idle': [],
     'quality': ['#playerSettings'],
     'advanced': ['#playerSettings', '#qualityAdvanced summary'],
@@ -91,7 +97,9 @@ def scenario(name):
         state['playback'].update(paused=name=='paused', revision=1)
         state['performance'].update(outputProfile=state['performance']['desiredProfile'])
         state['captureDirty'] = name == 'screenDirty'
+    pointer, _, press = POINTER.get(name, ('', '', False))
     return {'status':state,'lang':'en' if name=='english' else 'ru','ambient':name=='ambient',
+            'pointer':pointer, 'press':press,
             'tracks':TRACKS if name in ('current','paused','linkError') else None,
             'check':FAILED_LINK if name=='linkError' else None}
 
@@ -167,6 +175,8 @@ MEASURE = """() => {
 
 
 def frame_times(name):
+    if name in POINTER:
+        return [0,17,33,50,67,83,100,117,120,133,150,250]
     if name in ('quality', 'delivery', 'collections'):
         return [0, 17, 33, 50, 67, 83, 100, 117, 133, 140, 250]
     if name == 'setNet':
@@ -217,8 +227,30 @@ def capture(folder, full):
                     # The release defers off-screen rows via content-visibility:auto.
                     # Let Chromium compute visible tracks before measuring layout.
                     page.evaluate('() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done(true))))')
+                if name in POINTER:
+                    page.evaluate(FREEZE, 500)
+                    _, selector, press = POINTER[name]
+                    target = page.locator(selector).first
+                    rect = target.bounding_box()
+                    assert rect is not None, selector
+                    page.mouse.move(rect['x'] + rect['width']/2, rect['y'] + rect['height']/2)
+                    if press:
+                        page.evaluate(FREEZE, 500)
+                        page.mouse.down()
+                    transitions = target.evaluate("""(node, press) => {
+                        node.getBoundingClientRect();
+                        const animations = node.getAnimations().filter(a =>
+                            a instanceof CSSTransition && (!press || a.transitionProperty==='transform'));
+                        for (const a of animations) {a.pause(); a.currentTime=0;}
+                        window.interaction = animations;
+                        return animations.length;
+                    }""", press)
+                    assert transitions, name
                 for ms in frame_times(name) if full else [250]:
-                    page.evaluate(FREEZE, ms)
+                    if name in POINTER:
+                        page.evaluate("ms => window.interaction.forEach(a => a.currentTime = ms)", ms)
+                    else:
+                        page.evaluate(FREEZE, ms)
                     stem = f'{w}-{h}-{name}-{ms}'
                     metrics = page.evaluate(MEASURE)
                     (folder / f'{stem}.json').write_text(json.dumps(metrics, ensure_ascii=False), 'utf-8')
@@ -226,6 +258,10 @@ def capture(folder, full):
                         page.screenshot(path=folder / f'{stem}.png')
                     if ms == 250:
                         print('reference', stem, len(metrics), 'visible elements')
+                if name in POINTER:
+                    page.mouse.move(0,0)
+                    if press:
+                        page.mouse.up()
                 if errors:
                     raise RuntimeError(errors)
             ctx.close()

@@ -179,30 +179,11 @@ async fn process(setup: Setup, source: Source, sender: &mpsc::Sender<Message>) -
             (child, control, None, Visibility::Visible)
         }
     };
-    let mut stdout = child.stdout.take().context("FFmpeg не открыл выход.")?;
+    let stdout = child.stdout.take().context("FFmpeg не открыл выход.")?;
     let stderr = child.stderr.take().context("FFmpeg не открыл диагностику.")?;
     let diagnostic = tokio::spawn(classify(stderr));
-    let mut parser = Parser::default();
-    let mut data = vec![0; 64 * 1024];
-    let mut started = false;
-    let mut first_pts = 0;
-    loop {
-        let n = stdout.read(&mut data).await?;
-        let units = if n > 0 { parser.read(&data[..n])? } else { parser.end()? };
-        for unit in units {
-            let message = if !started {
-                if !unit.key { continue; }
-                first_pts = unit.pts;
-                started = true;
-                Message::First(unit, control, visibility)
-            } else {
-                if unit.pts < first_pts { continue; }
-                Message::Unit(unit)
-            };
-            if sender.send(message).await.is_err() { return Ok(()); }
-        }
-        if n == 0 { break; }
-    }
+    let pipe=EncoderPipe { parser:Parser::default(),control,visibility,first:None };
+    let started=pipe.pump(stdout,sender).await?;
     let status = child.wait().await?;
     if status.success() && started {
         let _ = sender.send(Message::End).await;
@@ -211,6 +192,77 @@ async fn process(setup: Setup, source: Source, sender: &mpsc::Sender<Message>) -
         let _ = sender.send(Message::Error(reason, gpu && profile.encoder != Encoder::Cpu)).await;
     }
     Ok(())
+}
+
+struct EncoderPipe {
+    parser: Parser,
+    control: Option<Control>,
+    visibility: Visibility,
+    first: Option<i64>,
+}
+
+impl EncoderPipe {
+    fn message(&mut self, frame:Frame) -> Option<Message> {
+        if let Some(first)=self.first {
+            return (frame.pts>=first).then_some(Message::Unit(frame));
+        }
+        if !frame.key { return None; }
+        self.first=Some(frame.pts);
+        Some(Message::First(frame,self.control,self.visibility))
+    }
+
+    fn units(&mut self, data:&[u8]) -> Result<Vec<Frame>> {
+        if data.is_empty() { self.parser.end() } else { self.parser.read(data) }
+    }
+
+    #[cfg(not(windows))]
+    async fn pump(mut self, mut stdout:tokio::process::ChildStdout, sender:&mpsc::Sender<Message>) -> Result<bool> {
+        let mut data=vec![0;64*1024];
+        loop {
+            let n=stdout.read(&mut data).await?;
+            for frame in self.units(&data[..n])? {
+                if let Some(message)=self.message(frame) && sender.send(message).await.is_err() {
+                    return Ok(false);
+                }
+            }
+            if n==0 { return Ok(self.first.is_some()); }
+        }
+    }
+
+    #[cfg(windows)]
+    async fn pump(mut self, stdout:tokio::process::ChildStdout, sender:&mpsc::Sender<Message>) -> Result<bool> {
+        use std::io::{ErrorKind,Read};
+        use tokio::sync::mpsc::error::TrySendError;
+        // Windows child stdio uses a synchronous anonymous pipe. One reader
+        // for its lifetime avoids dispatching every small read through a
+        // separate blocking job and copying it back to a runtime worker.
+        // The parent owns the kill-on-drop child. Cancellation releases both
+        // a blocked ReadFile (EOF) and a blocked send (receiver dropped).
+        let mut input=std::fs::File::from(stdout.into_owned_handle()?);
+        let sender=sender.clone();
+        tokio::task::spawn_blocking(move || -> Result<bool> {
+            let mut data=vec![0;64*1024];
+            loop {
+                let n=match input.read(&mut data) {
+                    Ok(n)=>n,
+                    Err(error) if error.kind()==ErrorKind::Interrupted=>continue,
+                    Err(error) if error.kind()==ErrorKind::BrokenPipe=>0,
+                    Err(error)=>return Err(error.into()),
+                };
+                for frame in self.units(&data[..n])? {
+                    let Some(message)=self.message(frame) else { continue; };
+                    match sender.try_send(message) {
+                        Ok(())=>{},
+                        Err(TrySendError::Closed(_))=>return Ok(false),
+                        Err(TrySendError::Full(message))=>{
+                            if sender.blocking_send(message).is_err() { return Ok(false); }
+                        }
+                    }
+                }
+                if n==0 { return Ok(self.first.is_some()); }
+            }
+        }).await?
+    }
 }
 
 pub(super) const LOOP_TICKS: i64 = 144_000;

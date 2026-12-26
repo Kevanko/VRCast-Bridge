@@ -3,7 +3,7 @@
 //! the middle of a 188-byte packet, an H.264 NAL, or a PES header.
 
 use anyhow::{Result, bail, ensure};
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::{Bytes, BytesMut};
 
 pub(super) const TICKS: i64 = 90_000;
 pub(super) const AUDIO_TICKS: i64 = 1024 * TICKS / 48_000;
@@ -75,6 +75,12 @@ pub(super) struct Frame {
     packets: Bytes,
 }
 
+impl Frame {
+    pub fn recycle(self) -> BytesMut {
+        self.packets.try_into_mut().unwrap_or_default()
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Parser {
     input: BytesMut,
@@ -96,7 +102,9 @@ impl Parser {
             ensure!(self.declared.is_none() || self.remaining == 0, "Оборванный пакет MPEG-TS.");
             out.push(Frame {
                 pts, video: self.current_pid == VIDEO, key: self.key,
-                packets: self.unit.split().freeze(),
+                // Give the mux exclusive ownership so it can rewrite the
+                // continuity counters and PTS in place, without a PES copy.
+                packets: std::mem::take(&mut self.unit).freeze(),
             });
         }
         Ok(())
@@ -109,42 +117,65 @@ impl Parser {
         Ok(frames)
     }
 
-    pub fn read(&mut self, chunk: &[u8]) -> Result<Vec<Frame>> {
-        self.input.extend_from_slice(chunk);
+    pub fn read(&mut self, mut chunk: &[u8]) -> Result<Vec<Frame>> {
+        // Most packets already occupy a complete range of the pipe buffer.
+        // Only stage the partial tail and one extra sync packet when needed.
+        let mut tail=std::mem::take(&mut self.input);
         let mut frames = Vec::new();
-        while self.input.len() >= SIZE {
+        while !tail.is_empty() && !chunk.is_empty() {
+            let n=(2*SIZE-tail.len()).min(chunk.len());
+            tail.extend_from_slice(&chunk[..n]);
+            chunk=&chunk[n..];
+            let used=self.scan(&tail,&mut frames)?;
+            let remainder=tail.len()-used;
+            tail.copy_within(used..,0);
+            tail.truncate(remainder);
+        }
+        if !chunk.is_empty() {
+            let used=self.scan(chunk,&mut frames)?;
+            tail.extend_from_slice(&chunk[used..]);
+        }
+        self.input=tail;
+        Ok(frames)
+    }
+
+    fn scan(&mut self, input:&[u8], frames:&mut Vec<Frame>) -> Result<usize> {
+        let mut used=0;
+        while input.len()-used >= SIZE {
+            let data=&input[used..];
             // Resynchronise only on a complete boundary. Never count the byte
             // 0x47 in compressed picture data as a packet by itself.
-            if self.input[0] != 0x47 {
-                if self.input.len() < SIZE * 2 { break; }
-                let skip = (1..self.input.len() - SIZE)
-                    .find(|&i| self.input[i] == 0x47 && self.input[i + SIZE] == 0x47)
-                    .unwrap_or(self.input.len() - SIZE);
-                self.input.advance(skip);
+            if data[0] != 0x47 {
+                if data.len() < SIZE * 2 { break; }
+                let skip = (1..data.len() - SIZE)
+                    .find(|&i| data[i] == 0x47 && data[i + SIZE] == 0x47)
+                    .unwrap_or(data.len() - SIZE);
+                used+=skip;
                 self.untimed += skip;
                 ensure!(self.untimed < MAX_UNTIMED, "Нет синхронизации MPEG-TS.");
                 continue;
             }
-            let packet = self.input.split_to(SIZE);
-            let id = pid(&packet);
+            let packet=&data[..SIZE];
+            used+=SIZE;
+            let id = pid(packet);
             ensure!(packet[1] & 0x80 == 0, "Повреждён пакет MPEG-TS.");
             if self.timestamp.is_none() {
                 self.untimed += SIZE;
                 ensure!(self.untimed <= MAX_UNTIMED, "Поток не содержит меток времени.");
             }
             if id == PAT {
-                self.pat = Bytes::copy_from_slice(&packet);
+                self.pat = Bytes::copy_from_slice(packet);
                 continue;
             }
             if id == PMT {
-                self.pmt = Bytes::copy_from_slice(&packet);
+                self.pmt = Bytes::copy_from_slice(packet);
                 continue;
             }
             if id != VIDEO && id != AUDIO { continue; }
-            let Some(payload_start) = payload(&packet) else { continue; };
+            let Some(payload_start) = payload(packet) else { continue; };
             if packet[1] & 0x40 != 0 {
-                self.finish(&mut frames)?;
-                let Some(at) = pes(&packet) else { bail!("Повреждён заголовок PES."); };
+                self.finish(frames)?;
+                let Some(at) = pes(packet) else { bail!("Повреждён заголовок PES."); };
                 let first = pts(&packet[at + 9..]);
                 let time = self.reference.map_or(first, |last| unwrap(first, last));
                 self.timestamp = Some(time);
@@ -155,6 +186,8 @@ impl Parser {
                 self.declared = (len > 0).then_some(len + 6);
                 self.remaining = self.declared.unwrap_or_default();
                 self.untimed = 0;
+                let extra=self.remaining.saturating_sub(SIZE-payload_start).div_ceil(SIZE-4);
+                self.unit.reserve((1+extra+2*usize::from(self.key))*SIZE);
                 if self.key {
                     ensure!(!self.pat.is_empty() && !self.pmt.is_empty(), "Нет таблиц PAT/PMT.");
                     self.unit.extend_from_slice(&self.pat);
@@ -162,14 +195,14 @@ impl Parser {
                 }
             }
             if self.timestamp.is_none() || self.current_pid != id { continue; }
-            self.unit.extend_from_slice(&packet);
+            self.unit.extend_from_slice(packet);
             ensure!(self.unit.len() <= MAX_UNIT, "Кадр MPEG-TS превышает лимит.");
             if self.declared.is_some() {
                 self.remaining = self.remaining.saturating_sub(SIZE - payload_start);
-                if self.remaining == 0 { self.finish(&mut frames)?; }
+                if self.remaining == 0 { self.finish(frames)?; }
             }
         }
-        Ok(frames)
+        Ok(used)
     }
 }
 
@@ -232,7 +265,12 @@ impl Mux {
 /// Extract the elementary unit for the RTSP publisher without re-encoding AAC.
 /// 'data' contains exactly one complete PES with optional leading program tables.
 pub(super) fn elementary(data: &[u8]) -> Option<Frame> {
-    let mut buffer = BytesMut::with_capacity(data.len());
+    elementary_into(data,BytesMut::new())
+}
+
+pub(super) fn elementary_into(data:&[u8],mut buffer:BytesMut) -> Option<Frame> {
+    buffer.clear();
+    buffer.reserve(data.len());
     let mut header = None;
     for packet in data.chunks_exact(SIZE) {
         let id = pid(packet);
@@ -320,6 +358,7 @@ mod tests {
             for chunk in raw.chunks(split) { frames.extend(parser.read(chunk).unwrap()); }
             frames.extend(parser.end().unwrap());
             assert_eq!(frames.len(), 3);
+            assert!(frames.iter().all(|f|f.packets.is_unique()));
             assert_eq!(frames[1].pts, WRAP + 220);
             assert_eq!(frames[2].pts, WRAP + 2900);
             let mut mux = Mux::default();
@@ -332,6 +371,29 @@ mod tests {
                 assert!(access.key && access.video);
                 assert_eq!(access.as_ref().len(), SIZE - 31);
             }
+        }
+    }
+
+    #[test]
+    fn unaligned_sync_and_fragmented_payloads_leave_only_a_bounded_tail() {
+        let mut raw=vec![0x11;255];
+        raw.extend(packet(PAT,0,false));
+        raw.extend(packet(PMT,0,false));
+        raw.extend(packet(VIDEO,30,true));
+        for split in [1,37,187,190,374,375,376,380,1000] {
+            let mut parser=Parser::default();
+            let mut frames=Vec::new();
+            for block in raw.chunks(split) {
+                frames.extend(parser.read(block).unwrap());
+                assert!(parser.input.len()<2*SIZE);
+            }
+            frames.extend(parser.end().unwrap());
+            assert_eq!(frames.len(),1);
+            let frame=frames.pop().unwrap();
+            let ptr=frame.packets.as_ptr();
+            let data=Mux::default().emit(frame,900);
+            assert_eq!(ptr,data.as_ptr());
+            assert_eq!(elementary(&data).unwrap().pts,900);
         }
     }
 

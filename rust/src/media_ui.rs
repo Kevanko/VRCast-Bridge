@@ -242,6 +242,9 @@ impl Bridge{
             let key=format!("item:{id}");
             let hot=f.hover.ends_with(&format!(":{id}"));
             f.hit(&key,row,Role::Row,true,name);
+            // The row receives the click. Its card and the row share the
+            // same visual outline in the published client.
+            f.mark(&key,block);
             if playing || selected{
                 if f.midnight(){
                     f.plate(block,12.,gpui::linear_gradient(90.,
