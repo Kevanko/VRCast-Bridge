@@ -12,6 +12,70 @@ fn isolated_runner() -> Result<()> {
 }
 
 #[cfg(windows)]
+fn exited(pid: u32) -> bool {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, WAIT_OBJECT_0},
+        System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+    };
+    // SAFETY: this is the PID of the capture child just created by this test.
+    unsafe {
+        let handle = OpenProcess(PROCESS_SYNCHRONIZE,0,pid);
+        if handle.is_null() { return true; }
+        let done = WaitForSingleObject(handle,0) == WAIT_OBJECT_0;
+        CloseHandle(handle);
+        done
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn exited(pid: u32) -> bool {
+    !Path::new(&format!("/proc/{pid}")).exists()
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+async fn private_source(engine: &Engine, config: &Value) -> Result<()> {
+    isolated_runner()?;
+    ensure!(config["captureMode"] == "window" && config["audioMode"] == "none");
+    engine.preview_options(true,false);
+    engine.capture_options(true);
+    let active = |s:&Value|s["capturePreview"] == true && engine.preview_frame().is_some();
+    wait_for(engine, "private source", 8, active).await?;
+    let (w,h,bytes) = engine.preview_frame().context("missing private frame")?;
+    ensure!((w,h) == (960,540) && bytes.len() == 960*540*4);
+    let pid = engine.state.monitor.source_pid().context("capture process missing")?;
+    ensure!(!exited(pid) && engine.status()["running"] == false);
+    ensure!(engine.preview().await?.starts_with(b"\x89PNG"));
+    let jpeg = engine.capture_preview().await?;
+    let snapshot = image::load_from_memory(&jpeg)?;
+    ensure!((snapshot.width(),snapshot.height()) == (960,540));
+    ensure!(engine.state.monitor.source_pid() == Some(pid));
+    engine.capture_options(false);
+    ensure!(engine.preview_frame().is_none());
+    wait_for(engine,"closed capture child",3,|_|exited(pid)).await?;
+    engine.capture_options(true);
+    wait_for(engine,"reopened source",8,active).await?;
+    let pid = engine.state.monitor.source_pid().context("capture process missing")?;
+    let mut invalid = config.clone();
+    invalid["captureWindowHandle"] = json!("");
+    engine.configure(invalid).await?;
+    ensure!(engine.preview_frame().is_none());
+    wait_for(engine,"old capture closed",3,|v|exited(pid) && v["previewError"] != "").await?;
+    engine.configure(config.clone()).await?;
+    wait_for(engine,"hot replacement",8,active).await?;
+    let pid = engine.state.monitor.source_pid().context("capture process missing")?;
+    engine.preview_options(false,false);
+    ensure!(engine.preview_frame().is_none());
+    wait_for(engine,"hidden capture stopped",3,|_|exited(pid)).await?;
+    engine.preview_options(true,false);
+    engine.capture_options(true);
+    engine.capture_options(false);
+    sleep(Duration::from_millis(150)).await;
+    ensure!(engine.preview_frame().is_none() && engine.state.monitor.source_pid().is_none());
+    println!("CAPTURE private 960x540 BGRA, foreground, replacement, hidden shutdown and rapid disable verified");
+    Ok(())
+}
+
+#[cfg(windows)]
 mod win {
     use std::{
         process::Stdio, ptr,
@@ -188,6 +252,7 @@ async fn windows_ffmpeg_pipeline() -> Result<()> {
     let (w,h) = preview.dimensions();
     ensure!(preview.get_pixel(w*7/8,h/2)[0].saturating_sub(preview.get_pixel(w/8,h/2)[0]) > 120,
         "Expected synthetic black/white capture preview");
+    private_source(&engine,&config).await?;
     engine.preview_options(true,false);
     engine.screen().await?;
     wait_for(&engine,"Windows window broadcast",12,|v| v["running"] == true && v["activeKind"] == "screen"
@@ -249,6 +314,7 @@ async fn x11_capture_pipeline() -> Result<()> {
     ensure!(list.as_array().is_some_and(|rows| rows.iter().any(|w| w["handle"] == window.to_string())));
     let preview = engine.capture_preview().await?;
     ensure!(preview.starts_with(&[0xff,0xd8]));
+    private_source(&engine,&config).await?;
     engine.screen().await?;
     wait_for(&engine,"X11 producer",10,|s|s["activeKind"]=="screen" && s["playback"]["busy"]==false).await?;
     let mut events = engine.subscribe();

@@ -191,9 +191,9 @@ pub(super) async fn request(opts: &Options, view: &Snapshot, method: &str, path:
             if body.get("host").is_some() {
                 let (next, new_port) = address(string(&body["host"]))?;
                 if !host(server).eq_ignore_ascii_case(next) {
-                    // A key previously learned for another host may not be
-                    // silently reused for a destructive SSH operation.
-                    server["hostKey"] = "".into();
+                    // A new name for the same machine must still authenticate
+                    // with its saved SSH identity. Never auto-enrol a replacement
+                    // by dropping that identity during a display-address edit.
                     server["host"] = next.into();
                     server["publicIp"] = next.into();
                 }
@@ -284,8 +284,8 @@ mod tests {
     #[test]
     fn rejects_invalid_host_and_port_and_preserves_channel_constraints() {
         assert_eq!(address("rtsp://example.invalid:8555/live").unwrap(), ("example.invalid", Some(8555)));
-        for host in ["-bad", "name:99999", "user@host", "host;echo", "host:0", "127.0.0.1\r\n"] {
-            if host.trim() == host { assert!(address(host).is_err()); }
+        for host in ["-bad", "name:99999", "user@host", "host;echo", "host:0", "127.0.0.1\r\ninside"] {
+            assert!(address(host).is_err());
         }
         assert!(parse_port(&json!("2;\nX"), DEFAULT_PORT).is_err());
         assert_eq!(parse_port(&json!(""), DEFAULT_PORT).unwrap(), DEFAULT_PORT);

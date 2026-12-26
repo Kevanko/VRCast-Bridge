@@ -58,6 +58,12 @@ fn process(path: &Path) -> Command {
 
 fn find_tool(dir: &Path, name: &str) -> Option<PathBuf> {
     let exe = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    if name == "plink" && let Ok(current) = std::env::current_exe()
+        && let Some(base) = current.parent()
+        && base.join(".payload").is_file() {
+        let bundled = base.join("tools").join(&exe);
+        if bundled.is_file() { return Some(bundled); }
+    }
     let path = std::env::var_os("PATH").unwrap_or_default();
     std::iter::once(dir.to_path_buf())
         .chain(std::env::split_paths(&path).filter(|p| p.is_absolute()))
@@ -127,6 +133,7 @@ impl Options {
             ("ffprobe", &mut self.tools.ffprobe),
             ("plink", &mut self.tools.plink),
         ] {
+            if name == "plink" && slot.as_ref().is_some_and(|p| p.is_file()) { continue; }
             let file = self.tools_dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
             if slot.as_ref() != Some(&file) && file.is_file() {
                 *slot = Some(file);

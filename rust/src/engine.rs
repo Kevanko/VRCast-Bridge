@@ -95,6 +95,7 @@ impl Engine {
             hls: Hls::default(),
             preview: Preview::default(),
         });
+        state.monitor.configure(&config);
         handle.spawn(session::run(state.clone(), config, rx));
         Ok(Self { state, commands })
     }
@@ -163,6 +164,19 @@ impl Engine {
     /// A snapshot of the selected capture target, only on explicit request.
     pub async fn capture_preview(&self) -> Result<Vec<u8>> {
         ensure!(!self.commands.is_closed(), "Эфир завершён.");
+        let active = self.state.status.read().unwrap_or_else(|e|e.into_inner())["activeKind"].clone();
+        if active == "screen" { return self.preview().await; }
+        ensure!(active.is_null(), "Предпросмотр уже показывает эфир.");
+        if let Some((w,h,pixels)) = self.state.monitor.capture_frame() {
+            return tokio::task::spawn_blocking(move || {
+                let mut rgb = Vec::with_capacity((w*h*3) as usize);
+                for p in pixels.chunks_exact(4) { rgb.extend_from_slice(&[p[2],p[1],p[0]]); }
+                let mut jpeg = Vec::new();
+                image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg,84)
+                    .encode(&rgb,w,h,image::ExtendedColorType::Rgb8)?;
+                Ok(jpeg)
+            }).await?;
+        }
         let config = self.state.settings.read().unwrap_or_else(|e| e.into_inner()).clone();
         screen::preview(&self.state.tools, &config).await
     }
@@ -180,6 +194,12 @@ impl Engine {
 
     pub fn preview_options(&self, visible: bool, sound: bool) {
         if !self.commands.is_closed() { self.state.monitor.options(visible, sound); }
+    }
+
+    /// Opt in only while the user is looking at the screen source picker.
+    /// This stream never enters the public relay, even while on standby.
+    pub fn capture_options(&self, enabled: bool) {
+        if !self.commands.is_closed() { self.state.monitor.capture(enabled); }
     }
 
     /// Latest packed BGRA frame. Cloning Bytes keeps this call independent

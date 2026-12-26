@@ -387,6 +387,7 @@ impl Session {
         self.settings = config;
         *self.state.settings.write().unwrap_or_else(|e| e.into_inner()) = self.settings.clone();
         self.state.hls.configure(&self.settings);
+        self.state.monitor.configure(&self.settings);
         self.prepare();
         if self.paused {
             if self.profile() != old_profile { self.pause(old_position, true)?; }

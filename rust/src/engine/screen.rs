@@ -361,6 +361,24 @@ pub(super) async fn preview(tools: &Tools, config: &Value) -> Result<Vec<u8>> {
     Ok(result.stdout)
 }
 
+pub(super) const PREVIEW_WIDTH: u32 = 960;
+pub(super) const PREVIEW_HEIGHT: u32 = 540;
+
+/// One private raw stream for the foreground source picker. Never start an
+/// audio source, publish a packet or create a preview file for this view.
+pub(super) async fn preview_stream(tools: &Tools, config: &Value) -> Result<(Child,Guards)> {
+    ensure!(std::env::var("VRCAST_NO_GPU").as_deref() != Ok("1"), "Захват экрана отключён.");
+    let profile = Profile { height:PREVIEW_HEIGHT, fps:15, encoder:Encoder::Cpu, bitrate:1500, remote:false, light:true };
+    let mut input = video(tools,config,profile).await?;
+    ensure!(input.visibility == Visibility::Visible, "Выбранное окно недоступно.");
+    push(&mut input.args, &["-map","0:v:0","-an","-sn","-dn","-vf",&input.filter,
+        "-threads","1","-pix_fmt","bgra","-f","rawvideo","pipe:1"]);
+    let mut cmd = tools.ffmpeg();
+    if let Some(stdin) = input.stdin { cmd.stdin(stdin); }
+    let child = cmd.args(input.args).stderr(Stdio::null()).spawn()?;
+    Ok((child,input.guards))
+}
+
 #[cfg(windows)]
 #[path = "audio.rs"]
 mod windows_audio;

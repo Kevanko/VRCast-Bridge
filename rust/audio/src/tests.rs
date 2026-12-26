@@ -56,6 +56,16 @@ fn live_commands_and_eof_work_with_malformed_input() {
 }
 
 #[test]
+fn muting_does_not_assume_that_a_persisted_route_moved_existing_sessions() {
+    let local = Local { level: 0.8, muted: true };
+    assert_eq!(local.effective("speakers", Some("virtual")), MIN_LEVEL);
+    assert_eq!(local.effective("virtual", Some("VIRTUAL")), 0.8);
+    assert_eq!(local.effective("speakers", None), MIN_LEVEL);
+    assert_eq!(local.effective("", Some("")), MIN_LEVEL);
+    assert_eq!(Local { muted:false, ..local }.effective("speakers", None), 0.8);
+}
+
+#[test]
 fn wall_clock_has_no_accumulating_error_at_irregular_intervals() {
     let mut time = Duration::ZERO;
     let mut clock = Clock::default();
@@ -70,6 +80,52 @@ fn wall_clock_has_no_accumulating_error_at_irregular_intervals() {
     assert_eq!(clock.due(time).unwrap(), 0);
     assert_eq!(clock.due(time + Duration::from_millis(450)).unwrap(), BLOCK);
     assert!(clock.due(time + Duration::from_secs(6)).is_err());
+}
+
+#[test]
+fn four_hour_device_clock_drift_stays_bounded_at_both_polarities() {
+    // Simulate 10 ms callback pacing from a quartz clock offset by +/-250 ppm.
+    // Count frames instead of generating gigabytes of samples.
+    for rate in [47_988u64, 48_000, 48_012] {
+        let mut queued = 0usize;
+        let mut previous = 0;
+        let mut late = 0;
+        for tick in 1..=4 * 3600 * 100 {
+            let made = tick * rate / 100;
+            queued += (made - previous) as usize;
+            previous = made;
+            let wanted = RATE / 100;
+            let take = pcm::timed_count(queued, wanted).unwrap_or(wanted);
+            assert!(take <= queued);
+            queued -= take;
+            late = late.max(queued);
+        }
+        assert!(late <= RATE * 35 / 1000);
+        if rate == 48_000 { assert_eq!(late, 0); }
+    }
+}
+
+#[test]
+fn timing_correction_has_no_sample_gaps_and_keeps_stereo_in_phase() {
+    for count in [479, 480 + 2_000] {
+        let mut ring = Ring::new();
+        for sample in 1..=count { ring.push([sample, -sample]); }
+        let mut data = [0u8; 480 * 4];
+        ring.read_timed(&mut data);
+        let mut previous = 0;
+        for pair in data.chunks_exact(4) {
+            let left = i16::from_le_bytes([pair[0],pair[1]]);
+            let right = i16::from_le_bytes([pair[2],pair[3]]);
+            assert_eq!(left, -right);
+            assert!(left > 0 && (0..=2).contains(&(left - previous)));
+            previous = left;
+        }
+        assert_eq!(previous, if count == 479 { 479 } else { 481 });
+        if count > 480 { assert_eq!(samples(&mut ring, 1), [[482,-482]]); }
+    }
+    assert!(pcm::timed_count(0,480).is_none());
+    assert!(pcm::timed_count(360,480).is_none());
+    assert!(pcm::timed_count(BLOCK * 2,BLOCK).is_none());
 }
 
 #[test]

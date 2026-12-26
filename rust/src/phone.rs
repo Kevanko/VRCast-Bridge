@@ -245,6 +245,11 @@ async fn remote<S: Control>(State((phone, service)): State<(Phone, S)>, req: Req
         };
     }
     let Some(device) = device else { return phone.unauthenticated() };
+    if req.method() == "HEAD" && matches!(path.as_str(), "/api/events" | "/api/capture-preview") {
+        // A metadata-only request must not activate a screen capture or
+        // create a long-running event feed.
+        return StatusCode::NO_CONTENT.into_response();
+    }
     if method == "GET" && path.starts_with("/thumbs/") {
         return media::thumbnail(&phone, &device, &path).await;
     }

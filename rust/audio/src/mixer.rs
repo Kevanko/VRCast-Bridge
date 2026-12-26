@@ -3,7 +3,7 @@
 //! control change or once per second while a process is being captured.
 
 use crate::control::{Controls, Local};
-use crate::journal::{Endpoint, Identity, Journal, MIN_LEVEL, Volume, silent_name};
+use crate::journal::{Endpoint, Identity, Journal, Volume, silent_name};
 use crate::policy::{Policy, device_path};
 use crate::wasapi::{self, Apartment};
 use anyhow::{Context, Result, ensure};
@@ -46,6 +46,7 @@ fn application(pid: u32) -> Result<String> {
 #[derive(Clone)]
 struct Session {
     pid: u32,
+    output: String,
     identity: Identity,
     volume: ISimpleAudioVolume,
     policy: Option<Rc<Policy>>,
@@ -98,7 +99,7 @@ impl Devices {
         })
     }
 
-    fn session(&mut self, control: IAudioSessionControl2) -> Result<Session> {
+    fn session(&mut self, control: IAudioSessionControl2, output: &str) -> Result<Session> {
         let pid = unsafe { control.GetProcessId()? };
         ensure!(pid != 0, "System audio session.");
         let instance = unsafe { wasapi::owned_string(control.GetSessionInstanceIdentifier()?)? };
@@ -110,11 +111,12 @@ impl Devices {
             self.identities.insert(key, name.clone());
             name
         };
-        Ok(Session { pid, identity: Identity { app, session, instance },
+        Ok(Session { pid, output: output.to_owned(), identity: Identity { app, session, instance },
             volume: control.cast()?, policy: self.policy.clone() })
     }
 
     fn sessions_on(&mut self, device: &IMMDevice) -> Result<Vec<Session>> {
+        let output = device_path(&wasapi::device_id(device)?);
         let manager: IAudioSessionManager2 = unsafe { device.Activate(CLSCTX_ALL, None)? };
         let list = unsafe { manager.GetSessionEnumerator()? };
         let count = unsafe { list.GetCount()? };
@@ -123,7 +125,7 @@ impl Devices {
             let Ok(control) = (unsafe { list.GetSession(index) }).and_then(|s| s.cast::<IAudioSessionControl2>()) else {
                 continue;
             };
-            if let Ok(session) = self.session(control) { result.push(session); }
+            if let Ok(session) = self.session(control, &output) { result.push(session); }
         }
         Ok(result)
     }
@@ -190,6 +192,8 @@ struct SessionControl {
     journal: Journal,
     controlled: BTreeMap<String, Session>,
     silent: Option<String>,
+    preferred: Option<String>,
+    watcher: Option<wasapi::DefaultWatcher>,
     route_failed: bool,
     controls: Arc<Controls>,
 }
@@ -211,6 +215,7 @@ impl SessionControl {
             }
         };
         let mut devices = Devices::new()?;
+        let watcher = wasapi::DefaultWatcher::new(&devices.devices, true).ok();
         let (silent, recognized) = devices.routes(preferred);
         if data.join("audio-restore.json").is_file() || data.join("routed-apps.txt").is_file() {
             let sessions = devices.sessions()?;
@@ -219,12 +224,34 @@ impl SessionControl {
         }
         Ok(Self {
             app, devices, journal, controlled: BTreeMap::new(), silent,
+            watcher, preferred: preferred.map(str::to_owned),
             route_failed: false, controls,
         })
     }
 
     fn refresh(&mut self, desired: Local) -> Result<()> {
+        if desired.muted && self.watcher.as_ref().is_none_or(wasapi::DefaultWatcher::changed) {
+            let (next, _) = self.devices.routes(self.preferred.as_deref());
+            if self.silent != next {
+                self.controls.observed_level(1.);
+                for session in self.controlled.values() {
+                    if self.journal.restore_route(session).is_ok() { break; }
+                }
+                self.silent = next;
+                self.route_failed = self.journal.route_active(&self.app);
+            }
+        }
         let sessions = self.devices.sessions()?;
+        let present = sessions.iter().filter(|s| s.identity.app == self.app)
+            .map(|s| s.identity.instance.as_str()).collect::<BTreeSet<_>>();
+        // A browser can replace the audio session on every tab switch. Do not
+        // retain all old COM references until the end of a multi-hour stream.
+        self.controlled.retain(|key, session| {
+            if present.contains(key.as_str()) { return true; }
+            if present.is_empty() { let _ = self.journal.restore_route(session); }
+            let _ = self.journal.restore_level(session, false);
+            false
+        });
         let mut measured = 0f32;
         let mut uncertain = false;
         for session in sessions.into_iter().filter(|s| s.identity.app == self.app) {
@@ -245,11 +272,9 @@ impl SessionControl {
                     eprintln!("Application routing unavailable, using local attenuation.");
                 }
             }
-            let level = if desired.muted && (self.route_failed || self.silent.is_none()) {
-                MIN_LEVEL
-            } else {
-                desired.level
-            };
+            let confirmed = self.silent.as_deref().filter(|_| !self.route_failed
+                && self.journal.route_active(&self.app));
+            let level = desired.effective(&session.output, confirmed);
             let Ok(now) = session.volume() else {
                 uncertain = true;
                 continue;

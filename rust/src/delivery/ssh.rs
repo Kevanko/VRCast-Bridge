@@ -6,7 +6,7 @@ use serde_json::Value;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 use tokio::time::timeout;
 
@@ -56,16 +56,28 @@ fn validate(host: &str, user: &str) -> Result<()> {
 
 async fn fingerprint(plink: &Path, host: &str, port: u16, user: &str) -> Result<String> {
     validate(host, user)?;
-    let result = timeout(Duration::from_secs(20), process(plink)
+    let mut child = process(plink)
         .args(["-ssh", "-batch", "-noagent", "-T", "-P", &port.to_string(), "-l", user, host, "exit"])
-        .output()).await.map_err(|_| anyhow!("Сервер не отвечает по SSH."))??;
-    for data in [result.stderr, result.stdout] {
+        .spawn()?;
+    let stdout = child.stdout.take().ok_or_else(|| anyhow!("Нет ответа SSH."))?;
+    let stderr = child.stderr.take().ok_or_else(|| anyhow!("Нет ответа SSH."))?;
+    let (err, out, _) = timeout(Duration::from_secs(20), async {
+        tokio::try_join!(probe_output(stderr), probe_output(stdout), child.wait())
+    }).await.map_err(|_| anyhow!("Сервер не отвечает по SSH."))??;
+    for data in [err, out] {
         let log = String::from_utf8_lossy(&data);
         for entry in log.split_ascii_whitespace() {
             if valid_fingerprint(entry) { return Ok(entry.to_owned()); }
         }
     }
     bail!("Не удалось получить отпечаток ключа SSH.");
+}
+
+async fn probe_output(stream: impl AsyncRead + Unpin) -> std::io::Result<Vec<u8>> {
+    let mut bytes = vec![];
+    stream.take(65_537).read_to_end(&mut bytes).await?;
+    if bytes.len() > 65_536 { return Err(std::io::ErrorKind::InvalidData.into()); }
+    Ok(bytes)
 }
 
 pub(super) async fn tunnel_command(opts: &Options, service: &str, target: &str, port: u16, pinggy: bool) -> Result<Command> {
@@ -217,6 +229,13 @@ pub(super) async fn remove(opts: &Options, server: &mut Value, password: &str) -
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn ssh_identification_output_stays_bounded() {
+        assert_eq!(probe_output(&b"small"[..]).await.unwrap(), b"small");
+        let large = vec![b'X'; 72_000];
+        assert!(probe_output(&large[..]).await.is_err());
+    }
 
     #[test]
     fn only_a_complete_machine_reply_updates_the_server() {

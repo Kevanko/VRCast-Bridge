@@ -67,6 +67,7 @@ impl Bridge{
             }
         }).detach();
         cx.on_release(|v,_|{
+            if let Some(patch)=v.pending_field(){v.ui.choose(patch);}
             v.flush();
             if let Some(desktop)=&v.desktop{
                 desktop.preferences.send_replace(v.ui.prefs.clone());
@@ -194,7 +195,6 @@ impl Bridge{
         match path{
             "/native/selectRegion" if result.is_object()=>{
                 self.ui.notice(format!("Выбрано {}×{}",result["regionWidth"],result["regionHeight"]),false);
-                if self.ui.prefs.preview && !self.ui.running(){self.request("POST","/api/capture-preview",json!({}));}
             }
             "/api/update/apply" if result["restart"]==true=>cx.quit(),
             "/api/update/check"=>{

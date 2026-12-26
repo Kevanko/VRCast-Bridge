@@ -89,6 +89,7 @@ class Desktop:
                 assert user.GetWindowRect(hwnd, ctypes.byref(outer))
                 assert user.SetWindowPos(hwnd, 0, outer.left-origin.x, outer.top-origin.y, 0, 0, 1)
                 time.sleep(.15)
+                origin = wintypes.POINT()
                 assert user.ClientToScreen(hwnd, ctypes.byref(origin))
             return origin.x, origin.y, box.right, box.bottom
         windows = sp.check_output(['xdotool', 'search', '--onlyvisible', '--name', '^VRCast Bridge$'], text=True).split()

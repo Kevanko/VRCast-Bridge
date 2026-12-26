@@ -11,6 +11,22 @@ pub const FRAME_BYTES: usize = 4;
 pub const BLOCK: usize = RATE * 80 / 1000;
 const CAPACITY: usize = RATE * 400 / 1000;
 const MAX_GAP: u128 = 5 * RATE as u128;
+const MAX_SKEW: usize = RATE * 35 / 1000;
+
+/// One frame at most per 10 ms of ordinary capture. Even a small difference
+/// between the sound-card quartz and the host clock otherwise fills the ring
+/// over a long stream. Large gaps and clock catch-up use the normal path.
+pub(crate) fn timed_count(available: usize, wanted: usize) -> Option<usize> {
+    if !(RATE / 200..BLOCK).contains(&wanted) { return None; }
+    let adjustment = (wanted / (RATE / 100)).max(1);
+    if available > wanted + MAX_SKEW {
+        Some(wanted + adjustment)
+    } else if available < wanted && wanted - available <= adjustment {
+        Some(available)
+    } else {
+        None
+    }
+}
 
 #[derive(Default)]
 pub struct Clock {
@@ -58,6 +74,29 @@ impl Ring {
         }
         silence.fill(0);
     }
+
+    pub(crate) fn read_timed(&mut self, output: &mut [u8]) {
+        let wanted = output.len() / FRAME_BYTES;
+        let Some(count) = timed_count(self.frames.len(), wanted) else {
+            self.read(output);
+            return;
+        };
+        // Spread the correction across an entire packet instead of inserting
+        // a silent sample or dropping a discontinuous frame at the boundary.
+        // Exact endpoint samples keep adjacent packets contiguous.
+        for (index, bytes) in output.chunks_exact_mut(FRAME_BYTES).enumerate() {
+            let position = index * (count - 1);
+            let left = position / (wanted - 1);
+            let fraction = (position % (wanted - 1)) as f32 / (wanted - 1) as f32;
+            let a = self.frames[left];
+            let b = self.frames[(left + 1).min(count - 1)];
+            for ch in 0..2 {
+                let value = f32::from(a[ch]) + (f32::from(b[ch]) - f32::from(a[ch])) * fraction;
+                bytes[2 * ch..2 * ch + 2].copy_from_slice(&(value.round_ties_even() as i16).to_le_bytes());
+            }
+        }
+        drop(self.frames.drain(..count));
+    }
 }
 
 pub trait Source {
@@ -86,7 +125,7 @@ pub fn stream(mut source: impl Source, controls: &Controls, mut output: impl Wri
         let frames = clock.due(start.elapsed())?;
         if frames > 0 {
             let bytes = &mut buffer[..frames * FRAME_BYTES];
-            ring.read(bytes);
+            ring.read_timed(bytes);
             match output.write_all(bytes).and_then(|_| output.flush()) {
                 Ok(()) => clock.commit(frames),
                 Err(err) if matches!(err.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionReset) => break,

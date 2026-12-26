@@ -103,7 +103,8 @@ pub fn start()->Result<(Runtime,Desktop)>{
     let data=default_data_dir();
     let tools=default_tools_dir(&data);
     let (commands,rx)=async_channel::bounded(32);
-    let (prefs,pr)=watch::channel(preferences(&data));
+    let initial=preferences(&data);
+    let (prefs,pr)=watch::channel(initial.clone());
     let (view,vr)=watch::channel(View{visible:true,active:true,..View::default()});
     // Each of these channels owns at most one undisplayed frame. A slow
     // renderer can skip stale snapshots without dropping command replies.
@@ -120,7 +121,7 @@ pub fn start()->Result<(Runtime,Desktop)>{
             .thread_name("vrcast-media").enable_all().build()
             .map_err(anyhow::Error::from)
             .and_then(|rt|{
-                let result=rt.block_on(worker.run(data,tools));
+                let result=rt.block_on(worker.run(data,tools,initial));
                 rt.shutdown_timeout(Duration::from_secs(3));
                 result
             });
@@ -132,23 +133,24 @@ pub fn start()->Result<(Runtime,Desktop)>{
 }
 
 impl Worker {
-    async fn run(self,data:PathBuf,tools:PathBuf)->Result<()>{
+    async fn run(self,data:PathBuf,tools:PathBuf,mut saved:Preferences)->Result<()>{
         let service=Service::open(data.clone(),tools).await?;
         let updater=Updater::new(data.clone());
         let mut tasks=JoinSet::new();
         tasks.spawn(snapshots(service.clone(),updater.clone(),self.view.clone(),self.snapshots));
         tasks.spawn(images(service.clone(),self.view,self.images.clone()));
         let mut prefs=self.preferences;
-        let mut saved=prefs.borrow().clone();
         let mut pending_prefs=false;
         let mut saving=Box::pin(sleep(Duration::ZERO));
-        let (serial,rx)=async_channel::bounded(32);
+        let (serial,rx)=async_channel::bounded::<Command>(32);
         let ctrl=service.clone();
         let serial_updates=updater.clone();
         let responses=self.replies.clone();
         let picture=self.images.clone();
-        tasks.spawn(async move{
+        let closing=self.stop.clone();
+        let mut writer=tokio::spawn(async move{
             while let Ok(command)=rx.recv().await{
+                if closing.is_cancelled() && command.1!="/api/config"{continue;}
                 execute(&ctrl,&serial_updates,&responses,&picture,command).await;
             }
         });
@@ -197,12 +199,26 @@ impl Worker {
                 }
             }
         }
-        let latest=prefs.borrow().clone();
-        let _=save(&data,&latest,&mut saved).await;
-        drop(serial);
-        updater.shutdown();
+        // The last UI edit may still be queued when the final window closes.
+        // Only settings should run after close. Never start a late broadcast.
+        self.commands.close();
+        self.replies.close();
         pending.shutdown().await;
         tasks.shutdown().await;
+        let latest=prefs.borrow().clone();
+        let _=save(&data,&latest,&mut saved).await;
+        let drain=async {
+            while let Ok(command)=self.commands.try_recv(){
+                if command.1=="/api/config"{let _=serial.send(command).await;}
+            }
+            drop(serial);
+            let _=(&mut writer).await;
+        };
+        if tokio::time::timeout(Duration::from_secs(3),drain).await.is_err(){
+            writer.abort();
+            let _=writer.await;
+        }
+        updater.shutdown();
         service.shutdown().await;
         Ok(())
     }
@@ -263,10 +279,19 @@ async fn images(service:Service,mut view:watch::Receiver<View>,out:Sender<Option
     let mut events=service.subscribe();
     let mut previous=bytes::Bytes::new();
     let mut polling=false;
+    let mut capture=false;
+    let mut options=None;
     loop{
         let current=*view.borrow_and_update();
         let enabled=current.preview && current.visible && current.active;
-        service.engine().preview_options(enabled,enabled && current.sound);
+        let preferences=(enabled,enabled && current.sound,enabled && current.screen);
+        if options!=Some(preferences){
+            options=Some(preferences);
+            service.engine().preview_options(preferences.0,preferences.1);
+            service.engine().capture_options(preferences.2);
+            let status=service.engine().status();
+            (polling,capture)=frame_modes(&status);
+        }
         if enabled && let Some((w,h,bytes))=service.engine().preview_frame(){
             // The producer replaces its Bytes allocation on every completed
             // frame. Keep the previous allocation alive while comparing pointers.
@@ -280,16 +305,22 @@ async fn images(service:Service,mut view:watch::Receiver<View>,out:Sender<Option
             if out.force_send(None).is_err(){break;}
         }
         tokio::select!{
-            _=sleep(Duration::from_millis(32)),if polling && enabled=>{},
+            _=sleep(Duration::from_millis(if capture{66}else{32})),if (polling||capture) && enabled=>{},
             v=view.changed()=>{if v.is_err(){break;}},
             event=events.recv()=>{
                 if matches!(event,Err(tokio::sync::broadcast::error::RecvError::Closed)){break;}
-                let status=service.engine().status();
-                polling=status["running"]==true && status["playback"]["paused"]!=true
-                    || status["localPreview"]["paused"]==false && status["localPreview"]["hasVideo"]!=false;
+                (polling,capture)=frame_modes(&service.engine().status());
             },
         }
     }
+}
+
+fn frame_modes(status:&Value)->(bool,bool){
+    let live=status["running"]==true;
+    let local=&status["localPreview"];
+    (live && status["playback"]["paused"]!=true
+        || !live && local["paused"]==false && local["hasVideo"]!=false,
+     !live && status["capturePreview"]==true)
 }
 
 async fn execute(service:&Service,updater:&Updater,tx:&Sender<Reply>,images:&Sender<Option<Arc<RenderImage>>>,command:Command){

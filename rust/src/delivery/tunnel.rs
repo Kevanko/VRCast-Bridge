@@ -187,6 +187,7 @@ struct Pool {
     status: Status,
     serial: u64,
     active_epoch: u64,
+    manual_switch: bool,
     deadline: Option<Instant>,
     hold: Option<(Provider, Instant)>,
     previous: Option<(Provider, String, &'static str)>,
@@ -207,7 +208,7 @@ impl Pool {
         Self {
             opts, settings, air, tx, slots:BTreeMap::new(),
             status:Status::starting(),
-            serial:0, active_epoch:0, deadline:None, hold:None, previous:None,
+            serial:0, active_epoch:0, manual_switch:false, deadline:None, hold:None, previous:None,
             recovery:VecDeque::new(), pause_until:None, grace:Instant::now(), video_at:None,
             video_job:None, video_fails:0, demand_job:None, last_request:None,
             next_demand:Instant::now(), budget:Budget::default(),
@@ -265,20 +266,43 @@ impl Pool {
         self.status.budget = self.budget.kbps;
     }
 
+    fn configure(&mut self, next: Settings) {
+        if self.settings.preferred != next.preferred {
+            self.hold = None;
+            self.deadline = None;
+            self.manual_switch = next.preferred.is_some();
+            if next.preferred != Some(Provider::Pinggy) && self.slots.iter().any(|(p, slot)|
+                *p != Provider::Pinggy && slot.stage == Stage::Ready) {
+                if self.status.provider == Some(Provider::Pinggy) { self.deactivate("selected"); }
+                self.slots.remove(&Provider::Pinggy);
+            }
+        }
+        self.settings = next;
+    }
+
     fn choose(&mut self) {
         let now = Instant::now();
         if let Some((held, until)) = self.hold {
             if now < until && self.slots.get(&held).is_none_or(|s| s.stage != Stage::Ready) { return; }
             self.hold = None;
         }
+        // A standby process that recovers in the background must not change
+        // the URL that viewers are already using. Only a new user choice or
+        // an actual outage may replace the active provider.
+        if self.status.provider.is_some() && !self.manual_switch { return; }
         if let Some(selected) = self.settings.preferred
             && let Some(slot) = self.slots.get(&selected) {
             if slot.stage == Stage::Ready {
-                if self.status.provider != Some(selected) { self.activate(selected); }
+                if self.status.provider != Some(selected) {
+                    if self.status.provider.is_some() { self.deactivate("selected"); }
+                    self.activate(selected);
+                }
+                self.manual_switch = false;
                 return;
             }
             if slot.stage != Stage::Failed { self.deadline = None; return; }
         }
+        self.manual_switch = false;
         if self.status.provider.is_some() { return; }
         let best = self.slots.iter().filter(|(_, s)| s.stage == Stage::Ready)
             .max_by_key(|(p, s)| {
@@ -364,6 +388,7 @@ impl Pool {
             };
             let old_name = from.name();
             let text = match reason {
+                "selected" => format!("Выбран другой сервис «{name}» — отправьте друзьям новый адрес."),
                 "switched" => format!("Сервис «{old_name}» перестал пропускать трафик, ссылка переключена на «{name}» — адрес другой."),
                 "restarted" => format!("Ссылка «{name}» перестала открываться у друзей, я подключил её заново — адрес другой."),
                 "expired" => format!("Время ссылки «{old_name}» вышло, она обновилась — адрес другой."),
@@ -448,7 +473,7 @@ impl Pool {
         match result {
             Ok(()) => {
                 slot.ping_fails = 0;
-                if active && self.status.serves == Some(true) {
+                if active && self.status.serves == Some(true) && self.video_fails == 0 {
                     self.status.watch["lastError"] = "".into();
                     self.status.watch_state("ok");
                 }
@@ -470,6 +495,12 @@ impl Pool {
                 else {
                     if slot.ping_fails == threshold { slot.ping_at = Some(now + secs(2)); }
                     self.status.watch_state("checking");
+                    // Verify media promptly on the first sign of an outage.
+                    // A ping alone cannot prove video loss, and healthy links
+                    // should not pay the bandwidth cost of extra TS requests.
+                    if self.air.ready && self.video_job.is_none() && self.video_fails == 0 {
+                        self.earlier(ms(350));
+                    }
                 }
             }
         }
@@ -692,8 +723,7 @@ pub(super) async fn run(opts: Options, mut settings: watch::Receiver<Settings>, 
             changed = settings.changed() => {
                 if changed.is_err() { break; }
                 let next = settings.borrow_and_update().clone();
-                if pool.settings.preferred != next.preferred { pool.hold = None; }
-                pool.settings = next;
+                pool.configure(next);
             }
             changed = air.changed() => {
                 if changed.is_err() { break; }
@@ -782,6 +812,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn recovered_standby_does_not_replace_a_healthy_link_without_user_input() {
+        let mut pool = pool();
+        let mut settings = pool.settings.clone();
+        settings.preferred = Some(Provider::Cloudflare);
+        pool.configure(settings);
+        pool.choose();
+        assert_eq!(pool.status.provider, Some(Provider::Cloudflare));
+        assert_eq!(pool.status.watch["reason"], "selected");
+        pool.failed(Provider::Cloudflare,
+            provider::Error { message:"Disconnected", retry:false, startup:false }, None);
+        pool.choose();
+        assert_eq!(pool.status.provider, Some(Provider::Serveo));
+        let epoch = pool.active_epoch;
+        pool.slots.get_mut(&Provider::Cloudflare).unwrap().stage = Stage::Ready;
+        pool.choose();
+        assert_eq!(pool.active_epoch, epoch);
+        assert_eq!(pool.status.provider, Some(Provider::Serveo));
+        let mut settings = pool.settings.clone();
+        settings.preferred = None;
+        pool.configure(settings.clone());
+        settings.preferred = Some(Provider::Cloudflare);
+        pool.configure(settings);
+        pool.choose();
+        assert_eq!(pool.status.provider, Some(Provider::Cloudflare));
+    }
+
+    #[tokio::test]
     async fn successful_ping_alone_cannot_restore_an_invalid_video() {
         let mut pool = pool();
         pool.status.serves = Some(true);
@@ -795,6 +852,27 @@ mod tests {
         assert!(pool.status.provider.is_none());
         assert!(pool.hold.is_some());
         assert!(pool.air.ready);
+    }
+
+    #[tokio::test]
+    async fn a_failed_keepalive_expedites_video_once_without_cancelling_backoff() {
+        let mut pool = pool();
+        let provider = pool.status.provider.unwrap();
+        pool.grace = Instant::now();
+        pool.status.serves = Some(true);
+        pool.video_at = Some(Instant::now() + secs(30));
+        pool.ping(provider, Ok(()));
+        assert!(pool.video_at.unwrap() > Instant::now() + secs(25));
+        pool.ping(provider, Err(failure()));
+        assert!(pool.video_at.unwrap() <= Instant::now() + ms(350));
+        assert_eq!(pool.status.serves, Some(true));
+        pool.video(pool.air.clone(), Err(failure()));
+        let retry = pool.video_at;
+        pool.ping(provider, Ok(()));
+        pool.ping(provider, Err(failure()));
+        assert_eq!(pool.video_at, retry);
+        assert_eq!(pool.status.watch["state"], "checking");
+        assert_eq!(pool.status.provider, Some(provider));
     }
 
     #[tokio::test]

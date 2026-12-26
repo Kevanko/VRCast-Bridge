@@ -337,6 +337,31 @@ pub(super) mod tests {
         Ok(Image { file, id, parts })
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn compiler_keeps_the_exact_versioned_resource_in_the_native_pe() -> Result<()> {
+        let expected = std::hint::black_box(&crate::update::NATIVE_BUNDLE);
+        let own = std::env::current_exe()?;
+        let debug = own.parent().and_then(Path::parent).unwrap().join("vrcast-bridge.exe");
+        let mut images = vec![own];
+        if debug.is_file() && std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true") {
+            images.push(debug);
+        }
+        for path in images {
+            let mut file = File::open(&path)?;
+            let length = file.metadata()?.len();
+            let (start, used) = locate(&mut file, length)?;
+            assert_eq!(used as usize, expected.len());
+            file.seek(SeekFrom::Start(start))?;
+            assert_eq!(file_hash(&mut file, used)?, format!("{:x}", Sha256::digest(expected)));
+            file.seek(SeekFrom::Start(start))?;
+            assert_eq!(&fixed::<8>(&mut file)?, FAMILY.as_bytes());
+            assert_eq!(field(&mut file)?, env!("CARGO_PKG_VERSION"));
+            println!("NATIVE-BUNDLE file={} bytes={used}", path.file_name().unwrap().to_string_lossy());
+        }
+        Ok(())
+    }
+
     #[test]
     fn supported_bundles_are_extracted_atomically_and_bound_to_the_exe() -> Result<()> {
         let dir = tempfile::tempdir()?;

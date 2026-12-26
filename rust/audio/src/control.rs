@@ -22,6 +22,18 @@ pub struct Local {
     pub muted: bool,
 }
 
+impl Local {
+    /// A persisted output preference may not move an already open stream.
+    /// Only confirmed sessions on the selected sink can use the normal level.
+    pub fn effective(self, current: &str, silent: Option<&str>) -> f32 {
+        if self.muted && !silent.is_some_and(|target| !target.is_empty() && target.eq_ignore_ascii_case(current)) {
+            crate::journal::MIN_LEVEL
+        } else {
+            self.level
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Options {
     pub mode: Mode,

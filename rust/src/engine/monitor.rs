@@ -23,7 +23,7 @@ use tokio::{
 };
 use tokio_util::task::AbortOnDropHandle;
 
-use super::{Event, ffmpeg::Tools};
+use super::{Event, ffmpeg::Tools, screen::{self, Visibility}};
 
 const WIDTH: u32 = 800;
 const HEIGHT: u32 = 450;
@@ -56,23 +56,31 @@ impl Clip {
 
 #[derive(Default)]
 struct Panel {
+    closed: bool,
+    selection: u64,
     visible: bool,
     sound: bool,
+    capture: bool,
+    target: Value,
     live: bool,
     frozen: bool,
     local: Option<Clip>,
-    image: Option<Bytes>,
+    image: Option<(u32,u32,Bytes)>,
     ready: bool,
     error: &'static str,
     audio_error: &'static str,
     generation: u64,
     decoder: Option<AbortOnDropHandle<()>>,
+    #[cfg(test)]
+    source_pid: Option<u32>,
 }
 
 impl Panel {
     fn cancel(&mut self, reset: bool) {
         self.generation = self.generation.wrapping_add(1);
         self.decoder = None;
+        #[cfg(test)]
+        { self.source_pid = None; }
         if let Some(clip) = self.local.as_mut() { clip.suspend(); }
         self.audio_error = "";
         self.error = "";
@@ -106,12 +114,48 @@ impl Monitor {
         }));
         out["previewAudioError"] = json!(p.audio_error);
         out["previewError"] = json!(p.error);
+        out["capturePreview"] = json!(p.capture && !p.live && p.visible);
     }
 
     pub fn frame(&self) -> Option<(u32, u32, Bytes)> {
         let p = self.panel.lock().unwrap_or_else(|e| e.into_inner());
         if !p.visible { return None; }
-        Some((WIDTH, HEIGHT, p.image.clone()?))
+        p.image.clone()
+    }
+
+    pub fn capture_frame(&self) -> Option<(u32,u32,Bytes)> {
+        let p = self.panel.lock().unwrap_or_else(|e| e.into_inner());
+        if !p.visible || p.live || !p.capture { return None; }
+        p.image.clone()
+    }
+
+    #[cfg(test)]
+    pub fn source_pid(&self) -> Option<u32> {
+        self.panel.lock().unwrap().source_pid
+    }
+
+    pub fn configure(&self, config: &Value) {
+        let target = Value::Object(["captureMode","captureMonitorId","captureWindowHandle",
+            "audioProcessId","regionX","regionY","regionWidth","regionHeight"].into_iter()
+            .filter_map(|key| config.get(key).map(|v| (key.to_owned(), v.clone()))).collect());
+        let mut p = self.panel.lock().unwrap_or_else(|e| e.into_inner());
+        if p.closed || p.target == target { return; }
+        p.target = target;
+        if !p.live && p.capture { self.restart(&mut p,true); }
+    }
+
+    pub fn capture(&self, enabled: bool) {
+        let mut p = self.panel.lock().unwrap_or_else(|e| e.into_inner());
+        let enabled = enabled && p.visible && !p.closed;
+        if p.capture == enabled { return; }
+        p.capture = enabled;
+        if p.live { return; }
+        if enabled {
+            p.selection = p.selection.wrapping_add(1);
+            p.local = None;
+        }
+        self.restart(&mut p,true);
+        let _ = self.events.send(Event::Changed);
     }
 
     #[cfg(test)]
@@ -132,6 +176,13 @@ impl Monitor {
         let path = PathBuf::from(media["combinedUrl"].as_str().unwrap_or_default());
         ensure!(!id.is_empty() && media["live"] != true && path.is_absolute(),
             "Для предпросмотра нужен локальный файл.");
+        let selection = {
+            let mut p = self.panel.lock().unwrap_or_else(|e| e.into_inner());
+            ensure!(!p.closed, "Эфир завершён.");
+            ensure!(!p.live, "Остановите эфир перед локальным просмотром.");
+            p.selection = p.selection.wrapping_add(1);
+            p.selection
+        };
         ensure!(tokio::fs::metadata(&path).await.is_ok_and(|m| m.is_file()),
             "Файл не найден.");
         let clip = Clip {
@@ -142,7 +193,9 @@ impl Monitor {
         };
         ensure!(clip.video || clip.audio, "В файле нет звука или видео.");
         let mut p = self.panel.lock().unwrap_or_else(|e| e.into_inner());
+        if p.selection != selection || p.closed { return Ok(()); }
         ensure!(!p.live, "Остановите эфир перед локальным просмотром.");
+        p.capture = false;
         p.local = Some(clip);
         self.restart(&mut p, true);
         let _ = self.events.send(Event::Changed);
@@ -152,6 +205,7 @@ impl Monitor {
     pub fn control(&self, action: &str, position: f64) -> Result<()> {
         let mut p = self.panel.lock().unwrap_or_else(|e| e.into_inner());
         if action == "stop" {
+            p.selection = p.selection.wrapping_add(1);
             if p.local.take().is_some() {
                 p.cancel(true);
                 let _ = self.events.send(Event::Changed);
@@ -182,15 +236,19 @@ impl Monitor {
 
     pub fn options(&self, visible: bool, sound: bool) {
         let mut p = self.panel.lock().unwrap_or_else(|e| e.into_inner());
-        if p.visible == visible && p.sound == sound { return; }
+        if p.closed || (p.visible == visible && p.sound == sound) { return; }
+        let keep_capture = p.capture && !p.live && visible && p.visible;
         p.visible = visible;
         p.sound = sound;
+        if !visible { p.capture = false; }
+        if keep_capture { return; }
         self.restart(&mut p, !visible);
     }
 
     pub fn broadcast(&self, live: bool, frozen: bool) {
         let mut p = self.panel.lock().unwrap_or_else(|e| e.into_inner());
         if p.live == live && p.frozen == frozen && !frozen { return; }
+        p.selection = p.selection.wrapping_add(1);
         p.local = None;
         p.live = live;
         p.frozen = frozen;
@@ -200,12 +258,12 @@ impl Monitor {
     pub fn close(&self) {
         let mut p = self.panel.lock().unwrap_or_else(|e| e.into_inner());
         p.cancel(true);
-        *p = Panel { generation:p.generation, ..Panel::default() };
+        *p = Panel { generation:p.generation, closed:true, ..Panel::default() };
     }
 
     fn restart(&self, p: &mut Panel, reset: bool) {
         p.cancel(reset);
-        if !p.visible || (!p.live && p.local.is_none()) { return; }
+        if !p.visible || (!p.live && p.local.is_none() && !p.capture) { return; }
         let paused = p.frozen || p.local.as_ref().is_some_and(|c| c.paused);
         if paused && p.ready { return; }
         let job = Decoder {
@@ -214,7 +272,12 @@ impl Monitor {
             clip: p.local.clone(), sound: p.sound && !paused && p.local.as_ref().is_none_or(|c| c.audio),
             paused,
         };
-        p.decoder = Some(AbortOnDropHandle::new(self.runtime.spawn(job.run())));
+        let worker = if p.capture && !p.live {
+            self.runtime.spawn(job.capture(p.target.clone()))
+        } else {
+            self.runtime.spawn(job.run())
+        };
+        p.decoder = Some(AbortOnDropHandle::new(worker));
     }
 }
 
@@ -244,7 +307,7 @@ impl Decoder {
         self.update(|p| {
             let changed = !p.ready;
             p.ready = true;
-            p.image = image;
+            p.image = image.map(|bytes| (WIDTH,HEIGHT,bytes));
             if let Some(c) = p.local.as_mut()
                 && !c.paused && c.started.is_none()
             {
@@ -252,6 +315,76 @@ impl Decoder {
             }
             changed
         });
+    }
+
+    async fn capture(self, config: Value) {
+        // A fast tab change may invalidate the request before the first
+        // scheduled read. Defer opening the device for two UI frames.
+        sleep(Duration::from_millis(40)).await;
+        if self.capture_until_hidden(&config).await.is_err() {
+            self.update(|p| {
+                p.ready = false;
+                p.image = None;
+                p.error = "Источник предпросмотра недоступен. Проверьте выбор окна или монитора.";
+                true
+            });
+        }
+    }
+
+    async fn capture_until_hidden(&self, settings: &Value) -> Result<()> {
+        use screen::{PREVIEW_HEIGHT as H, PREVIEW_WIDTH as W};
+        ensure!(std::env::var("VRCAST_NO_GPU").as_deref() != Ok("1"), "Захват экрана отключён.");
+        ensure!(settings["captureMode"].as_str().is_some(), "Не выбран режим захвата.");
+        loop {
+            match screen::visibility(settings).await? {
+                Visibility::Missing => bail!("Окно закрыто."),
+                Visibility::Minimized => {
+                    self.update(|p| {
+                        let changed = p.error.is_empty();
+                        p.image = None;
+                        p.ready = false;
+                        p.error = "Окно свёрнуто.";
+                        changed
+                    });
+                    sleep(Duration::from_millis(500)).await;
+                    continue;
+                }
+                Visibility::Visible => {}
+            }
+            let (mut child, _guards) = screen::preview_stream(&self.tools,settings).await?;
+            #[cfg(test)]
+            self.update(|p| { p.source_pid = child.id(); false });
+            let mut pipe = child.stdout.take().context("Нет входа предпросмотра.")?;
+            let receive = async {
+                loop {
+                    let mut pixels = vec![0_u8; (W*H*4) as usize];
+                    timeout(Duration::from_secs(5),pipe.read_exact(&mut pixels)).await??;
+                    self.update(|p| {
+                        let changed = !p.ready;
+                        p.image = Some((W,H,Bytes::from(pixels)));
+                        p.error = "";
+                        p.ready = true;
+                        changed
+                    });
+                }
+                #[allow(unreachable_code)]
+                Ok::<_,anyhow::Error>(())
+            };
+            let hidden = async {
+                loop {
+                    sleep(Duration::from_millis(400)).await;
+                    if screen::visibility(settings).await? != Visibility::Visible { break; }
+                }
+                Ok::<_,anyhow::Error>(())
+            };
+            tokio::select! {
+                status = receive => {
+                    if screen::visibility(settings).await? == Visibility::Visible { return status; }
+                }
+                status = hidden, if settings["captureMode"] == "window" => status?,
+            }
+            // Drop this child's pipes and guards before re-checking visibility.
+        }
     }
 
     async fn run(self) {
@@ -276,6 +409,14 @@ impl Decoder {
         }
         let mut retries = 0;
         let result = loop {
+            if !video && speaker.is_none()
+                && let Some(c) = source && c.duration > c.position
+            {
+                // Muted audio-only preview is purely a clock, with no decoder
+                // or file I/O until the user actually enables listening.
+                sleep(Duration::from_secs_f64((c.duration-c.position).min(31_536_000.))).await;
+                break Ok(());
+            }
             let result = self.decode(video, speaker.as_ref()).await;
             if result.is_ok() || source.is_some() || retries >= 2 { break result; }
             retries += 1;
@@ -376,8 +517,15 @@ impl Decoder {
             Ok::<_, anyhow::Error>(())
         };
         let sound = async {
-            if let (Some(device), Some(pipe)) = (speaker, stderr) {
-                device.receive(pipe).await?;
+            if let (Some(device), Some(mut pipe)) = (speaker, stderr)
+                && device.receive(&mut pipe).await.is_err()
+            {
+                self.update(|p| {
+                    p.audio_error = "Потеряно устройство вывода звука.";
+                    true
+                });
+                // A disconnected speaker must never stop the picture.
+                tokio::io::copy(&mut pipe,&mut tokio::io::sink()).await?;
             }
             Ok::<_, anyhow::Error>(())
         };

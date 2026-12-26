@@ -41,7 +41,10 @@ impl Control for Mock {
         Ok(json!({"ok":true,"private":"internal-only"}))
     }
 
-    async fn capture(&self) -> Result<Vec<u8>> { Ok(b"\x89PNG".to_vec()) }
+    async fn capture(&self) -> Result<Vec<u8>> {
+        self.calls.lock().unwrap().push(("/api/capture-preview".into(), Value::Null));
+        Ok(b"\x89PNG".to_vec())
+    }
 }
 
 struct Fixture {
@@ -204,6 +207,21 @@ async fn one_time_pairing_sanitized_controls_revocation_and_sse() {
     assert!(matches!(end, Ok(None) | Err(_)));
     assert_eq!(fixture.get("/api/status",&token).await.status(),401);
     assert_eq!(fixture.post("/api/start/screen",json!({}),&token).await.status(),401);
+}
+
+#[tokio::test]
+async fn metadata_probes_never_start_capture_or_feed_workers() {
+    let fixture = Fixture::open().await;
+    let token = fixture.pair().await;
+    for path in ["/api/events", "/api/capture-preview"] {
+        let response = fixture.client.head(fixture.url(path)).header("x-vrcast-token", &token)
+            .send().await.unwrap();
+        assert_eq!(response.status(), 204);
+    }
+    assert!(fixture.mock.calls.lock().unwrap().is_empty());
+    assert_eq!(fixture.mock.events.receiver_count(), 0);
+    assert_eq!(fixture.get("/api/capture-preview", &token).await.status(), 200);
+    assert_eq!(fixture.mock.calls.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]

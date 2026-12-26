@@ -36,12 +36,12 @@ impl Provider {
 
     fn url(self, text: &str) -> Option<String> {
         static PATTERNS: LazyLock<[Regex; 3]> = LazyLock::new(|| [
-            Regex::new(r"(?i)https://[a-z0-9-]+\.trycloudflare\.com(?:[\s/|]|$)").unwrap(),
-            Regex::new(r"(?i)https://[a-z0-9.-]+\.serveousercontent\.com(?:[\s/|]|$)").unwrap(),
-            Regex::new(r"(?i)https://[a-z0-9-]+\.free\.pinggy\.net(?:[\s/|]|$)").unwrap(),
+            Regex::new(r"(?i)(https://[a-z0-9-]+\.trycloudflare\.com)(?:[\s/|\x1b)]|$)").unwrap(),
+            Regex::new(r"(?i)(https://[a-z0-9.-]+\.serveousercontent\.com)(?:[\s/|\x1b)]|$)").unwrap(),
+            Regex::new(r"(?i)(https://[a-z0-9-]+\.free\.pinggy\.net)(?:[\s/|\x1b)]|$)").unwrap(),
         ]);
         let rule = &PATTERNS[match self { Self::Cloudflare => 0, Self::Serveo => 1, Self::Pinggy => 2 }];
-        let url = rule.find(text)?.as_str().trim_end_matches(|c: char| c.is_whitespace() || c == '/' || c == '|');
+        let url = rule.captures(text)?.get(1)?.as_str();
         if !network::valid_host(&url[8..]) { return None; }
         Some(url.to_ascii_lowercase())
     }
@@ -205,5 +205,10 @@ mod tests {
         assert!(!edge_failure(&format!("{prefix}denied\nERR request quick tunnel: i/o timeout")));
         assert!(Provider::Serveo.url("https://a.serveousercontent.com/").is_some());
         assert!(Provider::Pinggy.url("https://a.free.pinggy.net ").is_some());
+        assert_eq!(Provider::Pinggy.url("\x1b[34mhttps://a.free.pinggy.net\x1b[0m").as_deref(),
+            Some("https://a.free.pinggy.net"));
+        assert_eq!(Provider::Serveo.url("public (https://a.serveousercontent.com)").as_deref(),
+            Some("https://a.serveousercontent.com"));
+        assert!(Provider::Serveo.url("https://a.serveousercontent.com.not-this.invalid").is_none());
     }
 }

@@ -165,12 +165,19 @@ fn process_client(pid: u32, stop: &Controls) -> Result<IAudioClient> {
 }
 
 #[implement(IMMNotificationClient)]
-struct Notify(Arc<AtomicBool>);
+struct Notify(Arc<AtomicBool>, bool);
+
+impl Notify {
+    fn topology(&self) -> windows::core::Result<()> {
+        if self.1 { self.0.store(true, Ordering::Release); }
+        Ok(())
+    }
+}
 
 impl IMMNotificationClient_Impl for Notify_Impl {
-    fn OnDeviceStateChanged(&self, _: &PCWSTR, _: DEVICE_STATE) -> windows::core::Result<()> { Ok(()) }
-    fn OnDeviceAdded(&self, _: &PCWSTR) -> windows::core::Result<()> { Ok(()) }
-    fn OnDeviceRemoved(&self, _: &PCWSTR) -> windows::core::Result<()> { Ok(()) }
+    fn OnDeviceStateChanged(&self, _: &PCWSTR, _: DEVICE_STATE) -> windows::core::Result<()> { self.topology() }
+    fn OnDeviceAdded(&self, _: &PCWSTR) -> windows::core::Result<()> { self.topology() }
+    fn OnDeviceRemoved(&self, _: &PCWSTR) -> windows::core::Result<()> { self.topology() }
     fn OnPropertyValueChanged(&self, _: &PCWSTR, _: &PROPERTYKEY) -> windows::core::Result<()> { Ok(()) }
     fn OnDefaultDeviceChanged(&self, flow: EDataFlow, role: ERole, _: &PCWSTR) -> windows::core::Result<()> {
         if flow == eRender && role == eMultimedia { self.0.store(true, Ordering::Release); }
@@ -178,19 +185,21 @@ impl IMMNotificationClient_Impl for Notify_Impl {
     }
 }
 
-struct DefaultWatcher {
+pub(super) struct DefaultWatcher {
     enumerator: IMMDeviceEnumerator,
     callback: IMMNotificationClient,
     changed: Arc<AtomicBool>,
 }
 
 impl DefaultWatcher {
-    fn new(enumerator: &IMMDeviceEnumerator) -> Result<Self> {
+    pub(super) fn new(enumerator: &IMMDeviceEnumerator, topology: bool) -> Result<Self> {
         let changed = Arc::new(AtomicBool::new(false));
-        let callback: IMMNotificationClient = Notify(changed.clone()).into();
+        let callback: IMMNotificationClient = Notify(changed.clone(), topology).into();
         unsafe { enumerator.RegisterEndpointNotificationCallback(&callback)?; }
         Ok(Self { enumerator: enumerator.clone(), callback, changed })
     }
+
+    pub(super) fn changed(&self) -> bool { self.changed.swap(false, Ordering::AcqRel) }
 }
 
 impl Drop for DefaultWatcher {
@@ -343,7 +352,7 @@ impl Source for Loopback {
     fn period(&self) -> Duration { self.period }
 
     fn drain(&mut self, controls: Snapshot, output: &mut Ring) -> Result<()> {
-        if self.watcher.as_ref().is_some_and(|w| w.changed.swap(false, Ordering::AcqRel)) {
+        if self.watcher.as_ref().is_some_and(DefaultWatcher::changed) {
             self.detach(output);
         }
         if self.client.is_none() && Instant::now() >= self.retry
@@ -386,7 +395,7 @@ pub fn capture(options: Options, controls: Arc<Controls>, out: impl Write) -> Re
             let device = if let Mode::Device(id) = &options.mode {
                 unsafe { devices.GetDevice(&HSTRING::from(id.as_str()))? }
             } else {
-                watcher = Some(DefaultWatcher::new(&devices)?);
+                watcher = Some(DefaultWatcher::new(&devices, false)?);
                 default_device(&devices)?
             };
             (Client::from_device(&device)?, 20)

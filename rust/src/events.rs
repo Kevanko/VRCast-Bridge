@@ -244,17 +244,19 @@ impl Bridge{
         self.post("/api/config",patch);
     }
     fn commit_field(&mut self,cx:&mut Context<Self>){
-        let id=self.ui.focus.clone();
-        let Some(text)=self.inputs.get(&id).map(|v|v.value.trim().to_owned())else{return};
-        match id.as_str(){
+        if let Some(patch)=self.pending_field(){self.configure(patch,cx);}
+    }
+    pub fn pending_field(&self)->Option<Value>{
+        let id=self.ui.focus.as_str();
+        let text=self.inputs.get(id)?.value.trim();
+        match id{
             "regionX"|"regionY"|"regionWidth"|"regionHeight"|"portInput"=>{
-                if let Ok(value)=text.parse::<i64>(){
-                    let key=if id=="portInput"{"port"}else{&id};
-                    if self.ui.config()[key]!=value{self.configure(json!({(key):value}),cx);}
-                }
+                let value=text.parse::<i64>().ok()?;
+                let key=if id=="portInput"{"port"}else{id};
+                (self.ui.config()[key]!=value).then(||json!({(key):value}))
             },
-            "whiteIp"=>self.configure(json!({"whiteIp":text}),cx),
-            _=>{}
+            "whiteIp" if self.ui.config()["whiteIp"]!=text=>Some(json!({"whiteIp":text})),
+            _=>None,
         }
     }
     pub fn value(&self,id:&str)->String{self.inputs.get(id).map(|e|e.value.trim().to_owned()).unwrap_or_default()}
@@ -345,7 +347,6 @@ impl Bridge{
                 self.ui.tab=Tab::Screen;
                 if !self.ui.local_preview.is_empty(){self.post("/native/control-local",json!({"action":"stop"}));}
                 self.request("GET","/api/capture-sources",json!({}));
-                if !self.ui.running() && self.ui.prefs.preview{self.post("/api/capture-preview",json!({}));}
             }
             "tileFile"|"pickLocal"=>self.pick_files(false,cx),
             "heroAdd"=>self.add_url("heroUrl"),
@@ -365,14 +366,20 @@ impl Bridge{
                 self.replace_image(None,cx);
                 if !self.ui.prefs.preview{
                     if !self.ui.local_preview.is_empty(){self.post("/native/control-local",json!({"action":"stop"}));}
-                }else if !self.ui.running(){
-                    if self.ui.tab==Tab::Screen{self.post("/api/capture-preview",json!({}));}
-                    else if !self.ui.selected.is_empty(){self.open_local();}
+                }else if !self.ui.running() && self.ui.tab==Tab::Queue && !self.ui.selected.is_empty(){
+                    self.open_local();
                 }
             }
             "previewMute"=>self.ui.prefs.muted=!self.ui.prefs.muted,
             "refreshSources"|"refreshOutputs"=>self.request("GET","/api/capture-sources",json!({})),
-            "refreshPreview"=>self.post("/api/capture-preview",json!({})),
+            "refreshPreview" if self.ui.running()=>self.ui.notice("Идёт эфир — картинка источника видна в самом эфире",true),
+            "refreshPreview"=>{
+                self.commit_field(cx);
+                self.flush();
+                if !self.ui.prefs.preview || self.ui.status["previewError"].is_string(){
+                    self.post("/api/capture-preview",json!({}));
+                }
+            },
             "highlightSource"|"selectRegion"=>{
                 self.commit_field(cx);
                 self.flush();

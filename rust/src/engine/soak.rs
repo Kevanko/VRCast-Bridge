@@ -136,6 +136,44 @@ fn percentile(data: &[f64], q: f64) -> f64 {
 }
 
 #[derive(Default)]
+struct Delivery {
+    last: Option<f64>,
+    gaps: Vec<f64>,
+    peak: (f64,f64),
+}
+
+impl Delivery {
+    fn push(&mut self, now: f64) {
+        if let Some(last) = self.last.replace(now) {
+            let gap = now - last;
+            self.gaps.push(gap);
+            if gap > self.peak.0 { self.peak = (gap,last); }
+        }
+    }
+
+    fn describe(&self, tag: &str, track: &str) {
+        println!("SOAK {tag} producer={track} wall_p99_ms={:.1} wall_peak_ms={:.1} peak_at_s={:.3} over_100ms={}",
+            percentile(&self.gaps,0.99)*1000., self.peak.0*1000., self.peak.1,
+            self.gaps.iter().filter(|g| **g > 0.1).count());
+    }
+}
+
+async fn observe_delivery(
+    mut receiver: broadcast::Receiver<Bytes>, start: Instant, duration: u64,
+) -> Result<[Delivery;2]> {
+    let mut tracks = [Delivery::default(), Delivery::default()];
+    let deadline = tokio::time::Instant::from_std(start + Duration::from_secs(duration));
+    while let Ok(received) = tokio::time::timeout_at(deadline, receiver.recv()).await {
+        let unit = received?;
+        let clock = start.elapsed().as_secs_f64();
+        let pid = unit.chunks_exact(188).map(|p| u16::from_be_bytes([p[1] & 31,p[2]]))
+            .find(|id| matches!(id, 256 | 257)).context("missing stream PID")?;
+        tracks[usize::from(pid-256)].push(clock);
+    }
+    Ok(tracks)
+}
+
+#[derive(Default)]
 struct Track {
     samples: Vec<(f64, f64)>,
 }
@@ -359,6 +397,7 @@ async fn profile_run(tools: &Tools, media: &Value, height: u32, fps: u32, durati
     active.load_tid = pressure.tid;
     let start = Instant::now();
     active.sample();
+    let arrivals = AbortOnDropHandle::new(tokio::spawn(observe_delivery(engine.subscribe_transport(),start,duration)));
     let tcp = AbortOnDropHandle::new(tokio::spawn(Viewer::read(tools.clone(),sandbox.rtsp.clone(),"tcp",duration,start)));
     let udp = AbortOnDropHandle::new(tokio::spawn(Viewer::read(tools.clone(),sandbox.rtsp.clone(),"udp",duration,start)));
     let hls = AbortOnDropHandle::new(tokio::spawn(Observer::watch(sandbox.base.clone(),duration)));
@@ -445,6 +484,9 @@ async fn profile_run(tools: &Tools, media: &Value, height: u32, fps: u32, durati
     let tcp = tcp.await??;
     let udp = udp.await??;
     let hls = hls.await??;
+    let [picture, sound] = arrivals.await??;
+    picture.describe(&tag,"video");
+    sound.describe(&tag,"audio");
     tcp.describe(&tag);
     udp.describe(&tag);
     hls.detail(&tag);
@@ -460,6 +502,7 @@ async fn profile_run(tools: &Tools, media: &Value, height: u32, fps: u32, durati
     ensure!(quality["freezes"] == 0, "source freezes");
     ensure!(divergence < 1., "viewers drifted apart by {divergence:.3}s");
     ensure!(peak_lag < 2., "live edge lag {peak_lag:.3}s");
+    ensure!(picture.peak.0 < 0.65 && sound.peak.0 < 0.65, "producer delivery stalled");
     ensure!(hls.segments as u64 >= duration * 3 / 4 && percentile(&hls.ages,0.99) < 2., "HLS fell behind");
     Ok(())
 }
