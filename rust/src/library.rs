@@ -31,7 +31,7 @@ use std::sync::{Arc, Mutex, RwLock, atomic::{AtomicBool, AtomicU64, Ordering}};
 use std::time::Duration;
 use storage::Layout;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{Mutex as AsyncMutex, broadcast};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore, broadcast};
 use tokio_util::sync::CancellationToken;
 
 struct Store {
@@ -138,6 +138,13 @@ impl Snapshot {
     fn item(&self, id: &str) -> Result<Value> {
         Ok(self.queue[queue::position(&self.queue, id)?].clone())
     }
+
+    fn same_play_order(&self, current: &Self) -> bool {
+        self.active() == current.active() && self.config["loopMode"] == current.config["loopMode"]
+            && self.config["mediaQuality"] == current.config["mediaQuality"]
+            && self.config["mediaFps"] == current.config["mediaFps"]
+            && (Arc::ptr_eq(&self.keys, &current.keys) || self.keys == current.keys)
+    }
 }
 
 struct Shared {
@@ -150,6 +157,8 @@ struct Shared {
     tools: Mutex<Value>,
     parsers: Mutex<Value>,
     pending: Mutex<Option<sources::Pending>>,
+    inspecting: Semaphore,
+    resolving: [AsyncMutex<()>; 32],
     cache: Arc<Mutex<cache::State>>,
     scan: Arc<AsyncMutex<()>>,
     upload: AsyncMutex<()>,
@@ -194,6 +203,8 @@ impl Library {
             thumbnails: thumbnails::Thumbnails::default(),
             parsers: Mutex::new(json!({"message": "Проверка аниме-сайтов ещё не выполнялась."})),
             pending: Mutex::new(None), cache: Arc::new(Mutex::new(cache::State::default())),
+            inspecting: Semaphore::new(2),
+            resolving: std::array::from_fn(|_| AsyncMutex::new(())),
             scan: Arc::new(AsyncMutex::new(())), upload: AsyncMutex::new(()),
             probe: Arc::new(AsyncMutex::new(())), download: Arc::new(AsyncMutex::new(())),
             broadcasting: AtomicBool::new(false),
@@ -345,8 +356,13 @@ impl Library {
             self.stop_prefetch();
             self.scan_storage(false);
         }
-        if old["mediaQuality"] != new["mediaQuality"] || old["mediaFps"] != new["mediaFps"] {
+        let quality = old["mediaQuality"] != new["mediaQuality"] || old["mediaFps"] != new["mediaFps"];
+        if quality {
             self.0.cache.lock().unwrap().resolved.clear();
+        }
+        if quality || old["videoBitrate"] != new["videoBitrate"] || old["loopMode"] != new["loopMode"] {
+            if quality || old["videoBitrate"] != new["videoBitrate"] { self.stop_prefetch(); }
+            if self.0.cache.lock().unwrap().playing.is_some() { self.warm_queue(); }
         }
         Ok(())
     }
@@ -448,6 +464,27 @@ impl Library {
         Ok(view)
     }
 
+    async fn inspect_file(&self, path: &Path, seek: bool) -> Result<(Value, f64)> {
+        let meta = tokio::time::timeout(Duration::from_secs(3), tokio::fs::metadata(path))
+            .await.context("Диск не ответил вовремя.")??;
+        let stamp = cache::FileStamp::from(&meta);
+        if let Some((info, start)) = stamp.and_then(|s| self.0.cache.lock().unwrap().inspection(path, s))
+            && (!seek || start.is_some())
+        {
+            return Ok((info, start.unwrap_or(0.)));
+        }
+        let raw = path.to_str().context("Неверный путь к файлу.")?;
+        let (info, start) = tokio::join!(
+            media::probe(&self.0.layout, raw, false),
+            async { if seek { Some(media::start_at(&self.0.layout, path).await) } else { None } }
+        );
+        let info = info?;
+        if let Some(stamp) = stamp {
+            self.0.cache.lock().unwrap().store_inspection(path.to_owned(), stamp, info.clone(), start);
+        }
+        Ok((info, start.unwrap_or(0.)))
+    }
+
     async fn tracks(&self, id: &str, update: Option<Value>) -> Result<Value> {
         let snap = self.snapshot();
         let mut item = snap.item(id)?;
@@ -455,7 +492,7 @@ impl Library {
         if item["local"] == true && item["unavailable"] != true {
             let _slot = self.0.probe.lock().await;
             let source = item["sourceUrl"].as_str().unwrap_or_default().to_owned();
-            if let Ok(info) = media::probe(&self.0.layout, &source, false).await {
+            if let Ok((info, _)) = self.inspect_file(Path::new(&source), false).await {
                 item["audioTracks"] = info["audioTracks"].clone();
                 item["subTracks"] = info["subTracks"].clone();
             }
@@ -496,10 +533,17 @@ impl Library {
             }
             ("GET", "/api/queue/export") => Ok(queue::export(&self.snapshot().queue)),
             ("POST", "/api/queue/inspect") => {
-                anime::inspect(&self.0.client, body["url"].as_str().unwrap_or_default().trim()).await
+                let _slot = self.0.inspecting.try_acquire().context("Дождитесь проверки предыдущих ссылок.")?;
+                tokio::time::timeout(Duration::from_secs(25),
+                    anime::inspect(&self.0.client, body["url"].as_str().unwrap_or_default().trim())
+                ).await.context("Сайт не ответил вовремя.")?
             }
             ("POST", "/api/queue") => {
-                match sources::add(&self.0.layout, &self.0.client, &body, &self.0.pending).await? {
+                let _slot = self.0.inspecting.try_acquire().context("Дождитесь проверки предыдущих ссылок.")?;
+                let addition = tokio::time::timeout(Duration::from_secs(55),
+                    sources::add(&self.0.layout, &self.0.client, &body, &self.0.pending)
+                ).await.context("Не удалось получить список вовремя.")??;
+                match addition {
                     sources::Addition::Ask(ask) => Ok(json!({"ask": ask})),
                     sources::Addition::Items(items) => self.add(active, items).await,
                 }
@@ -579,14 +623,40 @@ impl Library {
         }
     }
 
+    /// Automatic progression is cancellable by dropping this future. No probe
+    /// is detached, and a manual selection can still retry a failed source.
+    pub async fn resolve_next(&self, current: &str) -> Result<Option<(String, Value)>> {
+        let snap = self.snapshot();
+        let mut attempted = std::collections::HashSet::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        for item in queue::successors(&snap.queue, current, &snap.config["loopMode"]) {
+            let Some(id) = item["id"].as_str() else { continue };
+            let Some(source) = item["sourceUrl"].as_str() else { continue };
+            if item["unavailable"] == true && item["missing"] != true { continue; }
+            if !attempted.insert(source) { continue; }
+            ensure!(snap.same_play_order(&self.snapshot()), "Очередь уже изменилась.");
+            let result = tokio::time::timeout_at(deadline, self.resolve_item(&snap, item.clone()))
+                .await.context("Истекло время поиска доступного ролика.")?;
+            if let Ok(media) = result {
+                ensure!(snap.same_play_order(&self.snapshot()), "Очередь уже изменилась.");
+                return Ok(Some((id.to_owned(), media)));
+            }
+        }
+        Ok(None)
+    }
+
     pub async fn resolve(&self, id: &str) -> Result<Value> {
         let snap = self.snapshot();
         // Changing collections does not interrupt the current track. A seek or
         // quality change can still reopen it until the engine advances.
-        let mut item = snap.item(id).or_else(|error| {
+        let item = snap.item(id).or_else(|error| {
             self.0.cache.lock().unwrap().playing_item.as_ref()
                 .filter(|item| item["id"] == id).cloned().ok_or(error)
         })?;
+        self.resolve_item(&snap, item).await
+    }
+
+    async fn resolve_item(&self, snap: &Snapshot, mut item: Value) -> Result<Value> {
         if item["search"].is_string() && item["foundUrl"].is_null()
             && let Some(local) = sources::matching_file(&snap.queue, &item)
         {
@@ -598,7 +668,8 @@ impl Library {
         }
         if item["local"] == true {
             let path = Path::new(&source);
-            ensure!(tokio::fs::metadata(path).await.is_ok_and(|m| m.is_file()),
+            let exists = tokio::time::timeout(Duration::from_secs(3), tokio::fs::metadata(path)).await;
+            ensure!(matches!(exists, Ok(Ok(meta)) if meta.is_file()),
                 "Файл не найден. Проверьте подключение диска.");
             if item["missing"] == true || item["unavailable"] == true || item["probed"] != true {
                 let info = media::probe(&self.0.layout, &source, false).await?;
@@ -610,17 +681,15 @@ impl Library {
         }
         if item["live"] == true { return Ok(media::combined(&item, &source, false)); }
         let key = cache::key(&source);
+        let slot = usize::from_str_radix(&key[1..3], 16).unwrap_or_default() % self.0.resolving.len();
+        let _slot = self.0.resolving[slot].lock().await;
         let root = self.0.layout.cache(&snap.config);
         let file_key = key.clone();
         let local = tokio::task::spawn_blocking(move || cache::media_path(&root, &file_key)).await?;
         if let Some(path) = local
             && let Some(file) = path.to_str()
         {
-            let (info, start) = tokio::join!(
-                media::probe(&self.0.layout, file, false),
-                media::start_at(&self.0.layout, &path),
-            );
-            if let Ok(info) = info
+            if let Ok((info, start)) = self.inspect_file(&path, true).await
                 && (info["hasAudio"] == true || info["hasVideo"] == true)
             {
                 media::update_info(&mut item, &info);
@@ -630,15 +699,22 @@ impl Library {
             }
         }
         if item["direct"] == true { return Ok(media::combined(&item, &source, false)); }
-        if let Some((at, previous)) = self.0.cache.lock().unwrap().resolved.get(&key)
-            && at.elapsed() < Duration::from_secs(720)
+        if let Some((until, previous)) = self.0.cache.lock().unwrap().resolved.get(&key)
+            && *until > std::time::Instant::now()
         {
             let mut media = previous.clone();
             media::controls(&item, &mut media);
             return Ok(media);
         }
-        let media = sources::resolve(&self.0.layout, &self.0.client, &item, &snap.config).await?;
-        self.0.cache.lock().unwrap().remember(key, media.clone());
+        let media = tokio::time::timeout(Duration::from_secs(25),
+            sources::resolve(&self.0.layout, &self.0.client, &item, &snap.config)
+        ).await.context("Источник видео не ответил вовремя.")??;
+        let current = self.snapshot();
+        if current.config["mediaQuality"] == snap.config["mediaQuality"]
+            && current.config["mediaFps"] == snap.config["mediaFps"]
+        {
+            self.0.cache.lock().unwrap().remember(key, media.clone());
+        }
         Ok(media)
     }
 

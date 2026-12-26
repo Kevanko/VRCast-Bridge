@@ -481,6 +481,10 @@ async fn run_command(service:&Service,images:&Sender<Option<Arc<RenderImage>>>,m
             service.engine().local_control(string(&body["action"],""),body["position"].as_f64().unwrap_or_default()).await?;
             Ok(Value::Null)
         }
+        "/native/tracks"=>{
+            let id=body["id"].as_str().filter(|s|!s.is_empty() && !s.contains(['/', '?', '#'])).context("Выберите ролик.")?;
+            service.request("POST",&format!("/api/queue/{id}/tracks"),body["changes"].clone()).await
+        }
         "/api/capture-preview"=>{
             let bytes=service.capture_preview().await?;
             let frame=tokio::task::spawn_blocking(move||decode(bytes)).await??;

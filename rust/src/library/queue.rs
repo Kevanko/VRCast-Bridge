@@ -208,3 +208,14 @@ pub(super) fn position(queue: &[Value], id: &str) -> Result<usize> {
     queue.iter().position(|item| item["id"] == id)
         .ok_or_else(|| anyhow::anyhow!("Ролик не найден в очереди."))
 }
+
+/// Visit each candidate at most once. If a collection was switched while
+/// the old item was playing, the new list always starts at its first row.
+pub(super) fn successors<'a>(
+    rows: &'a [Value], current: &str, mode: &Value,
+) -> impl Iterator<Item = &'a Value> + use<'a> {
+    let start = rows.iter().position(|row| row["id"] == current)
+        .map_or(0, |at| if mode == "one" { at } else { at + 1 });
+    let wrap = if mode == "all" { start } else { 0 };
+    rows[start..].iter().chain(rows[..wrap].iter())
+}

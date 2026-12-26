@@ -274,6 +274,16 @@ async fn windows_ffmpeg_pipeline() -> Result<()> {
         sleep(Duration::from_millis(75)).await;
     }
     ensure!(changes == 4, "No moving test pattern in the decoded GPUI monitor");
+    let active = engine.status()["playback"]["revision"].clone();
+    let mut draft = config.clone();
+    draft["captureWindowHandle"] = json!("");
+    draft["audioMode"] = json!("process");
+    draft["audioProcessId"] = json!("");
+    engine.configure(draft).await?;
+    ensure!(engine.status()["captureDirty"] == true && engine.screen().await.is_err());
+    ensure!(engine.status()["playback"]["revision"] == active && engine.status()["audio"]["phase"] == "idle");
+    engine.configure(config.clone()).await?;
+    ensure!(engine.status()["captureDirty"] == false && engine.status()["playback"]["revision"] == active);
     engine.stop().await?;
     config["audioProcessId"] = json!(std::process::id().saturating_add(1));
     engine.configure(config).await?;
@@ -303,6 +313,12 @@ async fn x11_capture_pipeline() -> Result<()> {
     connection.change_property8(x11rb::protocol::xproto::PropMode::REPLACE,window,AtomEnum::WM_NAME,
         AtomEnum::STRING,b"VRCast synthetic window")?.check()?;
     connection.map_window(window)?.check()?;
+    let second = connection.generate_id()?;
+    connection.create_window(COPY_FROM_PARENT as u8, second, display.root, 760, 50, 480, 270, 0,
+        WindowClass::INPUT_OUTPUT, COPY_FROM_PARENT, &CreateWindowAux::new().background_pixel(display.black_pixel))?.check()?;
+    connection.change_property8(x11rb::protocol::xproto::PropMode::REPLACE,second,AtomEnum::WM_NAME,
+        AtomEnum::STRING,b"VRCast second window")?.check()?;
+    connection.map_window(second)?.check()?;
     connection.flush()?;
     let dir = tempfile::tempdir()?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -328,15 +344,43 @@ async fn x11_capture_pipeline() -> Result<()> {
     connection.flush()?;
     wait_for(&engine,"restored",7,|s|s["playback"]["revision"].as_u64().is_some_and(|r| r > hidden)
         && s["playback"]["busy"] == false).await?;
-    config["captureWindowHandle"] = json!("");
-    ensure!(engine.configure(config).await.is_err(), "empty selection accepted");
-    ensure!(engine.status()["activeKind"] == "screen");
+    let center = || engine.preview_frame().map(|(w,h,p)| p[((h/2*w+w/2)*4) as usize]);
+    wait_for(&engine,"white original",6,|_|center().is_some_and(|v|v > 220)).await?;
+    let original = engine.status()["playback"]["revision"].clone();
+    config["captureWindowHandle"] = json!(second.to_string());
+    engine.configure(config.clone()).await?;
+    sleep(Duration::from_millis(650)).await;
+    ensure!(engine.status()["playback"]["revision"] == original && engine.status()["captureDirty"] == true);
+    ensure!(center().is_some_and(|v|v > 220), "Draft window published before Apply");
+    // Force an encoder restart before confirming the selection.
+    config["videoBitrate"] = json!(2500);
+    engine.configure(config.clone()).await?;
+    wait_for(&engine,"same window after bitrate change",8,|s|s["playback"]["busy"] == false
+        && s["playback"]["revision"] != original && s["performance"]["outputProfile"]["bitrateKbps"] == 2500
+        && s["captureDirty"] == true).await?;
+    sleep(Duration::from_millis(1350)).await;
+    ensure!(center().is_some_and(|v|v > 220), "New window leaked on automatic restart");
+    engine.screen().await?;
+    wait_for(&engine,"black replacement after Apply",8,|s|s["captureDirty"] == false
+        && s["playback"]["busy"] == false && center().is_some_and(|v|v < 25)).await?;
+    let active = engine.status()["playback"]["revision"].clone();
+    for (field, value) in [("captureWindowHandle",json!("")),("audioMode",json!("process"))] {
+        let mut draft = config.clone();
+        draft[field] = value;
+        engine.configure(draft).await?;
+        ensure!(engine.status()["captureDirty"] == true && engine.screen().await.is_err(), "Invalid selection accepted");
+        ensure!(engine.status()["playback"]["revision"] == active && engine.status()["activeKind"] == "screen");
+        ensure!(engine.status()["audio"]["phase"] == "idle");
+    }
+    engine.configure(config).await?;
+    ensure!(engine.status()["captureDirty"] == false && engine.status()["playback"]["revision"] == active);
     while let Ok(event) = events.try_recv() {
         ensure!(!matches!(event, Event::Failed(_, _)), "X11 producer failed");
     }
     engine.stop().await?;
     engine.shutdown().await?;
     connection.destroy_window(window)?.check()?;
-    println!("X11 capture, preview, minimize, restore and invalid selection verified in Xvfb");
+    connection.destroy_window(second)?.check()?;
+    println!("X11 capture, preview, minimize, restore, deferred window Apply, bitrate restart and invalid drafts verified in Xvfb");
     Ok(())
 }

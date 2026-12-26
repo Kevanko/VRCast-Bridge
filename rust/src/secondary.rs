@@ -11,6 +11,12 @@ impl Bridge{
         let mut add=|name:&str,patch:Value|choices.push(json!({"label":name,"patch":patch}));
         let list=|key:&str|self.ui.sources[key].as_array().map(Vec::as_slice).unwrap_or_default();
         match id{
+            "trackAudio"|"trackSubtitle"=>{
+                for (title,mut patch,_) in crate::tracks::options(&self.ui.data["tracks"],id){
+                    patch["_item"]=self.ui.data["tracks"]["id"].clone();
+                    add(&title,patch);
+                }
+            }
             "animeEpisode"=>{
                 for episode in self.ui.data["inspect"]["episodes"].as_array().into_iter().flatten(){
                     let name=string(&episode["name"],"");
@@ -81,8 +87,14 @@ impl Bridge{
     }
     pub fn selected_option(&mut self,key:&str,cx:&mut Context<Self>){
         let Ok(i)=key.parse::<usize>()else{return};
-        let value=self.ui.data["select"]["options"][i]["patch"].clone();
-        if self.ui.data["select"]["parent"]=="add"{
+        let mut value=self.ui.data["select"]["options"][i]["patch"].clone();
+        if let Some(id)=value.as_object_mut().and_then(|fields|fields.remove("_item")){
+            if id==crate::tracks::focus(&self.ui){
+                self.update_tracks(string(&id,""),value);
+            }else{
+                self.ui.notice("Сейчас выбран другой ролик.",true);
+            }
+        }else if self.ui.data["select"]["parent"]=="add"{
             if let Some(fields)=value.as_object(){
                 for (name,val) in fields{self.ui.data["choice"][name]=val.clone();}
             }

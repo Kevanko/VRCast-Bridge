@@ -204,6 +204,7 @@ impl Bridge{
             return;
         }
         if path.starts_with("/api/start/"){self.ui.busy=false;}
+        if path=="/native/tracks"{self.ui.data["trackSaving"]=false.into();}
         if let Some(rev)=reply.revision{self.ui.acknowledge(rev);}
         let result=match reply.result{
             Ok(data)=>data,
@@ -295,8 +296,11 @@ impl Bridge{
                     self.request("GET","/api/lan-info",json!({}));
                 }
             }
-            _ if path.ends_with("/tracks")=>{
-                self.ui.data["tracks"]=result;
+            _ if path.ends_with("/tracks") && result["id"]==crate::tracks::focus(&self.ui)=>{
+                if path=="/native/tracks" || self.ui.data["tracks"]["id"]!=result["id"]{
+                    self.ui.data["tracks"]=result;
+                }
+                if path=="/native/tracks"{self.ui.notice("Дорожки обновлены",false);}
             }
             _=>{}
         }

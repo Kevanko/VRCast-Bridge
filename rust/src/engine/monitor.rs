@@ -23,7 +23,7 @@ use tokio::{
 };
 use tokio_util::task::AbortOnDropHandle;
 
-use super::{Event, ffmpeg::Tools, screen::{self, Visibility}};
+use super::{Event, ffmpeg::{self, Tools}, screen::{self, Visibility}};
 
 const WIDTH: u32 = 800;
 const HEIGHT: u32 = 450;
@@ -39,7 +39,7 @@ struct Clip {
     paused: bool,
     video: bool,
     audio: bool,
-    track: u64,
+    tracks: Value,
 }
 
 impl Clip {
@@ -188,7 +188,7 @@ impl Monitor {
         let clip = Clip {
             id, path, position: 0., started: None, paused: true,
             video: media["hasVideo"] != false, audio: media["hasAudio"] != false,
-            track: media["audioTrack"].as_u64().unwrap_or_default().min(63),
+            tracks: ffmpeg::tracks(&media),
             duration: media["duration"].as_f64().unwrap_or_default().max(0.),
         };
         ensure!(clip.video || clip.audio, "В файле нет звука или видео.");
@@ -200,6 +200,18 @@ impl Monitor {
         self.restart(&mut p, true);
         let _ = self.events.send(Event::Changed);
         Ok(())
+    }
+
+    pub fn replace_tracks(&self, id: &str, selection: &Value) {
+        let mut p = self.panel.lock().unwrap_or_else(|e| e.into_inner());
+        let audible = p.sound;
+        let Some(clip) = p.local.as_mut() else { return; };
+        if clip.id != id || clip.tracks == *selection { return; }
+        let refresh = (clip.video && (clip.tracks["subtitle"] != selection["subtitle"]
+            || clip.tracks["subStyle"] != selection["subStyle"]))
+            || (clip.audio && audible && !clip.paused);
+        clip.tracks = selection.clone();
+        if refresh { self.restart(&mut p,true); }
     }
 
     pub fn control(&self, action: &str, position: f64) -> Result<()> {
@@ -438,7 +450,7 @@ impl Decoder {
     async fn decode(&self, video: bool, speaker: Option<&audio::Speaker>) -> Result<()> {
         let mut command = self.tools.ffmpeg();
         command.args(["-hide_banner","-nostdin","-nostats","-loglevel","quiet",
-            "-filter_threads","1","-threads","1"]);
+            "-filter_threads","1","-filter_complex_threads","1","-threads","1"]);
         let input = match &self.clip {
             Some(clip) => {
                 if clip.position > 0. { command.arg("-ss").arg(format!("{:.6}",clip.position)); }
@@ -453,16 +465,21 @@ impl Decoder {
             }
         };
         if video {
+            let (prefix,bitmap) = self.clip.as_ref().map(|clip|
+                ffmpeg::preview_subtitles(&clip.tracks,&clip.path.to_string_lossy(),clip.position))
+                .unwrap_or_default();
             let filter = format!(
-                "{}scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=fast_bilinear,\
+                "{prefix}{}scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=fast_bilinear,\
                  pad={WIDTH}:{HEIGHT}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=bgra",
                 if self.paused { "" } else { "fps=30," }
             );
-            command.args(["-map","0:V:0","-an","-vf",&filter,"-threads","1"]);
+            let mut args = Vec::new();
+            ffmpeg::map_preview(&mut args,&filter,bitmap);
+            command.args(args).args(["-an","-threads","1"]);
             if self.paused { command.args(["-frames:v","1"]); }
             command.args(["-pix_fmt","bgra","-f","rawvideo","pipe:1"]);
         } else { command.stdout(Stdio::null()); }
-        let track = format!("0:a:{}", self.clip.as_ref().map_or(0, |c| c.track));
+        let track = format!("0:a:{}", self.clip.as_ref().and_then(|c|c.tracks["audioTrack"].as_u64()).unwrap_or_default());
         if let Some(device) = speaker {
             // Quiet logging is required: descriptor 2 carries only PCM.
             command.args(["-map",&track,"-vn","-ac","2","-ar",&device.rate.to_string(),

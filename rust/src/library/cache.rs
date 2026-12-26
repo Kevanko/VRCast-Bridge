@@ -5,7 +5,7 @@ use super::config::number;
 use super::media;
 use super::queue::{media_file, web_url};
 use super::sources;
-use super::storage::Layout;
+use super::storage::{Layout, ordinary_dir};
 use anyhow::{Context, Result, ensure};
 use reqwest::Client;
 use serde_json::{Value, json};
@@ -31,12 +31,7 @@ fn valid_key(key: &str) -> bool {
 }
 
 fn managed(path: &Path) -> bool {
-    let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return false };
-    name.starts_with("source.") && media_file(path)
-}
-
-fn ordinary_dir(path: &Path) -> bool {
-    path.symlink_metadata().is_ok_and(|m| m.is_dir())
+    path.file_stem().is_some_and(|s| s == "source") && media_file(path)
 }
 
 pub(super) fn media_path(root: &Path, key: &str) -> Option<PathBuf> {
@@ -74,7 +69,44 @@ pub(super) struct State {
     pub downloading: HashMap<String, String>,
     pub backoff: HashMap<String, (u8, Instant)>,
     pub resolved: HashMap<String, (Instant, Value)>,
+    inspected: HashMap<PathBuf, Inspection>,
     pub preview_retry: HashMap<String, Instant>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct FileStamp(u64, SystemTime);
+
+impl FileStamp {
+    pub fn from(meta: &fs::Metadata) -> Option<Self> {
+        if !meta.is_file() { return None; }
+        Some(Self(meta.len(), meta.modified().ok()?))
+    }
+}
+
+struct Inspection {
+    stamp: FileStamp,
+    checked: Instant,
+    info: Value,
+    start: Option<f64>,
+}
+
+/// Honour a provider's shorter URL lifetime. Leave enough time for FFmpeg
+/// to connect and open both independently signed audio and video streams.
+fn lifetime(media: &Value, now: u64) -> Duration {
+    if media["live"] == true { return Duration::ZERO; }
+    let mut seconds = 720u64;
+    for field in ["combinedUrl", "videoUrl", "audioUrl"] {
+        let Some(url) = media[field].as_str().and_then(web_url) else { continue };
+        for (name, value) in url.query_pairs() {
+            if matches!(name.to_ascii_lowercase().as_str(), "expire" | "expires" | "exp")
+                && let Ok(timestamp) = value.parse::<u64>()
+                && timestamp > 1_000_000_000
+            {
+                seconds = seconds.min(timestamp.saturating_sub(now).saturating_sub(30));
+            }
+        }
+    }
+    Duration::from_secs(seconds)
 }
 
 impl State {
@@ -125,13 +157,36 @@ impl State {
     }
 
     pub fn remember(&mut self, key: String, value: Value) {
-        self.resolved.retain(|_, (time, _)| time.elapsed() < Duration::from_secs(720));
+        let now = Instant::now();
+        let ttl = lifetime(&value, SystemTime::UNIX_EPOCH.elapsed().unwrap_or_default().as_secs());
+        self.resolved.retain(|_, (until, _)| *until > now);
+        if ttl.is_zero() {
+            self.resolved.remove(&key);
+            return;
+        }
         if self.resolved.len() >= 12
             && let Some(oldest) = self.resolved.iter().min_by_key(|(_, (time, _))| time).map(|(key, _)| key.clone())
         {
             self.resolved.remove(&oldest);
         }
-        self.resolved.insert(key, (Instant::now(), value));
+        self.resolved.insert(key, (now + ttl, value));
+    }
+
+    pub fn inspection(&mut self, path: &Path, stamp: FileStamp) -> Option<(Value, Option<f64>)> {
+        let entry = self.inspected.get_mut(path)?;
+        if entry.stamp != stamp { return None; }
+        entry.checked = Instant::now();
+        Some((entry.info.clone(), entry.start))
+    }
+
+    pub fn store_inspection(&mut self, path: PathBuf, stamp: FileStamp, info: Value, start: Option<f64>) {
+        if self.inspected.len() >= 16 && !self.inspected.contains_key(&path)
+            && let Some(oldest) = self.inspected.iter().min_by_key(|(_, entry)| entry.checked)
+                .map(|(key, _)| key.clone())
+        {
+            self.inspected.remove(&oldest);
+        }
+        self.inspected.insert(path, Inspection { stamp, checked: Instant::now(), info, start });
     }
 }
 
@@ -205,19 +260,39 @@ pub(super) fn eligible(item: &Value) -> bool {
         && number(&item["duration"]).is_none_or(|n| n <= 25. * 60.)
 }
 
+/// The UI uses kbit/s, yt-dlp takes KiB/s. Limit a single next-track
+/// transfer to approximately twice the selected stream bitrate. The old
+/// fixed 4 MiB/s could consume 33.6 Mbit/s even on the lowest preset.
+fn prefetch_kib(config: &Value) -> u64 {
+    let auto = match (sources::height(config), config["mediaFps"] == 30) {
+        (480, true) => 1500,
+        (480, false) => 2200,
+        (1080, true) => 5500,
+        (1080, false) => 8000,
+        (_, true) => 3200,
+        (_, false) => 4800,
+    };
+    let kbps = config["videoBitrate"].as_u64().filter(|n| *n != 0).unwrap_or(auto);
+    (kbps.saturating_mul(1000) / 4096).clamp(360, 2000)
+}
+
 pub(super) async fn download(
     layout: &Layout, client: &Client, item: &Value, config: &Value, playing: bool,
-) -> Result<()> {
+) -> Result<(PathBuf, Option<FileStamp>, Value, f64)> {
     ensure!(eligible(item), "Этот источник не кешируется.");
     let root = layout.cache(config);
     let key = key(item["sourceUrl"].as_str().context("Источник не найден.")?);
     let dir = root.join(&key);
+    tokio::fs::create_dir_all(&root).await?;
+    ensure!(ordinary_dir(&root), "Некорректная папка кеша.");
     tokio::fs::create_dir_all(&dir).await?;
-    ensure!(ordinary_dir(&root) && ordinary_dir(&dir), "Некорректная папка кеша.");
+    ensure!(ordinary_dir(&dir), "Некорректная папка кеша.");
     let free = fs2::available_space(&dir)?;
-    let allowed = limit(config, 0, Some(free)).min(free.saturating_sub(2 * GIB));
+    // Audio, video and the remuxed file coexist during post-processing.
+    let allowed = limit(config, 0, Some(free)).min(free.saturating_sub(2 * GIB) / 3);
     ensure!(allowed >= 16 * MIB, "Недостаточно места для кеша.");
-    let source = sources::address(client, item).await?;
+    let source = tokio::time::timeout(Duration::from_secs(23), sources::address(client, item))
+        .await.context("Источник не ответил вовремя.")??;
     ensure!(web_url(&source).is_some(), "Некорректный адрес видео.");
     let stage = tempfile::Builder::new().prefix(".download-").tempdir_in(&dir)?;
     let ffmpeg = layout.tool("ffmpeg")?;
@@ -228,17 +303,20 @@ pub(super) async fn download(
         "--retries", "3", "--fragment-retries", "3", "--socket-timeout", "20",
         "--concurrent-fragments", if playing { "1" } else { "2" }, "--max-filesize"])
         .arg(allowed.to_string()).arg("--ffmpeg-location").arg(ffmpeg);
-    if playing { cmd.args(["--limit-rate", "4M"]); }
+    if playing { cmd.arg("--limit-rate").arg(format!("{}K", prefetch_kib(config))); }
     cmd.args(["-f", &format, "--merge-output-format", "mp4", "--remux-video", "mp4", "-o"])
         .arg(stage.path().join("source.%(ext)s")).arg("--").arg(source);
     media::output(&mut cmd, 900, 512 * 1024, "Не удалось сохранить видео в кеше.").await?;
     let file = stage.path().join("source.mp4");
     let meta = tokio::fs::symlink_metadata(&file).await?;
     ensure!(meta.is_file() && (1025..=allowed).contains(&meta.len()), "Некорректный размер видео.");
-    let info = media::probe(layout, file.to_str().context("Неверный путь к файлу.")?, false).await?;
+    let raw = file.to_str().context("Неверный путь к файлу.")?;
+    let (info, start) = tokio::join!(media::probe(layout, raw, false), media::start_at(layout, &file));
+    let info = info?;
     ensure!(info["hasAudio"] == true || info["hasVideo"] == true, "Нет звука и видео.");
-    tokio::fs::rename(file, dir.join("source.mp4")).await?;
-    Ok(())
+    let out = dir.join("source.mp4");
+    tokio::fs::rename(file, &out).await?;
+    Ok((out, FileStamp::from(&meta), info, start))
 }
 
 pub(super) struct Job {
@@ -251,5 +329,71 @@ impl Drop for Job {
     fn drop(&mut self) {
         self.state.lock().unwrap().downloading.remove(&self.key);
         let _ = self.events.send(());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signed_stream_expires_before_the_first_split_url_and_never_extends_live_playback() {
+        let now = 1_800_000_000;
+        let signed = json!({
+            "videoUrl":"https://media.example.org/stream?expire=1800000090",
+            "audioUrl":"https://media.example.org/sound?Expires=1800000045"
+        });
+        assert_eq!(lifetime(&signed, now), Duration::from_secs(15));
+        assert!(lifetime(&signed, now + 15).is_zero());
+        assert_eq!(lifetime(&json!({"combinedUrl":"https://example.org/a"}), now), Duration::from_secs(720));
+        let mut state = State::default();
+        state.remember("film".into(), json!({"title":"Episode"}));
+        assert!(state.resolved.contains_key("film"));
+        state.remember("film".into(), json!({"live":true}));
+        assert!(state.resolved.is_empty());
+    }
+
+    #[test]
+    fn prefetch_budget_respects_each_preset_and_the_manual_bitrate() {
+        let mut previous = 0;
+        for (height, fps, bitrate) in [
+            ("480p", 30, 1500u64), ("480p", 60, 2200), ("720p", 30, 3200),
+            ("720p", 60, 4800), ("1080p", 30, 5500), ("1080p", 60, 8000),
+        ] {
+            let config = json!({"mediaQuality":height, "mediaFps":fps});
+            let rate = prefetch_kib(&config);
+            assert!(rate > previous && rate * 8192 <= bitrate * 2000);
+            previous = rate;
+        }
+        for bitrate in [1500u64, 2500, 4500, 8000] {
+            let rate = prefetch_kib(&json!({"mediaQuality":"1080p", "mediaFps":60, "videoBitrate":bitrate}));
+            assert_eq!(rate, bitrate * 1000 / 4096);
+        }
+    }
+
+    #[test]
+    fn cached_first_frame_is_not_reused_after_replacement_or_unbounded_growth() {
+        let stamp = FileStamp(4500, SystemTime::UNIX_EPOCH);
+        let mut state = State::default();
+        let path = Path::new("source.mp4");
+        state.store_inspection(path.into(), stamp, json!({"duration":12}), Some(2.2));
+        let (data, start) = state.inspection(path, stamp).unwrap();
+        assert_eq!(data["duration"], 12);
+        assert_eq!(start, Some(2.2));
+        assert!(state.inspection(path, FileStamp(4800, stamp.1)).is_none());
+        assert!(state.inspection(path, FileStamp(4500, stamp.1 + Duration::from_secs(2))).is_none());
+        for i in 0..50 {
+            state.store_inspection(format!("file-{i}.mp4").into(), stamp, Value::Null, None);
+        }
+        assert_eq!(state.inspected.len(), 16);
+    }
+
+    #[test]
+    fn cache_does_not_claim_user_files_with_similar_names() {
+        assert!(managed(Path::new("source.mp4")));
+        assert!(managed(Path::new("source.webm")));
+        for file in ["source.holiday.mp4", "source.mp4.part", "source.json", "other.mp4"] {
+            assert!(!managed(Path::new(file)));
+        }
     }
 }

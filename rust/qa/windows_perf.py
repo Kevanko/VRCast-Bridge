@@ -17,6 +17,7 @@ import struct
 import subprocess as sp
 import time
 from urllib.request import build_opener, ProxyHandler
+from urllib.parse import urljoin
 import zipfile
 
 import pefile
@@ -217,6 +218,7 @@ def measure(proc, mode, seconds, title):
     # Compare CPU from the same surviving process set and expose churn.
     samples = []
     cores = {}
+    costs = Counter()
     totals = 0
     start = time.perf_counter()
     while True:
@@ -226,7 +228,9 @@ def measure(proc, mode, seconds, title):
                 t = p.cpu_times()
                 now = t.user+t.system
                 if key in cores:
-                    totals += max(0, now-cores[key])
+                    used = max(0, now-cores[key])
+                    totals += used
+                    costs[p.name().lower()] += used
                 cores[key] = now
             except (psutil.NoSuchProcess, psutil.AccessDenied):
                 pass
@@ -242,6 +246,7 @@ def measure(proc, mode, seconds, title):
                   tree_rss_mib=round(statistics.median(v[2] for v in samples), 2),
                   tree_uss_mib=round(statistics.median(v[3] for v in samples), 2),
                   single_core_pct=round(100*totals/elapsed, 2),
+                  by_name={name: round(100*used/elapsed, 2) for name, used in costs.items() if used>.001},
                   processes=dict(sample[-1]), unique_pids=len(cores))
     print("PERF", json.dumps(result, sort_keys=True))
     assert sample[-1]["mediamtx.exe"] >= 1
@@ -252,6 +257,43 @@ def measure(proc, mode, seconds, title):
     else:
         assert sample[-1]["msedgewebview2.exe"] and sample[-1]["node.exe"]
     return result
+
+
+def stream_profile(url, title, root):
+    with NETWORK.open(url+"live.m3u8", timeout=5) as response:
+        manifest = response.read(65000).decode()
+    chunks = [urljoin(url, row.strip()) for row in manifest.splitlines() if row.strip() and not row.startswith("#")]
+    assert chunks and all(href.startswith(url) for href in chunks)
+    segments = []
+    for href in chunks[-2:]:
+        with NETWORK.open(href, timeout=4) as response:
+            segments.append(response.read(5*MIB))
+    payload = b"".join(segments)
+    fields = "stream=codec_name,width,height,avg_frame_rate,r_frame_rate:packet=pts_time,size,flags"
+    probe = sp.run([str(ROOT / "ffprobe.exe"), "-loglevel", "error", "-f", "mpegts", "-select_streams", "v:0",
+                    "-show_entries", fields, "-of", "json", "-i", "pipe:0"], input=payload, capture_output=True,
+                   timeout=15, check=True)
+    details = json.loads(probe.stdout)
+    track = details["streams"][0]
+    frames = details["packets"]
+    pts = sorted(float(pkt["pts_time"]) for pkt in frames)
+    fps = (len(pts)-1)/(pts[-1]-pts[0])
+    duration = len(pts)/fps
+    rate = sum(int(pkt["size"]) for pkt in frames)*8/1000/duration
+    settings = []
+    for p in tree(root):
+        try:
+            if p.name().lower() == "ffmpeg.exe":
+                args = p.cmdline()
+                # Only expose numeric/enum encoder switches, no paths or destinations.
+                allowed = {"-preset", "-threads", "-c:v", "-b:v", "-r", "-g", "-maxrate", "-bufsize", "-tune"}
+                settings.append({k: v for k,v in zip(args,args[1:]) if k in allowed
+                                 and v.replace("_","").replace(".","").isalnum() and len(v)<=20})
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
+    print("PROFILE", title, track, "fps", round(fps,2), "video_kbps", round(rate,1),
+          "keyframes", sum("K" in pkt["flags"] for pkt in frames), "encoder", settings)
+    assert track["codec_name"]=="h264" and track["height"]>0 and fps>0
 
 
 def session(executable, title, env):
@@ -293,9 +335,7 @@ def session(executable, title, env):
         click_button(hwnd, proc.pid)
         time.sleep(6)
         assert button(hwnd) < 30, "Broadcast did not start"
-        with NETWORK.open(url+"live.m3u8", timeout=5) as response:
-            playlist = response.read(65000)
-        assert b"#EXTINF" in playlist and b".ts" in playlist
+        stream_profile(url, title, proc)
         samples["live"] = measure(proc, "live", 18, title)
         assert samples["live"]["processes"].get("ffmpeg.exe")
         click_button(hwnd, proc.pid)

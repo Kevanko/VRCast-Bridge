@@ -308,8 +308,8 @@ impl Session {
         self.invalidate();
         self.state.monitor.broadcast(true, false);
         // Never continue showing a desktop after a switch away from screen.
-        if self.quality.freeze.is_some() || (self.playing.as_ref().is_some_and(|p| matches!(p.source, Source::Screen))
-            && !matches!(source, Source::Screen))
+        if self.quality.freeze.is_some() || (self.playing.as_ref().is_some_and(|p| p.source.capture().is_some())
+            && source.capture().is_none())
         {
             self.clear_playing();
             self.fallback();
@@ -370,9 +370,10 @@ impl Session {
         let old_position = self.elapsed();
         let old_speed = speed(&self.settings);
         let old_volume = level(&self.settings);
-        let is_screen = matches!(self.wanted, Some(Source::Screen));
-        let capture_changed = is_screen && screen::needs_restart(&self.settings, &config);
-        if capture_changed { screen::validate(&config)?; }
+        let selected = self.wanted.as_ref().and_then(Source::capture).cloned();
+        let gain_restart = selected.as_ref().is_some_and(|s| screen::gain_restart(s,&self.settings,&config));
+        let controls_changed = ["captureVolume","localAppVolume","muteLocalApp"].into_iter()
+            .any(|k| self.settings[k] != config[k]);
         let quality_changed = ["quality", "fps", "mediaQuality", "mediaFps", "encoderMode", "outputMode", "videoBitrate", "autoQuality"]
             .iter().any(|k| self.settings[*k] != config[*k]);
         if quality_changed { self.limits = Limits::default(); }
@@ -398,14 +399,18 @@ impl Session {
         let new_volume = level(&self.settings);
         let tempo = (new_speed != old_speed).then_some(new_speed);
         let volume = (new_volume != old_volume).then_some(new_volume);
-        if tempo.is_some() && !is_screen {
+        if tempo.is_some() && selected.is_none() {
             if let Some(ref mut source) = self.wanted { source.seek(old_position); }
             if self.started.is_some() { self.started = Some(Instant::now()); }
         }
-        if old_profile != self.profile() || capture_changed {
+        if old_profile != self.profile() || gain_restart {
             self.restart();
-        } else if is_screen {
-            self.audio.adjust(&self.settings);
+        } else if let Some(selected) = selected {
+            if controls_changed {
+                let mut live = self.settings.clone();
+                screen::apply_selection(&mut live,&selected);
+                self.audio.adjust(&live);
+            }
         } else if tempo.is_some() || volume.is_some() {
             self.preroll = None;
             if self.pending.is_none() && self.controls.is_none()
@@ -424,19 +429,36 @@ impl Session {
         Ok(())
     }
 
+    fn start(&mut self, source: Source) -> Result<()> {
+        ensure!(self.state.tools.path("ffmpeg").is_file(), "FFmpeg ещё не установлен.");
+        self.next = None;
+        self.source_failures = Failures::default();
+        if self.wanted.is_none() { self.quality = Quality::default(); self.prepare(); }
+        self.open(source, false, None);
+        Ok(())
+    }
+
     fn action(&mut self, action: Action) -> Result<()> {
         match action {
-            Action::Play(source) => {
-                if matches!(source, Source::Screen) { screen::validate(&self.settings)?; }
-                ensure!(self.state.tools.path("ffmpeg").is_file(), "FFmpeg ещё не установлен.");
-                self.next = None;
-                self.source_failures = Failures::default();
-                if self.wanted.is_none() { self.quality = Quality::default(); self.prepare(); }
-                self.open(source, false, None);
+            Action::Play(source) => self.start(source)?,
+            Action::Screen => {
+                screen::validate(&self.settings)?;
+                self.start(Source::Screen(screen::selection(&self.settings)))?;
             }
             Action::Next(next) => {
                 self.next = next;
                 self.preroll = None;
+                self.prefetch();
+            }
+            Action::Tracks(id, selection) => {
+                self.state.monitor.replace_tracks(&id,&selection);
+                if self.next.as_mut().is_some_and(|s|s.replace_tracks(&id,&selection)) {
+                    self.preroll = None;
+                }
+                if self.wanted.as_mut().is_some_and(|s|s.replace_tracks(&id,&selection)) {
+                    if self.paused { self.pause(self.elapsed(),true)?; }
+                    else { self.restart(); }
+                }
                 self.prefetch();
             }
             Action::Pause if !self.paused => self.pause(self.elapsed(), false)?,
@@ -505,7 +527,7 @@ impl Session {
                 self.started = Some(Instant::now());
                 self.advanced = false;
             }
-        } else if matches!(failed.source, Source::Screen) && self.source_failures.retry() {
+        } else if failed.source.capture().is_some() && self.source_failures.retry() {
             self.fallback();
             self.retry = Some(Instant::now() + Duration::from_secs(1));
             self.last_error = error;
@@ -724,11 +746,13 @@ impl Session {
         let Some(playing) = self.playing.as_ref() else { return; };
         if self.pending.is_some() || self.paused { return; }
         let age = playing.opened.elapsed().as_secs_f64();
-        let screen = matches!(playing.source, Source::Screen);
+        let screen = playing.source.capture().is_some();
         let active_profile = playing.profile;
         let idle = self.quality.freeze.map_or(0.0, |time| time.elapsed().as_secs_f64());
-        if screen && self.settings["captureMode"] == "window" && self.window.is_none() {
-            let settings = self.settings.clone();
+        if let Some(selected) = playing.source.capture()
+            && selected["captureMode"] == "window" && self.window.is_none()
+        {
+            let settings = selected.clone();
             let tx = self.signals.clone();
             let revision = self.revision;
             let previous = playing.visibility;
@@ -835,14 +859,17 @@ impl Session {
             "canSeek":kind == Some("queue") && duration.is_some(),
         });
         let db = self.audio.level();
-        let sound = kind == Some("screen") && settings["audioMode"] != "none";
+        let applied = self.playing.as_ref().and_then(|p| p.source.capture())
+            .or_else(|| self.wanted.as_ref().and_then(Source::capture)).unwrap_or(settings);
+        let capture_dirty = kind == Some("screen") && screen::changed(applied,settings);
+        let sound = kind == Some("screen") && applied["audioMode"] != "none";
         let phase = if !sound { "idle" } else if busy { "initializing" }
-            else if cfg!(windows) && settings["audioMode"] != "device" && db < -70. { "silent" } else { "capturing" };
+            else if cfg!(windows) && applied["audioMode"] != "device" && db < -70. { "silent" } else { "capturing" };
         let audio = json!({
             "levelDb": db,"silent":db < -70., "phase":phase,
-            "requestedPid":if settings["audioMode"] == "process" { settings["audioProcessId"].clone() } else { json!("") },
-            "helperRunning":cfg!(windows) && sound && settings["audioMode"] != "device" && !busy,
-            "localMuted":settings["audioMode"] == "process" && settings["muteLocalApp"] == true,
+            "requestedPid":if sound && applied["audioMode"] == "process" { applied["audioProcessId"].clone() } else { json!("") },
+            "helperRunning":cfg!(windows) && sound && applied["audioMode"] != "device" && !busy,
+            "localMuted":sound && applied["audioMode"] == "process" && settings["muteLocalApp"] == true,
         });
         let q = &self.quality;
         let quality = json!({
@@ -882,7 +909,7 @@ impl Session {
         let address = if ready.1 { rtsp["url"].as_str().unwrap_or(&hls) } else { &hls };
         let local = settings["outputMode"] != "remote" && settings["outputMode"] != "tunnel";
         let status = json!({
-            "activeKind":kind, "running":kind.is_some(), "currentId":id, "progress":progress,
+            "activeKind":kind, "running":kind.is_some(), "currentId":id, "progress":progress, "captureDirty":capture_dirty,
             "playback":playback, "performance":perf, "audio":audio, "stream":stream, "rtsp":rtsp,
             "linkReady":local && (ready.1 || (ready.0 && rtsp["url"] == "")),
             "localPlaybackUrl":hls, "playbackUrl":address, "webrtcUrl":"",

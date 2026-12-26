@@ -33,6 +33,7 @@ struct Inner{
     transport:Mutex<()>,
     generation:AtomicU64,
     prefetch:StdMutex<Option<JoinHandle<()>>>,
+    playlist:StdMutex<Option<(u64,String)>>,
     logs:StdMutex<VecDeque<String>>,
     downloading:StdMutex<Value>,
     local_server:Mutex<Option<Listener>>,
@@ -141,7 +142,7 @@ impl Service{
             events:broadcast::channel(16).0,shutdown:CancellationToken::new(),
             settings:Mutex::new(Settings{saved,engine:settings}),
             transport:Mutex::new(()),generation:AtomicU64::new(0),
-            prefetch:StdMutex::new(None),logs:StdMutex::new(VecDeque::with_capacity(150)),
+            prefetch:StdMutex::new(None),playlist:StdMutex::new(None),logs:StdMutex::new(VecDeque::with_capacity(150)),
             downloading:StdMutex::new(json!({})),local_server:Mutex::new(None),
             phone,configuration:Mutex::new(()),
         }));
@@ -239,21 +240,15 @@ impl Service{
                         app.library().set_broadcast_active(state["running"]==true);
                         app.library().set_playing(active.map(str::to_owned));
                         match msg{
-                            Ok(Event::Advanced(id))=>{
+                            Ok(Event::Advanced(id)) if active==Some(id.as_str())=>{
                                 app.note("Следующий ролик в эфире");
+                                let mut intent=app.0.playlist.lock().unwrap();
+                                if let Some((_,previous))=intent.as_mut(){previous.clone_from(&id);}
+                                drop(intent);
                                 app.schedule_next(&id);
                             }
                             Ok(Event::Ended(id))=>{
-                                if active.is_none(){
-                                    app.cancel_preload();
-                                    let app=app.clone();
-                                    let generation=app.0.generation.load(Ordering::Acquire);
-                                    tokio::spawn(async move{
-                                        if let Some(next)=app.adjacent(&id,1,true){
-                                            let _=app.start_item(&next,generation,0.).await;
-                                        }
-                                    });
-                                }
+                                if active.is_none(){app.resolve_successor(&id,true);}
                             }
                             Ok(Event::Failed(_, _))=>app.note("Ошибка источника эфира"),
                             Err(broadcast::error::RecvError::Closed)=>break,
@@ -290,18 +285,37 @@ impl Service{
     }
 
     fn schedule_next(&self,current:&str){
+        self.resolve_successor(current,false);
+    }
+
+    fn resolve_successor(&self,current:&str,ended:bool){
         let mut job=self.0.prefetch.lock().unwrap();
+        let token=self.0.generation.load(Ordering::Acquire);
+        if !self.0.playlist.lock().unwrap().as_ref().is_some_and(|(rev,id)|*rev==token && id==current){return;}
         if let Some(old)=job.take(){old.abort();}
         let app=self.clone();
-        let token=app.0.generation.load(Ordering::Acquire);
-        let id=self.adjacent(current,1,true);
+        let current=current.to_owned();
         *job=Some(tokio::spawn(async move{
             if token!=app.0.generation.load(Ordering::Acquire){return;}
-            let _=app.engine().queue_next(String::new(),Value::Null).await;
-            let Some(id)=id else{return};
-            let Ok(media)=app.library().resolve(&id).await else{return};
+            if !ended{let _=app.engine().queue_next(String::new(),Value::Null).await;}
+            let (id,media)=match app.library().resolve_next(&current).await{
+                Ok(Some(next))=>next,
+                Ok(None)=>return,
+                Err(_)=>{app.note("Не удалось подготовить следующий ролик");return;}
+            };
             let _lock=app.0.transport.lock().await;
-            if token==app.0.generation.load(Ordering::Acquire){
+            if token!=app.0.generation.load(Ordering::Acquire){return;}
+            let state=app.engine().status();
+            if ended && state["running"]!=true{
+                if app.engine().play(id.clone(),media,0.).await.is_err(){
+                    app.note("Следующий ролик не запустился");
+                    return;
+                }
+                *app.0.playlist.lock().unwrap()=Some((token,id.clone()));
+                app.library().set_playing(Some(id.clone()));
+                app.note("Следующий ролик в эфире");
+                app.schedule_next(&id);
+            }else if !ended && state["currentId"]==current{
                 let _=app.engine().queue_next(id,media).await;
             }
         }));
@@ -409,6 +423,7 @@ impl Service{
         ensure!(generation==self.0.generation.load(Ordering::Acquire),"Выбран другой источник.");
         ensure!(self.library().queue().iter().any(|item|item["id"]==id),"Ролик удалён из очереди.");
         self.engine().play(id.into(),media,position).await?;
+        *self.0.playlist.lock().unwrap()=Some((generation,id.to_owned()));
         self.library().set_playing(Some(id.to_owned()));
         self.schedule_next(id);
         self.note("Запуск ролика");
@@ -416,6 +431,7 @@ impl Service{
     }
     fn interrupt(&self)->u64{
         let n=self.0.generation.fetch_add(1,Ordering::AcqRel)+1;
+        self.0.playlist.lock().unwrap().take();
         self.cancel_preload();
         n
     }
@@ -517,11 +533,17 @@ impl Service{
         let state=self.engine().status();
         let playing=state["activeKind"]=="queue";
         let current=string(&state["currentId"],"").to_owned();
-        let position=state["progress"]["elapsed"].as_f64().unwrap_or(0.);
         let original=self.library().queue();
         let before=original.iter().position(|row|row["id"]==current);
         let mut reply=self.library().request(method,path,body).await?;
         if method=="GET" || path=="/api/queue/inspect" {return Ok(Some(reply));}
+        if method=="POST" && path.starts_with("/api/queue/") && path.ends_with("/tracks"){
+            // Probing can take seconds. The media actor knows the position,
+            // selected source and pause state at the instant of application.
+            let id=reply["id"].as_str().context("Ролик удалён из очереди.")?;
+            self.engine().replace_tracks(id.to_owned(),reply.clone()).await?;
+            return Ok(Some(reply));
+        }
         let queue=self.library().queue();
         if playing && !Arc::ptr_eq(&original,&queue) && self.engine().status()["currentId"]==current{
             if !queue.iter().any(|row|row["id"]==current){
@@ -536,8 +558,6 @@ impl Service{
                     let next=string(&queue[index]["id"],"");
                     if self.play(next,0.).await.is_err(){self.stop().await?;}
                 }
-            }else if path==format!("/api/queue/{current}/tracks") && state["playback"]["paused"]!=true{
-                self.play(&current,position).await?;
             }
         }
         if path.starts_with("/api/collections"){self.sync(false).await?;}

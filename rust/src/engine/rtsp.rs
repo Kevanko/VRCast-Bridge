@@ -91,6 +91,20 @@ fn nal_units(data: &[u8]) -> Vec<&[u8]> {
     list
 }
 
+pub(super) fn independent(data: &[u8]) -> bool {
+    let mut sps = false;
+    let mut pps = false;
+    for nal in nal_units(data) {
+        match nal[0] & 31 {
+            7 => sps = nal.len() >= 4,
+            8 => pps = nal.len() >= 2,
+            5 => return sps && pps,
+            _ => {}
+        }
+    }
+    false
+}
+
 fn sdp(frame: &Frame) -> Result<String> {
     let units = nal_units(frame.as_ref());
     let sps = units.iter().find(|nal| nal.len() >= 4 && nal[0] & 31 == 7).context("Нет SPS.")?;
@@ -465,6 +479,14 @@ mod tests {
         assert_eq!(stats.congestion, 1);
         pressure.sample(0., &mut stats);
         assert_eq!(stats.backlog, 0.);
+    }
+
+    #[test]
+    fn late_join_requires_idr_and_both_headers_in_order() {
+        let frame = [0,0,1,0x67,0x42,0x80,0x1f,0,0,1,0x68,0x11,0,0,1,0x65,0x33];
+        assert!(independent(&frame));
+        assert!(!independent(&frame[7..]));
+        assert!(!independent(&frame[..12]));
     }
 
     #[test]

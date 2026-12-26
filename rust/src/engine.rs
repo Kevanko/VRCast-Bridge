@@ -58,7 +58,9 @@ struct Shared {
 
 enum Action {
     Play(Source),
+    Screen,
     Next(Option<Source>),
+    Tracks(String,Value),
     Pause,
     Resume,
     Seek(f64),
@@ -139,7 +141,15 @@ impl Engine {
         self.dispatch(Action::Next(next)).await
     }
 
-    pub async fn screen(&self) -> Result<()> { self.dispatch(Action::Play(Source::Screen)).await }
+    pub async fn screen(&self) -> Result<()> { self.dispatch(Action::Screen).await }
+
+    /// Apply a resolved track selection without replacing a source that was
+    /// opened while the library was reading metadata or locating subtitles.
+    pub async fn replace_tracks(&self, id: String, media: Value) -> Result<()> {
+        ensure!(!id.is_empty() && media.is_object(), "Некорректный выбор дорожек.");
+        self.dispatch(Action::Tracks(id,ffmpeg::tracks(&media))).await
+    }
+
     pub async fn pause(&self) -> Result<()> { self.dispatch(Action::Pause).await }
     pub async fn resume(&self) -> Result<()> { self.dispatch(Action::Resume).await }
 

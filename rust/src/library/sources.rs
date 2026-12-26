@@ -32,9 +32,10 @@ pub(super) enum Addition {
 }
 
 pub(super) async fn page(request: RequestBuilder) -> Result<Vec<u8>> {
-    let mut response = request.timeout(Duration::from_secs(20)).send().await
+    let mut response = request.timeout(Duration::from_secs(12)).send().await
         .map_err(|_| anyhow::anyhow!("Сайт не ответил."))?;
     ensure!(response.status().is_success(), "Сайт ответил {}.", response.status().as_u16());
+    ensure!(response.content_length().is_none_or(|n| n <= PAGE_LIMIT as u64), "Ответ сайта слишком велик.");
     let mut data = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|_| anyhow::anyhow!("Ответ сайта прервался."))? {
         ensure!(data.len() + chunk.len() <= PAGE_LIMIT, "Ответ сайта слишком велик.");
@@ -70,8 +71,13 @@ pub(super) fn spotify_links(raw: &str) -> Vec<(String, String)> {
 }
 
 fn last_cover(entries: &Value) -> Option<&str> {
-    let url = entries.as_array()?.last()?["url"].as_str()?;
-    (url.starts_with("https://") && web_url(url).is_some()).then_some(url)
+    entries.as_array()?.iter().rev().filter_map(|entry| entry["url"].as_str())
+        .find(|url| url.starts_with("https://") && url.len() <= 2000 && web_url(url).is_some())
+}
+
+fn artwork(data: &Value) -> Option<&str> {
+    data["thumbnail"].as_str().filter(|url| url.len() <= 2000 && web_url(url).is_some())
+        .or_else(|| last_cover(&data["thumbnails"]))
 }
 
 pub(super) fn spotify_page(html: &str) -> Result<(String, Vec<Value>)> {
@@ -148,26 +154,41 @@ async fn extractor(layout: &Layout, args: &[&str], url: &str) -> Result<Value> {
     ensure!(web_url(url).is_some(), "Вставьте полную ссылку с http:// или https://");
     let mut cmd = layout.command("yt-dlp")?;
     cmd.args(["--ignore-config", "--no-warnings", "--no-progress", "--dump-single-json",
-        "--socket-timeout", "18", "--playlist-end", "2001"]).args(args).arg("--").arg(url);
-    let data = output(&mut cmd, 75, 32 * 1024 * 1024, "Не удалось получить сведения о видео. Попробуйте прямую ссылку на файл.").await?;
-    serde_json::from_slice(&data).context("Не удалось прочитать ответ загрузчика видео.")
+        "--socket-timeout", "10", "--extractor-retries", "1", "--retries", "1",
+        "--playlist-end", "2001"]).args(args).arg("--").arg(url);
+    let seconds = if args.contains(&"--flat-playlist") { 45 } else { 23 };
+    let data = output(&mut cmd, seconds, 32 * 1024 * 1024, "Не удалось получить сведения о видео. Попробуйте прямую ссылку на файл.").await?;
+    // Playlist JSON may be tens of MiB. Never parse that on a runtime worker
+    // shared with the live transport and its time-sensitive audio producer.
+    tokio::task::spawn_blocking(move ||
+        serde_json::from_slice(&data).context("Не удалось прочитать ответ загрузчика видео.")
+    ).await?
 }
 
 pub(super) fn playlist(flat: &Value, url: &Url) -> Result<Vec<Value>> {
     let mut candidates = flat["entries"].as_array().into_iter().flatten().filter(|e| e.is_object()).collect::<Vec<_>>();
-    if candidates.is_empty() { candidates.push(flat); }
+    let list = flat["entries"].is_array();
+    if !list { candidates.push(flat); }
     ensure!(candidates.len() <= MAX_ITEMS, "За один раз можно добавить до {MAX_ITEMS} видео.");
     let youtube = url.host_str().is_some_and(|host| host == "youtu.be" || host == "youtube.com" || host.ends_with(".youtube.com"));
     let mut rows = Vec::with_capacity(candidates.len());
     for candidate in candidates {
-        let mut source = candidate["webpage_url"].as_str().or_else(|| candidate["url"].as_str()).unwrap_or(url.as_str()).to_owned();
-        if web_url(&source).is_none() && youtube
-            && let Some(video) = candidate["id"].as_str().filter(|s| super::queue::safe_id(s))
-        {
-            source = format!("https://www.youtube.com/watch?v={video}");
-        }
-        let title = candidate["title"].as_str().or_else(|| flat["title"].as_str()).unwrap_or(&source);
-        let thumbnail = candidate["thumbnail"].as_str().or_else(|| last_cover(&candidate["thumbnails"])).unwrap_or_default();
+        // A single extraction's url may be a temporary CDN stream. Keep the
+        // permanent watch page in a persisted queue, never its expiring URL.
+        let source = if let Some(page) = candidate["webpage_url"].as_str().filter(|s| web_url(s).is_some()) {
+            page.to_owned()
+        } else if !list {
+            url.to_string()
+        } else if youtube && let Some(video) = candidate["id"].as_str().filter(|s| super::queue::safe_id(s)) {
+            format!("https://www.youtube.com/watch?v={video}")
+        } else if let Some(page) = candidate["url"].as_str().filter(|s| web_url(s).is_some()) {
+            page.to_owned()
+        } else {
+            continue;
+        };
+        let title = candidate["title"].as_str().filter(|v| !v.trim().is_empty())
+            .or_else(|| flat["title"].as_str()).unwrap_or(&source);
+        let thumbnail = artwork(candidate).unwrap_or_default();
         if let Some(item) = normalize(&json!({
             "sourceUrl": source, "title": title, "duration": candidate["duration"], "thumbnail": thumbnail
         }), true) {
@@ -219,9 +240,14 @@ pub(super) async fn add(layout: &Layout, client: &Client, body: &Value, pending:
         }
         let flat = match extractor(layout, &args, raw).await {
             Ok(flat) => flat,
-            Err(_) => extractor(layout, &["--force-generic-extractor"], raw).await?,
+            Err(_) => {
+                args.push("--force-generic-extractor");
+                extractor(layout, &args, raw).await?
+            }
         };
-        (flat["title"].as_str().unwrap_or_default().to_owned(), playlist(&flat, &url)?, single)
+        tokio::task::spawn_blocking(move || -> Result<_> {
+            Ok((flat["title"].as_str().unwrap_or_default().to_owned(), playlist(&flat, &url)?, single))
+        }).await??
     } else {
         let (title, items) = spotify(client, links).await?;
         (title, items, false)
@@ -302,21 +328,36 @@ fn safe_headers(value: &Value) -> Value {
 
 pub(super) fn format_media(data: &Value, item: &Value) -> Result<Value> {
     let formats = data["requested_formats"].as_array().map(Vec::as_slice).unwrap_or_default();
-    let video = formats.iter().find(|f| active_codec(&f["vcodec"]));
-    let audio = formats.iter().find(|f| active_codec(&f["acodec"]));
     let url = |v: &Value| v["url"].as_str().filter(|s| web_url(s).is_some()).map(str::to_owned);
-    let combined = formats.is_empty().then(|| url(data)).flatten();
-    let video_url = video.and_then(url);
-    let audio_url = audio.and_then(url);
+    let video = formats.iter().find(|f| active_codec(&f["vcodec"]) && url(f).is_some());
+    let audio = formats.iter().find(|f| active_codec(&f["acodec"]) && url(f).is_some());
+    let mut video_url = video.and_then(url);
+    let mut audio_url = audio.and_then(url);
+    let combined = if video_url == audio_url && video_url.is_some() {
+        audio_url = None;
+        video_url.take()
+    } else if video_url.is_none() && audio_url.is_none() {
+        url(data).or_else(|| formats.iter().find_map(url))
+    } else { None };
     ensure!(combined.is_some() || video_url.is_some() || audio_url.is_some(), "Нет доступной ссылки на поток.");
+    let codec = |field: &str, fallback: &str| {
+        match data[field].as_str().filter(|value| !value.is_empty()) {
+            Some(codec) => codec != "none",
+            None => item[fallback] != false,
+        }
+    };
+    let has_video = video.is_some() || (combined.is_some() && codec("vcodec", "hasVideo"));
+    let has_audio = audio.is_some() || (combined.is_some() && codec("acodec", "hasAudio"));
+    ensure!(has_audio || has_video, "В потоке нет видео или звука.");
     let headers = video.and_then(|v| v.get("http_headers")).or_else(|| audio.and_then(|a| a.get("http_headers")))
         .unwrap_or(&data["http_headers"]);
     let mut media = json!({
-        "title": data.get("title").unwrap_or(&item["title"]),
-        "duration": data.get("duration").filter(|v| !v.is_null()).unwrap_or(&item["duration"]),
+        "title": data["title"].as_str().filter(|t| !t.trim().is_empty()).map(|s| truncate(s, 500))
+            .map(Value::String).unwrap_or_else(|| item["title"].clone()),
+        "duration": number(&data["duration"]).filter(|n| *n > 0.).or_else(|| number(&item["duration"])),
+        "thumbnail": artwork(data).or_else(|| item["thumbnail"].as_str()),
         "combinedUrl": combined, "videoUrl": video_url, "audioUrl": audio_url,
-        "hasVideo": video_url.is_some() || active_codec(&data["vcodec"]),
-        "hasAudio": audio_url.is_some() || active_codec(&data["acodec"]),
+        "hasVideo": has_video, "hasAudio": has_audio,
         "headers": safe_headers(headers), "cached": false, "live": data["is_live"] == true
     });
     media::controls(item, &mut media);

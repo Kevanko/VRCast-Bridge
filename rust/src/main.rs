@@ -15,6 +15,7 @@ mod settings;
 mod setup;
 mod shell;
 mod tray;
+mod tracks;
 #[cfg(feature="qa")]
 mod probe;
 
@@ -87,6 +88,7 @@ impl Render for Bridge {
             window.request_animation_frame();
         }
         self.push_view(window,cx);
+        self.watch_tracks();
         let mut frame=if self.setup.is_some(){self.setup_frame(window)}
             else if waiting{self.startup_frame(window,cx.reduce_motion())}
             else{self.compose(window)};

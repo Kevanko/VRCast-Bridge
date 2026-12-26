@@ -85,7 +85,14 @@ async fn preview_pipeline() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let tools = Tools { data:dir.path().to_path_buf(),directory:dir.path().join("tools") };
     let file = dir.path().join("личный просмотр.mp4");
-    synthesize(&tools, &file).await?;
+    let original = dir.path().join("original.mp4");
+    synthesize(&tools,&original).await?;
+    let mut tracks = tools.ffmpeg();
+    tracks.args(ffmpeg::base()).arg("-i").arg(&original).args(["-f","lavfi","-i",ffmpeg::SILENCE,
+        "-map","0:v","-map","0:a","-map","1:a","-c","copy","-c:a:1","aac","-t","6"]).arg(&file);
+    ensure!(ffmpeg::collect(tracks,None,10).await?.status.success(),"dual audio fixture");
+    let sidecar = file.with_extension("srt");
+    std::fs::write(&sidecar,"1\n00:00:02,100 --> 00:00:03,000\nVRCast subtitle marker\n\n")?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let config = settings(listener.local_addr()?.port());
     let engine = Engine::new(tools.data, tools.directory, config)?;
@@ -118,6 +125,22 @@ async fn preview_pipeline() -> Result<()> {
     ensure!(seek["localPreview"]["elapsed"] == 2.5 && seek["localPreview"]["paused"] == true);
     let reference = engine.preview_frame().context("local seek frame")?.2;
     ensure!(first != reference);
+    let mut selected = media.clone();
+    selected["audioTrack"] = json!(1);
+    selected["subtitle"] = json!({"kind":"external","path":sidecar});
+    selected["subStyle"] = json!("large");
+    engine.replace_tracks("other".into(),selected.clone()).await?;
+    ensure!(engine.preview_frame().is_some_and(|(_,_,p)| p.as_ptr() == reference.as_ptr()));
+    engine.replace_tracks("file".into(),selected.clone()).await?;
+    let labelled = wait_for(&engine,"local subtitle",8,ready).await?;
+    let subtitle = engine.preview_frame().context("private subtitle frame")?.2;
+    let changed = |a:&[u8],b:&[u8]|a.iter().zip(b).filter(|(x,y)|x.abs_diff(**y)>55).count();
+    ensure!(changed(&reference,&subtitle)>1000,"missing subtitle at private paused position");
+    ensure!(labelled["localPreview"]["paused"] == true && labelled["localPreview"]["elapsed"] == 2.5);
+    ensure!(engine.state.monitor.test_audio().await? < 0.001,"private audio track did not change");
+    engine.replace_tracks("file".into(),media.clone()).await?;
+    wait_for(&engine,"clear local subtitle",8,ready).await?;
+    ensure!(engine.preview_frame().is_some_and(|(_,_,p)| p == reference));
     engine.play("live".into(), media.clone(),0.).await?;
     ensure!(engine.status()["localPreview"].is_null());
     ensure!(engine.local_open("file".into(), media.clone()).await.is_err());
@@ -137,6 +160,21 @@ async fn preview_pipeline() -> Result<()> {
     ensure!(mae < 8., "Wrong paused frame, BGRA MAE {mae:.3}");
     sleep(Duration::from_millis(330)).await;
     ensure!(engine.preview_frame().is_some_and(|(_,_,frame)|frame.as_ptr() == picture.as_ptr()));
+    let revision = engine.status()["playback"]["revision"].clone();
+    engine.replace_tracks("file".into(),selected.clone()).await?;
+    ensure!(engine.status()["playback"]["revision"] == revision);
+    engine.replace_tracks("live".into(),selected.clone()).await?;
+    let labelled = wait_for(&engine,"air subtitle",8,frozen).await?;
+    ensure!(labelled["playback"]["paused"] == true && labelled["progress"]["elapsed"] == 2.5);
+    let marked = engine.preview_frame().context("broadcast subtitle frame")?.2;
+    ensure!(changed(&picture,&marked)>1000, "missing subtitle on air");
+    engine.replace_tracks("live".into(),selected).await?;
+    ensure!(engine.status()["playback"]["revision"] == labelled["playback"]["revision"]);
+    engine.resume().await?;
+    wait_for(&engine,"resume with tracks",8,|v| v["progress"]["elapsed"].as_f64().is_some_and(|s|s > 2.8)).await?;
+    engine.replace_tracks("live".into(),media.clone()).await?;
+    let playing = wait_for(&engine,"live track switch",8,|v|v["playback"]["busy"] == false).await?;
+    ensure!(playing["playback"]["paused"] == false && playing["progress"]["elapsed"].as_f64().is_some_and(|s|s>2.8));
     engine.preview_options(false,false);
     ensure!(engine.preview_frame().is_none());
     engine.stop().await?;
@@ -150,7 +188,7 @@ async fn preview_pipeline() -> Result<()> {
     engine.local_control("stop",0.).await?;
     ensure!(engine.status()["localPreview"].is_null());
     engine.shutdown().await?;
-    println!("PREVIEW 800x450 BGRA, pause, hidden, play, seek, private/public isolation, stereo peak={peak:.5}, frozen_frame_mae={mae:.3}");
+    println!("PREVIEW 800x450 BGRA, pause, hidden, play, seek, live/private track and subtitle switch, stereo peak={peak:.5}, frozen_frame_mae={mae:.3}");
     Ok(())
 }
 
@@ -160,6 +198,7 @@ async fn encoded_bitrate() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let tools = Tools { data:dir.path().to_path_buf(),directory:dir.path().join("tools") };
     let capabilities = ffmpeg::Features::detect(&tools).await;
+    ffmpeg::probe_encoder(&tools,profile::Encoder::Cpu).await?;
     let mut previous = 0.;
     for rate in [1500,2500,4500,8000] {
         let config = json!({"outputMode":"local","quality":"720p","fps":60,"encoderMode":"cpu","videoBitrate":rate});

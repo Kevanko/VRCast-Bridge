@@ -82,12 +82,29 @@ fn validate_source(settings: &Value) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn needs_restart(previous: &Value, next: &Value) -> bool {
-    let keys = ["captureMode", "captureMonitorId", "captureWindowHandle", "regionX", "regionY",
-        "regionWidth", "regionHeight", "audioMode", "captureAudioDevice", "audioOutputId",
-        "audioProcessId", "muteDevice"];
-    keys.iter().any(|key| previous[*key] != next[*key])
-        || ((!cfg!(windows) || audio_mode(next) == "device") && previous["captureVolume"] != next["captureVolume"])
+const SELECTION: [&str; 12] = [
+    "captureMode", "captureMonitorId", "captureWindowHandle", "regionX", "regionY",
+    "regionWidth", "regionHeight", "audioMode", "captureAudioDevice", "audioOutputId",
+    "audioProcessId", "muteDevice",
+];
+
+/// Selection belongs to the explicit start/apply command. Config saves may
+/// update an incomplete draft while the previous window remains on air.
+pub(super) fn selection(config: &Value) -> Value {
+    Value::Object(SELECTION.into_iter().map(|k|(k.to_owned(),config[k].clone())).collect())
+}
+
+pub(super) fn apply_selection(config: &mut Value, selected: &Value) {
+    for key in SELECTION { config[key] = selected[key].clone(); }
+}
+
+pub(super) fn changed(selected: &Value, draft: &Value) -> bool {
+    SELECTION.into_iter().any(|key| selected[key] != draft[key])
+}
+
+pub(super) fn gain_restart(selected: &Value, before: &Value, after: &Value) -> bool {
+    audio_mode(selected) != "none" && (!cfg!(windows) || audio_mode(selected) == "device")
+        && before["captureVolume"] != after["captureVolume"]
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -412,8 +429,18 @@ mod tests {
         let a = json!({"captureMode":"window","captureWindowHandle":"18400","audioMode":"process","audioProcessId":"12"});
         let mut b = a.clone();
         b["videoBitrate"] = json!(8000);
-        assert!(!needs_restart(&a, &b));
+        assert!(!changed(&a, &b));
         b["audioProcessId"] = json!("13");
-        assert!(needs_restart(&a, &b));
+        assert!(changed(&a, &b));
+        let selected = selection(&a);
+        for field in SELECTION {
+            let mut draft = a.clone();
+            draft[field] = json!("different");
+            draft["captureVolume"] = json!(1.75);
+            assert!(changed(&selected, &draft));
+            apply_selection(&mut draft,&selected);
+            assert!(!changed(&a,&draft));
+            assert_eq!(draft["captureVolume"],1.75);
+        }
     }
 }

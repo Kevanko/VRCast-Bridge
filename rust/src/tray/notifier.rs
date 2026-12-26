@@ -187,18 +187,26 @@ async fn serve(builder: Builder<'_>, live: Live, events: Sender<Event>, xid: u32
 }
 
 async fn watch(connection: &Connection, available: Availability) -> Result<()> {
-    let watcher = Proxy::new(connection, WATCHER, WATCHER_PATH, WATCHER).await?;
+    // Some shells announce a host change only via the two StatusNotifier
+    // signals. A cached Properties.Get would retain a disappeared panel.
+    let watcher: Proxy<'_> = zbus::proxy::Builder::new(connection)
+        .destination(WATCHER)?.path(WATCHER_PATH)?.interface(WATCHER)?
+        .cache_properties(zbus::proxy::CacheProperties::No).build().await?;
     let mut owner = watcher.receive_owner_changed().await?;
     let mut enabled = watcher.receive_signal("StatusNotifierHostRegistered").await?;
     let mut disabled = watcher.receive_signal("StatusNotifierHostUnregistered").await?;
+    let mut registered = false;
     loop {
-        let registered = watcher.call_method("RegisterStatusNotifierItem", &(ITEM,)).await.is_ok();
+        if !registered {
+            registered = watcher.call_method("RegisterStatusNotifierItem", &(ITEM,)).await.is_ok();
+        }
         let active = registered && watcher.get_property::<bool>("IsStatusNotifierHostRegistered")
             .await.unwrap_or(false);
         available.update(active);
         tokio::select! {
             result = owner.next() => {
                 if result.is_none() { break; }
+                registered = false;
                 available.update(false);
             }
             result = enabled.next() => if result.is_none() { break; },
@@ -239,20 +247,30 @@ mod tests {
         assert!(icon().iter().all(|(w,h,p)| p.len() == (*w * *h * 4) as usize));
     }
 
-    struct Watcher(Sender<String>);
+    struct Watcher {
+        items: Sender<String>,
+        host: Arc<AtomicBool>,
+        reads: Sender<bool>,
+    }
     #[zbus::interface(name = "org.kde.StatusNotifierWatcher")]
     impl Watcher {
         #[zbus(property)]
-        fn is_status_notifier_host_registered(&self) -> bool { true }
+        fn is_status_notifier_host_registered(&self) -> bool {
+            let present = self.host.load(Ordering::Acquire);
+            let _ = self.reads.try_send(present);
+            present
+        }
         fn register_status_notifier_item(&self, service: &str) {
-            let _ = self.0.try_send(service.to_owned());
+            let _ = self.items.try_send(service.to_owned());
         }
     }
 
     async fn exercise(address: &str) -> Result<()> {
-        let (tx, registered) = async_channel::bounded(2);
+        let (items, registered) = async_channel::bounded(2);
+        let (reads, observed) = async_channel::bounded(4);
+        let host = Arc::new(AtomicBool::new(true));
         let desktop = Builder::address(address)?.name(WATCHER)?
-            .serve_at(WATCHER_PATH, Watcher(tx))?.build().await?;
+            .serve_at(WATCHER_PATH, Watcher { items, reads, host:host.clone() })?.build().await?;
         let (commands, rx) = async_channel::bounded(8);
         let active = Arc::new(AtomicBool::new(false));
         let state = Availability { ready:active.clone(), events:commands.clone() };
@@ -260,6 +278,7 @@ mod tests {
         let unique = app.unique_name().unwrap().to_string();
         let observer = tokio::spawn(async move { watch(&app, state).await });
         assert_eq!(registered.recv().await?, ITEM);
+        assert!(observed.recv().await?);
         let item = Proxy::new(&desktop, unique.as_str(), ITEM, "org.kde.StatusNotifierItem").await?;
         assert_eq!(item.get_property::<String>("Title").await?, TITLE);
         assert_eq!(item.get_property::<OwnedObjectPath>("Menu").await?.as_str(), MENU);
@@ -276,6 +295,18 @@ mod tests {
         assert!(matches!(rx.recv().await?, Event::Show));
         assert!(matches!(rx.recv().await?, Event::Quit));
         assert!(active.load(Ordering::Acquire));
+        host.store(false, Ordering::Release);
+        desktop.emit_signal(None::<&str>, WATCHER_PATH, WATCHER,
+            "StatusNotifierHostUnregistered", &()).await?;
+        assert!(matches!(rx.recv().await?, Event::Lost));
+        assert!(!observed.recv().await?);
+        assert!(!active.load(Ordering::Acquire));
+        host.store(true, Ordering::Release);
+        desktop.emit_signal(None::<&str>, WATCHER_PATH, WATCHER,
+            "StatusNotifierHostRegistered", &()).await?;
+        assert!(observed.recv().await?);
+        while !active.load(Ordering::Acquire) { tokio::task::yield_now().await; }
+        assert!(registered.try_recv().is_err(), "duplicate item on panel restart");
         drop(menu);
         drop(item);
         desktop.close().await?;

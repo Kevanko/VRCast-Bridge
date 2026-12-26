@@ -49,6 +49,7 @@ impl Library {
         let generation = self.0.warm_generation.clone();
         let user_action = generation.fetch_add(1, Ordering::Relaxed) + 1;
         if std::env::var_os("VRCAST_NO_PREFETCH").is_some()
+            || std::env::var("VRCAST_OFFLINE").as_deref() == Ok("1")
             || tokio::runtime::Handle::try_current().is_err()
         {
             return;
@@ -107,11 +108,19 @@ impl Library {
                     result = cache::download(&layout, &client, &item, &snap.config, playing) => result
                 };
                 drop(job);
-                if result.is_err() {
-                    state.lock().unwrap().failed(&key);
-                    continue;
+                match result {
+                    Ok((path, stamp, info, start)) => {
+                        let mut cache = state.lock().unwrap();
+                        cache.backoff.remove(&key);
+                        if let Some(stamp) = stamp {
+                            cache.store_inspection(path, stamp, info, Some(start));
+                        }
+                    }
+                    Err(_) => {
+                        state.lock().unwrap().failed(&key);
+                        continue;
+                    }
                 }
-                state.lock().unwrap().backoff.remove(&key);
                 let Some(task) = weak.upgrade().map(|shared| Library(shared).refresh_storage(false)) else { return };
                 let _ = task.await;
             }
@@ -216,6 +225,7 @@ impl Library {
                     }
                 } else if row["search"].is_string() && thumb.is_empty()
                     && std::env::var_os("VRCAST_NO_PREFETCH").is_none()
+                    && std::env::var("VRCAST_OFFLINE").as_deref() != Ok("1")
                 {
                     if state.lock().unwrap().preview_retry.get(id).is_some_and(|until| *until > Instant::now()) { continue; }
                     let cover = tokio::select! {
@@ -295,11 +305,8 @@ fn prefetch(queue: &[Value], playing: Option<&str>, broadcasting: bool, mode: &V
     let Some(id) = playing else {
         return queue.iter().take(4).filter(|item| cache::eligible(item)).cloned().collect();
     };
-    if mode == "one" { return vec![]; }
-    let current = queue::position(queue, id).ok();
-    let index = current.map_or(0, |i| i + 1);
-    let next = queue.get(index).or_else(|| if mode == "all" { queue.first() } else { None });
-    let current = current.map(|i| &queue[i]["sourceUrl"]);
+    let next = queue::successors(queue, id, mode).find(|item| item["unavailable"] != true);
+    let current = queue::position(queue, id).ok().map(|i| &queue[i]["sourceUrl"]);
     next.filter(|item| cache::eligible(item) && Some(&item["sourceUrl"]) != current)
         .cloned().into_iter().collect()
 }

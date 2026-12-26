@@ -19,7 +19,7 @@ use super::{
 #[derive(Clone)]
 pub(super) enum Source {
     Queue { id: String, media: Value, position: f64 },
-    Screen,
+    Screen(Value),
 }
 
 impl Source {
@@ -33,11 +33,24 @@ impl Source {
     }
 
     pub fn id(&self) -> &str {
-        match self { Self::Queue { id, .. } => id, Self::Screen => "" }
+        match self { Self::Queue { id, .. } => id, Self::Screen(_) => "" }
     }
 
     pub fn kind(&self) -> &'static str {
-        match self { Self::Queue { .. } => "queue", Self::Screen => "screen" }
+        match self { Self::Queue { .. } => "queue", Self::Screen(_) => "screen" }
+    }
+
+    pub fn capture(&self) -> Option<&Value> {
+        match self { Self::Screen(selected) => Some(selected), _ => None }
+    }
+
+    pub fn replace_tracks(&mut self, target: &str, selection: &Value) -> bool {
+        let Self::Queue { id,media,.. } = self else { return false; };
+        if id.as_str() != target || ffmpeg::tracks(media) == *selection { return false; }
+        for key in ["audioTrack","subtitle","subStyle"] {
+            media[key] = selection[key].clone();
+        }
+        true
     }
 
     pub fn duration(&self) -> Option<f64> {
@@ -51,7 +64,7 @@ impl Source {
     }
 
     pub fn position(&self) -> f64 {
-        match self { Self::Queue { position, .. } => *position, Self::Screen => 0. }
+        match self { Self::Queue { position, .. } => *position, Self::Screen(_) => 0. }
     }
 
     pub fn seek(&mut self, value: f64) {
@@ -143,7 +156,9 @@ async fn classify(mut stderr: impl AsyncRead + Unpin) -> (String, bool) {
 async fn process(setup: Setup, source: Source, sender: &mpsc::Sender<Message>) -> Result<()> {
     let Setup { settings, tools, profile, features, audio } = setup;
     let (mut child, control, _guards, visibility) = match source {
-        Source::Screen => {
+        Source::Screen(selected) => {
+            let mut settings = settings;
+            screen::apply_selection(&mut settings,&selected);
             let (child, guards, visibility) = screen::spawn(&tools, &settings, profile, features, &audio).await?;
             (child, None, Some(guards), visibility)
         }
@@ -200,14 +215,14 @@ impl Still {
     pub async fn build(tools: &Tools, p: Profile, features: Features, image: &[u8]) -> Result<Self> {
         let mut args = ffmpeg::base();
         ffmpeg::push(&mut args, &["-framerate", &p.fps.to_string(), "-f", "image2pipe", "-i", "pipe:0"]);
-        Self::encode(tools,p,features,args,"",Some(image)).await
+        Self::encode(tools,p,features,args,("",None),Some(image)).await
     }
 
     async fn encode(
-        tools: &Tools, p: Profile, features: Features, args: Vec<String>, filter: &str, input: Option<&[u8]>,
+        tools: &Tools, p: Profile, features: Features, args: Vec<String>, filter: (&str,Option<u64>), input: Option<&[u8]>,
     ) -> Result<Self> {
         let mut cmd = tools.ffmpeg();
-        cmd.args(ffmpeg::still(args,p,features,filter));
+        cmd.args(ffmpeg::still(args,p,features,filter.0,filter.1));
         let output = ffmpeg::collect(cmd,input,8).await?;
         ensure!(output.status.success(), "FFmpeg не подготовил заставку.");
         let mut parser = Parser::default();
@@ -276,15 +291,14 @@ pub(super) async fn frozen(
     ffmpeg::push(&mut args,&["-threads","1"]);
     let local = ffmpeg::media_source(&media).filter(|s| Path::new(s).is_absolute());
     let mut filter = String::new();
+    let mut bitmap = None;
     let input = if media["hasVideo"] == false {
         ffmpeg::push(&mut args,&["-f","lavfi","-i","color=c=0x080611:s=32x18"]);
         None
     } else if (from_file || gop.is_none()) && local.is_some() {
         let path = local.as_deref().unwrap_or_default();
         ffmpeg::push(&mut args,&["-ss",&format!("{position:.3}"),"-protocol_whitelist","file,pipe","-i",path]);
-        if media["subtitle"]["bitmap"] != true && let Some(sub) = ffmpeg::subtitles(&media,path) {
-            filter = format!("setpts=PTS+{position:.3}/TB,{sub},");
-        }
+        (filter,bitmap) = ffmpeg::preview_subtitles(&media,path,position);
         None
     } else {
         let bytes = gop.context("Стоп-кадр ещё не получен.")?;
@@ -295,7 +309,7 @@ pub(super) async fn frozen(
         filter = format!("trim=start_frame={}:end_frame={frames},", frames - 1);
         Some(bytes)
     };
-    Still::encode(&setup.tools,setup.profile,setup.features,args,&filter,input.as_deref()).await
+    Still::encode(&setup.tools,setup.profile,setup.features,args,(&filter,bitmap),input.as_deref()).await
 }
 
 #[derive(Default)]
@@ -314,6 +328,22 @@ impl Failures {
 mod tests {
     use serde_json::json;
     use super::*;
+
+    #[test]
+    fn late_track_resolution_only_changes_matching_track_settings() {
+        let media = json!({"combinedUrl":"original","duration":8,"audioTrack":1});
+        let mut next = Source::from_media("id".into(),media,3.8).unwrap();
+        let choice = ffmpeg::tracks(&json!({"combinedUrl":"other","duration":1,"subtitle":{"kind":"embedded","index":2}}));
+        assert!(!next.replace_tracks("other",&choice));
+        assert!(next.replace_tracks("id",&choice));
+        assert!(!next.replace_tracks("id",&choice));
+        let Source::Queue{media,position,..} = next else { panic!() };
+        assert_eq!(media["combinedUrl"],"original");
+        assert_eq!(media["duration"],8);
+        assert_eq!(media["audioTrack"],0);
+        assert_eq!(media["subtitle"]["index"],2);
+        assert_eq!(position,3.8);
+    }
 
     #[test]
     fn retries_are_bounded_and_live_sources_cannot_be_seeked() {

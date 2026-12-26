@@ -208,22 +208,34 @@ impl Bridge{
         f.hit("queueScroll",r,Role::Scroll,true,"");
         let queue=self.ui.queue();
         let length=queue.len();
-        let limit=(length as f32*64.+20.-r.h).max(0.);
+        let card=crate::tracks::Card::from(&self.ui);
+        let extra=card.as_ref().map_or(0.,|c|c.height);
+        let focus=card.as_ref().map_or(usize::MAX,|c|c.index);
+        let limit=(length as f32*64.+extra+20.-r.h).max(0.);
         self.scroll_limits.insert("queueScroll".into(),limit);
         let scroll=self.ui.scroll.get("queueScroll").copied().unwrap_or(0.).min(limit);
-        let first=(scroll/64.) as usize;
-        let count=(r.h/64.).ceil() as usize+2;
+        let first=((scroll-extra).max(0.)/64.) as usize;
+        let count=((r.h+extra)/64.).ceil() as usize+2;
         for (i,item) in queue.iter().enumerate().skip(first).take(count){
             let id=string(&item["id"],"");
             let name=string(&item["title"],string(&item["url"],"Видео"));
-            let row=r.inset(12.,0.).row(12.+i as f32*64.-scroll,60.);
-            let playing=self.ui.status["currentId"]==id;
-            let selected=self.ui.selected==id;
+            let y=12.+i as f32*64.-scroll+if i>focus{extra}else{0.};
+            let block=r.inset(12.,0.).row(y,60.+if i==focus{extra}else{0.});
+            if !block.intersect(f.clip).visible(){continue;}
+            let row=block.row(0.,60.);
+            let playing=self.ui.running() && self.ui.status["currentId"]==id;
+            let selected=!self.ui.running() && self.ui.selected==id;
             let key=format!("item:{id}");
             let hot=f.hover.ends_with(&format!(":{id}"));
             f.hit(&key,row,Role::Row,true,name);
-            if playing || selected{f.plate(row,12.,p.accent_soft,1.,p.accent_line);}
-            else if hot{f.fill(row,12.,p.surface);}
+            if playing || selected{
+                if f.midnight(){
+                    f.plate(block,12.,gpui::linear_gradient(90.,
+                        gpui::linear_color_stop(rgba(0x8a5cff29),0.),
+                        gpui::linear_color_stop(rgba(0x8a5cff0a),1.)),1.,rgba(0xaa8cff47));
+                }else{f.plate(block,12.,p.accent_soft,1.,p.accent_line);}
+                if selected || f.midnight(){f.fill(block.left(3.).inset(0.,7.),1.5,p.accent);}
+            }else if hot{f.plate(block,12.,if f.midnight(){rgba(0x9eacff0d)}else{p.surface},1.,p.edge);}
             let index=row.col(8.,16.);
             if hot{
                 let grip=format!("grip:{id}");
@@ -256,11 +268,26 @@ impl Bridge{
             }
             let title=row.skip(112.).trim(40.);
             f.text(title.row(11.,18.),name,14.,if playing{600.}else{500.},p.text);
-            let caption=if playing{"В эфире".into()}else if selected{"Выбрано".into()}
-                else if item["duration"].as_f64().unwrap_or(0.)>0.{elapsed(item["duration"].as_f64().unwrap())}
-                else{string(&item["source"],"Видео").to_owned()};
-            f.text(title.row(33.,16.),&caption,12.,400.,if playing{p.live_text}else if selected{p.accent_strong}else{p.muted});
-            f.button(&format!("remove:{id}"),row.end(40.).square(32.),"close","",Button::Plain,true,"Убрать из очереди");
+            let source=crate::tracks::source(item);
+            let (badge,color)=if item["unavailable"]==true{("недоступен — пропускается",p.danger)}
+                else if selected{("Начнётся с него",p.accent_strong)}
+                else if self.ui.local_preview==id && !playing{("Смотрите здесь",p.ok_text)}
+                else if self.ui.status["downloading"].get(id).is_some(){("Скачиваю…",p.muted)}
+                else{("",p.muted)};
+            let sub=title.row(33.,16.);
+            if badge.is_empty(){f.text(sub,&source,12.,400.,p.muted);}
+            else{
+                let width=f.measure(&source,12.,400.).min((sub.w-f.measure(badge,12.,400.)-16.).max(0.));
+                if width>10.{
+                    f.text(sub.left(width),&source,12.,400.,p.muted);
+                    f.fill(sub.col(width+6.,3.).square(3.),1.5,p.faint);
+                    f.text(sub.skip(width+15.),badge,12.,400.,color);
+                }else{f.text(sub,badge,12.,400.,color);}
+            }
+            f.button(&format!("remove:{id}"),row.end(37.).left(32.).square(32.),"close","",Button::Plain,true,"Убрать из очереди");
+            if let Some(card)=&card && card.index==i{
+                card.paint(f,block.row(59.,extra),self.ui.data["trackSaving"]!=true);
+            }
         }
         f.clip=old;
     }

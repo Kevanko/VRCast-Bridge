@@ -156,24 +156,64 @@ async fn timed_fixture(tools:&Tools,file:&Path) -> Result<()> {
     let mut cmd = tools.ffmpeg();
     // A white patch and a short 617 Hz signal start at the same instant.
     // Motion on the other half prevents an unrealistically cheap video.
+    // Floating point mod(2.3,1) can be slightly below .3. Use integer
+    // sample and picture indices so the source flash is never a frame late.
     let video = "testsrc2=size=854x480:rate=30:duration=6,drawbox=x=0:y=0:w=iw/2:h=ih:color=black:t=fill,\
-        drawbox=x=0:y=0:w=iw/2:h=ih:color=white:t=fill:enable='between(mod(t,1),0.3,0.44)'";
-    let audio = "aevalsrc='0.22*sin(2*PI*617*t)*between(mod(t,1),0.3,0.44)':s=48000:d=6";
+        drawbox=x=0:y=0:w=iw/2:h=ih:color=white:t=fill:enable='between(mod(n,30),9,13)'";
+    let audio = "aevalsrc='0.22*sin(2*PI*617*t)*between(mod(n,48000),14400,21119)':s=48000:d=6";
     cmd.args(["-hide_banner","-loglevel","error","-f","lavfi","-i",video,"-f","lavfi","-i",audio,
-        "-c:v","libx264","-preset","ultrafast","-threads","2","-c:a","aac","-ac","2","-y"]).arg(file);
+        "-c:v","libx264","-preset","ultrafast","-threads","2","-c:a","aac","-ac","2","-movflags","+faststart","-y"]).arg(file);
     let output = ffmpeg::collect(cmd,None,20).await?;
     ensure!(output.status.success(),"fixture: {}",String::from_utf8_lossy(&output.stderr));
     Ok(())
 }
 
-async fn rtsp_capture(tools:Tools, url:String) -> Result<Vec<u8>> {
+fn detectors(cmd: &mut tokio::process::Command) {
+    // Measure both tracks on the original presentation clock, before CFR
+    // resampling, zero-filling or zipping two independent raw byte streams.
+    cmd.args(["-map","0:v:0","-map","0:a:0","-vf",
+        "crop=32:32:iw/4:ih/2,blackdetect=d=0.1:pix_th=0.6,metadata=mode=print:key=lavfi.black_end",
+        "-af","silencedetect=n=0.03:d=0.1,ametadata=mode=print:key=lavfi.silence_end","-f","null","-"]);
+}
+
+fn inspect(label:&str,log:&[u8],baseline:bool) -> Result<()> {
+    let log = String::from_utf8_lossy(log);
+    let parse = |key:&str|log.lines().filter_map(|line|line.split_once(key)?.1
+        .split_ascii_whitespace().next()?.parse::<f64>().ok()).collect::<Vec<_>>();
+    let flashes = parse("lavfi.black_end=");
+    let tones = parse("lavfi.silence_end=");
+    println!("MARKERS {label} flashes_s={flashes:.3?} tones_s={tones:.3?}");
+    let mut offsets = Vec::new();
+    for t in tones.iter().filter(|t|**t>0.15) {
+        let nearest = flashes.iter().min_by(|a,b|(**a-t).abs().total_cmp(&(**b-t).abs()))
+            .context("missing decoded picture markers")?;
+        offsets.push((t-nearest)*1000.);
+    }
+    if baseline {
+        ensure!(offsets.len() == 6 && offsets.iter().all(|v|v.abs()<3.),"misaligned A/V source: {offsets:.1?}");
+        return Ok(());
+    }
+    check_offsets(label,&offsets)
+}
+
+async fn inspect_copy(tools:&Tools,label:&str,ts:&[u8],baseline:bool) -> Result<()> {
     let mut cmd = tools.ffmpeg();
-    cmd.args(["-hide_banner","-loglevel","error","-rtsp_transport","tcp",
+    cmd.args(ffmpeg::base()).args(["-loglevel","info","-nostats","-threads","1","-i","pipe:0"]);
+    detectors(&mut cmd);
+    let result = ffmpeg::collect(cmd,Some(ts),15).await?;
+    ensure!(result.status.success(),"marker decoder failed: {label}");
+    inspect(label,&result.stderr,baseline)
+}
+
+async fn rtsp_capture(tools:Tools, url:String) -> Result<(Vec<u8>,Vec<u8>)> {
+    let mut cmd = tools.ffmpeg();
+    cmd.args(ffmpeg::base()).args(["-loglevel","info","-nostats","-threads","1","-rtsp_transport","tcp",
         "-probesize","300000","-analyzeduration","300000","-i",&url,
-        "-t","13","-map","0:v:0","-map","0:a:0","-c","copy","-f","mpegts","pipe:1"]);
+        "-t","13","-map","0:v:0","-map","0:a:0","-c","copy","-f","mpegts","pipe:1","-t","13"]);
+    detectors(&mut cmd);
     let output = ffmpeg::collect(cmd,None,25).await?;
     ensure!(output.status.success() && !output.stdout.is_empty(),"RTSP capture failed");
-    Ok(output.stdout)
+    Ok((output.stdout,output.stderr))
 }
 
 fn onsets(values:impl Iterator<Item=bool>, rate:f64) -> Vec<f64> {
@@ -211,7 +251,11 @@ async fn decoded(tools:&Tools,label:&str,ts:&[u8]) -> Result<()> {
             .context("no decoded flashes")?;
         differences.push((tone-nearest)*1000.);
     }
-    ensure!(differences.len() >= 8, "too few markers in {label}: {flashes:.3?} {tones:.3?}");
+    check_offsets(label,&differences)
+}
+
+fn check_offsets(label:&str,differences:&[f64]) -> Result<()> {
+    ensure!(differences.len() >= 8, "too few markers in {label}: {differences:.2?}");
     let early = percentile(&differences[..4],0.5);
     let late = percentile(&differences[differences.len()-4..],0.5);
     let peak = differences.iter().map(|d| d.abs()).fold(0.,f64::max);
@@ -226,6 +270,7 @@ pub(in super::super) async fn sync_check() -> Result<()> {
     let tools = Tools { data:dir.path().to_path_buf(),directory:dir.path().join("tools") };
     let file = dir.path().join("markers.mp4");
     timed_fixture(&tools,&file).await?;
+    inspect_copy(&tools,"fixture",&fs::read(&file)?,true).await?;
     let media = json!({"combinedUrl":file,"cached":true,"hasVideo":true,"hasAudio":true,"duration":6.});
     let mut sandbox = Sandbox::start(&tools,480,30).await?;
     sandbox.config["outputMode"] = json!("tunnel");
@@ -244,10 +289,16 @@ pub(in super::super) async fn sync_check() -> Result<()> {
     sandbox.config["playbackSpeed"] = json!(1.25);
     engine.configure(sandbox.config.clone()).await?;
     let (hls,rtsp) = tokio::try_join!(hls,rtsp)?;
-    let (hls,rtsp) = (hls?,rtsp?);
+    let (hls,(rtsp,live)) = (hls?,rtsp?);
     sandbox.close().await?;
     hls.verify("sync_hls",30,14)?;
+    let session = inspect("rtsp_live",&live,false);
+    let (hls_pts,remux_pts) = tokio::join!(inspect_copy(&tools,"hls_pts",&hls.raw,false),
+        inspect_copy(&tools,"rtsp_copy_pts",&rtsp,false));
     let (a,b) = tokio::join!(decoded(&tools,"paced_hls",&hls.raw),decoded(&tools,"rtsp_tcp",&rtsp));
+    session?;
+    hls_pts?;
+    remux_pts?;
     a?;
     b?;
     Ok(())

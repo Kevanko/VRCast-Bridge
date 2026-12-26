@@ -479,6 +479,27 @@ async fn synthetic_media_pipeline() {
     assert_eq!(media["subStyle"], "large");
     let img = media::thumbnail(&app.0.layout, item, &movie).await.unwrap();
     assert!(queue::valid_thumb(dir.path(), &img));
+
+    // The automatic transition must cross an absent external drive. Bring it
+    // back without reopening the app and require a fresh successful FFprobe.
+    app.set_broadcast_active(true);
+    app.configure(json!({"loopMode":"once"})).await.unwrap();
+    let disconnected = dir.path().join("Вернувшийся диск.mkv");
+    call(&app, "POST", "/api/queue/import", json!({"items":[
+        {"sourceUrl":disconnected, "local":true},
+        {"sourceUrl":movie, "local":true}
+    ]})).await;
+    let queue = app.queue();
+    let (active, media) = app.resolve_next(id).await.unwrap().unwrap();
+    assert_eq!(queue[2]["id"], active);
+    assert_eq!(media["combinedUrl"], json!(movie));
+    assert!(app.resolve_next(&active).await.unwrap().is_none());
+    fs::copy(&movie, &disconnected).unwrap();
+    let (active, media) = app.resolve_next(id).await.unwrap().unwrap();
+    assert_eq!(queue[1]["id"], active);
+    assert_eq!(media["combinedUrl"], json!(disconnected));
+    assert_eq!(app.queue()[1]["unavailable"], false);
+    assert_eq!(app.queue()[1]["missing"], false);
 }
 
 #[tokio::test]
@@ -1009,4 +1030,39 @@ async fn legacy_episode_info_is_reused_on_load_import_and_switch_without_rewriti
     call(&lib, "POST", &format!("/api/collections/{first}/activate"), json!({})).await;
     assert_eq!(lib.queue()[0]["duration"], 1444.5);
     assert_eq!(fs::read(dir.path().join("media-info.json")).unwrap(), saved);
+}
+
+#[tokio::test]
+async fn automatic_next_skips_missing_and_broken_files_in_all_repeat_modes() {
+    let dir = fixture();
+    let movie = dir.path().join("good.mp4");
+    let broken = dir.path().join("bad.mp4");
+    fs::write(&movie, b"fixture").unwrap();
+    fs::write(&broken, b"fixture").unwrap();
+    let rows = json!([
+        row(1),
+        {"id":"missing", "sourceUrl":dir.path().join("absent.mp4"), "local":true},
+        {"id":"broken", "sourceUrl":broken, "local":true, "probed":true,"unavailable":true},
+        {"id":"good", "sourceUrl":movie, "local":true, "duration":42, "hasVideo":true,
+            "hasAudio":true,"probed":true, "thumbnail":"https://img.example.org/image.jpg"}
+    ]);
+    profile(&dir, "queue.json", rows);
+    let lib = open(&dir);
+    lib.set_broadcast_active(true);
+    lib.configure(json!({"loopMode":"once"})).await.unwrap();
+    let (id, media) = lib.resolve_next("id-1").await.unwrap().unwrap();
+    assert_eq!(id, "good");
+    assert_eq!(media["combinedUrl"], json!(movie));
+    assert!(lib.resolve_next("good").await.unwrap().is_none());
+    lib.configure(json!({"loopMode":"all"})).await.unwrap();
+    assert_eq!(lib.resolve_next("good").await.unwrap().unwrap().0, "id-1");
+    lib.configure(json!({"loopMode":"one"})).await.unwrap();
+    assert_eq!(lib.resolve_next("good").await.unwrap().unwrap().0, "good");
+    assert_eq!(lib.resolve_next("other-collection").await.unwrap().unwrap().0, "id-1");
+    assert_eq!(lib.resolve_next("missing").await.unwrap().unwrap().0, "good");
+    call(&lib, "POST", "/api/queue/import", json!({
+        "name":"Пропали", "asCollection":true, "items":[rows[1],rows[2]]
+    })).await;
+    lib.configure(json!({"loopMode":"all"})).await.unwrap();
+    assert!(lib.resolve_next("good").await.unwrap().is_none());
 }

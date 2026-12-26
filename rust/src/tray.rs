@@ -118,6 +118,7 @@ impl Tray {
                             Event::Show => {
                                 #[cfg(target_os = "linux")]
                                 if let Some(tray) = &view.tray { tray.native.open(window); }
+                                #[cfg(not(target_os = "linux"))]
                                 window.activate_window();
                                 view.push_view(window, cx);
                                 cx.notify();

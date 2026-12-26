@@ -187,10 +187,16 @@ impl Bridge{
             break;
         }
     }
-    pub fn files_dropped(&mut self,paths:&ExternalPaths,_:&mut Window,cx:&mut Context<Self>){
+    pub fn files_dropped(&mut self,paths:&ExternalPaths,w:&mut Window,cx:&mut Context<Self>){
         if self.setup.is_some(){return;}
         if self.ui.panel==Panel::None{
-            self.post("/api/queue/local",json!({"paths":paths.paths()}));
+            let (subtitles,video):(Vec<_>,Vec<_>)=paths.paths().iter().partition(|p|crate::tracks::subtitle_file(p));
+            if let Some(subtitle)=subtitles.first(){
+                let target=self.hits.iter().rev().find(|h|h.id.starts_with("item:") && h.area.contains(w.mouse_position()))
+                    .and_then(|h|h.id.strip_prefix("item:")).unwrap_or("").to_owned();
+                self.drop_subtitle(&target,subtitle);
+            }
+            if !video.is_empty(){self.post("/api/queue/local",json!({"paths":video}));}
             self.ui.tab=Tab::Queue;
             cx.notify();
         }
@@ -221,6 +227,8 @@ impl Bridge{
             let revision=body["_revision"].as_u64();
             if desktop.commands.try_send((method.into(),path.into(),body)).is_err(){
                 if let Some(rev)=revision{self.ui.acknowledge(rev);}
+                if path=="/native/tracks"{self.ui.data["trackSaving"]=false.into();}
+                if matches!(path,"/api/queue/inspect"|"/api/queue"){self.ui.data["adding"]=false.into();}
                 self.ui.notice("Пожалуйста, дождитесь завершения предыдущей команды.",true);
             }else if matches!(path,"/api/start/queue"|"/api/start/screen"){
                 self.ui.busy=true;
@@ -442,7 +450,14 @@ impl Bridge{
                 else{body["key"]=json!(self.inputs.remove("serverKey").unwrap_or_default().value);}
                 self.post(if deploy{"/api/servers"}else{"/api/servers/attach"},body);
             },
-            "phoneAccess"|"cacheRoot"|"cacheLimit"|"muteDevice"|"remoteAdapter"|"tunnelProviderSelect"|"windowPickerButton"|"monitorSource"|"audioDevice"|"audioOutput"=>{
+            "enableSidecar"=>{
+                let track=&self.ui.data["tracks"];
+                if let Some(path)=track["external"][0]["path"].as_str(){
+                    let id=crate::tracks::focus(&self.ui).to_owned();
+                    self.update_tracks(&id,json!({"subtitle":{"kind":"external","path":path}}));
+                }
+            },
+            "trackAudio"|"trackSubtitle"|"phoneAccess"|"cacheRoot"|"cacheLimit"|"muteDevice"|"remoteAdapter"|"tunnelProviderSelect"|"windowPickerButton"|"monitorSource"|"audioDevice"|"audioOutput"=>{
                 self.open_select(id);
             },
             _=>match prefix{
@@ -453,6 +468,10 @@ impl Bridge{
                 "font"=>{self.ui.prefs.font=key.into();self.configure(json!({"uiFont":key}),cx);}
                 "scale"=>{self.ui.prefs.scale=key.parse().unwrap_or(1.);self.configure(json!({"uiScale":self.ui.prefs.scale}),cx);}
                 "item"=>{
+                    if self.ui.queue().iter().any(|q|q["id"]==key && q["unavailable"]==true){
+                        self.ui.notice("Файл недоступен. Проверьте подключение диска.",true);
+                        return;
+                    }
                     self.ui.selected=key.into();
                     if self.ui.running(){self.post("/api/playback",json!({"action":"jump","id":key}));}
                     else{self.open_local();}
@@ -475,6 +494,10 @@ impl Bridge{
                     if key=="window" && self.ui.config()["audioMode"]=="system"{patch["audioMode"]=json!("process");}
                     self.configure(patch,cx);
                 },
+                "subStyle"=>{
+                    let id=crate::tracks::focus(&self.ui).to_owned();
+                    self.update_tracks(&id,json!({"subStyle":key}));
+                }
                 "audio"=>self.configure(json!({"audioMode":key}),cx),
                 "localAppVolume"=>self.configure(json!({"localAppVolume":key.parse::<f64>().unwrap_or(100.)/100.}),cx),
                 "server"=>self.configure(json!({"activeServerId":key,"outputMode":"remote"}),cx),

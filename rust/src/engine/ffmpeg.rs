@@ -6,7 +6,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use serde_json::Value;
+use serde_json::{Value,json};
 use tokio::{io::AsyncWriteExt, process::Command, time::timeout};
 
 use super::{
@@ -98,18 +98,42 @@ impl Features {
 
 pub(super) async fn detect_encoder(tools: &Tools) -> Encoder {
     for encoder in [Encoder::Nvenc, Encoder::Amf { idr: true }, Encoder::Amf { idr: false }, Encoder::Qsv] {
-        let mut cmd = tools.ffmpeg();
-        cmd.args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=s=640x360:d=0.1",
-            "-frames:v", "1", "-vf", "format=nv12", "-c:v", encoder.codec()]);
-        if encoder == (Encoder::Amf { idr: true }) {
-            cmd.args(["-forced_idr", "1", "-header_spacing", "15"]);
-        }
-        cmd.args(["-f", "null", "-"]);
-        if collect(cmd, None, 8).await.is_ok_and(|o| o.status.success()) {
-            return encoder;
-        }
+        if probe_encoder(tools,encoder).await.is_ok() { return encoder; }
     }
     Encoder::Cpu
+}
+
+/// A successful single frame does not guarantee that the installed driver
+/// accepts our low-latency options or emits usable parameter sets at the
+/// next GOP. Validate the very same TS contract that a late viewer receives.
+pub(super) async fn probe_encoder(tools: &Tools, encoder: Encoder) -> Result<()> {
+    let profile = Profile { height:480,fps:30,bitrate:1500,encoder,remote:true,light:false };
+    let mut args = base();
+    push(&mut args,&["-f","lavfi","-i","color=size=854x480:rate=30:duration=0.6",
+        "-f","lavfi","-i",SILENCE,"-map","0:v:0","-map","1:a:0","-t","0.6"]);
+    output(&mut args,profile,false,Features::default());
+    let mut cmd = tools.ffmpeg();
+    cmd.args(args);
+    let result = collect(cmd,None,8).await?;
+    ensure!(result.status.success(),"Не удалось открыть выбранный кодировщик.");
+    let mut parser = super::transport::Parser::default();
+    let mut units = parser.read(&result.stdout)?;
+    units.extend(parser.end()?);
+    let mut keys = 0;
+    let mut last = None;
+    for frame in units.iter().filter(|f| f.video) {
+        if let Some(previous) = last {
+            ensure!(frame.pts-previous == profile.frame_ticks(), "Неравномерные метки видео.");
+        }
+        last = Some(frame.pts);
+        if frame.key {
+            let picture = super::transport::elementary(frame.as_ref()).context("Неполный кадр.")?;
+            ensure!(super::rtsp::independent(picture.as_ref()), "Нет заголовков H.264.");
+            keys += 1;
+        }
+    }
+    ensure!(keys >= 2 && units.iter().any(|f| !f.video), "Нет повторного ключевого кадра или звука.");
+    Ok(())
 }
 
 pub(super) fn push(args: &mut Vec<String>, values: &[&str]) {
@@ -169,13 +193,23 @@ pub(super) fn output(args: &mut Vec<String>, p: Profile, still: bool, features: 
         "-muxdelay", "0", "-muxpreload", "0", "-flush_packets", "1", "-f", "mpegts", "pipe:1"]);
 }
 
-pub(super) fn still(mut args: Vec<String>, p: Profile, features: Features, filter: &str) -> Vec<String> {
+pub(super) fn map_preview(args: &mut Vec<String>, filter: &str, bitmap: Option<u64>) {
+    if let Some(sub) = bitmap {
+        let graph = format!("[0:V:0][0:s:{sub}]overlay=0:0:eof_action=pass:repeatlast=1:format=auto,{filter}[vout]");
+        push(args,&["-filter_complex",&graph,"-map","[vout]"]);
+    } else {
+        push(args,&["-map","0:V:0","-vf",filter]);
+    }
+}
+
+pub(super) fn still(mut args: Vec<String>, p: Profile, features: Features, filter: &str, bitmap: Option<u64>) -> Vec<String> {
     let fps = p.fps.to_string();
     // Encode exactly one complete, self-contained GOP. Decoder, scaler and
     // encoder share a graph, including when freezing a picture from MPEG-TS.
     let vf = format!("{filter}{},format=yuv420p,loop=loop=-1:size=1:start=0,settb=expr=1/{fps},setpts=N", p.scale());
-    push(&mut args, &["-f", "lavfi", "-i", SILENCE, "-map", "0:V:0", "-map", "1:a:0",
-        "-vf", &vf, "-t", "0.400"]);
+    push(&mut args, &["-f", "lavfi", "-i", SILENCE]);
+    map_preview(&mut args,&vf,bitmap);
+    push(&mut args, &["-map", "1:a:0", "-t", "0.400"]);
     output(&mut args, p, true, features);
     args
 }
@@ -191,7 +225,27 @@ fn escaped(value: &str) -> String {
     out
 }
 
-pub(super) fn subtitles(media: &Value, source: &str) -> Option<String> {
+/// A library refresh can return a different URL and headers. An in-place
+/// track change is intentionally limited to the validated track settings.
+pub(super) fn tracks(media: &Value) -> Value {
+    json!({
+        "audioTrack":media["audioTrack"].as_u64().unwrap_or_default().min(63),
+        "subtitle":media["subtitle"],
+        "subStyle":media["subStyle"].as_str().unwrap_or("normal")
+    })
+}
+
+pub(super) fn preview_subtitles(media: &Value, source: &str, position: f64) -> (String,Option<u64>) {
+    let sub = &media["subtitle"];
+    if sub["kind"] == "embedded" && sub["bitmap"] == true {
+        return (String::new(),Some(sub["index"].as_u64().unwrap_or_default()));
+    }
+    let text = subtitles(media,source)
+        .map_or_else(String::new,|f|format!("setpts=PTS+{position:.6}/TB,{f},setpts=PTS-STARTPTS,"));
+    (text,None)
+}
+
+fn subtitles(media: &Value, source: &str) -> Option<String> {
     let subtitle = &media["subtitle"];
     let mut selection = String::new();
     let path = match subtitle["kind"].as_str()? {
@@ -340,7 +394,6 @@ pub(super) fn queue(
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
     use super::*;
     use super::super::profile::Limits;
 
