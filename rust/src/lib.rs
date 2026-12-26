@@ -4,5 +4,6 @@ pub mod engine;
 pub mod library;
 pub mod model;
 pub mod phone;
+pub mod region;
 pub mod service;
 pub mod update;

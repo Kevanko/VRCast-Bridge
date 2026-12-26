@@ -192,6 +192,10 @@ impl Bridge{
             }
         };
         match path{
+            "/native/selectRegion" if result.is_object()=>{
+                self.ui.notice(format!("Выбрано {}×{}",result["regionWidth"],result["regionHeight"]),false);
+                if self.ui.prefs.preview && !self.ui.running(){self.request("POST","/api/capture-preview",json!({}));}
+            }
             "/api/update/apply" if result["restart"]==true=>cx.quit(),
             "/api/update/check"=>{
                 self.ui.status["update"]=result["update"].clone();

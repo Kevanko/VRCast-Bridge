@@ -12,6 +12,7 @@ mod menus;
 mod painting;
 mod secondary;
 mod settings;
+mod setup;
 mod shell;
 #[cfg(feature="qa")]
 mod probe;
@@ -35,6 +36,7 @@ struct Bridge {
     preview:Option<Arc<RenderImage>>,
     started:Instant,
     desktop:Option<desktop::Desktop>,
+    setup:Option<setup::Setup>,
     notice_timer:Option<Instant>,
     tooltip:Option<Instant>,
     #[cfg(feature="qa")]
@@ -42,17 +44,24 @@ struct Bridge {
 }
 
 impl Bridge {
-    fn new(window:&mut Window,cx:&mut Context<Self>,desktop:Option<desktop::Desktop>)->Self{
+    fn new(window:&mut Window,cx:&mut Context<Self>,desktop:Option<desktop::Desktop>,install:Option<vrcast_bridge::update::Setup>)->Self{
         let handle=cx.focus_handle();
         window.focus(&handle,cx);
         let mut bridge=Self{
             ui:Ui::default(),handle,hits:vec![],inputs:BTreeMap::new(),edit_line:None,
             scroll_limits:BTreeMap::new(),preview:None,started:Instant::now(),
-            desktop,notice_timer:None,tooltip:None,
+            desktop,setup:install.as_ref().map(setup::Setup::new),notice_timer:None,tooltip:None,
             #[cfg(feature="qa")]
             probe:None,
         };
         bridge.ui.on_status(json!({"config":{},"queue":[],"running":false}));
+        if let Some(setup)=install{
+            bridge.inputs.insert("installFolder".into(),edit::Edit::from(setup.folder.to_string_lossy().into_owned()));
+            let weak=cx.weak_entity();
+            window.on_window_should_close(cx,move|_,cx|{
+                weak.upgrade().is_none_or(|v|!v.read(cx).setup.as_ref().is_some_and(setup::Setup::busy))
+            });
+        }
         bridge.listen(window,cx);
         #[cfg(feature="qa")]
         if std::env::args().any(|arg|matches!(arg.as_str(),"--visual-probe"|"--pipeline-probe")){
@@ -72,7 +81,7 @@ impl Render for Bridge {
             window.request_animation_frame();
         }
         self.push_view(window,cx);
-        let mut frame=self.compose(window);
+        let mut frame=if self.setup.is_some(){self.setup_frame(window)}else{self.compose(window)};
         self.hits=std::mem::take(&mut frame.hits);
         self.edit_line=frame.edit_line.take();
         let cursor=self.hits.iter().rev().find(|h|h.id==self.ui.hover && h.enabled)
@@ -109,7 +118,8 @@ fn main() -> anyhow::Result<()> {
     let probe=std::env::args().any(|arg|arg=="--visual-probe");
     #[cfg(not(feature="qa"))]
     let probe=false;
-    let (_runtime,desktop)=if probe{(None,None)}else{
+    let install=if probe{None}else{vrcast_bridge::update::setup()?};
+    let (_runtime,desktop)=if probe || install.is_some(){(None,None)}else{
         let (runtime,desktop)=desktop::start()?;
         (Some(runtime),Some(desktop))
     };
@@ -123,18 +133,23 @@ fn main() -> anyhow::Result<()> {
             if let Err(error) = cx.text_system().add_fonts(fonts) {
                 eprintln!("Font registration: {error}");
             }
-            let bounds = bridge_io::initial_bounds(desktop.as_ref(),cx);
+            let (bounds,title,min)=if let Some(installer)=install.as_ref(){
+                (gpui::WindowBounds::centered(None,size(px(520.),px(270.)),cx),
+                    if installer.installed{"Обновление VRCast Bridge"}else{"Установка VRCast Bridge"},size(px(520.),px(270.)))
+            }else{(bridge_io::initial_bounds(desktop.as_ref(),cx),"VRCast Bridge",size(px(980.),px(640.)))};
             let opening = cx.open_window(
                 WindowOptions {
                     window_bounds: Some(bounds),
-                    window_min_size: Some(size(px(980.), px(640.))),
+                    window_min_size: Some(min),
+                    is_resizable:install.is_none(),
+                    icon:image::load_from_memory(include_bytes!("../../launcher/assets/vrcast-icon.png")).ok().map(|img|Arc::new(img.to_rgba8())),
                     titlebar: Some(TitlebarOptions {
-                        title: Some("VRCast Bridge".into()),
+                        title: Some(title.into()),
                         ..Default::default()
                     }),
                     ..Default::default()
                 },
-                move |window, cx| cx.new(|cx| Bridge::new(window,cx,desktop)),
+                move |window, cx| cx.new(|cx| Bridge::new(window,cx,desktop,install)),
             );
             cx.spawn(async move |cx| match opening.await {
                 Ok(_) => cx.update(|cx|{

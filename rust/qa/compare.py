@@ -78,9 +78,18 @@ class Desktop:
             user.SetProcessDPIAware()
             user.FindWindowW.restype = wintypes.HWND
             hwnd = wintypes.HWND(user.FindWindowW(None, 'VRCast Bridge'))
+            pid = wintypes.DWORD()
+            user.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            assert pid.value == self.p.pid, 'Only the disposable GPUI window is allowed'
             box, origin = wintypes.RECT(), wintypes.POINT()
             assert user.GetClientRect(hwnd, ctypes.byref(box))
             assert user.ClientToScreen(hwnd, ctypes.byref(origin))
+            if origin.x < 0 or origin.y < 0 or origin.x+box.right > user.GetSystemMetrics(0) or origin.y+box.bottom > user.GetSystemMetrics(1):
+                outer = wintypes.RECT()
+                assert user.GetWindowRect(hwnd, ctypes.byref(outer))
+                assert user.SetWindowPos(hwnd, 0, outer.left-origin.x, outer.top-origin.y, 0, 0, 1)
+                time.sleep(.15)
+                assert user.ClientToScreen(hwnd, ctypes.byref(origin))
             return origin.x, origin.y, box.right, box.bottom
         windows = sp.check_output(['xdotool', 'search', '--onlyvisible', '--name', '^VRCast Bridge$'], text=True).split()
         props = sp.check_output(['xdotool', 'getwindowgeometry', '--shell', windows[-1]], text=True)
@@ -144,6 +153,13 @@ def run():
     assert os.environ.get('GITHUB_ACTIONS') == 'true' and os.environ.get('RUNNER_ENVIRONMENT') == 'github-hosted'
     folder = TMP / 'reference'
     folder.mkdir(exist_ok=True)
+    if WINDOWS:
+        user = ctypes.windll.user32
+        user.SetProcessDPIAware()
+        width, height = user.GetSystemMetrics(0), user.GetSystemMetrics(1)
+        reference.SIZES = [(w,h) for w,h in reference.SIZES if w <= width and h <= height]
+        print('Windows hosted display', width, height, 'available client sizes', reference.SIZES, flush=True)
+        assert reference.SIZES, 'The hosted display is smaller than the minimum desktop window'
     reference.capture(folder, True)
     driver = Desktop()
     results = {}
@@ -162,7 +178,7 @@ def run():
                     result = results[key]
                     if ms == 250:
                         print('visual', key, result['mae'], result['over24'], result['max_geometry_delta'], flush=True)
-        driver.send('idle',1180,760,250)
+        driver.send('idle',*reference.SIZES[0],250)
         driver.process.cpu_percent()
         time.sleep(5)
         print('VM idle probe (debug, display included) RSS MiB',round(driver.process.memory_info().rss / 1048576, 2),

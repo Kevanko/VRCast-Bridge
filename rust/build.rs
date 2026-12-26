@@ -21,6 +21,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../public/m/themes.css");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     bundle(&out);
+    #[cfg(windows)] windows_resources(&out);
     let html = fs::read_to_string("../public/index.html").unwrap();
     let mut sprites = BTreeMap::new();
     for symbol in html.split("<symbol id=\"i-").skip(1) {
@@ -88,6 +89,43 @@ fn main() {
     }
     writeln!(generated, "];").unwrap();
     fs::write(out.join("artwork.rs"), generated).unwrap();
+}
+
+#[cfg(windows)]
+fn windows_resources(out:&std::path::Path){
+    println!("cargo:rerun-if-changed=../launcher/assets/vrcast-icon.ico");
+    let exe=out.join("vrcast.rc");
+    let icon=env::current_dir().unwrap().parent().unwrap().join("launcher/assets/vrcast-icon.ico");
+    let icon=icon.to_str().unwrap().replace('\\',"/");
+    let version=env!("CARGO_PKG_VERSION");
+    let (a,b,c)=(env!("CARGO_PKG_VERSION_MAJOR"),env!("CARGO_PKG_VERSION_MINOR"),env!("CARGO_PKG_VERSION_PATCH"));
+    let resources=format!(r#"
+1 ICON "{icon}"
+1 VERSIONINFO
+ FILEVERSION {a},{b},{c},0
+ PRODUCTVERSION {a},{b},{c},0
+ FILEOS 0x40004
+ FILETYPE 1
+BEGIN
+ BLOCK "StringFileInfo"
+ BEGIN
+  BLOCK "040904b0"
+  BEGIN
+   VALUE "FileDescription", "VRCast Bridge\0"
+   VALUE "ProductName", "VRCast Bridge\0"
+   VALUE "FileVersion", "{version}\0"
+   VALUE "ProductVersion", "{version}\0"
+   VALUE "OriginalFilename", "VRCast Bridge.exe\0"
+  END
+ END
+ BLOCK "VarFileInfo"
+ BEGIN
+  VALUE "Translation", 0x409, 1200
+ END
+END
+"#);
+    fs::write(&exe,resources).unwrap();
+    embed_resource::compile(&exe,embed_resource::NONE).manifest_required().unwrap();
 }
 
 /// Versioned resources for the native bootstrap. Only explicitly named helper

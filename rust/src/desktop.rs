@@ -182,7 +182,8 @@ impl Worker {
                     let free=matches!(path.as_str(),"/api/capture-sources"|"/api/windows"|"/api/capture-preview"
                         |"/api/queue/inspect"|"/api/queue"|"/api/queue/local"|"/api/link/check"|"/api/tunnels/test"
                         |"/api/servers/speedtest"|"/api/servers"|"/api/servers/attach"|"/api/parsers/check"
-                        |"/api/update/check"|"/native/export"|"/native/import"|"/api/report"|"/api/stop")
+                        |"/api/update/check"|"/native/export"|"/native/import"|"/api/report"|"/api/stop"
+                        |"/native/highlightSource"|"/native/selectRegion")
                         || path.ends_with("/tracks") || path.starts_with("/api/servers/");
                     if free && (pending.len()<8 || path=="/api/stop"){
                         let (ctrl,replies,picture)=(service.clone(),self.replies.clone(),self.images.clone());
@@ -319,6 +320,17 @@ fn picked(body:&Value)->Result<PathBuf>{
 
 async fn run_command(service:&Service,images:&Sender<Option<Arc<RenderImage>>>,method:&str,path:&str,body:Value)->Result<Value>{
     match path{
+        "/native/selectRegion"=>{
+            let Some(patch)=vrcast_bridge::region::select_region().await? else{return Ok(Value::Null);};
+            service.request("POST","/api/config",patch.clone()).await?;
+            Ok(patch)
+        }
+        "/native/highlightSource"=>{
+            let sources=service.engine().sources().await?;
+            let config=if body["config"].is_object(){body["config"].clone()}else{service.library().config()};
+            vrcast_bridge::region::highlight_source(&config,&sources).await?;
+            Ok(Value::Null)
+        }
         "/native/import"=>{
             let path=picked(&body)?;
             let raw=tokio::task::spawn_blocking(move||read(&path,32*1024*1024)).await??;

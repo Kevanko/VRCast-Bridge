@@ -169,13 +169,13 @@ pub(super) fn output(args: &mut Vec<String>, p: Profile, still: bool, features: 
         "-muxdelay", "0", "-muxpreload", "0", "-flush_packets", "1", "-f", "mpegts", "pipe:1"]);
 }
 
-pub fn still(p: Profile, features: Features) -> Vec<String> {
-    let mut args = base();
+pub(super) fn still(mut args: Vec<String>, p: Profile, features: Features, filter: &str) -> Vec<String> {
     let fps = p.fps.to_string();
-    let vf = format!("{},format=yuv420p,loop=loop=-1:size=1:start=0,setpts=N/({fps}*TB)", p.scale());
-    push(&mut args, &["-framerate", &fps, "-f", "image2pipe", "-i", "pipe:0",
-        "-f", "lavfi", "-i", SILENCE, "-map", "0:v:0", "-map", "1:a:0",
-        "-vf", &vf, "-t", "1.600"]);
+    // Encode exactly one complete, self-contained GOP. Decoder, scaler and
+    // encoder share a graph, including when freezing a picture from MPEG-TS.
+    let vf = format!("{filter}{},format=yuv420p,loop=loop=-1:size=1:start=0,settb=expr=1/{fps},setpts=N", p.scale());
+    push(&mut args, &["-f", "lavfi", "-i", SILENCE, "-map", "0:V:0", "-map", "1:a:0",
+        "-vf", &vf, "-t", "0.400"]);
     output(&mut args, p, true, features);
     args
 }
@@ -191,7 +191,7 @@ fn escaped(value: &str) -> String {
     out
 }
 
-fn subtitles(media: &Value, source: &str) -> Option<String> {
+pub(super) fn subtitles(media: &Value, source: &str) -> Option<String> {
     let subtitle = &media["subtitle"];
     let mut selection = String::new();
     let path = match subtitle["kind"].as_str()? {

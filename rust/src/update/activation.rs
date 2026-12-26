@@ -1,9 +1,9 @@
 //! The installed EXE is an immutable native bootstrap. current.txt is the
 //! commit record. A failed trial cannot replace the last known working app.
-use super::{bundle::{self, EXE, Identity, Image, Verified}, release::version};
+use super::{bundle::{self, EXE, Identity, Image, Verified}, release::{digest, version}};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
-    env, fs, path::{Path, PathBuf}, process::{Child, Command, Stdio},
+    env, ffi::OsString, fs, path::{Path, PathBuf}, process::{Child, Command, Stdio},
     sync::{OnceLock, atomic::{AtomicU8, Ordering}}, thread, time::{Duration, Instant},
 };
 
@@ -11,6 +11,39 @@ const NUMBER: &str = env!("CARGO_PKG_VERSION");
 const SWITCH: &str = "--vrcast-native-switch";
 const SERVICE: u8 = 1;
 const WINDOW: u8 = 2;
+
+#[derive(Debug, PartialEq, Eq)]
+enum Action {
+    Open,
+    Silent,
+    AfterUpdate,
+    Switch { pid: u32, next: String, expected: String, nonce: String },
+}
+
+fn action(args: &[OsString], running: &str) -> Result<Action> {
+    let names = ["--install", "--after-update", SWITCH];
+    if !args.iter().any(|a| a.to_str().is_some_and(|s| {
+        let word = s.split('=').next().unwrap_or_default();
+        names.iter().any(|name| word.eq_ignore_ascii_case(name))
+    })) {
+        return Ok(Action::Open);
+    }
+    if let [verb] = args {
+        if verb.eq_ignore_ascii_case("--install") { return Ok(Action::Silent); }
+        if verb.eq_ignore_ascii_case("--after-update") { return Ok(Action::AfterUpdate); }
+    }
+    let [verb, pid, next, expected, nonce] = args else { bail!("Проверьте параметры установки.") };
+    ensure!(verb == SWITCH, "Проверьте параметры установки.");
+    let pid = pid.to_str().unwrap_or_default();
+    ensure!(pid.bytes().all(|c| c.is_ascii_digit()), "Неверный номер процесса обновления.");
+    let pid = pid.parse::<u32>()?;
+    let text = |s: &OsString| s.to_str().map(str::to_owned).context("Неверное значение параметра обновления.");
+    let (next, expected, nonce) = (text(next)?, text(expected)?, text(nonce)?);
+    ensure!(nonce.len() == 32 && nonce.bytes().all(|c| c.is_ascii_hexdigit()) && digest(&expected)
+        && pid != 0 && pid != std::process::id() && version(running).is_some()
+        && version(&next) > version(running), "Некорректные данные обновления.");
+    Ok(Action::Switch { pid, next, expected, nonce })
+}
 
 #[derive(Clone)]
 pub(super) struct Install {
@@ -49,7 +82,15 @@ fn commit(install: &Install) -> Result<()> {
     let new = &install.id.version;
     if let Some(old) = current(root) {
         if old == *new { return Ok(()); }
-        ensure!(version(&old) < version(new), "Версия приложения уже изменилась.");
+        if version(&old) > version(new) {
+            // Only a previously committed native copy may replace a damaged
+            // newer image. Never demote a valid newer installation.
+            ensure!(pointer(root, "previous.txt").as_deref() == Some(new.as_str())
+                && bundle::installed(root, &old).is_err()
+                && bundle::installed(root, new).is_ok_and(|v| v.id == install.id),
+                "Версия приложения уже изменилась.");
+            return bundle::write(&root.join("current.txt"), new.as_bytes());
+        }
         bundle::write(&root.join("previous.txt"), old.as_bytes())?;
     }
     bundle::write(&root.join("current.txt"), new.as_bytes())
@@ -84,32 +125,39 @@ fn launch(app: &Verified) -> Result<Child> {
     Ok(cmd.spawn()?)
 }
 
-pub(super) fn run(root: &Path, app: Verified, fallback: Option<Verified>) -> Result<()> {
-    let pending = current(root).as_deref() != Some(&app.id.version);
-    let mut child = match launch(&app) {
-        Ok(child) => child,
-        Err(_) if fallback.is_some() => {
-            launch(&fallback.unwrap())?;
-            return Ok(());
-        }
-        Err(e) => return Err(e),
-    };
-    if !pending { return Ok(()); }
+enum ResultOfBoot { Ready, Exited, Pending }
+
+fn watch(root: &Path, number: &str, mut child: Child) -> Result<ResultOfBoot> {
     let started = Instant::now();
     loop {
-        if current(root).as_deref() == Some(&app.id.version) { return Ok(()); }
+        if current(root).as_deref() == Some(number) { return Ok(ResultOfBoot::Ready); }
         if child.try_wait()?.is_some() {
-            if current(root).as_deref() != Some(&app.id.version) {
-                if let Some(previous) = fallback { launch(&previous)?; }
-                else { bail!("Приложение завершилось до подтверждения первого запуска."); }
-            }
-            return Ok(());
+            return Ok(if current(root).as_deref() == Some(number) { ResultOfBoot::Ready }
+                else { ResultOfBoot::Exited });
         }
         // Never kill a slow or partially started instance, and never race its
         // profile lock by launching another copy while it is still running.
-        if started.elapsed() > Duration::from_secs(90) { return Ok(()); }
+        if started.elapsed() > Duration::from_secs(90) { return Ok(ResultOfBoot::Pending); }
         thread::sleep(Duration::from_millis(150));
     }
+}
+
+fn start_with_fallback<T, C>(app: &T, previous: Option<&T>,
+    mut start: impl FnMut(&T) -> Result<C>, wait: impl FnOnce(C) -> Result<ResultOfBoot>) -> Result<()> {
+    let first = match start(app) {
+        Ok(child) => match wait(child)? {
+            ResultOfBoot::Ready | ResultOfBoot::Pending => return Ok(()),
+            ResultOfBoot::Exited => anyhow::anyhow!("Приложение завершилось до подтверждения запуска."),
+        },
+        Err(e) => e,
+    };
+    let Some(previous) = previous else { return Err(first) };
+    start(previous).context("Не удалось открыть предыдущую версию.")?;
+    Ok(())
+}
+
+pub(super) fn run(root: &Path, app: Verified, fallback: Option<Verified>) -> Result<()> {
+    start_with_fallback(&app, fallback.as_ref(), launch, |child| watch(root, &app.id.version, child))
 }
 
 fn from_payload(exe: &Path) -> Result<Option<Install>> {
@@ -148,29 +196,32 @@ fn bootstrap(root: &Path, exe: &Path) -> Result<()> {
 }
 
 pub(super) fn startup() -> Result<bool> {
-    let switch = env::args_os().nth(1).is_some_and(|s| s == SWITCH);
-    let silent = env::args_os().skip(1).any(|s| s == "--install");
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    let action = action(&args, NUMBER)?;
     if !enabled() {
-        ensure!(!switch && !silent, "Установка отключена в этой сборке.");
+        ensure!(action == Action::Open, "Установка отключена в этой сборке.");
         return Ok(false);
     }
     let exe = env::current_exe()?;
     let named = exe.file_name().and_then(|s| s.to_str()).is_some_and(|name| name.eq_ignore_ascii_case(EXE));
     if named && let Some(install) = from_payload(&exe)? {
-        if switch {
-            helper(&install)?;
+        if let Action::Switch { pid, next, expected, nonce } = action {
+            helper(&install, pid, &next, &expected, &nonce)?;
             return Ok(true);
         }
+        ensure!(action == Action::Open, "Откройте установщик из основной папки программы.");
         START.set(Gate { install, ready:AtomicU8::new(0) }).map_err(|_| anyhow::anyhow!("Повторный запуск."))?;
         return Ok(false);
     }
-    ensure!(!switch, "Недопустимый путь запуска обновления.");
+    ensure!(!matches!(action, Action::Switch { .. }), "Недопустимый путь запуска обновления.");
     let root = exe.parent().context("Нет папки программы.")?;
     if named && root.join("vrcast.installed").is_file() {
+        if action == Action::AfterUpdate { wait_for_old_launcher()?; }
         bootstrap(root, &exe)?;
         return Ok(true);
     }
-    if silent {
+    ensure!(action != Action::AfterUpdate, "Обновление запущено вне установленной программы.");
+    if action == Action::Silent {
         let target = super::setup()?.context("Папка установки не выбрана.")?;
         super::install(target.folder, true, true, |_, _| {})?;
         return Ok(true);
@@ -210,22 +261,44 @@ impl Install {
     }
 }
 
-fn helper(install: &Install) -> Result<()> {
-    let args: Vec<_> = env::args_os().skip(2).map(|s| s.into_string().unwrap_or_default()).collect();
-    let [pid, next, expected, nonce] = args.as_slice() else { bail!("Некорректная команда обновления.") };
-    let pid = pid.parse::<u32>()?;
-    ensure!(nonce.len() == 32 && nonce.bytes().all(|c| c.is_ascii_hexdigit()) && pid > 0
-        && version(next) > version(NUMBER), "Некорректные данные обновления.");
+fn helper(install: &Install, pid: u32, next: &str, expected: &str, nonce: &str) -> Result<()> {
     let root = &install.root;
     let source = bundle::installed(root, NUMBER)?;
     let target = bundle::installed(root, next)?;
-    ensure!(target.id.sha256 == *expected && install.id == source.id && current(root).as_deref() == Some(NUMBER),
+    ensure!(target.id.sha256 == expected && install.id == source.id && current(root).as_deref() == Some(NUMBER),
         "Подготовленные файлы программы изменились.");
     let reply = root.join("app").join(format!(".ready-{nonce}"));
     await_exit(pid, &reply)?;
     ensure!(current(root).as_deref() == Some(NUMBER), "Версия уже обновлена.");
     run(root, target, Some(source))
 }
+
+#[cfg(windows)]
+fn wait_for_old_launcher() -> Result<()> {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND, WAIT_ABANDONED, WAIT_OBJECT_0},
+        System::Threading::{OpenMutexW, MUTEX_MODIFY_STATE, ReleaseMutex, WaitForSingleObject},
+    };
+    let name: Vec<_> = r"Local\VRCastBridge.Desktop".encode_utf16().chain([0]).collect();
+    // SAFETY: take the same named mutex as 0.62.x only long enough to make
+    // sure its service and desktop exited. No other process is terminated.
+    unsafe {
+        let handle = OpenMutexW(0x0010_0000 | MUTEX_MODIFY_STATE, 0, name.as_ptr());
+        if handle.is_null() {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) { return Ok(()); }
+            return Err(err.into());
+        }
+        let held = matches!(WaitForSingleObject(handle, 20_000), WAIT_OBJECT_0 | WAIT_ABANDONED);
+        if held { ReleaseMutex(handle); }
+        CloseHandle(handle);
+        ensure!(held, "Дождитесь закрытия предыдущей версии программы.");
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn wait_for_old_launcher() -> Result<()> { Ok(()) }
 
 #[cfg(windows)]
 fn await_exit(pid: u32, reply: &Path) -> Result<()> {
@@ -260,6 +333,50 @@ fn await_exit(_pid: u32, _reply: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn parse_install_update_and_helper_arguments_without_mixing_modes() {
+        let parse = |values: &[&str]| action(&values.iter().map(OsString::from).collect::<Vec<_>>(), "0.64.0");
+        assert_eq!(parse(&[]).unwrap(), Action::Open);
+        assert_eq!(parse(&["--after-update"]).unwrap(), Action::AfterUpdate);
+        assert_eq!(parse(&["--AFTER-UPDATE"]).unwrap(), Action::AfterUpdate);
+        assert_eq!(parse(&["--install"]).unwrap(), Action::Silent);
+        assert_eq!(parse(&["--probe"]).unwrap(), Action::Open);
+        let digest = "01".repeat(32);
+        let token = "ab".repeat(16);
+        let valid = [SWITCH, "4294967294", "0.65.0", &digest, &token];
+        assert!(matches!(parse(&valid), Ok(Action::Switch { .. })));
+        for (index, bad) in [(0,"--install"), (1,"0"), (1,"+43"), (1,"x"), (2,"0.62.6"),
+            (2,"0.64.0"), (2,"../99.9.9"), (3,"not a digest"), (4,"../../new-entry")] {
+            let mut args = valid;
+            args[index] = bad;
+            assert!(parse(&args).is_err());
+        }
+        assert!(parse(&["--after-update", "--install"]).is_err());
+        assert!(parse(&["--after-update=bad"]).is_err());
+        assert!(parse(&["--install", "folder"]).is_err());
+        assert!(parse(&["--install", "--install"]).is_err());
+    }
+
+    #[test]
+    fn failed_first_process_or_immediate_exit_restores_exactly_one_previous_version() {
+        for fail_start in [true, false] {
+            let mut attempts = vec![];
+            start_with_fallback(&"new", Some(&"previous"), |&name| {
+                attempts.push(name);
+                ensure!(!(fail_start && name == "new"), "synthetic launch failure");
+                Ok(())
+            }, |_| Ok(ResultOfBoot::Exited)).unwrap();
+            assert_eq!(attempts, ["new", "previous"]);
+        }
+        assert!(start_with_fallback(&1, None, |_| Ok(()), |_| Ok(ResultOfBoot::Exited)).is_err());
+        assert!(start_with_fallback(&1, Some(&0), |_| Ok(()), |_| bail!("monitor error")).is_err());
+        for result in [ResultOfBoot::Pending, ResultOfBoot::Ready] {
+            let mut attempts = vec![];
+            start_with_fallback(&1, Some(&0), |&n| { attempts.push(n); Ok(()) }, |_| Ok(result)).unwrap();
+            assert_eq!(attempts, [1]);
+        }
+    }
 
     fn gate(dir: &Path) -> Result<Gate> {
         let marker = json!({"family":"VRCGPUI1", "version":"0.65.0",

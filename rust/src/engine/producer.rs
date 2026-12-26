@@ -198,35 +198,33 @@ pub(super) struct Still {
 
 impl Still {
     pub async fn build(tools: &Tools, p: Profile, features: Features, image: &[u8]) -> Result<Self> {
+        let mut args = ffmpeg::base();
+        ffmpeg::push(&mut args, &["-framerate", &p.fps.to_string(), "-f", "image2pipe", "-i", "pipe:0"]);
+        Self::encode(tools,p,features,args,"",Some(image)).await
+    }
+
+    async fn encode(
+        tools: &Tools, p: Profile, features: Features, args: Vec<String>, filter: &str, input: Option<&[u8]>,
+    ) -> Result<Self> {
         let mut cmd = tools.ffmpeg();
-        cmd.args(ffmpeg::still(p, features));
-        let output = ffmpeg::collect(cmd, Some(image), 15).await?;
+        cmd.args(ffmpeg::still(args,p,features,filter));
+        let output = ffmpeg::collect(cmd,input,8).await?;
         ensure!(output.status.success(), "FFmpeg не подготовил заставку.");
         let mut parser = Parser::default();
         let mut units = parser.read(&output.stdout)?;
         units.extend(parser.end()?);
-        let mut frames = Vec::new();
-        let mut video = 0;
-        let mut audio = 0;
-        let mut started = false;
-        let mut last_audio = None;
-        for frame in units {
-            if frame.key { started = true; }
-            if !started { continue; }
-            let time = if frame.video {
-                video += 1;
-                (video - 1) * p.frame_ticks()
-            } else {
-                audio += 1;
-                last_audio = Some(frame.clone());
-                (audio - 1) * AUDIO_TICKS
-            };
-            if time < LOOP_TICKS { frames.push((time, frame)); }
+        // Reuse the same compressed bytes for all four independent GOPs.
+        // The 1.6 second clock is still exactly 75 AAC units at 48 kHz.
+        let silence = units.iter().rev().find(|f| !f.video).context("Нет звука в заставке.")?.clone();
+        let gop_len = (LOOP_TICKS / 4 / p.frame_ticks()) as usize;
+        let video: Vec<_> = units.into_iter().skip_while(|f|!f.key).filter(|f|f.video).take(gop_len).collect();
+        ensure!(video.len() == gop_len && video[0].key, "Неполная заставка.");
+        let mut frames = Vec::with_capacity(video.len()*4 + 75);
+        for i in 0..gop_len*4 {
+            frames.push((i as i64 * p.frame_ticks(),video[i % gop_len].clone()));
         }
-        ensure!(video * p.frame_ticks() >= LOOP_TICKS && audio >= 72, "Неполная заставка.");
-        while audio * AUDIO_TICKS < LOOP_TICKS {
-            frames.push((audio * AUDIO_TICKS, last_audio.clone().context("Нет звука в заставке.")?));
-            audio += 1;
+        for i in 0..LOOP_TICKS / AUDIO_TICKS {
+            frames.push((i*AUDIO_TICKS,silence.clone()));
         }
         frames.sort_by_key(|(pts, unit)| (*pts, !unit.video));
         ensure!(frames.first().is_some_and(|(_, f)| f.key), "Заставка без ключевого кадра.");
@@ -274,24 +272,30 @@ pub(super) async fn frozen(
     from_file: bool,
 ) -> Result<Still> {
     let Source::Queue { media, position, .. } = source else { anyhow::bail!("Нет кадра очереди."); };
-    let mut cmd = setup.tools.ffmpeg();
-    cmd.args(ffmpeg::base());
+    let mut args = ffmpeg::base();
+    ffmpeg::push(&mut args,&["-threads","1"]);
     let local = ffmpeg::media_source(&media).filter(|s| Path::new(s).is_absolute());
-    let input = if (from_file || gop.is_none()) && local.is_some() {
-        cmd.args(["-ss", &format!("{position:.3}"), "-i", local.as_deref().unwrap_or_default()]);
+    let mut filter = String::new();
+    let input = if media["hasVideo"] == false {
+        ffmpeg::push(&mut args,&["-f","lavfi","-i","color=c=0x080611:s=32x18"]);
+        None
+    } else if (from_file || gop.is_none()) && local.is_some() {
+        let path = local.as_deref().unwrap_or_default();
+        ffmpeg::push(&mut args,&["-ss",&format!("{position:.3}"),"-protocol_whitelist","file,pipe","-i",path]);
+        if media["subtitle"]["bitmap"] != true && let Some(sub) = ffmpeg::subtitles(&media,path) {
+            filter = format!("setpts=PTS+{position:.3}/TB,{sub},");
+        }
         None
     } else {
         let bytes = gop.context("Стоп-кадр ещё не получен.")?;
         let mut parser = Parser::default();
         let frames = parser.read(&bytes)?.into_iter().chain(parser.end()?).filter(|f| f.video).count();
         ensure!(frames > 0, "Нет кадра для паузы.");
-        cmd.args(["-f", "mpegts", "-i", "pipe:0", "-vf", &format!("select=eq(n\\,{})", frames - 1)]);
+        ffmpeg::push(&mut args,&["-f", "mpegts", "-i", "pipe:0"]);
+        filter = format!("trim=start_frame={}:end_frame={frames},", frames - 1);
         Some(bytes)
     };
-    cmd.args(["-an", "-frames:v", "1", "-c:v", "png", "-threads", "1", "-f", "image2pipe", "pipe:1"]);
-    let png = ffmpeg::collect(cmd, input.as_deref(), 4).await?;
-    ensure!(png.status.success() && png.stdout.starts_with(b"\x89PNG"), "Не удалось получить стоп-кадр.");
-    Still::build(&setup.tools, setup.profile, setup.features, &png.stdout).await
+    Still::encode(&setup.tools,setup.profile,setup.features,args,&filter,input.as_deref()).await
 }
 
 #[derive(Default)]

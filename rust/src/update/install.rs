@@ -162,14 +162,31 @@ pub fn install(folder: PathBuf, desktop: bool, menu: bool, progress: impl Fn(u64
 
 #[cfg(windows)]
 fn shortcuts(exe: &Path, desktop: bool, menu: bool) -> Result<()> {
+    use windows::Win32::{
+        System::Com::CoTaskMemFree,
+        UI::Shell::{FOLDERID_Desktop, FOLDERID_Programs, KF_FLAG_DEFAULT, SHGetKnownFolderPath},
+    };
+    save_links(exe, desktop, menu, |to_desktop| {
+        let kind = if to_desktop { FOLDERID_Desktop } else { FOLDERID_Programs };
+        // SAFETY: the shell owns the returned path until CoTaskMemFree.
+        unsafe {
+            let folder = SHGetKnownFolderPath(&kind, KF_FLAG_DEFAULT, None)?;
+            let text = folder.to_string();
+            if !folder.0.is_null() { CoTaskMemFree(Some(folder.0.cast())); }
+            Ok(PathBuf::from(text?))
+        }
+    })
+}
+
+#[cfg(windows)]
+fn save_links(exe: &Path, desktop: bool, menu: bool, folder: impl Fn(bool) -> Result<PathBuf>) -> Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows::{
         core::{Interface, PCWSTR},
         Win32::{
-            System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+            System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize,
                 IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED},
-            UI::Shell::{FOLDERID_Desktop, FOLDERID_Programs, IShellLinkW,
-                KF_FLAG_DEFAULT, SHGetKnownFolderPath, ShellLink},
+            UI::Shell::{IShellLinkW, ShellLink},
         },
     };
 
@@ -187,12 +204,10 @@ fn shortcuts(exe: &Path, desktop: bool, menu: bool) -> Result<()> {
             link.SetPath(PCWSTR(target.as_ptr()))?;
             link.SetWorkingDirectory(PCWSTR(working.as_ptr()))?;
             let persist: IPersistFile = link.cast()?;
-            for (enabled, kind) in [(desktop, FOLDERID_Desktop), (menu, FOLDERID_Programs)] {
+            for (enabled, to_desktop) in [(desktop, true), (menu, false)] {
                 if !enabled { continue; }
-                let folder = SHGetKnownFolderPath(&kind, KF_FLAG_DEFAULT, None)?;
-                let text = folder.to_string();
-                if !folder.0.is_null() { CoTaskMemFree(Some(folder.0.cast())); }
-                let path = PathBuf::from(text?).join("VRCast Bridge.lnk");
+                let path = folder(to_desktop)?.join("VRCast Bridge.lnk");
+                if path.try_exists()? { bundle::open_file(&path)?; }
                 let path = wide(&path);
                 persist.Save(PCWSTR(path.as_ptr()), true)?;
             }
@@ -210,6 +225,60 @@ fn shortcuts(_: &Path, _: bool, _: bool) -> Result<()> { Ok(()) }
 mod tests {
     use super::*;
     use crate::update::bundle::tests::{pack, synthetic};
+
+    #[cfg(windows)]
+    #[test]
+    fn shell_link_choices_only_write_to_the_two_injected_guest_folders() -> Result<()> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::{
+            core::{Interface, PCWSTR},
+            Win32::{
+                System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile,
+                    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, STGM_READ},
+                UI::Shell::{IShellLinkW, ShellLink},
+            },
+        };
+        if env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
+            || env::var("VRCAST_OFFLINE").as_deref() != Ok("1") { return Ok(()); }
+        for (on_desktop, in_menu) in [(false, false), (true, false), (false, true), (true, true)] {
+            let dir = tempfile::tempdir()?;
+            let app = dir.path().join("Только тест");
+            let desktop = dir.path().join("mock-desktop");
+            let menu = dir.path().join("mock-start-menu");
+            for folder in [&app, &desktop, &menu] { fs::create_dir(folder)?; }
+            let target = app.join(EXE);
+            fs::write(&target, b"not executable")?;
+            save_links(&target, on_desktop, in_menu,
+                |to_desktop| Ok(if to_desktop { desktop.clone() } else { menu.clone() }))?;
+            for (folder, enabled) in [(&desktop, on_desktop), (&menu, in_menu)] {
+                let link = folder.join("VRCast Bridge.lnk");
+                assert_eq!(link.exists(), enabled);
+                if !enabled { continue; }
+                let wide: Vec<u16> = link.as_os_str().encode_wide().chain([0]).collect();
+                // SAFETY: the fixture owns the COM apartment and all input
+                // and output buffers. Loading a link does not execute it.
+                unsafe {
+                    CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+                    let result = (|| -> Result<()> {
+                        let shell: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+                        let file: IPersistFile = shell.cast()?;
+                        file.Load(PCWSTR(wide.as_ptr()), STGM_READ)?;
+                        let mut directory = [0u16; 1024];
+                        let mut args = [0u16; 128];
+                        shell.GetWorkingDirectory(&mut directory)?;
+                        shell.GetArguments(&mut args)?;
+                        let used = directory.iter().position(|v| *v == 0).unwrap();
+                        assert_eq!(PathBuf::from(String::from_utf16(&directory[..used])?), app);
+                        assert_eq!(args[0], 0);
+                        Ok(())
+                    })();
+                    CoUninitialize();
+                    result?;
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn fresh_install_or_0626_migration_preserves_user_files_and_unpacks_version_helpers() -> Result<()> {

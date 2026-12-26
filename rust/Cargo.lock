@@ -6037,6 +6037,7 @@ dependencies = [
  "chrono",
  "cpal",
  "digest_auth",
+ "embed-resource",
  "fs2",
  "futures-util",
  "gpui",

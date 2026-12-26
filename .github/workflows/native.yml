@@ -232,6 +232,9 @@ jobs:
       - name: Local synthetic X11 surface
         if: always() && steps.media.outcome == 'success'
         run: VRCAST_NO_GPU=0 xvfb-run -a -s '-screen 0 1280x720x24' cargo test --locked --lib engine::tests::desktop::x11_capture_pipeline -- --ignored --nocapture
+      - name: Region selection and highlight on isolated X11
+        if: always() && steps.media.outcome == 'success'
+        run: xvfb-run -a -s '-screen 0 1600x1000x24' cargo test --locked --lib region::tests::native_overlay_lifecycle -- --ignored --exact --nocapture
       - name: Local synthetic Windows surface
         if: runner.os == 'Windows'
         id: windows-surface
@@ -256,6 +259,23 @@ jobs:
           $env:VRCAST_CAPTURE_HELPER = (Resolve-Path -LiteralPath '../capture-helper/target/release/vrcast-window-capture.exe').Path
           $env:VRCAST_NO_GPU = '0'
           cargo test --locked --lib engine::tests::desktop::windows_ffmpeg_pipeline -- --ignored --nocapture
+      - name: Windows region selection and highlight lifecycle
+        if: always() && runner.os == 'Windows' && steps.desktop.outcome == 'success'
+        run: cargo test --locked --lib region::tests::native_overlay_lifecycle -- --ignored --exact --nocapture
+      - name: Compare Direct3D GPUI and published desktop on a Windows VM
+        if: always() && runner.os == 'Windows' && steps.desktop.outcome == 'success' && contains(github.event.head_commit.message, '(windows)')
+        id: windows-compare
+        timeout-minutes: 14
+        run: |
+          python -m pip install -q playwright pillow numpy psutil
+          python -m playwright install chromium --only-shell
+          python -X utf8 -u qa/compare.py
+      - uses: actions/upload-artifact@v7
+        if: always() && runner.os == 'Windows' && steps.windows-compare.outcome != 'skipped'
+        with:
+          name: windows-native-layout-differences
+          path: ${{ runner.temp }}/comparison.json
+          retention-days: 1
       - name: Provision isolated desktop and release reference
         if: always() && runner.os == 'Linux' && steps.desktop.outcome == 'success'
         id: display

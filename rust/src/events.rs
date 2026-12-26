@@ -100,6 +100,15 @@ impl Bridge{
         let key=ks.key.as_str();
         let ctrl=(ks.modifiers.control || ks.modifiers.platform) && !ev.prefer_character_input;
         let shift=ks.modifiers.shift;
+        if let Some(setup)=self.setup.as_ref(){
+            if setup.busy(){return;}
+            if key=="escape"{w.remove_window();return;}
+            if key=="enter"{
+                self.setup_action("installNow",cx);
+                cx.stop_propagation();
+                return;
+            }
+        }
         if key=="escape"{
             if self.ui.panel!=Panel::None{self.dismiss();}else{self.ui.focus.clear();}
         }else if key=="tab"{
@@ -179,6 +188,7 @@ impl Bridge{
         }
     }
     pub fn files_dropped(&mut self,paths:&ExternalPaths,_:&mut Window,cx:&mut Context<Self>){
+        if self.setup.is_some(){return;}
         if self.ui.panel==Panel::None{
             self.post("/api/queue/local",json!({"paths":paths.paths()}));
             self.ui.tab=Tab::Queue;
@@ -294,6 +304,7 @@ impl Bridge{
     }
 
     pub fn activate(&mut self,id:&str,_w:&mut Window,cx:&mut Context<Self>){
+        if self.setup.is_some(){self.setup_action(id,cx);return;}
         if let Some(patch)=Quality::patch(id){self.configure(patch,cx);return;}
         if id.ends_with("Summary") || id=="addServerToggle"{self.ui.toggle(id);return;}
         if SECTIONS.iter().any(|s|s.0==id){
@@ -362,7 +373,11 @@ impl Bridge{
             "previewMute"=>self.ui.prefs.muted=!self.ui.prefs.muted,
             "refreshSources"|"refreshOutputs"=>self.request("GET","/api/capture-sources",json!({})),
             "refreshPreview"=>self.post("/api/capture-preview",json!({})),
-            "highlightSource"|"selectRegion"=>self.post(&format!("/native/{id}"),json!({})),
+            "highlightSource"|"selectRegion"=>{
+                self.commit_field(cx);
+                self.flush();
+                self.post(&format!("/native/{id}"),json!({"config":self.ui.config()}));
+            }
             "goLive"|"applyCapture"=>{
                 self.commit_field(cx);self.flush();
                 if self.ui.tab==Tab::Screen{self.post("/api/start/screen",json!({}));}
