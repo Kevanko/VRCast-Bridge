@@ -272,6 +272,12 @@ impl Library {
         let can_probe = self.0.tools.lock().unwrap()["ffprobe"] == true;
         let can_preview = self.0.tools.lock().unwrap()["ffmpeg"] == true;
         tokio::spawn(async move {
+            // Avoid competing with startup and with repeated import/activate
+            // actions. A broadcast cancels even this initial delay.
+            tokio::select! {
+                _ = stop.cancelled() => return,
+                _ = sleep(Duration::from_millis(450)) => {}
+            }
             let mut changed = Vec::new();
             let thumbs = existing_thumbs(&layout.data, &snap.queue).await;
             for row in snap.queue.iter() {
@@ -302,10 +308,19 @@ impl Library {
                         if probe {
                             let info = tokio::select! {
                                 _ = stop.cancelled() => return,
-                                info = media::probe(&layout, source, false) => info
+                                info = async {
+                                    let path = Path::new(source);
+                                    let stamp = media::file_stamp(path).await?;
+                                    media::inspect_cached(&layout, &state, path, stamp, false).await
+                                } => info
                             };
                             match info {
-                                Ok(info) => media::update_info(&mut item, &info),
+                                Ok((info, _)) => {
+                                    media::update_info(&mut item, &info);
+                                    if item["duration"].is_null() || item["unavailable"] == true {
+                                        state.lock().unwrap().preview_failed(id);
+                                    }
+                                }
                                 Err(_) => {
                                     state.lock().unwrap().preview_failed(id);
                                     item["unavailable"] = json!(true);

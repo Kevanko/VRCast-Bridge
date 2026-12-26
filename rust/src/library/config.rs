@@ -6,6 +6,12 @@ use serde_json::{Value, json};
 use std::net::IpAddr;
 use std::path::Path;
 
+const LANGUAGES: &[&str] = &["auto", "ru", "en"];
+const FONTS: &[&str] = &["", "unbounded", "exo", "rubik", "comfortaa", "serif", "lora", "mono", "pixel"];
+const THEMES: &[&str] = &[
+    "midnight", "minimal", "minimal-light", "stage", "terminal", "matrix", "night", "broadcast", "projector",
+];
+
 pub(super) fn defaults() -> Value {
     let mut defaults = json!({
         "outputMode": "local", "servers": [], "activeServerId": "", "quality": "720p", "fps": 60,
@@ -21,7 +27,7 @@ pub(super) fn defaults() -> Value {
         "cacheLimitGb": 0, "encoderMode": "auto", "whiteIp": "", "tunnelProvider": "auto",
         "closeToTray": true, "lanAccess": false, "deviceName": "", "deviceId": "",
         "accessPin": "", "pairedPhones": [], "port": 4717,
-        "theme": "", "uiLang": "auto", "uiFont": "", "uiScale": 1, "directAccess": false
+        "theme": "midnight", "uiLang": "auto", "uiFont": "", "uiScale": 1, "directAccess": false
     });
     defaults.as_object_mut().unwrap().extend(other.as_object().unwrap().clone());
     defaults
@@ -36,6 +42,19 @@ pub(super) fn number(value: &Value) -> Option<f64> {
 
 fn numeric(n: f64) -> Value {
     if n.fract() == 0.0 { json!(n as i64) } else { json!(n) }
+}
+
+fn ui_scale(value: &Value) -> Option<Value> {
+    let raw = number(value)?;
+    // GPUI stores the scale as f32. serde_json widens that value, so a
+    // 110% button can arrive as 1.100000023841858 instead of 1.1.
+    [0.9, 1., 1.1, 1.2].into_iter()
+        .find(|&n| raw == n || raw == f64::from(n as f32))
+        .map(numeric)
+}
+
+fn valid_pin(text: &str) -> bool {
+    (4..=8).contains(&text.len()) && text.bytes().all(|n| n.is_ascii_digit())
 }
 
 pub(super) fn truncate(value: &str, max: usize) -> String {
@@ -70,8 +89,19 @@ pub(super) fn load(layout: &Layout, recovery: &Recovery) -> Result<(Value, bool)
             config["videoBitrate"] = closest_bitrate(number(&saved["videoBitrate"]).unwrap_or(0.0));
             // Legacy renderer used Number(config.uiScale). Older imports can
             // contain a decimal string, whereas GPUI consumes a JSON number.
-            if let Some(scale) = number(&saved["uiScale"]).filter(|n| [0.9, 1., 1.1, 1.2].contains(n)) {
-                config["uiScale"] = numeric(scale);
+            if let Some(scale) = ui_scale(&saved["uiScale"]) {
+                config["uiScale"] = scale;
+            }
+            // String(config.accessPin) in 0.62.x also accepted integer PINs
+            // from imported profiles. Never parse an actual string as a
+            // number: it can contain meaningful leading zeroes.
+            if let Some(pin) = saved["accessPin"].as_f64()
+                .filter(|n| n.fract() == 0. && (1000.0..=99999999.0).contains(n))
+            {
+                config["accessPin"] = json!(pin.to_string());
+            }
+            if saved["theme"] == "" {
+                config["theme"] = json!("midnight");
             }
             for field in ["servers", "pairedPhones"] {
                 if !config[field].is_array() {
@@ -102,8 +132,8 @@ pub(super) fn patch(current: &Value, incoming: &Value) -> Result<Value> {
             "encoderMode" => &["auto", "gpu", "cpu"],
             "tunnelProvider" => &["auto", "cloudflare", "serveo", "pinggy"],
             "loopMode" => &["once", "one", "all"],
-            "uiLang" => &["auto", "ru", "en"],
-            "uiFont" => &["", "unbounded", "exo", "rubik", "comfortaa", "serif", "lora", "mono", "pixel"],
+            "uiLang" => LANGUAGES,
+            "uiFont" => FONTS,
             _ => &[],
         };
         if !allowed.is_empty() {
@@ -130,7 +160,6 @@ pub(super) fn patch(current: &Value, incoming: &Value) -> Result<Value> {
         }
         let options: &[f64] = match key {
             "fps" | "mediaFps" => &[30., 60.],
-            "uiScale" => &[0.9, 1., 1.1, 1.2],
             "playbackSpeed" => &[0.5, 0.75, 1., 1.25, 1.5, 2.],
             _ => &[],
         };
@@ -141,6 +170,9 @@ pub(super) fn patch(current: &Value, incoming: &Value) -> Result<Value> {
             continue;
         }
         match key {
+            "uiScale" => {
+                if let Some(scale) = ui_scale(value) { next[key] = scale; }
+            }
             "port" => {
                 if let Some(port) = number(value).filter(|n| n.fract() == 0. && (1024.0..=65400.0).contains(n)) {
                     next[key] = numeric(port);
@@ -159,8 +191,7 @@ pub(super) fn patch(current: &Value, incoming: &Value) -> Result<Value> {
                     "Укажите полный путь к папке кеша.");
                 next[key] = json!(root);
             }
-            "accessPin" if value.is_string() && (text.is_empty() || ((4..=8).contains(&text.len())
-                && text.bytes().all(|n| n.is_ascii_digit()))) => next[key] = value.clone(),
+            "accessPin" if value.is_string() && (text.is_empty() || valid_pin(text)) => next[key] = value.clone(),
             "theme" if (1..=24).contains(&text.len())
                 && text.bytes().all(|n| n.is_ascii_lowercase() || n == b'-') => next[key] = value.clone(),
             "whiteIp" if value.is_string() => {
@@ -215,7 +246,17 @@ pub(super) fn public(config: &Value) -> Value {
     }
     view.as_object_mut().unwrap().remove("accessPin");
     view.as_object_mut().unwrap().remove("deviceId");
-    view["accessPinSet"] = json!(config["accessPin"].as_str().is_some_and(|s| !s.is_empty()));
+    view["accessPinSet"] = json!(config["accessPin"].as_str().is_some_and(valid_pin));
+    // Invalid and future appearance options stay on disk but cannot break
+    // the current renderer or leave all buttons in a group unselected.
+    for (field, allowed, default) in [
+        ("uiLang", LANGUAGES, "auto"), ("uiFont", FONTS, ""), ("theme", THEMES, "midnight"),
+    ] {
+        if !view[field].as_str().is_some_and(|s| allowed.contains(&s)) {
+            view[field] = json!(default);
+        }
+    }
+    view["uiScale"] = ui_scale(&config["uiScale"]).unwrap_or_else(|| json!(1));
     view["deliveryAuto"] = config["deliveryAuto"].clone();
     view["servers"] = Value::Array(config["servers"].as_array().into_iter().flatten().map(|server| {
         json!({

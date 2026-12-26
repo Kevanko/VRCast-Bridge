@@ -1,12 +1,12 @@
 //! Bounded encoder pipes. Opening a new producer is independent of the current
 //! one. The actor commits a source switch only after the new IDR has arrived.
 
-use std::{collections::VecDeque, path::Path, sync::Arc, time::Instant};
+use std::{collections::VecDeque, path::Path, process::Stdio, sync::Arc, time::{Duration,Instant}};
 
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
 use serde_json::Value;
-use tokio::{io::{AsyncRead, AsyncReadExt}, sync::mpsc, task::JoinHandle};
+use tokio::{io::{AsyncRead, AsyncReadExt,AsyncWriteExt}, sync::mpsc, task::JoinHandle,time::timeout};
 
 use super::{
     control::Control,
@@ -217,19 +217,44 @@ impl Still {
     pub async fn build(tools: &Tools, p: Profile, features: Features, image: &[u8]) -> Result<Self> {
         let mut args = ffmpeg::base();
         ffmpeg::push(&mut args, &["-framerate", &p.fps.to_string(), "-f", "image2pipe", "-i", "pipe:0"]);
-        Self::encode(tools,p,features,args,("",None),Some(image)).await
+        Self::encode(tools,p,features,args,("",None),Some(image),None).await
     }
 
     async fn encode(
         tools: &Tools, p: Profile, features: Features, args: Vec<String>, filter: (&str,Option<u64>), input: Option<&[u8]>,
+        mut early: Option<Box<dyn FnOnce(Frame)+Send>>,
     ) -> Result<Self> {
         let mut cmd = tools.ffmpeg();
-        cmd.args(ffmpeg::still(args,p,features,filter.0,filter.1));
-        let output = ffmpeg::collect(cmd,input,8).await?;
-        ensure!(output.status.success(), "FFmpeg не подготовил заставку.");
-        let mut parser = Parser::default();
-        let mut units = parser.read(&output.stdout)?;
-        units.extend(parser.end()?);
+        cmd.args(ffmpeg::still(args,p,features,filter.0,filter.1)).stderr(Stdio::null());
+        if input.is_some() { cmd.stdin(Stdio::piped()); }
+        let mut child=cmd.spawn().context("Не удалось запустить FFmpeg.")?;
+        let mut stdout=child.stdout.take().context("Нет видео для паузы.")?;
+        let stdin=child.stdin.take();
+        let send=async move {
+            if let (Some(mut pipe),Some(data))=(stdin,input) { pipe.write_all(data).await?; }
+            Ok::<_,anyhow::Error>(())
+        };
+        let receive=async move {
+            let mut parser=Parser::default();
+            let mut units=Vec::new();
+            let mut buffer=vec![0;65536];
+            let mut total=0;
+            loop {
+                let n=stdout.read(&mut buffer).await?;
+                total+=n;
+                ensure!(total<=8*1024*1024,"Слишком большой стоп-кадр.");
+                let current=if n>0 { parser.read(&buffer[..n])? } else { parser.end()? };
+                for frame in current {
+                    if frame.key && let Some(deliver)=early.take() { deliver(frame.clone()); }
+                    units.push(frame);
+                }
+                if n==0 { break; }
+            }
+            ensure!(child.wait().await?.success(), "FFmpeg не подготовил заставку.");
+            Ok::<_,anyhow::Error>(units)
+        };
+        let (_,units)=timeout(Duration::from_secs(8),async {tokio::try_join!(send,receive)})
+            .await.context("Не удалось получить кадр за отведённое время.")??;
         // Reuse the same compressed bytes for all four independent GOPs.
         // The 1.6 second clock is still exactly 75 AAC units at 48 kHz.
         let silence = units.iter().rev().find(|f| !f.video).context("Нет звука в заставке.")?.clone();
@@ -294,6 +319,7 @@ pub(super) async fn frozen(
     source: Source,
     gop: Option<Bytes>,
     from_file: bool,
+    early: impl FnOnce(Frame)+Send+'static,
 ) -> Result<Still> {
     let Source::Queue { media, position, .. } = source else { anyhow::bail!("Нет кадра очереди."); };
     let mut args = ffmpeg::base();
@@ -321,7 +347,7 @@ pub(super) async fn frozen(
         filter = format!("trim=start_frame={}:end_frame={frames},", frames - 1);
         Some(bytes)
     };
-    Still::encode(&setup.tools,setup.profile,setup.features,args,(&filter,bitmap),input.as_deref()).await
+    Still::encode(&setup.tools,setup.profile,setup.features,args,(&filter,bitmap),input.as_deref(),Some(Box::new(early))).await
 }
 
 #[derive(Default)]

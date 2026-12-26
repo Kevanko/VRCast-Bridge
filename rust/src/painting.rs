@@ -246,6 +246,10 @@ impl Frame {
         let img=r.centered(w*scale,h*scale);
         self.push(Primitive::Image(self.transform.map(r),self.transform.map(img),radius,image));
     }
+    pub fn stretch(&mut self,r:Rect,image:Arc<RenderImage>){
+        let b=self.transform.map(r);
+        self.push(Primitive::Image(b,b,0.,image));
+    }
     pub fn spinner(&mut self,r:Rect,phase:f32,bg:Rgba,color:Rgba) {
         self.border(r,r.w*0.5,2.,bg);
         self.push(Primitive::Arc(self.transform.map(r),phase,color));

@@ -19,7 +19,7 @@ mod workers;
 mod tests;
 
 pub use download::{prepare_tools, tools_status};
-pub use storage::{default_data_dir, default_tools_dir};
+pub use storage::{default_data_dir, default_tools_dir, legacy_window};
 
 use anyhow::{Context, Result, bail, ensure};
 use collections::Collections;
@@ -468,24 +468,16 @@ impl Library {
     }
 
     async fn inspect_file(&self, path: &Path, seek: bool) -> Result<(Value, f64)> {
-        let meta = tokio::time::timeout(Duration::from_secs(3), tokio::fs::metadata(path))
-            .await.context("Диск не ответил вовремя.")??;
-        let stamp = cache::FileStamp::from(&meta);
-        if let Some((info, start)) = stamp.and_then(|s| self.0.cache.lock().unwrap().inspection(path, s))
-            && (!seek || start.is_some())
-        {
-            return Ok((info, start.unwrap_or(0.)));
-        }
-        let raw = path.to_str().context("Неверный путь к файлу.")?;
-        let (info, start) = tokio::join!(
-            media::probe(&self.0.layout, raw, false),
-            async { if seek { Some(media::start_at(&self.0.layout, path).await) } else { None } }
-        );
-        let info = info?;
-        if let Some(stamp) = stamp {
-            self.0.cache.lock().unwrap().store_inspection(path.to_owned(), stamp, info.clone(), start);
-        }
-        Ok((info, start.unwrap_or(0.)))
+        let stamp = media::file_stamp(path).await?;
+        // A cached track picker need not wait for another movie's thumbnail.
+        // Playback of a downloaded file already has a per-source lock.
+        let _slot = if seek { None } else {
+            if let Some((info, _)) = stamp.and_then(|s| self.0.cache.lock().unwrap().inspection(path, s)) {
+                return Ok((info, 0.));
+            }
+            Some(self.0.probe.lock().await)
+        };
+        media::inspect_cached(&self.0.layout, &self.0.cache, path, stamp, seek).await
     }
 
     async fn tracks(&self, id: &str, update: Option<Value>) -> Result<Value> {
@@ -493,7 +485,6 @@ impl Library {
         let mut item = snap.item(id)?;
         let mut ext = Vec::new();
         if item["local"] == true && item["unavailable"] != true {
-            let _slot = self.0.probe.lock().await;
             let source = item["sourceUrl"].as_str().unwrap_or_default().to_owned();
             if let Ok((info, _)) = self.inspect_file(Path::new(&source), false).await {
                 item["audioTracks"] = info["audioTracks"].clone();
@@ -553,10 +544,7 @@ impl Library {
             }
             ("POST", "/api/queue/local") => {
                 let paths = body["paths"].as_array().context("Выберите файлы.")?;
-                let added = {
-                    let _slot = self.0.probe.lock().await;
-                    media::local_files(&self.0.layout, paths).await?
-                };
+                let added = media::local_files(&self.0, paths).await?;
                 self.add(active, added).await
             }
             ("POST", "/api/queue/import") => {
@@ -680,11 +668,9 @@ impl Library {
         }
         if item["local"] == true {
             let path = Path::new(&source);
-            let exists = tokio::time::timeout(Duration::from_secs(3), tokio::fs::metadata(path)).await;
-            ensure!(matches!(exists, Ok(Ok(meta)) if meta.is_file()),
-                "Файл не найден. Проверьте подключение диска.");
+            let stamp = media::file_stamp(path).await.context("Файл не найден. Проверьте подключение диска.")?;
             if item["missing"] == true || item["unavailable"] == true || item["probed"] != true {
-                let info = media::probe(&self.0.layout, &source, false).await?;
+                let (info, _) = media::inspect_cached(&self.0.layout, &self.0.cache, path, stamp, false).await?;
                 media::update_info(&mut item, &info);
                 ensure!(item["unavailable"] != true, "В файле нет звука и видео.");
                 self.commit_repairs(snap.active().to_owned(), vec![item.clone()]).await?;
@@ -763,10 +749,7 @@ impl Library {
         file.flush().await?;
         file.sync_all().await?;
         drop(file);
-        let mut items = {
-            let _probe = self.0.probe.lock().await;
-            media::local_files(&self.0.layout, &[json!(tmp.path())]).await?
-        };
+        let mut items = media::local_files(&self.0, &[json!(tmp.path())]).await?;
         ensure!(items[0]["unavailable"] != true, "Файл не удалось прочитать. Это не видео и не звук.");
         items[0]["title"] = json!(name);
         items[0]["sourceUrl"] = json!(target);

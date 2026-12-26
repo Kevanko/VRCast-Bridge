@@ -32,6 +32,84 @@ async fn call(lib: &Library, method: &str, path: &str, body: Value) -> Value {
 }
 
 #[test]
+fn legacy_launcher_geometry_is_read_only_and_bounded() {
+    let dir = fixture();
+    let file = dir.path().join("window.txt");
+    assert_eq!(legacy_window(dir.path()), None);
+    for (saved, expected) in [
+        ("-1832,56,1180,760,1", ([-1832., 56., 1180., 760.], true)),
+        ("\u{feff} 37, -980, 980, 640, 0\r\n", ([37., -980., 980., 640.], false)),
+    ] {
+        fs::write(&file, saved).unwrap();
+        assert_eq!(legacy_window(dir.path()), Some(expected));
+        assert_eq!(fs::read_to_string(&file).unwrap(), saved);
+    }
+    for saved in ["", "0,0,1180,760", "NaN,0,1180,760,0", "0,0,979,640,0",
+        "0,0,980,639,0", "0,0,32769,640,1", "0,0,980,640,2", "0,0,980,640,0,1",
+        "2147483647,0,980,640,0"]
+    {
+        fs::write(&file, saved).unwrap();
+        assert_eq!(legacy_window(dir.path()), None);
+    }
+    fs::write(&file, format!("{}0,0,980,640,0", " ".repeat(128))).unwrap();
+    assert_eq!(legacy_window(dir.path()), None);
+    #[cfg(unix)] {
+        let alias = dir.path().join("alias");
+        fs::create_dir(&alias).unwrap();
+        fs::write(&file, "0,0,1180,760,0").unwrap();
+        std::os::unix::fs::symlink(&file, alias.join("window.txt")).unwrap();
+        assert_eq!(legacy_window(&alias), None);
+    }
+}
+
+#[tokio::test]
+async fn appearance_and_legacy_pin_survive_real_gpui_button_values() {
+    let dir = fixture();
+    profile(&dir, "config.json", json!({
+        "uiLang":"en", "uiScale":"0.9", "uiFont":"rubik", "theme":"night", "accessPin":4321
+    }));
+    let app = open(&dir);
+    assert_eq!(app.status_summary()["config"]["uiScale"], 0.9);
+    assert_eq!(app.status_summary()["config"]["theme"], "night");
+    assert_eq!(app.config()["accessPin"], "4321");
+    assert_eq!(app.status_summary()["config"]["accessPinSet"], true);
+    assert_eq!(disk_value(dir.path().join("config.json"))["accessPin"], 4321);
+    for n in [1.1_f64, 1.2, 0.9, 1.] {
+        app.configure(json!({"uiScale":n as f32})).await.unwrap();
+        assert_eq!(app.status_summary()["config"]["uiScale"].as_f64(), Some(n));
+        assert_eq!(disk_value(dir.path().join("config.json"))["uiScale"].as_f64(), Some(n));
+    }
+    app.configure(json!({"uiScale":1.101,"accessPin":"0014"})).await.unwrap();
+    assert_eq!(app.config()["uiScale"], 1);
+    drop(app);
+    let reopened = open(&dir);
+    assert_eq!(reopened.config()["accessPin"], "0014");
+    assert_eq!(reopened.status_summary()["config"]["uiFont"], "rubik");
+    assert_eq!(reopened.status_summary()["config"]["uiLang"], "en");
+    assert!(reopened.status_summary()["config"].get("accessPin").is_none());
+}
+
+#[test]
+fn unsupported_appearance_uses_visible_defaults_without_changing_original_data() {
+    let dir = fixture();
+    let saved = json!({
+        "uiLang":"future", "uiScale":-1, "uiFont":"future", "theme":"future",
+        "accessPin":"not-a-pin", "pairedPhones":[{"hash":"synthetic"}]
+    });
+    profile(&dir, "config.json", saved.clone());
+    let app = open(&dir);
+    let view = &app.status_summary()["config"];
+    assert_eq!(view["theme"], "midnight");
+    assert_eq!(view["uiLang"], "auto");
+    assert_eq!(view["uiFont"], "");
+    assert_eq!(view["uiScale"], 1);
+    assert_eq!(view["accessPinSet"], false);
+    assert!(view.get("accessPin").is_none() && view["pairedPhones"][0].get("hash").is_none());
+    assert_eq!(app.config()["theme"], "future");
+    assert_eq!(disk_value(dir.path().join("config.json")), saved);
+}
+
+#[test]
 fn old_profile_keeps_its_route_and_bitrate_level() {
     let dir = fixture();
     assert_eq!(open(&dir).config()["routeAuto"], true);
@@ -447,6 +525,32 @@ fn extracted_headers_are_limited_to_public_request_metadata() {
 }
 
 #[tokio::test]
+async fn cached_track_picker_does_not_wait_for_an_unrelated_folder_import() {
+    let dir = fixture();
+    let movie = dir.path().join("Небольшое видео.mkv");
+    fs::write(&movie, b"synthetic fixture").unwrap();
+    let app = open(&dir);
+    app.set_broadcast_active(true);
+    let stamp = media::file_stamp(&movie).await.unwrap().unwrap();
+    let info = media::parse_info(&json!({"streams":[
+        {"index":0, "codec_type":"video", "codec_name":"h264"},
+        {"index":1, "codec_type":"audio", "codec_name":"aac", "tags":{"language":"rus"}}
+    ], "format":{"duration":12}}));
+    app.0.cache.lock().unwrap().store_inspection(movie.clone(), stamp, info, None);
+    let added = call(&app, "POST", "/api/queue/local", json!({"paths":[movie]})).await;
+    let id = added["added"][0]["id"].as_str().unwrap();
+    assert_eq!(added["added"][0]["hasVideo"], true);
+    let _busy = app.0.probe.lock().await;
+    let route = format!("/api/queue/{id}/tracks");
+    let view = tokio::time::timeout(Duration::from_secs(3), call(&app, "GET", &route, Value::Null))
+        .await.expect("a cached picker must skip the background probe lock");
+    assert_eq!(view["audio"][0]["lang"], "rus");
+    fs::write(&movie, b"replacement fixture, different size").unwrap();
+    let updated = media::file_stamp(&movie).await.unwrap().unwrap();
+    assert!(app.0.cache.lock().unwrap().inspection(&movie, updated).is_none());
+}
+
+#[tokio::test]
 #[ignore = "requires FFmpeg and ffprobe on the isolated CI runner"]
 async fn synthetic_media_pipeline() {
     let dir = fixture();
@@ -462,6 +566,8 @@ async fn synthetic_media_pipeline() {
             "-c:v", "mpeg4", "-c:a", "aac", "-c:s", "srt", "-metadata:s:a:1", "language=rus"]).arg(&movie);
     media::output(&mut cmd, 30, 4096, "FFmpeg fixture failed").await.unwrap();
     let response = call(&app, "POST", "/api/queue/local", json!({"paths":[movie]})).await;
+    let stamp = media::file_stamp(&movie).await.unwrap().unwrap();
+    assert!(app.0.cache.lock().unwrap().inspection(&movie, stamp).is_some());
     let item = &response["added"][0];
     assert_eq!(item["unavailable"], false);
     assert_eq!(item["subtitle"]["path"], json!(sidecar));

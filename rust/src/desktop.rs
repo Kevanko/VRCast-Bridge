@@ -76,7 +76,14 @@ const PREFERENCES:&str="native-ui.json";
 pub fn preferences(data:&Path)->Preferences{
     let mut prefs=read(&data.join(PREFERENCES),65536)
         .and_then(|v|serde_json::from_value::<Preferences>(v).map_err(Into::into))
-        .unwrap_or_default();
+        .unwrap_or_else(|_|{
+            let mut defaults=Preferences::default();
+            if let Some((bounds,maximized))=vrcast_bridge::library::legacy_window(data){
+                defaults.bounds=Some(bounds);
+                defaults.maximized=maximized;
+            }
+            defaults
+        });
     if let Some([x,y,w,h])=prefs.bounds
         && (![x,y,w,h].iter().all(|v|v.is_finite()) || !(980.0..=32768.).contains(&w) || !(640.0..=16384.).contains(&h)){
         prefs.bounds=None;

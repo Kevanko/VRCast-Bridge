@@ -483,6 +483,11 @@ impl Service{
         n
     }
     async fn play(&self,id:&str,position:f64)->Result<()>{
+        self.may_start()?;
+        ensure!(self.library().queue().iter().any(|entry|entry["id"]==id),"Трек больше не найден в очереди.");
+        if self.engine().status()["activeKind"]!="queue"{
+            ensure!(self.summary()["linkReady"]==true,"Ссылка ещё готовится. Дождитесь готовности канала.");
+        }
         let generation=self.interrupt();
         self.start_item(id,generation,position).await
     }
@@ -501,6 +506,14 @@ impl Service{
         match string(&body["action"],""){
             "loop"=>self.configure(json!({"loopMode":body["mode"]})).await?,
             "speed"=>self.configure(json!({"playbackSpeed":body["speed"]})).await?,
+            "volume"=>{
+                let volume=body["volume"].as_f64().or_else(||body["volume"].as_str()?.parse().ok())
+                    .filter(|v|v.is_finite()).unwrap_or_default().clamp(0.,4.);
+                self.configure(json!({"mediaVolume":volume})).await?;
+            }
+            "toggle" if !id.is_empty()=>{
+                if state["playback"]["paused"]==true{e.resume().await?;}else{e.pause().await?;}
+            }
             "pause" if !id.is_empty()=>e.pause().await?,
             "resume" if !id.is_empty()=>e.resume().await?,
             "seek" if !id.is_empty()=>e.seek(body["position"].as_f64().context("Укажите позицию.")?.max(0.)).await?,
@@ -547,7 +560,8 @@ impl Service{
                 }else{
                     let list=self.library().queue();
                     let wanted=string(&body["id"],"");
-                    let selected=list.iter().find(|r|r["id"]==wanted).or(list.first()).context("Очередь пуста.")?;
+                    let selected=if wanted.is_empty(){list.first().context("Очередь пуста.")?}
+                        else{list.iter().find(|r|r["id"]==wanted).context("Трек больше не найден в очереди.")?};
                     let id=selected["id"].as_str().context("Выберите ролик.")?;
                     self.play(id,0.).await?;
                 }
@@ -568,6 +582,11 @@ impl Service{
                 let mut reply=self.0.delivery.request(method,path,body).await?;
                 if let Some(fields)=reply.as_object_mut() && let Some(patch)=fields.remove("configPatch"){
                     self.configure(patch).await?;
+                    if path=="/api/delivery/auto"{return Ok(self.summary()["delivery"].take());}
+                    if fields.is_empty() || path.ends_with("/channel") || path.ends_with("/linkmode"){
+                        return Ok(self.status());
+                    }
+                    fields.insert("status".into(),self.status());
                 }
                 Some(reply)
             }
@@ -654,6 +673,23 @@ mod tests{
             "pairedPhones":[{"tokenHash":"private-phone-test-value","name":"Test","id":"a"}]
         }))?)?;
         Service::open(dir.to_owned(),dir.join("tools")).await
+    }
+
+    #[tokio::test]
+    async fn phone_player_uses_the_desktop_volume_range_and_rejects_stale_items()->Result<()>{
+        if !offline(){return Ok(());}
+        let dir=tempfile::tempdir()?;
+        let service=setup(dir.path()).await?;
+        for (requested,expected) in [(json!(3.65),3.65),(json!(-1),0.),(json!("5"),4.),(json!(1.0),1.)]{
+            let reply=service.request("POST","/api/playback",json!({"action":"volume","volume":requested})).await?;
+            assert_eq!(reply["config"]["mediaVolume"].as_f64(),Some(expected));
+        }
+        let before=service.0.generation.load(Ordering::Acquire);
+        let err=service.request("POST","/api/playback",json!({"action":"jump","id":"removed"})).await.unwrap_err();
+        assert!(err.to_string().contains("не найден"));
+        assert_eq!(service.0.generation.load(Ordering::Acquire),before);
+        service.shutdown().await;
+        Ok(())
     }
 
     #[tokio::test]

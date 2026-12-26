@@ -1,6 +1,8 @@
 //! Bounded, cancellable media inspection and thumbnail extraction.
 
 use super::config::{number, truncate};
+use super::cache::{FileStamp, State};
+use super::Shared;
 use super::queue::{media_file, safe_id, valid_style, web_url};
 use super::storage::{Layout, id};
 use anyhow::{Context, Result, bail, ensure};
@@ -8,7 +10,7 @@ use regex::Regex;
 use serde_json::{Value, json};
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
@@ -110,6 +112,36 @@ pub(super) async fn start_at(layout: &Layout, path: &Path) -> f64 {
         .filter(|t| *t > 0.3 && *t < 8.).unwrap_or(0.0)
 }
 
+pub(super) async fn file_stamp(path: &Path) -> Result<Option<FileStamp>> {
+    let meta = timeout(Duration::from_secs(3), tokio::fs::metadata(path))
+        .await.context("Диск не ответил вовремя.")??;
+    ensure!(meta.is_file(), "Нужен обычный файл.");
+    Ok(FileStamp::from(&meta))
+}
+
+/// Reuse the importer's stream table for track selection, background repairs
+/// and playback. A seek hint is needed only for a downloaded file.
+pub(super) async fn inspect_cached(
+    layout: &Layout, cache: &Mutex<State>, path: &Path, stamp: Option<FileStamp>, seek: bool,
+) -> Result<(Value, f64)> {
+    let cached = stamp.and_then(|s| cache.lock().unwrap().inspection(path, s));
+    let (info, start) = if let Some((info, start)) = cached {
+        if !seek || start.is_some() { return Ok((info, start.unwrap_or(0.))); }
+        (info, Some(start_at(layout, path).await))
+    } else {
+        let raw = path.to_str().context("Неверный путь к файлу.")?;
+        let (info, start) = tokio::join!(
+            probe(layout, raw, false),
+            async { if seek { Some(start_at(layout, path).await) } else { None } }
+        );
+        (info?, start)
+    };
+    if let Some(stamp) = stamp {
+        cache.lock().unwrap().store_inspection(path.to_owned(), stamp, info.clone(), start);
+    }
+    Ok((info, start.unwrap_or(0.)))
+}
+
 const SUB_EXTENSIONS: &[&str] = &[".srt", ".ass", ".ssa", ".vtt"];
 
 /// A file explicitly dropped on a queue row may have any name, unlike a
@@ -121,12 +153,13 @@ pub(super) async fn valid_subtitle(subtitle: &Value) -> bool {
         && path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext|
             SUB_EXTENSIONS.iter().any(|allowed| ext.eq_ignore_ascii_case(&allowed[1..])))
         && path.file_name().is_some_and(|s| !s.to_string_lossy().contains(':'))
-        && tokio::fs::symlink_metadata(path).await.is_ok_and(|meta| meta.is_file())
+        && matches!(timeout(Duration::from_secs(3), tokio::fs::symlink_metadata(path)).await,
+            Ok(Ok(meta)) if meta.is_file())
 }
 
 fn sidecar_entry(base: &str, name: &str, path: &Path) -> Option<(usize, String, Value)> {
     static LANGUAGE: LazyLock<Regex> = LazyLock::new(||
-        Regex::new(r"^(?:[a-zа-я]{2,3}(?:-[a-z]{2})?|russian|english)$").unwrap());
+        Regex::new(r"^(?:[a-zа-я]{2,3}(?:-[a-z]{2})?|russian|русский|english)$").unwrap());
     let lower = name.to_lowercase();
     let format = SUB_EXTENSIONS.iter().position(|ext| lower.ends_with(*ext))?;
     let rest = lower.strip_suffix(SUB_EXTENSIONS[format])?.strip_prefix(base)?;
@@ -142,6 +175,10 @@ fn sidecar_entry(base: &str, name: &str, path: &Path) -> Option<(usize, String, 
 }
 
 pub(super) async fn sidecars(file: &Path) -> Vec<Value> {
+    timeout(Duration::from_secs(3), find_sidecars(file)).await.unwrap_or_default()
+}
+
+async fn find_sidecars(file: &Path) -> Vec<Value> {
     let Some(base) = file.file_stem().and_then(|n| n.to_str()).map(str::to_lowercase) else { return vec![] };
     let Some(parent) = file.parent() else { return vec![] };
     let Ok(mut entries) = tokio::fs::read_dir(parent).await else { return vec![] };
@@ -169,12 +206,13 @@ pub(super) fn update_info(item: &mut Value, info: &Value) {
     item["unavailable"] = json!(info["hasAudio"] != true && info["hasVideo"] != true);
 }
 
-pub(super) async fn local_files(layout: &Layout, paths: &[Value]) -> Result<Vec<Value>> {
+pub(super) async fn local_files(shared: &Shared, paths: &[Value]) -> Result<Vec<Value>> {
     let mut added = Vec::new();
-    // Serial probing bounds disk work and subprocess count even for folder imports.
+    // Let pending track requests run between files in a large folder import.
     for raw in paths.iter().take(100).filter_map(Value::as_str) {
         let Ok(file) = std::path::absolute(raw) else { continue };
-        if !media_file(&file) || !tokio::fs::metadata(&file).await.is_ok_and(|m| m.is_file()) { continue; }
+        if !media_file(&file) { continue; }
+        let Ok(stamp) = file_stamp(&file).await else { continue };
         let filename = file.file_name().unwrap_or_default().to_string_lossy();
         let Some(path) = file.to_str() else { continue };
         let mut entry = json!({
@@ -183,7 +221,11 @@ pub(super) async fn local_files(layout: &Layout, paths: &[Value]) -> Result<Vec<
             "hasAudio": false, "hasVideo": false, "missing": false,
             "duration": null, "direct": false, "live": false, "anime": false
         });
-        if let Ok(info) = probe(layout, path, false).await {
+        let info = {
+            let _slot = shared.probe.lock().await;
+            inspect_cached(&shared.layout, &shared.cache, &file, stamp, false).await
+        };
+        if let Ok((info, _)) = info {
             if info["hasAudio"] != true && info["hasVideo"] != true { continue; }
             update_info(&mut entry, &info);
             if let Some(best) = sidecars(&file).await.first() {

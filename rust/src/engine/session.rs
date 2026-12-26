@@ -31,6 +31,7 @@ enum Signal {
     Features(Features),
     Hardware(Encoder),
     Standby(u64, Result<Still>),
+    FirstStill(u64, Frame),
     Paused(u64, Result<Still>),
     Hot(u64, bool),
     Window(u64, Visibility),
@@ -85,6 +86,7 @@ struct Session {
     started: Option<Instant>,
     paused: bool,
     frozen_source: Option<Source>,
+    first_still_pts: Option<i64>,
     revision: u64,
     standby: Option<Still>,
     still: Option<Loop>,
@@ -124,7 +126,8 @@ pub(super) async fn run(state: Arc<Shared>, settings: Value, mut commands: mpsc:
         hardware: Encoder::Cpu, gpu_failed: false, features: Features::default(),
         limits: Limits::default(), audio: Audio::default(), mux: Mux::default(),
         origin: None, last_emit: None, wanted: None, next: None, playing: None, pending: None,
-        preroll: None, frame: None, advanced: false, started: None, paused: false, frozen_source: None, revision: 0,
+        preroll: None, frame: None, advanced: false, started: None, paused: false, frozen_source: None,
+        first_still_pts: None, revision: 0,
         standby: None, still: None, still_generation: 0, build: None, freeze: None, pause_started: None,
         controls: None, window: None, probe: None, encoder_probe: None, probed: false,
         source_failures: Failures::default(), quality: Quality::default(),
@@ -285,6 +288,7 @@ impl Session {
         self.retry = None;
         self.freeze = None;
         self.pause_started = None;
+        self.first_still_pts = None;
         self.preroll = None;
         self.pending = None;
     }
@@ -369,7 +373,10 @@ impl Session {
         let tx = self.signals.clone();
         let revision = self.revision;
         self.freeze = Some(abort_on_drop(tokio::spawn(async move {
-            let result = producer::frozen(setup, source, gop, from_file).await;
+            let first = tx.clone();
+            let result = producer::frozen(setup, source, gop, from_file,move |frame| {
+                let _ = first.send(Signal::FirstStill(revision,frame));
+            }).await;
             let _ = tx.send(Signal::Paused(revision, result));
         })));
         Ok(())
@@ -627,16 +634,42 @@ impl Session {
                     }
                 }
             }
+            Signal::FirstStill(revision,frame) if self.paused && revision==self.revision => {
+                // A fresh freeze needs only the complete first IDR to keep
+                // the viewer supplied. Prepare the remainder of this very
+                // same GOP concurrently. A seek on an existing pause already
+                // has a picture, so it remains transactional until complete.
+                if self.still.is_some() || self.freeze.is_none() { return; }
+                let p=self.profile();
+                self.origin.get_or_insert_with(Instant::now);
+                let at=self.mux.next(p.frame_ticks());
+                if self.clock()-at > TICKS/2 { return; }
+                self.first_still_pts=Some(at);
+                self.outputs.key_frame(p.height);
+                self.state.monitor.broadcast(true,true);
+                self.write(at,frame);
+                if let Some(silence)=self.standby.as_ref().and_then(Still::silence) {
+                    self.write(at,silence);
+                }
+                return;
+            }
             Signal::Paused(revision, result) if self.paused && revision == self.revision => {
                 self.freeze = None;
                 self.pause_started = None;
+                let first=self.first_still_pts.take().filter(|at|self.mux.video==Some(*at) && self.still.is_none());
                 match result {
                     Ok(still) => {
                         self.last_error.clear();
                         self.frozen_source = self.wanted.clone();
-                        self.state.monitor.broadcast(true, true);
                         self.origin.get_or_insert_with(Instant::now);
-                        self.still = Some(still.start(self.mux.next(still.profile.frame_ticks())));
+                        self.still = if let Some(at)=first {
+                            let mut cached=still.start(at);
+                            cached.take();
+                            Some(cached)
+                        } else {
+                            self.state.monitor.broadcast(true,true);
+                            Some(still.start(self.mux.next(still.profile.frame_ticks())))
+                        };
                     }
                     Err(error) => {
                         self.last_error = error.to_string();

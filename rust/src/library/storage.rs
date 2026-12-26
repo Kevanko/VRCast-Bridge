@@ -37,6 +37,28 @@ pub fn default_data_dir() -> PathBuf {
     base.unwrap_or_else(|| PathBuf::from(".")).join("VRCastBridge")
 }
 
+/// Read the previous WinForms launcher's restore bounds. The caller checks
+/// visibility against current monitors and prefers existing native geometry.
+/// Leave the original file untouched so a rollback reopens the old window.
+pub fn legacy_window(data: &Path) -> Option<([f32; 4], bool)> {
+    let path = data.join("window.txt");
+    let meta = path.symlink_metadata().ok()?;
+    if !meta.is_file() || redirected(&meta) || meta.len() > 128 { return None; }
+    let mut raw = String::new();
+    File::open(path).ok()?.take(129).read_to_string(&mut raw).ok()?;
+    if raw.len() > 128 { return None; }
+    let mut fields = raw.trim_start_matches('\u{feff}').split(',').map(str::trim);
+    let mut rect = [0i32; 4];
+    for n in &mut rect { *n = fields.next()?.parse().ok()?; }
+    let maximized = match fields.next()? { "0" => false, "1" => true, _ => return None };
+    if fields.next().is_some() || !(980..=32768).contains(&rect[2]) || !(640..=16384).contains(&rect[3])
+        || rect[0].checked_add(rect[2]).is_none() || rect[1].checked_add(rect[3]).is_none()
+    {
+        return None;
+    }
+    Some((rect.map(|n| n as f32), maximized))
+}
+
 pub fn default_tools_dir(data: &Path) -> PathBuf {
     if let Some(path) = env_dir("VRCAST_TOOLS_DIR") {
         return path;

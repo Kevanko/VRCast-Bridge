@@ -52,12 +52,15 @@ impl Bridge {
         l=Layout::new(w,h,deck_height);
         let p=f.palette;
         f.fill(l.window,0.,p.bg);
+        if ui.prefs.ambient{self.ambient.paint(&mut f,l.player);}
         for (id,r) in [("app",l.window),("topbar",l.top),("stage",l.stage),("toolbar",l.toolbar),
                        ("monitor",l.player),("side",l.side),("statusbar",l.footer)]{
             f.mark(id,r);
         }
         let (bar,side,edge)=if f.theme=="stage"{(rgba(0),rgba(0),rgba(0))}
             else if f.midnight(){(rgba(0x0608128c),rgba(0x080a166b),rgba(0xbecdff12))}
+            else if f.theme=="matrix"{(rgba(0x020d06d1),rgba(0x020d06d1),p.edge)}
+            else if ui.prefs.ambient{(p.bar.opacity(0.82),p.side.opacity(0.84),p.edge)}
             else{(p.bar,p.side,p.edge)};
         f.fill(l.top,0.,bar);
         f.fill(l.top.row(l.top.h-1.,1.),0.,edge);
@@ -247,7 +250,7 @@ impl Bridge {
             let light=f.theme=="minimal-light";
             f.dashed(r,16.,if light{p.bg}else{mix(rgb(0),p.bg,0.70)},if light{p.edge}else{p.edge_strong});
             let width=(r.w-50.).clamp(0.,620.);
-            let font_size=if l.narrow{22.}else{24.};
+            let font_size=24.;
             let weight=if f.theme=="terminal"{400.}else{700.};
             let line_height=font_size*1.25*f.scale;
             let title_text="Вставьте ссылку или перетащите файл";

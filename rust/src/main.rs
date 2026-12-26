@@ -1,5 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod ambient;
 mod artwork;
 mod desktop;
 mod dialogs;
@@ -32,6 +33,7 @@ use painting::{Hit,Role};
 struct Bridge {
     ui:Ui,
     software:bool,
+    ambient:ambient::Ambient,
     handle:FocusHandle,
     hits:Vec<Hit>,
     inputs:BTreeMap<String,edit::Edit>,
@@ -56,6 +58,7 @@ impl Bridge {
         let tray=desktop.as_ref().and_then(|d|tray::Tray::attach(window,cx,d.tray.clone()));
         let mut bridge=Self{
             software:window.gpu_specs().is_none_or(|gpu|gpu.is_software_emulated),
+            ambient:Default::default(),
             ui:Ui::default(),handle,hits:vec![],inputs:BTreeMap::new(),edit_line:None,
             scroll_limits:BTreeMap::new(),preview:None,pictures:BTreeMap::new(),started:Instant::now(),
             desktop,tray,setup:install.as_ref().map(setup::Setup::new),notice_timer:None,tooltip:None,
@@ -91,6 +94,7 @@ impl Render for Bridge {
             window.request_animation_frame();
         }
         self.push_view(window,cx);
+        self.update_ambient(window,cx);
         self.watch_tracks();
         let mut frame=if self.setup.is_some(){self.setup_frame(window)}
             else if waiting{self.startup_frame(window,cx.reduce_motion())}
@@ -155,8 +159,12 @@ fn main() -> anyhow::Result<()> {
                 (gpui::WindowBounds::centered(None,size(px(520.),px(270.)),cx),
                     if installer.installed{"Обновление VRCast Bridge"}else{"Установка VRCast Bridge"},size(px(520.),px(270.)))
             }else{(bridge_io::initial_bounds(desktop.as_ref(),cx),"VRCast Bridge",size(px(980.),px(640.)))};
+            let center=bounds.get_bounds().center();
+            let display_id=cx.displays().into_iter()
+                .find(|d|d.bounds().contains(&center)).map(|d|d.id());
             let opening = cx.open_window(
                 WindowOptions {
+                    display_id,
                     window_bounds: Some(bounds),
                     window_min_size: Some(min),
                     is_resizable:install.is_none(),

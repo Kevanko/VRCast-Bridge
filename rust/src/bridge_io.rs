@@ -164,6 +164,10 @@ impl Bridge{
             if let Some(lang)=c["uiLang"].as_str(){self.ui.prefs.lang=lang.to_owned();}
             if let Some(face)=c["uiFont"].as_str(){self.ui.prefs.font=face.to_owned();}
             if let Some(scale)=c["uiScale"].as_f64(){self.ui.prefs.scale=(scale as f32).clamp(0.75,1.5);}
+            if first && (!matches!(self.ui.prefs.theme.as_str(),"midnight"|"minimal"|"minimal-light")
+                || !self.ui.prefs.font.is_empty() || self.ui.prefs.scale!=1.){
+                self.ui.expand.insert("moreLookSummary".into());
+            }
         }
         if running!=self.ui.running(){
             self.replace_image(None,cx);
