@@ -759,9 +759,9 @@ fn spotify_pages_only_extract_public_metadata_and_ignore_unplayable_rows() {
 #[test]
 fn voice_tracks_prefer_exact_team_then_translation() {
     let players = vec![
-        json!({"team":{"id":7},"translation_type":{"id":2},"video":{"quality":[{}]}}),
-        json!({"team":{"id":8},"translation_type":{"id":5},"video":{"quality":[{}]}}),
-        json!({"team":{"id":8},"translation_type":{"id":2},"video":{"quality":[{}]}}),
+        json!({"team":{"id":7},"translation_type":{"id":2},"video":{"quality":[{"quality":720,"href":"first"}]}}),
+        json!({"team":{"id":8},"translation_type":{"id":5},"video":{"quality":[{"quality":720,"href":"second"}]}}),
+        json!({"team":{"id":8},"translation_type":{"id":2},"video":{"quality":[{"quality":720,"href":"third"}]}}),
     ];
     assert_eq!(anime::select(&players, "8", "2").unwrap(), &players[2]);
     assert_eq!(anime::select(&players, "8", "9").unwrap(), &players[1]);
@@ -1394,6 +1394,35 @@ async fn legacy_episode_info_is_reused_on_load_import_and_switch_without_rewriti
     call(&lib, "POST", &format!("/api/collections/{first}/activate"), json!({})).await;
     assert_eq!(lib.queue()[0]["duration"], 1444.5);
     assert_eq!(fs::read(dir.path().join("media-info.json")).unwrap(), saved);
+}
+
+#[tokio::test]
+async fn repeated_episode_additions_preserve_exact_stills_and_ignore_foreign_or_missing_artwork() {
+    let dir = fixture();
+    let source = "https://animelib.org/ru/anime/fixture/watch?episode=42&team=7#q=480";
+    let other = "https://animelib.org/ru/anime/fixture/watch?episode=42&team=8#q=480";
+    let cover = "https://example.invalid/general.webp";
+    let add = |url: &str, id: &str| json!({"id":id,"sourceUrl":url,"anime":true,
+        "duration":null,"thumbnail":cover,"title":"Copy"});
+    fs::create_dir(dir.path().join("thumbs")).unwrap();
+    fs::write(dir.path().join("thumbs/episode.png"), b"synthetic").unwrap();
+    profile(&dir, "queue.json", json!([
+        {"id":"first","sourceUrl":source,"anime":true,"duration":87,"thumbnail":"/thumbs/episode.png"},
+        {"id":"other","sourceUrl":other,"anime":true,"duration":101,"thumbnail":"/thumbs/gone.png"}
+    ]));
+    // Open synchronously outside the background runtime so this test exercises
+    // only the writer's deterministic playlist merge.
+    let data = dir.path().to_owned();
+    let lib = std::thread::spawn(move || Library::open(data.clone(), data.join("tools")).unwrap()).join().unwrap();
+    lib.0.cancel.cancel();
+    let active = lib.snapshot().active().to_owned();
+    let response = lib.add(active, vec![add(source, "second"), add(other, "third")]).await.unwrap();
+    assert_eq!(response["added"][0]["thumbnail"], "/thumbs/episode.png");
+    assert_eq!(response["added"][0]["duration"].as_f64(), Some(87.));
+    assert_eq!(response["added"][1]["thumbnail"], cover);
+    assert_eq!(response["added"][1]["duration"].as_f64(), Some(101.));
+    assert_eq!(response["added"][0], lib.queue()[2]);
+    assert_eq!(response["added"][1], lib.queue()[3]);
 }
 
 #[tokio::test]

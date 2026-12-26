@@ -338,6 +338,14 @@ impl Bridge {
             let key=string(&c["id"],"");
             let id=format!("collection:{key}");
             let name=string(&c["name"],"Очередь");
+            if ui.data["collEdit"]==key{
+                let area=row.inset(4.,6.);
+                let field=self.inputs.entry("collectionRename".into()).or_default();
+                field.paint(f,"collectionRename",area.trim(42.),"Новое название коллекции",14.);
+                f.button("saveCollectionName",area.end(36.).square(36.),"check","",Button::Normal,
+                    ui.data["collBusy"]!=true,"Сохранить название");
+                continue;
+            }
             let on=c["id"]==groups["active"];
             f.hit(&id,row,Role::Row,true,name);
             let is_row=|value:&str|value.split_once(':').is_some_and(|(_,v)|v==key);
@@ -345,7 +353,8 @@ impl Bridge {
             if on || actions{f.fill(row,9.,if on{p.accent_soft}else{p.raise});}
             let art=row.at(8.,8.,34.,34.);
             f.fill(art,7.,gradient(p.raise,p.sel));
-            if !self.thumbnail(f,&c["cover"],art,7.){f.icon(art,"folder",16.,if on{p.accent_strong}else{p.muted});}
+            let detail=ui.data["collFull"].as_array().into_iter().flatten().find(|entry|entry["id"]==key).unwrap_or(c);
+            if !self.thumbnail(f,&detail["cover"],art,7.){f.icon(art,"folder",16.,if on{p.accent_strong}else{p.muted});}
             let text=row.skip(52.).trim(if actions{130.}else{36.});
             f.verbatim(text.row(7.5,18.),name,f.font,14.,if on{600.}else{500.},p.text,gpui::TextAlign::Left);
             let count=c["count"].as_u64().unwrap_or(0);

@@ -165,7 +165,11 @@ impl Delivery {
 // 1.7% of the test image. Guard cells distinguish it from a standby picture.
 // The counter survives scaling, compression, 30 fps decimation and cuts.
 fn numbered_source() -> String {
-    let mut source=String::from("testsrc2=size=854x480:rate=60,drawbox=x=0:y=0:w=288:h=24:color=black:t=fill,drawbox=x=0:y=0:w=24:h=24:color=white:t=fill");
+    with_counter("testsrc2=size=854x480:rate=60")
+}
+
+fn with_counter(source:&str) -> String {
+    let mut source=format!("{source},drawbox=x=0:y=0:w=288:h=24:color=black:t=fill,drawbox=x=0:y=0:w=24:h=24:color=white:t=fill");
     for bit in 0..10 {
         source.push_str(&format!(",drawbox=x={}:y=0:w=24:h=24:color=white:t=fill:enable='mod(floor(n/{}),2)'",
             24*(bit+2),1<<bit));
@@ -187,7 +191,7 @@ fn source_number(pixels:&[u8]) -> Option<i32> {
 async fn cadence_trial(tools:&Tools) -> Result<()> {
     let config=settings(4717);
     let profile=profile::Profile::from_settings(&config,profile::Encoder::Cpu,profile::Limits::default());
-    let media=json!({"combinedUrl":"https://example.test/unused","live":true,"hasVideo":true,"hasAudio":true});
+    let media=json!({"combinedUrl":"https://example.test/unused","live":true,"fps":60,"hasVideo":true,"hasAudio":true});
     let args=ffmpeg::queue(&config,&media,profile,0.,ffmpeg::Features::default(),None)?;
     let graph=&args.windows(2).find(|a|a[0]=="-vf").context("missing video filter")?[1];
     let baseline=graph.replace(&format!("settb=expr=1/{}",ffmpeg::MEDIA_TICKS),"settb=AVTB");
@@ -646,7 +650,7 @@ pub(super) async fn run() -> Result<()> {
         "-c:v","libx264","-preset","ultrafast","-threads","2","-c:a","aac","-ac","2","-y"]).arg(&clip);
     let output = ffmpeg::collect(cmd,None,40).await?;
     ensure!(output.status.success(),"fixture encoding failed");
-    let media = json!({"combinedUrl":clip,"cached":true,"hasVideo":true,"hasAudio":true,"duration":12.0});
+    let media = json!({"combinedUrl":clip,"cached":true,"fps":60,"hasVideo":true,"hasAudio":true,"duration":12.0});
     println!("SOAK seconds_per_profile={seconds} cores={} pressure=one_thread_12ms_busy_18ms_sleep cpu_pct_per_core_includes_pressure",
         std::thread::available_parallelism().map_or(0,|v| v.get()));
     let mut failures = vec![];

@@ -2,6 +2,7 @@
 
 mod ambient;
 mod artwork;
+mod collections_ui;
 mod desktop;
 mod dialogs;
 mod bridge_io;

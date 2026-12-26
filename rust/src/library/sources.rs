@@ -75,13 +75,17 @@ pub(super) enum Addition {
 }
 
 pub(super) async fn page(request: RequestBuilder) -> Result<Vec<u8>> {
+    bounded_page(request, PAGE_LIMIT).await
+}
+
+pub(super) async fn bounded_page(request: RequestBuilder, limit: usize) -> Result<Vec<u8>> {
     let mut response = request.timeout(Duration::from_secs(12)).send().await
         .map_err(|_| anyhow::anyhow!("Сайт не ответил."))?;
     ensure!(response.status().is_success(), "Сайт ответил {}.", response.status().as_u16());
-    ensure!(response.content_length().is_none_or(|n| n <= PAGE_LIMIT as u64), "Ответ сайта слишком велик.");
+    ensure!(response.content_length().is_none_or(|n| n <= limit as u64), "Ответ сайта слишком велик.");
     let mut data = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|_| anyhow::anyhow!("Ответ сайта прервался."))? {
-        ensure!(data.len() + chunk.len() <= PAGE_LIMIT, "Ответ сайта слишком велик.");
+        ensure!(data.len() + chunk.len() <= limit, "Ответ сайта слишком велик.");
         data.extend_from_slice(&chunk);
     }
     Ok(data)

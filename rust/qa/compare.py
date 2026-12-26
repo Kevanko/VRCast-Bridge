@@ -199,6 +199,19 @@ def run():
                                             if name.startswith('set') else REQUIRED['idle'])
                     results[key] = compare(original, native, metrics, frame['rects'], required, ms == 250)
                     result = results[key]
+                    # In 0.62.6 the notification takes the main grid row and a
+                    # tool download can grow the window beyond its client area.
+                    # Keep both raw diffs and separately enforce usable controls.
+                    if name in ('newLink','downloading','update'):
+                        for item in ['toolbar','monitor','openSettings','goLive','queueTab','playerSettings','statusbar']:
+                            x,y,rw,rh = frame['rects'][item]
+                            assert rw>0 and rh>0 and x>=0 and y>=0 and x+rw<=w+.1 and y+rh<=h+.1, (name,item,x,y,rw,rh)
+                        if name == 'newLink':
+                            _,y,_,rh=frame['rects']['linkChanged']
+                            assert 36<=rh<=72 and y+rh<=frame['rects']['toolbar'][1]
+                        if name=='downloading':
+                            tl,_,tw,_=frame['rects']['toolProgress']
+                            assert tl+tw<=frame['rects']['goLive'][0]
                     if ms == 250:
                         print('visual', key, result['mae'], result['over24'], result['max_geometry_delta'], flush=True)
         driver.send('idle',*reference.SIZES[0],250)

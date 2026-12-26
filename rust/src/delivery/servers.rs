@@ -88,11 +88,15 @@ pub(super) fn public_list(config: &Value, reach: &Reach) -> Value {
     Value::Array(list(config).iter().map(|s| public(s, reach)).collect())
 }
 
-pub(super) async fn probe_all(config: &Value, routes: &[Route], prior: Reach) -> Reach {
+pub(super) async fn probe_all(config: &Value, routes: &[Route], prior: Reach, confirmed: Option<&str>) -> Reach {
     let mut tasks = JoinSet::new();
     let mut result = Reach::new();
     for server in list(config).iter().take(MAX_SERVERS) {
         let id = string(&server["id"]).to_owned();
+        if confirmed == Some(id.as_str()) && let Some(live) = prior.get(&id) {
+            result.insert(id, live.clone());
+            continue;
+        }
         let host = host(server).to_owned();
         let port = port(server);
         let previous = prior.get(&id).cloned();
@@ -314,6 +318,33 @@ impl Capacity {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn standby_probe_does_not_duplicate_a_confirmed_publishers_watchdog() -> Result<()> {
+        use tokio::{net::TcpListener, io::{AsyncReadExt,AsyncWriteExt}};
+        let active = TcpListener::bind("127.0.0.1:0").await?;
+        let spare = TcpListener::bind("127.0.0.1:0").await?;
+        let config = json!({"servers":[
+            {"id":"live","host":"127.0.0.1","rtspPort":active.local_addr()?.port()},
+            {"id":"spare","host":"127.0.0.1","rtspPort":spare.local_addr()?.port()},
+        ]});
+        let responder = tokio::spawn(async move {
+            let (mut socket,_) = spare.accept().await.unwrap();
+            let mut header = Vec::new();
+            while !header.ends_with(b"\r\n\r\n") && header.len() < 1024 {
+                header.push(socket.read_u8().await.unwrap());
+            }
+            assert!(header.starts_with(b"OPTIONS "));
+            socket.write_all(b"RTSP/1.0 200 OK\r\nCSeq: 1\r\n\r\n").await.unwrap();
+        });
+        let mut cache = Reach::new();
+        cache.insert("live".into(), Probe {reachable:true,..Default::default()});
+        let state = probe_all(&config,&[None],cache,Some("live")).await;
+        assert!(state["live"].reachable && state["spare"].reachable);
+        responder.await?;
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(50), active.accept()).await.is_err());
+        Ok(())
+    }
 
     #[test]
     fn rejects_invalid_host_and_port_and_preserves_channel_constraints() {

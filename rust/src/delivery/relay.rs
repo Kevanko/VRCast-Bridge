@@ -1,6 +1,6 @@
 //! GitHub Linux VM only. The encoder, public HLS listener, TCP, HTTP clients
 //! and watchdog are real. Only the tunnel provider and input clip are simulated.
-use super::{Air, Task, media, ms, secs, tests::{pool, pull}};
+use super::{Air, Event, Pool, Task, media, ms, secs, tests::{pool, pull}};
 use crate::service::Service;
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -93,6 +93,19 @@ async fn pair(viewers: &[Client; 2], url: &str, id: u64) -> Result<usize> {
     let (a, b) = tokio::try_join!(read(&viewers[0], url, id), read(&viewers[1], url, id))?;
     ensure!(a == b, "the same segment yielded different bytes");
     Ok(a.len())
+}
+
+// Unlike the immediate diagnostic probe, exercise the actual retry clock
+// and require the watchdog to schedule its own second sample.
+async fn scheduled_probe(pool: &mut Pool, rx: &mut mpsc::Receiver<Event>) -> Result<()> {
+    let due = pool.next();
+    ensure!(due <= Instant::now()+secs(4), "watchdog did not schedule an early retry");
+    tokio::time::sleep_until(due).await;
+    pool.tick();
+    let event = timeout(secs(4),rx.recv()).await?.context("missing watchdog event")?;
+    ensure!(matches!(event, Event::Video(..)), "unexpected relay event");
+    pool.handle(event);
+    Ok(())
 }
 
 async fn clip(file: &Path) -> Result<()> {
@@ -193,17 +206,22 @@ async fn exercise(service: &Service, file: &Path) -> Result<()> {
     ensure!(pair(&viewers,&url,frozen).await? > 0);
     ensure!(media::ping(&pool.opts.client,&url,None).await.is_ok());
     let count = relay.segments.load(SeqCst);
+    let noticed = Instant::now();
     pull(&mut pool,&mut rx).await;
-    pull(&mut pool,&mut rx).await;
+    ensure!(pool.status.serves == Some(true));
+    scheduled_probe(&mut pool,&mut rx).await?;
+    let confirm_ms = noticed.elapsed().as_millis();
     ensure!(pool.status.serves == Some(false) && pool.status.error.contains("плейлист"));
     ensure!(relay.segments.load(SeqCst) == count, "wasted bandwidth fetching a known stale segment");
     relay.stale.store(false, SeqCst);
-    pull(&mut pool,&mut rx).await;
+    let restored = Instant::now();
+    scheduled_probe(&mut pool,&mut rx).await?;
+    let retry_ms = restored.elapsed().as_millis();
     ensure!(pool.status.serves == Some(true) && pool.active_epoch == epoch && pool.status.base == url);
     let (fresh_a,fresh_b) = tokio::try_join!(latest(&viewers[0],&url), latest(&viewers[1],&url))?;
     ensure!(fresh_a.min(fresh_b) >= origin && fresh_a.abs_diff(fresh_b) <= 1);
     ensure!(pair(&viewers,&url,fresh_a.min(fresh_b)).await? > 0);
-    println!("RELAY viewers=2 delay_ms=35..110 dropped=4 recovered_ms={recovered_ms} identical_segments={} bytes_per_viewer={} edge_delta_segments={} unchanged_url=true cached_lag={} stale_ts_fetches=0",
+    println!("RELAY viewers=2 delay_ms=35..110 dropped=4 recovered_ms={recovered_ms} identical_segments={} bytes_per_viewer={} edge_delta_segments={} unchanged_url=true cached_lag={} stale_ts_fetches=0 stale_confirm_ms={confirm_ms} scheduled_retry_ms={retry_ms}",
         a.min(b) - first + 1, bytes, a.abs_diff(b), origin-frozen);
     Ok(())
 }
@@ -224,7 +242,7 @@ async fn live_relay_interruption_and_two_viewer_catchup() -> Result<()> {
         "videoBitrate":1500, "encoderMode":"cpu", "audioMode":"none"
     }))?)?;
     let service = Service::open(dir.path().to_owned(), dir.path().join("tools")).await?;
-    let result = timeout(secs(35), exercise(&service, &file)).await;
+    let result = timeout(secs(45), exercise(&service, &file)).await;
     service.shutdown().await;
     result?
 }

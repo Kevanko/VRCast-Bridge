@@ -4,6 +4,12 @@ use crate::{
 use gpui::{ClipboardItem,Context,TextAlign};
 use serde_json::{Value,json};
 
+fn clean_notes(source:&str)->String{
+    let text=source.lines().map(|line|line.trim_start_matches('#').trim_start())
+        .collect::<Vec<_>>().join("\n").replace("**","").replace('`',"");
+    if text.trim().is_empty(){"Исправления и улучшения.".to_owned()}else{text.trim().to_owned()}
+}
+
 fn form(n:usize,words:[&'static str;3])->&'static str{
     if (11..=14).contains(&(n%100)){return words[2];}
     match n%10{1=>words[0],2..=4=>words[1],_=>words[2]}
@@ -51,18 +57,52 @@ impl Bridge{
         let p=f.palette;
         let update=&self.ui.status["update"];
         let version=string(&update["version"],"");
-        let notes=string(&update["notes"],"");
+        let notes=clean_notes(string(&update["notes"],""));
         let installing=update["installing"]==true;
-        let lines=f.wrapped(notes,438.,13.,400.);
-        let height=(lines.len() as f32*20.15).min(200.);
-        let r=l.window.centered(480.,42.+33.8+height+12.+18.2+19.+18.+36.);
+        let downloading=installing && update["ready"]!=true;
+        let percent=update["percent"].as_f64().unwrap_or_default().clamp(0.,100.);
+        let failure=string(&update["error"],"");
+        let (state,label)=if !failure.is_empty(){
+            (format!("Не удалось: {failure}"),"Повторить".to_owned())
+        }else if installing && !downloading{
+            ("Устанавливаю, программа перезапустится…".into(),"Устанавливаю…".into())
+        }else if downloading && percent>=100.{
+            ("Скачано. Проверяю подпись файла…".into(),"Проверяю…".into())
+        }else if downloading{
+            let total=update["totalMb"].as_f64().unwrap_or_default();
+            let done=update["doneMb"].as_f64().unwrap_or_default();
+            (if total>0.{format!("Скачиваю {version} — {done} из {total} МБ")}else{"Начинаю загрузку…".into()},
+                format!("Скачиваю {percent:.0}%"))
+        }else if self.ui.running(){
+            ("Чтобы обновиться, остановите показ".into(),"Обновить".into())
+        }else if update["ready"]==true{
+            (format!("Версия {version} скачана и готова к установке."),"Обновить".into())
+        }else{
+            (format!("Вышла версия {version}. «Обновить» — скачаю и установлю, программа перезапустится."),"Обновить".into())
+        };
+        let lines=f.wrapped(&notes,438.,13.,400.);
+        let line_h=20.14*f.scale;
+        let height=(lines.len() as f32*line_h).min(200.);
+        let state_h=(f.wrapped(&state,438.,13.,400.).len() as f32).clamp(1.,5.)*18.19*f.scale;
+        let header=23.8*f.scale;
+        let progress=if downloading{19.}else{0.};
+        let now=(f.measure(&label,13.,700.)+30.).min(438.);
+        let skip=(f.measure("Пропустить версию",13.,500.)+30.).min(340.);
+        let later=(f.measure("Позже",13.,500.)+30.).min(90.);
+        let wrap=now+skip+later+16.>438.;
+        let actions_h=if wrap{80.}else{36.};
+        let r=l.window.centered(480.,42.+header+10.+height+12.+state_h+progress+18.+actions_h);
         f.popup("updateDialog",r,Panel::Update,self.ui.panel_elapsed(),self.ui.closing);
         let b=r.inset(21.,21.);
-        f.text(b.row(0.,23.8),"Новая версия",17.,700.,p.text);
-        f.label(b.row(0.,23.8).skip(133.),version,"JetBrains Mono",14.,600.,p.accent_strong,TextAlign::Left);
-        let area=b.row(33.8,height);
+        let title=b.row(0.,header).left(f.measure("Новая версия",17.,700.).min(330.));
+        f.mark("updateTitle",title);
+        f.text(title,"Новая версия",17.,700.,p.text);
+        let version_rect=b.row(header-18.*f.scale-0.8,18.*f.scale).skip(title.w+8.);
+        f.mark("updateVersion",version_rect.left(version.len() as f32*8.4*f.scale));
+        f.label(version_rect,version,"JetBrains Mono",14.,600.,p.accent_strong,TextAlign::Left);
+        let area=b.row(header+10.,height);
         f.mark("updateNotes",area);
-        let max=(lines.len() as f32*20.15-height).max(0.);
+        let max=(lines.len() as f32*line_h-height).max(0.);
         if max>0.{
             self.scroll_limits.insert("updateScroll".into(),max);
             f.hit("updateScroll",area,Role::Scroll,true,"");
@@ -71,24 +111,24 @@ impl Bridge{
         let clip=f.clip;
         f.clip=clip.intersect(area);
         for (i,line) in lines.iter().enumerate(){
-            let row=area.row(i as f32*20.15-top,20.15);
+            let row=area.row(i as f32*line_h-top,line_h);
             if row.intersect(f.clip).visible(){f.text(row,line,13.,400.,p.muted);}
         }
         f.clip=clip;
-        let percent=update["percent"].as_f64().unwrap_or_default().clamp(0.,100.);
-        let state=if installing{format!("Скачиваю… {percent:.0}%")}else if self.ui.running(){
-            "Чтобы обновиться, остановите показ".into()
-        }else if update["error"].as_str().is_some_and(|s|!s.is_empty()){
-            string(&update["error"],"").into()
-        }else if update["totalMb"].as_u64().unwrap_or(0)>0{format!("Размер загрузки — {} МБ",update["totalMb"])}else{String::new()};
-        f.text(b.row(b.h-91.,18.2),&state,13.,400.,p.soft);
-        let track=b.row(b.h-63.,5.);
-        f.fill(track,3.,p.edge);
-        f.fill(track.left(track.w*percent as f32/100.),3.,p.accent);
+        let status=b.row(header+22.+height,state_h);
+        f.mark("updateProgress",status);
+        f.paragraph(status,&state,13.,400.,18.19*f.scale,p.soft,false);
+        if downloading{
+            let track=status.row(state_h+10.,5.);
+            f.mark("updateBar",track);
+            f.fill(track,3.,p.edge);
+            f.fill(track.left(track.w*percent as f32/100.),3.,p.accent);
+        }
         let actions=b.row(b.h-36.,36.);
-        f.button("updateLater",actions.end(372.).left(80.),"","Позже",Button::Normal,!installing,"");
-        f.button("updateSkip",actions.end(284.).left(168.),"","Пропустить версию",Button::Normal,!installing,"");
-        f.button("updateNow",actions.end(108.),"","Обновить",Button::Primary,!installing&&!self.ui.running(),"");
+        let options=if wrap{actions.offset(0.,-44.)}else{actions.trim(now+8.)};
+        f.button("updateLater",options.end(later+skip+8.).left(later),"","Позже",Button::Normal,!installing,"");
+        f.button("updateSkip",options.end(skip),"","Пропустить версию",Button::Normal,!installing,"");
+        f.button("updateNow",actions.end(now),"",&label,Button::Primary,!installing&&!self.ui.running(),"");
     }
 
     pub fn begin_add(&mut self,info:Value){
@@ -118,7 +158,7 @@ impl Bridge{
         let cover=head.left(56.);
         f.mark("addCover",cover);
         f.fill(cover,8.,p.raise);
-        f.icon(cover,"log",22.,p.accent_strong);
+        if !self.thumbnail(f,&info["cover"],cover,8.){f.icon(cover,"log",22.,p.accent_strong);}
         let episodes=info["episodes"].as_array().map(Vec::as_slice).unwrap_or_default();
         let length=episodes.len();
         let number=episodes.iter().position(|v|v["id"]==chosen["episode"]).unwrap_or(0);

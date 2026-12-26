@@ -118,7 +118,7 @@ impl Case {
 /// Monotonic PTS are insufficient here. An encoder that starts at the old
 /// playback position will repeat a portion of the picture and soundtrack.
 /// Decode markers from the complete outgoing TS through three replacements.
-async fn switches(tools:&Tools,file:&Path) -> Result<()> {
+async fn switches(tools:&Tools,file:&Path,delays:[u64;3]) -> Result<()> {
     let mut sandbox=Sandbox::start(tools,480,30).await?;
     let engine=&sandbox.engine;
     let media=json!({"combinedUrl":file,"cached":true,"duration":6.,"hasAudio":true,"hasVideo":true});
@@ -128,16 +128,22 @@ async fn switches(tools:&Tools,file:&Path) -> Result<()> {
     marked["subtitle"]=json!({"kind":"external","path":sidecar});
     let mut frames=engine.subscribe_transport();
     engine.play("clock".into(),media.clone(),0.).await?;
+    engine.queue_next("tail".into(),media.clone()).await?;
     let mut raw=Vec::new();
     let mut edits=0;
     let mut switches=0;
     let mut previous=None;
+    let mut requests=Vec::new();
+    let mut applied=Vec::new();
+    let mut delays_seen=0;
+    let mut pending_attempts=0;
+    let mut pictures=0;
     let start=Instant::now();
     loop {
         let bytes=timeout(Duration::from_secs(2),frames.recv()).await??;
         let status=engine.status();
         ensure!(status["stream"]["error"]=="","switch failed: {}",status["stream"]["error"]);
-        if status["running"]==false { break; }
+        ensure!(status["running"]==true,"unexpected end of handoff source");
         let unit=transport::elementary(&bytes).context("invalid TS during replacement")?;
         let ready=status["playback"]["busy"]==false;
         if raw.is_empty() && (!unit.key || !ready) { continue; }
@@ -145,27 +151,39 @@ async fn switches(tools:&Tools,file:&Path) -> Result<()> {
             ensure!(unit.pts-last==transport::TICKS/30,"video PTS jump of {} ticks",unit.pts-last);
         }
         raw.extend_from_slice(&bytes);
+        pictures+=usize::from(unit.video);
         ensure!(start.elapsed()<Duration::from_secs(10) && raw.len()<10*1024*1024,"unbounded playback");
         if !ready { continue; }
+        let t=status["progress"]["elapsed"].as_f64().context("missing clock")?;
+        if status["currentId"]=="tail" {
+            if t>=0.65 { break; }
+            continue;
+        }
         if edits>switches {
             ensure!(status["performance"]["outputProfile"]["bitrateKbps"]==2100,"bitrate change was lost");
+            let retries=status["performance"]["quality"]["handoffRetries"].as_u64().unwrap_or_default();
+            if retries>pending_attempts {delays_seen+=1;}
+            pending_attempts=retries;
+            applied.push((pictures,t));
             switches=edits;
         }
-        let t=status["progress"]["elapsed"].as_f64().context("missing clock")?;
+        if edits>=3 || t<1.55+edits as f64 {continue;}
+        requests.push((pictures,t));
+        sandbox.config["fixtureHandoffDelayMs"]=json!(delays[edits]);
+        if edits==0 {sandbox.config["videoBitrate"]=json!(2100);}
+        engine.configure(sandbox.config.clone()).await?;
         match edits {
-            0 if t>=1.55 => {
-                sandbox.config["videoBitrate"]=json!(2100);
-                engine.configure(sandbox.config.clone()).await?;
-            }
-            1 if t>=2.55 => engine.replace_tracks("clock".into(),marked.clone()).await?,
-            2 if t>=3.55 => engine.replace_tracks("clock".into(),media.clone()).await?,
-            _ => continue,
+            1 => engine.replace_tracks("clock".into(),marked.clone()).await?,
+            2 => engine.replace_tracks("clock".into(),media.clone()).await?,
+            _ => {},
         }
         ensure!(engine.status()["playback"]["busy"]==true,"replacement not scheduled");
         edits+=1;
     }
     sandbox.close().await?;
+    println!("HANDOFF injected_ms={delays:?} requests_frame_s={requests:.3?} applied_frame_s={applied:.3?} stale_rejected={pending_attempts}");
     ensure!(switches==3,"only {switches} source replacements applied");
+    ensure!(delays_seen>=delays.iter().filter(|ms|**ms>0).count(),"delayed handoff not exercised");
     let mut cmd=tools.ffmpeg();
     cmd.args(ffmpeg::base()).args(["-loglevel","info","-nostats","-threads","1","-f","mpegts","-i","pipe:0"]);
     detectors(&mut cmd);
@@ -176,8 +194,23 @@ async fn switches(tools:&Tools,file:&Path) -> Result<()> {
     let skew=flashes.iter().zip(&tones).map(|(v,a)|(a-v).abs()*1000.).fold(0.,f64::max);
     println!("HANDOFF edits={switches} flashes_s={flashes:.3?} tones_s={tones:.3?} video_delta_ms={:.2} audio_delta_ms={:.2} peak_av_ms={skew:.2}",
         error(&flashes),error(&tones));
-    ensure!(flashes.len()==6 && tones.len()==6,"missing or repeated handoff marker");
+    // Include the first marker of the successor. This also covers the
+    // boundary, rather than silently trimming either side of the change.
+    ensure!(flashes.len()==7 && tones.len()==7,"missing or repeated handoff marker");
     ensure!(error(&flashes)<67. && error(&tones)<67. && skew<80.,"handoff repeated or skipped content");
+    let mut cmd=tools.ffmpeg();
+    cmd.args(ffmpeg::base()).args(["-threads","1","-f","mpegts","-i","pipe:0","-an","-vf",COUNTER_FILTER,
+        "-fps_mode","passthrough","-threads","1","-pix_fmt","gray","-f","rawvideo","pipe:1"]);
+    let decoded=ffmpeg::collect(cmd,Some(&raw),12).await?;
+    ensure!(decoded.status.success() && decoded.stdout.len()==pictures*24,"handoff picture decode");
+    let numbers=decoded.stdout.chunks_exact(24).map(source_number).collect::<Option<Vec<_>>>()
+        .context("missing frame number on a handoff")?;
+    let mismatches=numbers.iter().enumerate().filter(|(index,number)|**number!=(*index%180) as i32)
+        .collect::<Vec<_>>();
+    println!("HANDOFF frames={} mismatches={} first_errors={:?} boundary={:?}",
+        numbers.len(),mismatches.len(),&mismatches[..mismatches.len().min(8)],
+        &numbers[175.min(numbers.len())..185.min(numbers.len())]);
+    ensure!(numbers.len()>=195 && mismatches.is_empty(),"lost, repeated or shifted source frame");
     Ok(())
 }
 
@@ -212,5 +245,12 @@ pub(crate) async fn check() -> Result<()> {
         }
     }
     ensure!(failures.is_empty(),"format matrix failures: {failures:?}");
-    switches(&tools,&file).await
+    for delays in [[0,0,0],[450,0,0],[0,800,0]] {
+        if let Err(error)=switches(&tools,&file,delays).await {
+            println!("HANDOFF {delays:?} failed {error:#}");
+            failures.push("handoff");
+        }
+    }
+    ensure!(failures.is_empty(),"handoff failures: {failures:?}");
+    Ok(())
 }

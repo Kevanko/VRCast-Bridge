@@ -229,6 +229,7 @@ impl Bridge{
             else{self.checks.reset();}
         }
         if path=="/native/tracks"{self.ui.data["trackSaving"]=false.into();}
+        if path.starts_with("/api/collections"){self.ui.data["collBusy"]=false.into();}
         if path=="/api/config" && let Some(rev)=reply.revision{self.ui.acknowledge(rev);}
         let result=match reply.result{
             Ok(data)=>data,
@@ -302,7 +303,8 @@ impl Bridge{
                 self.ui.notice(format!("Добавлено в очередь: {count}"),false);
             }
             "/native/export"=>self.ui.notice("Очередь сохранена",false),
-            "/api/collections"=>{self.inputs.remove("collectionNewName");}
+            "/native/collections"|"/api/collections"=>self.finish_collection(path,&result),
+            path if path.starts_with("/api/collections/")=>self.finish_collection(path,&result),
             "/api/cache/clear"=>self.ui.notice("Кеш очищен",false),
             "/api/servers"|"/api/servers/attach"=>{
                 self.ui.expand.remove("addServerToggle");

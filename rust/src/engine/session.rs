@@ -22,7 +22,7 @@ use super::{
     Action, Command, Event, Shared, ffmpeg::{self, Features},
     hls::Segmenter,
     output::{self, Outputs},
-    producer::{self, Failures, Loop, Message, Producer, Setup, Source, Still},
+    producer::{self, Failures, Handoff, Loop, Message, Producer, Setup, Source, Still},
     profile::{self, Encoder, Limits, Profile, level, number, speed},
     screen::{self, Audio, Visibility},
     transport::{AUDIO_TICKS, Frame, Mux, TICKS},
@@ -46,6 +46,7 @@ struct Quality {
     freeze_seconds: f64,
     freeze: Option<Instant>,
     corrections: u64,
+    handoff_retries: u64,
     slow: u64,
     worst_ratio: Option<f64>,
     max_lag: f64,
@@ -114,7 +115,6 @@ struct Session {
 
 async fn read(slot: &mut Option<Producer>) -> Message {
     if let Some(producer) = slot {
-        if let Some(at)=producer.handoff { sleep_until(at.into()).await; }
         producer.receiver.recv().await
             .unwrap_or_else(|| Message::Error("Компонент эфира неожиданно остановился.".into(), false))
     } else {
@@ -150,6 +150,10 @@ pub(super) async fn run(state: Arc<Shared>, settings: Value, mut commands: mpsc:
     loop {
         let due = session.due();
         let wake = due.unwrap_or_else(Instant::now);
+        // A scheduled file replacement is committed by emit() at the
+        // matching old picture, never by a racing wall-clock timer.
+        let accept_first=session.playing.is_none()
+            || session.pending.as_ref().is_none_or(|p|p.handoff.is_none());
         tokio::select! {
             command = commands.recv() => {
                 let Some(command) = command else { break; };
@@ -166,7 +170,7 @@ pub(super) async fn run(state: Arc<Shared>, settings: Value, mut commands: mpsc:
                 session.publish_status(true);
                 let _ = command.done.send(result);
             }
-            incoming = read(&mut session.pending) => session.arrival(incoming),
+            incoming = read(&mut session.pending), if accept_first => session.arrival(incoming),
             packet = read(&mut session.playing), if session.frame.is_none() => session.next_frame(packet),
             Some(signal) = events.recv() => session.signal(signal),
             _ = sleep_until(wake.into()), if due.is_some() => session.emit(),
@@ -362,17 +366,17 @@ impl Session {
     fn restart(&mut self) {
         if self.paused { return; }
         if let Some(mut source) = self.wanted.clone() {
-            if let Some((at,position))=self.file_handoff(&source) {
-                // Continue displaying the old source while preparing a file
-                // frame slightly in the future. Opening at the current time
-                // and then waiting for FFmpeg repeats its startup latency
-                // in the actual content, even with perfectly monotonic PTS.
-                source.seek(position);
-                self.invalidate();
-                self.last_error.clear();
-                let mut incoming=Producer::open(self.setup(),source);
-                incoming.handoff=Some(at);
-                self.pending=Some(incoming);
+            if self.file_handoff(Duration::from_millis(300),0).is_some() {return;}
+            if self.pending.is_none() && self.started.is_some()
+                && let Some(active)=self.playing.as_ref()
+                && active.published && active.source.id()==source.id()
+                && source.file_duration().is_some_and(|d|d-self.elapsed()<0.5*active.tempo+0.15)
+            {
+                // There is no complete replacement window left. Preserve
+                // the final pictures and pre-roll the successor with the
+                // requested settings instead of replaying the outgoing tail.
+                self.preroll=None;
+                self.prefetch();
                 return;
             }
             source.seek(self.elapsed());
@@ -380,7 +384,8 @@ impl Session {
         }
     }
 
-    fn file_handoff(&self, source:&Source) -> Option<(Instant,f64)> {
+    fn file_handoff(&mut self, lead:Duration, attempt:u8) -> Option<()> {
+        let mut source=self.wanted.clone()?;
         let length=source.file_duration()?;
         let active=self.playing.as_ref()?;
         if !active.published || active.source.id()!=source.id()
@@ -390,16 +395,60 @@ impl Session {
             return None;
         }
         let step=active.profile.frame_ticks();
-        let target=self.mux.video? + TICKS*3/10;
-        let left=target-self.clock();
-        if left<TICKS/6 { return None; }
+        let last=self.mux.video?;
+        let ahead=(lead.as_secs_f64()*TICKS as f64).round() as i64;
+        let frames=((self.clock()-last).max(0)+ahead+step-1)/step;
+        let target=last+frames*step;
         // Anchor to presentation instants. Measuring from encoder startup
         // instead can count an already scheduled standby frame as playback.
         let due=self.origin?.checked_add(Duration::from_secs_f64(target as f64/TICKS as f64))?;
         let position=source.position()+due.checked_duration_since(self.started?)?.as_secs_f64()*active.tempo;
         if position+0.15>=length { return None; }
-        let at=self.origin?.checked_add(Duration::from_secs_f64((target-step/3) as f64/TICKS as f64))?;
-        Some((at,position))
+        source.seek(position);
+        self.invalidate();
+        self.last_error.clear();
+        let mut incoming=Producer::open(self.setup(),source);
+        incoming.handoff=Some(Handoff{
+            target,attempt,
+            #[cfg(test)]
+            release:(attempt==0).then(||self.settings["fixtureHandoffDelayMs"].as_u64()).flatten()
+                .map(|ms|Instant::now()+Duration::from_millis(ms.min(3000))),
+        });
+        self.pending=Some(incoming);
+        Some(())
+    }
+
+    fn replace_due(&mut self, time:i64) -> bool {
+        let Some(pending)=self.pending.as_mut() else { return false; };
+        let Some(plan)=pending.handoff else { return false; };
+        if time<plan.target { return false; }
+        #[cfg(test)]
+        if plan.release.is_some_and(|at|Instant::now()<at) { return false; }
+        let message=match pending.receiver.try_recv() {
+            Ok(message)=>message,
+            Err(mpsc::error::TryRecvError::Empty)=>return false,
+            Err(mpsc::error::TryRecvError::Disconnected)=>Message::Error("Источник остановился.".into(),false),
+        };
+        if !matches!(message,Message::First(..)) {
+            self.arrival(message);
+            return false;
+        }
+        if time==plan.target {
+            self.arrival(message);
+            return true;
+        }
+        // A slow file open or a cold subtitle/font cache made this IDR
+        // obsolete. Publishing it would replay both tracks. Keep the old
+        // producer on air and request a later frame with a measured lead.
+        let lead=(pending.opened.elapsed()+Duration::from_millis(130)).min(Duration::from_millis(900));
+        self.pending=None;
+        self.quality.handoff_retries+=1;
+        if plan.attempt>=2 || self.file_handoff(lead,plan.attempt+1).is_none() {
+            self.quality.note("handoff","Сохраняю текущий поток до конца ролика.");
+            self.prefetch();
+        }
+        self.publish_status(true);
+        false
     }
 
     fn prefetch(&mut self) {
@@ -563,9 +612,11 @@ impl Session {
         let Some(mut incoming) = self.pending.take() else { return; };
         match message {
             Message::First(frame, control, visibility) => {
-                let target = self.target(incoming.profile);
-                let handoff = incoming.handoff.take().is_some();
-                if handoff {
+                let handoff = incoming.handoff.take();
+                let target=if let Some(plan)=handoff && self.playing.is_some() {
+                    plan.target
+                } else { self.target(incoming.profile) };
+                if handoff.is_some() {
                     self.wanted=Some(incoming.source.clone());
                 }
                 incoming.delta = target - frame.pts;
@@ -648,6 +699,11 @@ impl Session {
         }
         let Some(previous) = self.playing.take() else { return; };
         self.frame = None;
+        if self.pending.as_ref().is_some_and(|p|p.handoff.is_some()) && matches!(message,Message::End) {
+            // Metadata can overestimate a clip's duration. Never resurrect
+            // a finished file or consume the intended successor's first IDR.
+            self.pending=None;
+        }
         if self.pending.is_some() {
             self.fallback();
             return;
@@ -823,7 +879,11 @@ impl Session {
 
     fn emit(&mut self) {
         if let Some((time, frame)) = self.frame.take() {
-            self.write(time, frame);
+            if frame.video && self.replace_due(time) {
+                if let Some((at,key))=self.frame.take() { self.write(at,key); }
+            } else {
+                self.write(time, frame);
+            }
             return;
         }
         if self.playing.is_some() && self.quality.freeze.is_none() { return; }
@@ -846,7 +906,9 @@ impl Session {
         self.guard_silence();
         if let Some(pending) = &self.pending {
             let wait = pending.opened.elapsed().as_secs_f64();
-            if wait > 4. && self.playing.is_some() {
+            let stalled=self.last_emit.is_some_and(|t|t.elapsed()>=Duration::from_millis(650));
+            let replace=if pending.handoff.is_some() {stalled} else {wait>4.};
+            if replace && self.playing.is_some() {
                 self.clear_playing();
                 self.fallback();
             }
@@ -1004,6 +1066,7 @@ impl Session {
         let q = &self.quality;
         let quality = json!({
             "freezes":q.freezes, "freezeSeconds":q.freeze_seconds, "driftCorrections":q.corrections,
+            "handoffRetries":q.handoff_retries,
             "slowSpells":q.slow, "worstRatio":q.worst_ratio.unwrap_or(1.0),
             "currentFreezeSec":q.freeze.map_or(0.,|t|t.elapsed().as_secs_f64()),
         });

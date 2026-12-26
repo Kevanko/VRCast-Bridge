@@ -76,6 +76,36 @@ impl Library {
         Some(candidate)
     }
 
+    /// Only run once per newly resolved user-selected episode. A slow
+    /// manifest cannot delay the first frame or a transition to this item.
+    pub(super) fn schedule_duration(&self, active: &str, item: &Value, media: &Value, key: String) {
+        if item["anime"] != true || media["live"] == true || !media["duration"].is_null()
+            || std::env::var("VRCAST_OFFLINE").as_deref() == Ok("1")
+        { return; }
+        let Some(url) = media["combinedUrl"].as_str().and_then(queue::web_url)
+            .filter(|url| url.path().to_ascii_lowercase().ends_with(".m3u8")) else { return; };
+        let weak = Arc::downgrade(&self.0);
+        let client = self.0.client.clone();
+        let stop = self.0.cancel.clone();
+        let item = item.clone();
+        let active = active.to_owned();
+        tokio::spawn(async move {
+            let result = tokio::select! {
+                _ = stop.cancelled() => return,
+                result = tokio::time::timeout(Duration::from_secs(3), super::anime::hls_duration(&client, &url)) => result,
+            };
+            let (Ok(Some(duration)), Some(shared)) = (result, weak.upgrade()) else { return; };
+            let lib = Library(shared);
+            {
+                let mut cache = lib.0.cache.lock().unwrap();
+                let Some((_, current)) = cache.resolved.get_mut(&key) else { return; };
+                if current["combinedUrl"] != url.as_str() || !current["duration"].is_null() { return; }
+                current["duration"] = json!(duration);
+            }
+            lib.save_metadata(&active, &item, &json!({"duration":duration}));
+        });
+    }
+
     /// Completing metadata must never delay opening the stream. Re-evaluate
     /// after acquiring the writer, so a newer title/cover wins a race.
     pub(super) fn save_metadata(&self, active: &str, item: &Value, media: &Value) {

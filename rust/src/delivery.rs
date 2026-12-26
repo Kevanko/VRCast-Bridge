@@ -645,9 +645,23 @@ impl Runner {
         })));
     }
 
+    /// The publisher has a dedicated DESCRIBE watchdog on the actual
+    /// channel and source address. A background OPTIONS on a busy uplink
+    /// is weaker evidence and must not tear down that live publication.
+    fn confirmed_publisher(&self) -> Option<&network::Probe> {
+        if self.remote_change.is_some() || self.active.0 != Mode::Remote { return None; }
+        let air = self.air.borrow();
+        if !air.running || !air.pushing || !air.remote_live || air.rejected { return None; }
+        let sample = self.reach.get(&self.active.1)?;
+        (sample.reachable && sample.bound == air.remote_bind
+            && air.remote_url == servers::play_url(self.target()?)).then_some(sample)
+    }
+
     fn probe(&mut self) {
         if self.opts.offline || self.last_refresh.is_none() || self.probes.is_some()
             || servers::list(&self.config).is_empty() { return; }
+        let confirmed = self.confirmed_publisher().map(|_| self.active.1.clone());
+        if confirmed.is_some() && servers::list(&self.config).len() == 1 { return; }
         let tx = self.tx.clone();
         let (config, mut reach, routes, rev) = (self.config.clone(), self.reach.clone(), self.routes(), self.revision);
         if let Some(change) = &self.remote_change && matches!(change.stage, RemoteStage::Checking) {
@@ -656,7 +670,7 @@ impl Runner {
             reach.remove(&change.id);
         }
         self.probes = Some(Task(tokio::spawn(async move {
-            let result = servers::probe_all(&config, &routes, reach).await;
+            let result = servers::probe_all(&config, &routes, reach, confirmed.as_deref()).await;
             let _ = tx.send(Update::Probed(rev, result)).await;
         })));
     }
@@ -868,6 +882,11 @@ impl Runner {
             Update::Probed(rev, mut reach) if rev == self.revision => {
                 self.probes = None;
                 let before = self.bind();
+                if let Some(known) = self.confirmed_publisher() {
+                    // This batch may have started before publication became
+                    // live. Still update every spare server independently.
+                    reach.insert(self.active.1.clone(), known.clone());
+                }
                 self.route_result(&mut reach);
                 self.reach = reach;
                 if before != self.bind() {
@@ -900,6 +919,7 @@ impl Runner {
                  signal: broadcast::Sender<()>) {
         let mut poll = tokio::time::interval(Duration::from_secs(15));
         poll.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut publishing = self.air.borrow().remote_live;
         self.reconcile();
         self.publish(&output, &signal);
         loop {
@@ -926,6 +946,11 @@ impl Runner {
                 result = self.air.changed() => {
                     if result.is_err() { break; }
                     if self.air.borrow().running && self.test_job.is_some() { self.cancel_test(); }
+                    let live = self.air.borrow().remote_live;
+                    if publishing && !live && self.active.0 == Mode::Remote && self.remote_change.is_none() {
+                        self.probe();
+                    }
+                    publishing = live;
                 },
                 Some(update) = self.rx.recv() => self.update(update),
                 _ = poll.tick(), if !self.opts.offline => {
@@ -1008,6 +1033,34 @@ mod tests {
         assert_eq!(view.public["linkReady"], false);
         assert_eq!(view.public["delivery"]["friendsCanSee"], false);
         assert_eq!(view.public["rtsp"]["remote"]["live"], false);
+    }
+
+    #[tokio::test]
+    async fn loaded_publisher_is_not_moved_by_a_late_options_result() -> Result<()> {
+        let live = Air {
+            running:true, remote_live:true, pushing:true, remote_url:"rtspt://second.invalid:8554/live".into(),
+            ..Air::default()
+        };
+        let (sender,air) = watch::channel(live.clone());
+        let (_,demand) = watch::channel(Demand::default());
+        let mut settings = profiles();
+        settings["deliveryAuto"] = false.into();
+        settings["outputMode"] = "remote".into();
+        let mut runner = Runner::new(isolated(),settings,air,demand);
+        runner.reach.insert("two".into(),network::Probe {reachable:true,..Default::default()});
+        let ip = std::net::Ipv4Addr::LOCALHOST;
+        let mut late = Reach::new();
+        late.insert("one".into(),network::Probe {reachable:true,..Default::default()});
+        late.insert("two".into(),network::Probe {reachable:true,bound:Some(ip),next:Some(ip)});
+        runner.update(Update::Probed(0,late.clone()));
+        assert!(runner.reach["one"].reachable);
+        assert_eq!(runner.bind(),None);
+        assert_eq!(runner.snapshot().public["linkReady"], true);
+        sender.send_replace(Air {remote_live:false,pushing:false,..live});
+        runner.update(Update::Probed(0,late));
+        assert_eq!(runner.bind(),Some(ip));
+        assert_eq!(runner.snapshot().public["linkReady"], false);
+        Ok(())
     }
 
     #[tokio::test]

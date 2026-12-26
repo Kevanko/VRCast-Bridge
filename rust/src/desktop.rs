@@ -461,6 +461,7 @@ fn picked(body:&Value)->Result<PathBuf>{
 
 async fn run_command(service:&Service,images:&Sender<Option<Arc<RenderImage>>>,method:&str,path:&str,body:Value)->Result<Value>{
     match path{
+        "/native/collections"=>service.library().request("GET","/api/collections",Value::Null).await,
         "/native/retry-components"=>{service.retry_components()?;Ok(Value::Null)}
         "/native/selectRegion"=>{
             let Some(patch)=vrcast_bridge::region::select_region().await? else{return Ok(Value::Null);};

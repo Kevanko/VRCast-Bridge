@@ -83,7 +83,7 @@ fn main() {
     writeln!(generated, "];").unwrap();
     let css = fs::read_to_string("../public/m/themes.css").unwrap();
     let mut names = Vec::new();
-    let fields = "bg bar side surface raise sel menu edge edge-strong text soft muted faint accent accent-strong accent-soft accent-line on-accent second live live-text ok ok-text cue danger shade glow-a glow-b glow-c";
+    let fields = "bg bar side surface raise sel menu edge edge-strong text soft muted faint accent accent-strong accent-soft accent-line on-accent live live-text ok ok-text cue danger shade glow-a glow-b glow-c";
     writeln!(generated, "#[derive(Clone, Copy)] pub struct Palette {{").unwrap();
     for key in fields.split_whitespace() {
         writeln!(generated, "pub {}: gpui::Rgba,", key.replace('-', "_")).unwrap();
@@ -108,7 +108,7 @@ fn main() {
         writeln!(generated, "}},").unwrap();
     }
     assert!(names.contains(&"midnight") && names.len() == 9, "Invalid palettes: {names:?}");
-    writeln!(generated, "_ => theme(\"midnight\"), }} }} pub const THEMES: &[&str] = &{names:?};").unwrap();
+    writeln!(generated, "_ => theme(\"midnight\"), }} }} #[cfg(test)] pub const THEMES: &[&str] = &{names:?};").unwrap();
     println!("cargo:rerun-if-env-changed=VRCAST_FONTS");
     writeln!(generated, "pub const FONTS: &[(&str, &[u8], &str)] = &[").unwrap();
     if let Some(dir) = env::var_os("VRCAST_FONTS") {

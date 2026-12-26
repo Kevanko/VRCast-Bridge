@@ -793,7 +793,8 @@ impl Library {
         if current.config["mediaQuality"] == snap.config["mediaQuality"]
             && current.config["mediaFps"] == snap.config["mediaFps"]
         {
-            self.0.cache.lock().unwrap().remember(key, media.clone());
+            self.0.cache.lock().unwrap().remember(key.clone(), media.clone());
+            if item["anime"] == true { self.schedule_duration(snap.active(), &item, &media, key); }
         }
         self.save_metadata(snap.active(), &item, &media);
         Ok(media)

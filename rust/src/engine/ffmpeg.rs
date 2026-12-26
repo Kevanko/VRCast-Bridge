@@ -383,6 +383,14 @@ pub(super) fn queue(
     // muxer's late-frame duplication heuristic.
     let mut tail = format!("settb=expr=1/{MEDIA_TICKS},setpts@media_pts='{}',fps=fps={}:round=near",
         pts_expression(tempo),p.fps);
+    // Drop surplus input pictures before resizing. For slower inputs,
+    // resize once before duplication. Captions need original file time.
+    let source_fps=number(&media["fps"],0.);
+    if real_video && (split || media["subtitle"]["kind"].is_null())
+        && source_fps*tempo>f64::from(p.fps)
+    {
+        std::mem::swap(&mut vf,&mut tail);
+    }
     // At nominal speed WSOLA can still shorten leading silence and offset
     // the first cue. Keep it only for non-unit speed or hot tempo commands.
     let mut af = String::from("aresample=48000:async=1000:first_pts=0");
@@ -454,6 +462,26 @@ mod tests {
         assert!(option(&build(0.5,None),"-af").contains("atempo@media_tempo=0.5"));
         let hot=build(1.,Some(Control::allocate().await.unwrap()));
         assert!(option(&hot,"-af").contains("atempo@media_tempo=1,"));
+    }
+
+    #[test]
+    fn only_resize_frames_that_will_reach_the_encoder() {
+        let config=json!({"quality":"720p","fps":30,"mediaFps":30});
+        let p=Profile::from_settings(&config,Encoder::Cpu,Limits::default());
+        let early=|fps,speed,subtitle| {
+            let media=json!({"combinedUrl":"https://example.test/clip.mp4","fps":fps,"subtitle":subtitle});
+            let args=queue(&json!({"playbackSpeed":speed}),&media,p,0.,Features::default(),None).unwrap();
+            let vf=option(&args,"-vf");
+            let scale=vf.find("scale=").unwrap();
+            let sample=vf.find("fps=fps=").unwrap();
+            assert!(vf.find("realtime=limit").unwrap()>scale.max(sample));
+            sample<scale
+        };
+        assert!(early(60,1.,Value::Null));
+        assert!(early(30,2.,Value::Null));
+        assert!(!early(60,0.5,Value::Null));
+        assert!(!early(24,1.,Value::Null));
+        assert!(!early(60,1.,json!({"kind":"external","path":"captions.srt"})));
     }
 
     #[test]

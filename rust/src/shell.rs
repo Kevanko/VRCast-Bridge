@@ -218,13 +218,15 @@ impl Bridge {
                 else if update["ready"]==true{format!("Устанавливаю {version}…")}
                 else{format!("Скачиваю {version} — {}%",update["percent"].as_u64().unwrap_or(0))};
             let available=(end-brand.right()-gap*2.-256.).max(36.);
-            let width=(34.+f.measure(&label,14.,600.)).min(available);
+            let width=(30.+f.measure(&label,13.,600.)).min(available);
             let r=rect(end-width-10.,row.cy()-18.,width,36.);
             f.hit("updateButton",r,Role::Button,!installing,&label);
-            f.button_bg(r,10.,f.heat("updateButton"));
-            if !f.midnight(){f.border(r,10.,1.,p.accent);}
+            let outer=f.press("updateButton",r,0.96);
+            f.button_bg(r,8.,f.heat("updateButton"));
+            if !f.midnight(){f.border(r,8.,1.,p.accent);}
             if width<80.{f.icon(r,"refresh",16.,p.accent_strong);}
-            else{f.center(r.inset(10.,0.),&label,14.,600.,p.text);}
+            else{f.center(r.inset(10.,0.),&label,13.,600.,p.text);}
+            f.transform=outer;
             end=r.x;
         }
         if let Some(task)=task{

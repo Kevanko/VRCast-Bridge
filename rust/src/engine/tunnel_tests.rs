@@ -202,7 +202,8 @@ async fn timed_fixture(tools:&Tools,file:&Path) -> Result<()> {
     let video = "testsrc2=size=854x480:rate=30:duration=6,drawbox=x=0:y=0:w=iw/2:h=ih:color=black:t=fill,\
         drawbox=x=0:y=0:w=iw/2:h=ih:color=white:t=fill:enable='between(mod(n,30),9,13)'";
     let audio = "aevalsrc='0.22*sin(2*PI*617*t)*between(mod(n,48000),14400,21119)':s=48000:d=6";
-    cmd.args(["-hide_banner","-loglevel","error","-f","lavfi","-i",video,"-f","lavfi","-i",audio,
+    let video=with_counter(video);
+    cmd.args(["-hide_banner","-loglevel","error","-f","lavfi","-i",&video,"-f","lavfi","-i",audio,
         "-c:v","libx264","-preset","ultrafast","-threads","2","-c:a","aac","-ac","2","-movflags","+faststart","-y"]).arg(file);
     let output = ffmpeg::collect(cmd,None,20).await?;
     ensure!(output.status.success(),"fixture: {}",String::from_utf8_lossy(&output.stderr));

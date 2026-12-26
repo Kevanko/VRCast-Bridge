@@ -304,10 +304,12 @@ impl Collections {
         Ok(lists)
     }
 
-    fn fill_episodes(&self, rows: &mut [Value]) {
+    fn fill_episodes(&self, rows: &mut [Value], same_collection: &[Value]) {
         if !rows.iter().any(|row| row["anime"] == true) { return; }
         let mut known = HashMap::new();
-        for item in self.queue.iter().filter(|row| row["anime"] == true) {
+        // Only append operations can inherit per-list overrides. During
+        // activation self.queue still belongs to the previous collection.
+        for item in same_collection.iter().filter(|row| row["anime"] == true) {
             if let Some(source) = item["sourceUrl"].as_str() { known.insert(source, item); }
         }
         for item in rows.iter_mut().filter(|row| row["anime"] == true) {
@@ -339,7 +341,7 @@ impl Collections {
 
     fn restored(&self, raw: &[Value]) -> Vec<Value> {
         let mut rows = normalize_list(raw, false);
-        self.fill_episodes(&mut rows);
+        self.fill_episodes(&mut rows, &[]);
         rows
     }
 
@@ -509,7 +511,7 @@ impl Collections {
     pub fn append(&mut self, mut items: Vec<Value>, mode: &Value) -> Result<()> {
         ensure!(self.queue.len() + items.len() <= MAX_ITEMS,
             "В коллекции помещается до {MAX_ITEMS} роликов. Создайте другую коллекцию.");
-        self.fill_episodes(&mut items);
+        self.fill_episodes(&mut items, &self.queue);
         let mut next = self.queue.as_ref().clone();
         next.extend(items);
         self.save(next, mode)
@@ -536,7 +538,7 @@ impl Collections {
 
     pub fn create(&mut self, name: &str, mut queue: Vec<Value>, mode: &Value) -> Result<()> {
         ensure!(queue.len() <= MAX_ITEMS, "Лимит коллекции — {MAX_ITEMS} роликов.");
-        self.fill_episodes(&mut queue);
+        self.fill_episodes(&mut queue, &[]);
         let name = self.unique_name(&clean_name(name)?, |_| false);
         self.insert(build(name, queue, mode), self.entries.len(), true)
     }

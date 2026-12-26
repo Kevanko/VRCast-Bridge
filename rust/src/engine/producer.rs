@@ -97,6 +97,14 @@ pub(super) enum Message {
     Error(String, bool),
 }
 
+#[derive(Clone,Copy)]
+pub(super) struct Handoff {
+    pub target:i64,
+    pub attempt:u8,
+    #[cfg(test)]
+    pub release:Option<Instant>,
+}
+
 pub(super) struct Producer {
     pub source: Source,
     pub profile: Profile,
@@ -105,7 +113,7 @@ pub(super) struct Producer {
     pub control: Option<Control>,
     pub visibility: Visibility,
     pub published: bool,
-    pub handoff: Option<Instant>,
+    pub handoff: Option<Handoff>,
     pub tempo: f64,
     pub delta: i64,
     task: JoinHandle<()>,

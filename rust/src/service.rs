@@ -649,13 +649,15 @@ impl Service{
         Ok(response.unwrap_or_else(||self.status()))
     }
     async fn library_request(&self,method:&str,path:&str,body:Value)->Result<Option<Value>>{
+        if method=="GET" || path=="/api/queue/inspect" {
+            return Ok(Some(self.library().request(method,path,body).await?));
+        }
         let state=self.engine().status();
         let playing=state["activeKind"]=="queue";
         let current=string(&state["currentId"],"").to_owned();
         let original=self.library().queue();
         let before=original.iter().position(|row|row["id"]==current);
         let mut reply=self.library().request(method,path,body).await?;
-        if method=="GET" || path=="/api/queue/inspect" {return Ok(Some(reply));}
         if method=="POST" && path.starts_with("/api/queue/") && path.ends_with("/tracks"){
             // Probing can take seconds. The media actor knows the position,
             // selected source and pause state at the instant of application.

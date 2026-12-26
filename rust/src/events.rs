@@ -109,7 +109,9 @@ impl Bridge{
                 return;
             }
         }
-        if key=="escape"{
+        if key=="escape" && self.ui.panel==Panel::Collections && self.ui.data["collEdit"].is_string(){
+            self.cancel_collection_edit();
+        }else if key=="escape"{
             if self.ui.panel!=Panel::None{self.dismiss();}else{self.ui.focus.clear();}
         }else if key=="tab"{
             self.commit_field(cx);
@@ -148,6 +150,7 @@ impl Bridge{
                     match id.as_str(){
                         "heroUrl"|"mediaUrl"=>self.add_url(&id),
                         "collectionNewName"=>self.activate("newCollection",w,cx),
+                        "collectionRename"=>self.commit_collection_name(),
                         "renameField"=>self.activate("confirmOk",w,cx),
                         _=>self.commit_field(cx),
                     }
@@ -159,6 +162,8 @@ impl Bridge{
             if let Some(id)=self.hits.iter().find(|h|h.id==self.ui.focus && h.focusable()).map(|h|h.id.clone()){
                 self.activate(&id,w,cx);
             }else if self.ui.transport() && self.ui.panel==Panel::None{self.activate("togglePause",w,cx);}
+        }else if self.ui.panel==Panel::Collections && matches!(key,"up"|"down"|"home"|"end"){
+            self.focus_collection(key);
         }else if matches!(key,"left"|"right"|"up"|"down"|"home"|"end"){
             self.radio_key(key,w,cx);
         }else if ctrl && matches!(key,"v"|"м") && self.ui.panel==Panel::None{
@@ -224,6 +229,8 @@ impl Bridge{
 
     pub fn request(&mut self,method:&str,path:&str,body:Value){
         if let Some(desktop)=&self.desktop{
+            let collection=path.starts_with("/api/collections") && method!="GET";
+            if collection && self.ui.data["collBusy"]==true{return;}
             let revision=body["_revision"].as_u64();
             if desktop.commands.try_send((method.into(),path.into(),body)).is_err(){
                 if path=="/api/config" && let Some(rev)=revision{self.ui.acknowledge(rev);}
@@ -232,6 +239,8 @@ impl Bridge{
                 if path=="/native/tracks"{self.ui.data["trackSaving"]=false.into();}
                 if matches!(path,"/api/queue/inspect"|"/api/queue"){self.ui.data["adding"]=false.into();}
                 self.ui.notice("Пожалуйста, дождитесь завершения предыдущей команды.",true);
+            }else if collection{
+                self.ui.data["collBusy"]=true.into();
             }else if matches!(path,"/api/start/queue"|"/api/start/screen"){
                 self.ui.busy=true;
             }
@@ -281,6 +290,7 @@ impl Bridge{
     }
     fn dismiss(&mut self){
         if self.ui.panel==Panel::Select{self.close_select();return;}
+        if self.ui.panel==Panel::Collections{self.cancel_collection_edit();}
         if self.ui.panel==Panel::Server{self.close_server();return;}
         if self.ui.panel==Panel::Add{self.ui.data["adding"]=false.into();}
         self.clear_phone();
@@ -339,8 +349,8 @@ impl Bridge{
             "animeEpisode"|"animeTeam"=>self.open_select(id),
             "serverDialogClose"|"serverPermanent"|"serverNewLink"|"serverForget"|"serverWipe"|"saveServer"|"revealServerKey"|"copyServerKey"=>self.server_action(id,cx),
             "outside"|"closeSettings"|"closeLogs"|"confirmCancel"|"addDialogClose"=>self.dismiss(),
-            "updateLater"=>{self.ui.prefs.snooze_until=chrono::Utc::now().timestamp()+86400;self.dismiss();}
-            "updateSkip"=>{self.ui.prefs.skip_version=string(&self.ui.status["update"]["version"],"").to_owned();self.dismiss();}
+            "updateLater"=>{self.ui.prefs.snooze_until=chrono::Utc::now().timestamp()+86400;self.dismiss();self.ui.notice("Напомню завтра",false);}
+            "updateSkip"=>{self.ui.prefs.skip_version=string(&self.ui.status["update"]["version"],"").to_owned();self.dismiss();self.ui.notice("Эта версия пропущена",false);}
             "openSettings"|"manageServers"|"untrustedHelp"|"openMuteSettings"=>{
                 if id=="untrustedHelp"{self.ui.section="setHelp".into();}
                 if id=="manageServers"{self.ui.section="setNet".into();}
@@ -381,7 +391,14 @@ impl Bridge{
             "phoneLinkCopy"=>self.copy(string(&self.ui.data["phoneUrl"],"").into(),cx),
             "playerSettings"=>self.ui.toggle_panel(Panel::Quality),
             "deliveryButton"=>self.ui.toggle_panel(Panel::Delivery),
-            "collectionButton"=>self.ui.toggle_panel(Panel::Collections),
+            "collectionButton"=>{
+                self.cancel_collection_edit();
+                self.ui.toggle_panel(Panel::Collections);
+                if self.ui.panel==Panel::Collections{
+                    self.focus_collection("current");
+                    self.request("GET","/native/collections",Value::Null);
+                }
+            },
             "speedSelect"=>self.ui.toggle_panel(Panel::Speed),
             "loopSelect"=>self.ui.toggle_panel(Panel::Loop),
             "ambientToggle"=>self.ui.prefs.ambient=!self.ui.prefs.ambient,
@@ -463,8 +480,10 @@ impl Bridge{
             "encoderModeauto"|"encoderModegpu"|"encoderModecpu"=>self.configure(json!({"encoderMode":&id[11..]}),cx),
             "newCollection"=>{
                 let name=self.value("collectionNewName");
-                if !name.is_empty(){self.post("/api/collections",json!({"name":name}));self.ui.close();}
+                if name.trim().is_empty(){self.ui.focus="collectionNewName".into();}
+                else{self.post("/api/collections",json!({"name":name.trim()}));}
             },
+            "saveCollectionName"=>self.commit_collection_name(),
             "collectionFolder"=>self.post("/api/collections/open-folder",json!({})),
             "importQueue"=>self.pick_files(true,cx),
             "exportQueue"=>self.export(cx),
@@ -508,9 +527,10 @@ impl Bridge{
                     else{self.open_local();}
                 }
                 "remove"=>self.request("DELETE",&format!("/api/queue/{key}"),json!({})),
-                "collection"=>{self.post(&format!("/api/collections/{key}/activate"),json!({}));self.ui.close();}
+                "collection"=>{self.post(&format!("/api/collections/{key}/activate"),json!({}));}
                 "duplicate"=>self.post(&format!("/api/collections/{key}/duplicate"),json!({})),
-                "rename"|"renamePhone"=>{
+                "rename"=>self.start_collection_edit(key),
+                "renamePhone"=>{
                     self.inputs.insert("renameField".into(),Edit::default());
                     self.confirm(id,"Переименовать","","Сохранить");
                     self.ui.focus="renameField".into();
