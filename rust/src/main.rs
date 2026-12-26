@@ -23,6 +23,10 @@ fn main() -> anyhow::Result<()> {
         .with_assets(artwork::Assets)
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx: &mut App| {
+            let fonts = artwork::FONTS.iter().map(|(_, f, _)| std::borrow::Cow::Borrowed(*f)).collect();
+            if let Err(error) = cx.text_system().add_fonts(fonts) {
+                eprintln!("Font registration: {error}");
+            }
             let bounds = Bounds::centered(None, size(px(1180.), px(760.)), cx);
             let opening = cx.open_window(
                 WindowOptions {

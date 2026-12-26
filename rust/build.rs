@@ -44,8 +44,9 @@ fn main() {
         writeln!(generated, "pub {}: gpui::Rgba,", key.replace('-', "_")).unwrap();
     }
     writeln!(generated, "}} pub fn theme(name: &str) -> Palette {{ match name {{").unwrap();
-    for part in css.split(":root").skip(1) {
-        let (selector, rest) = part.split_once('{').unwrap();
+    for part in css.split('}') {
+        let Some((head, block)) = part.split_once('{') else { continue };
+        let Some((_, selector)) = head.trim_end().rsplit_once(":root") else { continue };
         let name = if selector.is_empty() {
             "night"
         } else if let Some(key) = selector.strip_prefix("[data-theme=\"") {
@@ -54,7 +55,6 @@ fn main() {
             continue;
         };
         names.push(name);
-        let block = rest.split_once('}').unwrap().0;
         writeln!(generated, "{name:?} => Palette {{").unwrap();
         for key in fields.split_whitespace() {
             let raw = block.split_once(&format!("--{key}:")).unwrap().1.split(';').next().unwrap();
@@ -62,7 +62,26 @@ fn main() {
         }
         writeln!(generated, "}},").unwrap();
     }
-    assert!(names.contains(&"midnight"));
+    assert!(names.contains(&"midnight") && names.len() == 9, "Invalid palettes: {names:?}");
     writeln!(generated, "_ => theme(\"midnight\"), }} }} pub const THEMES: &[&str] = &{names:?};").unwrap();
+    println!("cargo:rerun-if-env-changed=VRCAST_FONTS");
+    writeln!(generated, "pub const FONTS: &[(&str, &[u8], &str)] = &[").unwrap();
+    if let Some(dir) = env::var_os("VRCAST_FONTS") {
+        let dir = PathBuf::from(dir);
+        println!("cargo:rerun-if-changed={}", dir.display());
+        let mut files = BTreeMap::new();
+        for folder in fs::read_dir(dir).unwrap().flatten().filter(|p| p.path().is_dir()) {
+            for entry in fs::read_dir(folder.path()).unwrap().flatten() {
+                if entry.path().extension().is_some_and(|ext| ext == "ttf") {
+                    files.insert(folder.file_name(), (entry.path(), folder.path().join("OFL.txt")));
+                }
+            }
+        }
+        assert_eq!(files.len(), 10, "Incomplete original font set");
+        for (family, (font, license)) in files {
+            writeln!(generated, "({family:?}, include_bytes!({font:?}), include_str!({license:?})),").unwrap();
+        }
+    }
+    writeln!(generated, "];").unwrap();
     fs::write(out.join("artwork.rs"), generated).unwrap();
 }

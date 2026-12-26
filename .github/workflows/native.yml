@@ -15,6 +15,31 @@ env:
   VRCAST_NO_OPEN: "1"
   VRCAST_NO_GPU: "1"
 jobs:
+  reference:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Pin published UI and provision the reference browser
+        run: |
+          git fetch --depth 1 origin 98e8dabc69f71eb1b6a8fcc52d36057d9a766a94
+          git diff --exit-code FETCH_HEAD HEAD -- public
+          python -m pip install -q playwright
+          python -m playwright install chromium --only-shell
+      - name: Measure reference layouts
+        env:
+          VRCAST_FONTS: ${{ runner.temp }}/fonts
+        run: |
+          python rust/tools/fonts.py
+          python rust/qa/reference.py
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: reference-layouts
+          path: ${{ runner.temp }}/reference/*.json
+          retention-days: 1
   native:
     strategy:
       fail-fast: false
@@ -26,7 +51,7 @@ jobs:
       run:
         working-directory: rust
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Native dependencies and isolated display
@@ -39,7 +64,14 @@ jobs:
           rustup default stable
           rustc --version
           cargo --version
-      - uses: actions/cache@v4
+      - name: Provision original typefaces
+        shell: bash
+        run: |
+          export VRCAST_FONTS="$(python -c 'import pathlib; print(pathlib.Path("target/fonts").resolve().as_posix())')"
+          python tools/fonts.py
+          echo "VRCAST_FONTS=$VRCAST_FONTS" >> "$GITHUB_ENV"
+      - uses: actions/cache/restore@v6
+        id: cache
         with:
           path: |
             ~/.cargo/registry/index
@@ -51,7 +83,7 @@ jobs:
       - name: Dependency lock
         shell: bash
         run: if [ ! -f Cargo.lock ]; then cargo generate-lockfile; fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: runner.os == 'Linux'
         with:
           name: dependency-lock
@@ -59,5 +91,14 @@ jobs:
           retention-days: 1
       - name: Compile desktop
         run: cargo build --locked
+      - uses: actions/cache/save@v6
+        if: always() && steps.cache.outputs.cache-hit != 'true' && steps.cache.outputs.cache-primary-key
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            rust/target/debug
+          key: ${{ steps.cache.outputs.cache-primary-key }}
       - name: Native tests
         run: cargo test --locked --all-targets

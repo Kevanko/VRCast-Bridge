@@ -1,0 +1,31 @@
+{
+  "appVersion": "0.62.6",
+  "port": 4717,
+  "config": {
+    "theme": "midnight", "port": 4717, "servers": [], "pairedPhones": [],
+    "outputMode": "local", "tunnelProvider": "auto", "closeToTray": true,
+    "routeAuto": true, "lanAccess": false, "directAccess": false,
+    "quality": "720p", "mediaQuality": "720p", "fps": 60, "mediaFps": 60,
+    "videoBitrate": 0, "encoderMode": "auto", "loopMode": "once",
+    "captureMode": "monitor", "regionX": 0, "regionY": 0,
+    "regionWidth": 1280, "regionHeight": 720, "audioMode": "system",
+    "mediaVolume": 1, "captureVolume": 1.5, "playbackSpeed": 1, "localAppVolume": 1
+  },
+  "running": false, "activeKind": "", "currentId": "", "queue": [],
+  "collections": {"active": "default", "collections": [{"id":"default","name":"Очередь","count":0}]},
+  "tools": {"ffmpeg": true, "mediamtx": true, "cloudflared": true, "ytDlp": true},
+  "toolDownloads": {}, "disk": {"low":false,"freeMb":100000,"totalMb":200000},
+  "progress": null, "playback": {"speed":1,"paused":false,"loopMode":"once","busy":false},
+  "cache": {"drives":[],"sizeMb":0,"limitGb":0,"downloading":[],"total":0,"ready":[]},
+  "audio": {"silent":true,"levelDb":-90,"phase":"idle"},
+  "performance": {"hardware":false,"encoder":"CPU","encoderMode":"auto",
+    "desiredProfile":{"quality":"720p","fps":60,"bitrateKbps":4800},"events":[]},
+  "stream": {"ready":true,"state":"ready","segmentCount":6},
+  "network": {"adapters":[],"bound":""},
+  "delivery": {"mode":"local","ready":true,"phase":"ready","friendsCanSee":false,
+    "friendsReason":"Ссылка работает только на этом компьютере."},
+  "linkReady":true,"parsers":{},"rtsp":{"available":true,"live":true,"url":"rtspt://127.0.0.1:8554/live","lanUrls":[],"direct":[]},
+  "tunnel":{"state":"off","ready":false,"options":[],"speeds":{}},
+  "playbackUrl":"rtspt://127.0.0.1:8554/live","localPlaybackUrl":"http://127.0.0.1:4717/stream/live.m3u8",
+  "logs":[],"update":{}
+}
