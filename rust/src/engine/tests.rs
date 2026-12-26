@@ -202,6 +202,9 @@ async fn preview_pipeline() -> Result<()> {
     let mae = reference.iter().zip(picture.iter()).map(|(a,b)|u64::from(a.abs_diff(*b))).sum::<u64>() as f64
         / picture.len() as f64;
     ensure!(mae < 8., "Wrong paused frame, BGRA MAE {mae:.3}");
+    let phone = engine.preview().await?;
+    wait_for(&engine,"one-shot phone decoder",4,|_|engine.state.preview.held_ready()).await?;
+    ensure!(phone.starts_with(&[0xff,0xd8]) && engine.preview().await? == phone);
     sleep(Duration::from_millis(330)).await;
     ensure!(engine.preview_frame().is_some_and(|(_,_,frame)|frame.as_ptr() == picture.as_ptr()));
     let revision = engine.status()["playback"]["revision"].clone();
@@ -212,6 +215,8 @@ async fn preview_pipeline() -> Result<()> {
     ensure!(labelled["playback"]["paused"] == true && labelled["progress"]["elapsed"] == 2.5);
     let marked = engine.preview_frame().context("broadcast subtitle frame")?.2;
     ensure!(changed(&picture,&marked)>1000, "missing subtitle on air");
+    ensure!(engine.preview().await? != phone,"stale phone frame after track replacement");
+    wait_for(&engine,"replacement phone decoder stopped",4,|_|engine.state.preview.held_ready()).await?;
     engine.replace_tracks("live".into(),selected).await?;
     ensure!(engine.status()["playback"]["revision"] == labelled["playback"]["revision"]);
     engine.resume().await?;

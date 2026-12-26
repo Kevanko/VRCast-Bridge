@@ -222,10 +222,13 @@ impl Engine {
     /// return the release artwork directly and never launch a decoder.
     pub async fn preview(&self) -> Result<Vec<u8>> {
         ensure!(!self.commands.is_closed(), "Эфир завершён.");
-        if self.state.status.read().unwrap_or_else(|e| e.into_inner())["running"] != true {
-            return Ok(ffmpeg::STANDBY.to_vec());
-        }
-        self.state.preview.read(&self.state.tools, &self.state.transport).await
+        let held = {
+            let status = self.state.status.read().unwrap_or_else(|e| e.into_inner());
+            if status["running"] != true { return Ok(ffmpeg::STANDBY.to_vec()); }
+            let playback = &status["playback"];
+            if playback["stillReady"] == true { playback["revision"].as_u64() } else { None }
+        };
+        self.state.preview.read(&self.state.tools, &self.state.transport,held).await
     }
 
     pub async fn shutdown(&self) -> Result<()> {

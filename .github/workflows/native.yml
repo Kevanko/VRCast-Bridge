@@ -51,7 +51,7 @@ jobs:
       matrix:
         path: [rtsp, relay]
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
         with:
@@ -82,13 +82,13 @@ jobs:
         working-directory: rust
         if: (success() || failure()) && matrix.path == 'rtsp'
         env:
-          VRCAST_SOAK_SECONDS: ${{ contains(github.event.head_commit.message, '(short)') && '35' || '180' }}
+          VRCAST_SOAK_SECONDS: ${{ contains(github.event.head_commit.message, '(short)') && '35' || contains(github.event.head_commit.message, '(extended)') && '600' || '180' }}
         run: cargo test --locked --lib engine::tests::long_pipeline -- --ignored --nocapture
       - name: Two delayed HLS viewers on separate simulated links
         if: matrix.path == 'relay'
         working-directory: rust
         env:
-          VRCAST_TUNNEL_SECONDS: ${{ contains(github.event.head_commit.message, '(short)') && '35' || '180' }}
+          VRCAST_TUNNEL_SECONDS: ${{ contains(github.event.head_commit.message, '(short)') && '35' || contains(github.event.head_commit.message, '(extended)') && '600' || '180' }}
         run: cargo test --locked --lib engine::tests::tunnel_pipeline -- --ignored --nocapture
   windows-release:
     if: contains(github.event.head_commit.message, '(perf)')
@@ -334,6 +334,7 @@ jobs:
           cargo test --locked --lib engine::tests::desktop::windows_capture_pipeline -- --ignored --nocapture
       - name: Capture the disposable window to HLS on Windows
         if: steps.windows-surface.outcome == 'success'
+        id: windows-media
         shell: pwsh
         run: |
           $zip = Join-Path $env:RUNNER_TEMP 'native-ffmpeg.zip'
@@ -345,12 +346,28 @@ jobs:
           $bin = (Get-ChildItem -LiteralPath $dest -Recurse -Filter ffmpeg.exe -File | Select-Object -First 1).DirectoryName
           if (!$bin) { throw 'No FFmpeg executable' }
           $env:PATH = "$bin;$env:PATH"
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value $bin
           $env:VRCAST_CAPTURE_HELPER = (Resolve-Path -LiteralPath '../capture-helper/target/release/vrcast-window-capture.exe').Path
           $env:VRCAST_NO_GPU = '0'
           cargo test --locked --lib engine::tests::desktop::windows_ffmpeg_pipeline -- --ignored --nocapture
       - name: Windows region selection and highlight lifecycle
         if: always() && runner.os == 'Windows' && steps.desktop.outcome == 'success'
         run: cargo test --locked --lib region::tests::native_overlay_lifecycle -- --ignored --exact --nocapture
+      - name: Navigate from a blocked port through a full Windows broadcast and restart
+        if: always() && steps.windows-media.outcome == 'success' && steps.desktop.outcome == 'success'
+        timeout-minutes: 7
+        shell: pwsh
+        run: |
+          python -m pip install -q playwright pillow numpy psutil
+          $zip = Join-Path $env:RUNNER_TEMP 'native-media.zip'
+          $dest = Join-Path $env:RUNNER_TEMP 'native-media'
+          Invoke-WebRequest -Uri 'https://github.com/bluenviron/mediamtx/releases/download/v1.20.1/mediamtx_v1.20.1_windows_amd64.zip' -OutFile $zip -MaximumRetryCount 3
+          if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne 'dc970f8e1f3ad58edafcf536bcd1ffe0adcb4390e7ace9377694a9ea2c1ebe53') { throw 'Unexpected MediaMTX archive' }
+          Expand-Archive -LiteralPath $zip -DestinationPath $dest
+          $env:PATH = "$dest;$env:PATH"
+          $env:VRCAST_CAPTURE_HELPER = (Resolve-Path -LiteralPath '../capture-helper/target/release/vrcast-window-capture.exe').Path
+          $env:VRCAST_NO_GPU = '0'
+          python -X utf8 -u qa/pipeline.py
       - name: Compare Direct3D GPUI and published desktop on a Windows VM
         if: always() && runner.os == 'Windows' && steps.desktop.outcome == 'success' && contains(github.event.head_commit.message, '(windows)')
         id: windows-compare

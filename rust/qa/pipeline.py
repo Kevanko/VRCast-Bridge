@@ -1,19 +1,27 @@
-"""Exercise the GPUI window and stream from a fresh hosted Linux desktop."""
+"""Exercise a real GPUI window and stream on disposable hosted desktops."""
+import ctypes
+from ctypes import wintypes as wt
 import json
 import os
 from pathlib import Path
 import socket
 import subprocess as sp
 import time
+import psutil
 from urllib.request import build_opener, ProxyHandler
 
 from compare import Desktop, TMP, WINDOWS
 
 PROFILE = TMP / 'vrcast-ui-profile'
+if WINDOWS:
+    UI = ctypes.windll.user32
+    UI.SetProcessDPIAware()
+    for api in (UI.FindWindowW, UI.GetForegroundWindow, UI.WindowFromPoint, UI.GetAncestor):
+        api.restype = wt.HWND
 
 
 def check_environment():
-    assert not WINDOWS and os.environ.get('GITHUB_ACTIONS') == 'true'
+    assert os.environ.get('GITHUB_ACTIONS') == 'true'
     assert os.environ.get('RUNNER_ENVIRONMENT') == 'github-hosted'
     assert os.environ.get('VRCAST_OFFLINE') == '1'
     assert os.environ.get('VRCAST_NO_OPEN') == '1'
@@ -35,7 +43,7 @@ def prepare():
     (PROFILE / 'config.json').write_text(json.dumps({
         'port': port, 'outputMode': 'local', 'deliveryAuto': False, 'lanAccess': False,
         'encoderMode': 'cpu', 'quality': '720p', 'mediaQuality': '720p', 'videoBitrate': 0,
-        'fps': 60, 'mediaFps': 60, 'theme': 'midnight', 'uiLang': 'ru',
+        'fps': 60, 'mediaFps': 60, 'theme': 'midnight', 'uiLang': 'ru', 'closeToTray': False,
     }), encoding='utf-8')
     return port
 
@@ -46,13 +54,45 @@ def xdo(*args):
 
 class Live(Desktop):
     def __init__(self):
-        env = dict(os.environ, VRCAST_DATA_DIR=str(PROFILE), VRCAST_TOOLS_DIR=str(PROFILE / 'tools'))
+        env = dict(os.environ, VRCAST_DATA_DIR=str(PROFILE), VRCAST_TOOLS_DIR=str(PROFILE / 'tools'),
+                   VRCAST_NO_UPDATE='1')
         super().__init__('--pipeline-probe', env=env)
         self.n = 0
 
     def frame(self, **kw):
         self.n += 1
-        return self.send(str(self.n), 1180, 760, 250, keep=True, **kw)
+        w,h = (980,640) if WINDOWS else (1180,760)
+        return self.send(str(self.n), w, h, 250, keep=True, **kw)
+
+    def window(self):
+        hwnd = wt.HWND(UI.FindWindowW(None, 'VRCast Bridge'))
+        pid = wt.DWORD()
+        UI.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        assert pid.value == self.p.pid and UI.IsWindowVisible(hwnd)
+        if UI.GetForegroundWindow()!=hwnd.value:
+            UI.SetForegroundWindow(hwnd)
+            time.sleep(.15)
+        assert UI.GetForegroundWindow()==hwnd.value, 'Only the disposable GPUI window is allowed'
+        return hwnd
+
+    def tap(self, x, y):
+        if not WINDOWS:
+            return xdo('mousemove', x, y, 'mousedown', 1, 'mouseup', 1)
+        hwnd = self.window()
+        assert UI.GetAncestor(wt.HWND(UI.WindowFromPoint(wt.POINT(x,y))), 2)==hwnd.value
+        assert UI.SetCursorPos(x,y)
+        time.sleep(.04)
+        UI.mouse_event(2,0,0,0,0)
+        time.sleep(.04)
+        UI.mouse_event(4,0,0,0,0)
+
+    def escape(self):
+        if WINDOWS:
+            self.window()
+            UI.keybd_event(0x1B,0,0,0)
+            UI.keybd_event(0x1B,0,2,0)
+        else:
+            xdo('key', 'Escape')
 
     def wait(self, name, condition, timeout=14):
         deadline = time.monotonic() + timeout
@@ -74,22 +114,31 @@ class Live(Desktop):
         left, top, width, height = self.bounds()
         dx, dy = round(x+w*fraction), round(y+h*.5)
         assert 0 < dx < width and 0 < dy < height, (name, dx, dy)
-        xdo('mousemove', left+dx, top+dy, 'click', '1')
+        self.tap(left+dx, top+dy)
         time.sleep(.23)
 
     def ready(self):
         self.wait('service and viewer link', lambda f, s: s['startup'] and s['ready'])
-        window = xdo('search', '--onlyvisible', '--name', '^VRCast Bridge$').split()[-1]
-        xdo('windowfocus', '--sync', window)
+        if WINDOWS:
+            self.window()
+        else:
+            window = xdo('search', '--onlyvisible', '--name', '^VRCast Bridge$').split()[-1]
+            xdo('windowfocus', '--sync', window)
         self.wait('active window', lambda f, s: s['active'])
 
     def measure(self, seconds):
         self.process.cpu_percent()
         time.sleep(seconds)
         children = self.process.children(recursive=True)
-        media = [p for p in children if p.name() in ('ffmpeg', 'ffprobe')]
+        media = []
+        for p in children:
+            try:
+                if Path(p.name()).stem.lower() in ('ffmpeg','ffprobe','vrcast-window-capture','vrcast.windowcapture'):
+                    media.append(p)
+            except psutil.NoSuchProcess:
+                pass
         assert not media, 'idle encoder or decoder'
-        print('desktop idle (debug, Vulkan software renderer)', 'RSS_MiB', round(self.process.memory_info().rss / 1048576, 2),
+        print('desktop idle (debug)', 'D3D' if WINDOWS else 'Vulkan', 'RSS_MiB', round(self.process.memory_info().rss / 1048576, 2),
               'single_core_pct', self.process.cpu_percent(), 'child_count', len(children), flush=True)
 
 
@@ -121,12 +170,12 @@ def run():
         app.click('openSettings')
         app.click('setLook')
         app.wait('appearance tab', lambda f, s: f['section'] == 'setLook' and f['panel'] == 'Settings')
-        xdo('key', 'Escape')
+        app.escape()
         app.wait('settings dismissed', lambda f, s: f['panel'] == 'None')
         app.click('playerSettings')
         app.click('eco')
         app.wait('persist quality', lambda f, s: (s['height'],s['fps'],s['kbps']) == (480,30,1500) and not s['pending'])
-        xdo('key', 'Escape')
+        app.escape()
         app.wait('quality dismissed', lambda f, s: f['panel'] == 'None')
         app.frame(import_test_clip=True)
         app.wait('two imported files', lambda f, s: s['queue'] == 2 and not s['running'])
@@ -193,7 +242,7 @@ def run():
         x, y, w, h = frame['rects']['max']
         left, top, _, _ = app.bounds()
         # Closing within the 250ms debounce used to lose this last edit.
-        xdo('mousemove',left+round(x+w/2),top+round(y+h/2),'mousedown',1,'mouseup',1)
+        app.tap(left+round(x+w/2),top+round(y+h/2))
         app.wait('quick edit before exit',lambda f,s:s['kbps']==8000)
     finally:
         app.stop()

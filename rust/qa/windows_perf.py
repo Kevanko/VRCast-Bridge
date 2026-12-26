@@ -16,6 +16,7 @@ import statistics
 import struct
 import subprocess as sp
 import time
+from threading import Thread, Event
 from urllib.request import build_opener, ProxyHandler
 from urllib.parse import urljoin
 import zipfile
@@ -340,17 +341,27 @@ def session(executable, title, env):
     proc = psutil.Process(app.pid)
     hwnd = visible = ping = go = None
     samples = {}
+    stop_polling = Event()
+
+    def wait_for_server():
+        nonlocal ping
+        # Do not let the system resize and first render block server timing.
+        while not stop_polling.is_set():
+            try:
+                with NETWORK.open(url+"ping", timeout=.15) as result:
+                    if result.read(64).strip() == b"vrcast":
+                        ping = round((time.perf_counter()-start)*1000)
+                        return
+            except OSError:
+                pass
+            stop_polling.wait(.04)
+
+    probe = Thread(target=wait_for_server, daemon=True)
+    probe.start()
     try:
         until = start+50
         while time.perf_counter() < until:
             assert app.poll() is None, (title, app.returncode)
-            if ping is None:
-                try:
-                    with NETWORK.open(url+"ping", timeout=.15) as result:
-                        if result.read(64).strip() == b"vrcast":
-                            ping = round((time.perf_counter()-start)*1000)
-                except OSError:
-                    pass
             if hwnd is None:
                 hwnd = locate(proc.pid)
                 if hwnd:
@@ -391,6 +402,8 @@ def session(executable, title, env):
         samples["returned"] = measure(proc, "returned", 8, title)
         return samples
     finally:
+        stop_polling.set()
+        probe.join(1)
         owned = proc.children(recursive=True) if proc.is_running() else []
         if hwnd and app.poll() is None:
             current = locate(proc.pid)

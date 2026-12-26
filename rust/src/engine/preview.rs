@@ -21,6 +21,7 @@ struct Worker {
     active: watch::Sender<Instant>,
     image: watch::Receiver<Bytes>,
     task: JoinHandle<()>,
+    held: Option<u64>,
 }
 
 impl Drop for Worker {
@@ -32,18 +33,28 @@ impl Preview {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
     }
 
-    pub async fn read(&self, tools: &Tools, output: &broadcast::Sender<Bytes>) -> Result<Vec<u8>> {
+    #[cfg(test)]
+    pub fn held_ready(&self) -> bool {
+        self.0.lock().unwrap().as_ref().is_some_and(|w|
+            w.held.is_some() && w.task.is_finished() && !w.image.borrow().is_empty())
+    }
+
+    pub async fn read(&self, tools: &Tools, output: &broadcast::Sender<Bytes>, held: Option<u64>) -> Result<Vec<u8>> {
         let mut images = {
             let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
-            if !slot.as_ref().is_some_and(|w| !w.task.is_finished() && !w.active.is_closed()) {
+            if held.is_some() && let Some(worker) = slot.as_ref().filter(|w| w.held == held) {
+                let picture = worker.image.borrow();
+                if !picture.is_empty() { return Ok(picture.to_vec()); }
+            }
+            if !slot.as_ref().is_some_and(|w| w.held == held && !w.task.is_finished() && !w.active.is_closed()) {
                 let (demand, active) = watch::channel(Instant::now());
                 let (frames, image) = watch::channel(Bytes::new());
                 let stream = output.subscribe();
                 let tools = tools.clone();
                 let task = tokio::spawn(async move {
-                    let _ = decode(tools, stream, active, frames).await;
+                    let _ = decode(tools, stream, active, frames,held.is_some()).await;
                 });
-                *slot = Some(Worker { active: demand, image, task });
+                *slot = Some(Worker { active: demand, image, task, held });
             }
             let worker = slot.as_ref().context("Нет предпросмотра.")?;
             worker.active.send_replace(Instant::now());
@@ -59,7 +70,7 @@ impl Preview {
 
 async fn decode(
     tools: Tools, mut data: broadcast::Receiver<Bytes>,
-    demand: watch::Receiver<Instant>, images: watch::Sender<Bytes>,
+    demand: watch::Receiver<Instant>, images: watch::Sender<Bytes>, single: bool,
 ) -> Result<()> {
     let mut child = tools.ffmpeg().args([
         "-hide_banner", "-loglevel", "error", "-nostdin", "-fflags", "+discardcorrupt",
@@ -95,6 +106,9 @@ async fn decode(
                 if let Some(start) = picture.windows(2).position(|w| w == [0xff, 0xd8]) {
                     picture.advance(start);
                     images.send_replace(picture.freeze());
+                    // A seek or track change invalidates this generation. Until
+                    // then every phone reads the same bytes with no decoder.
+                    if single { return Ok(()); }
                 }
                 scan = 0;
             }
