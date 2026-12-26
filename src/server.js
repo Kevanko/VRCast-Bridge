@@ -32,7 +32,7 @@ import { buildReport, parseLines } from './report.js';
 import { IS_LINUX, IS_WIN, dataDir, exe, listAudioLinux, listMonitorsX11, listWindowsX11, pulseSource, screenInput, toolSources, which } from './platform.js';
 
 // VRCAST_TEST_VERSION — только для тестов обновления: программа «старой» версии.
-const APP_VERSION = process.env.VRCAST_TEST_VERSION || '0.62.4';
+const APP_VERSION = process.env.VRCAST_TEST_VERSION || '0.62.5';
 
 // Свободное место проверяем редко и в фоне: на полном диске ffmpeg не может
 // дописывать сегменты, эфир встаёт рывками, а причина ниоткуда не видна.
@@ -2629,9 +2629,18 @@ async function ensureTools() {
 }
 
 let updateRetryTimer = null;
+let updateCheckInFlight = null;
 
-async function checkForUpdate() {
-  if (!process.env.VRCAST_EXE) return;
+function checkForUpdate() {
+  if (!process.env.VRCAST_EXE || installingUpdate) return Promise.resolve();
+  if (updateCheckInFlight) return updateCheckInFlight;
+  clearTimeout(updateRetryTimer);
+  updateRetryTimer = null;
+  updateCheckInFlight = fetchUpdateInfo().finally(() => { updateCheckInFlight = null; });
+  return updateCheckInFlight;
+}
+
+async function fetchUpdateInfo() {
   try {
     // VRCAST_UPDATE_API — только для тестов: подставной «GitHub» с релизом.
     const response = await fetch(process.env.VRCAST_UPDATE_API || `https://api.github.com/repos/${UPDATE_REPO}/releases/latest`, {
@@ -2660,7 +2669,7 @@ async function checkForUpdate() {
     // Интернет мог просто моргнуть. Пробуем ещё раз через десять минут,
     // иначе до перезапуска программы обновление так и останется недоступным.
     if (!updateRetryTimer) {
-      updateRetryTimer = setTimeout(() => { updateRetryTimer = null; checkForUpdate(); }, 600000);
+      updateRetryTimer = setTimeout(() => { updateRetryTimer = null; if (!updateState.available) checkForUpdate(); }, 600000);
       updateRetryTimer.unref();
     }
   }
@@ -7877,7 +7886,7 @@ const server = http.createServer(async (req, res) => {
       // Качаем и ставим по кнопке. Отвечаем сразу (202), прогресс — в статусе;
       // когда файл готов, сервер сам подменит exe и перезапустится.
       // Версия могла выйти после последней проверки — спрашиваем GitHub заново.
-      void (updateState.available ? Promise.resolve() : checkForUpdate())
+      void (updateCheckInFlight ?? (updateState.available ? Promise.resolve() : checkForUpdate()))
         .then(startUpdateInstall)
         .catch(error => log(`Установка обновления: ${error.message}`));
       return json(res, 202, status());
@@ -8499,7 +8508,9 @@ server.listen(PORT, слушаемАдрес, () => {
   // Чиним библиотеку в фоне: пропавшие превью и пометки битых файлов.
   setTimeout(() => { repairLibrary().catch(() => {}); }, 1500);
   // Проверяем не сразу: пусть эфир поднимется первым, обновление подождёт.
-  setTimeout(() => { checkForUpdate(); }, 8000);
+  // Ручная проверка уже могла завершиться и привести к отказу установки.
+  // Не стираем причину отказа повторной проверкой того же релиза.
+  setTimeout(() => { if (!updateState.checked) checkForUpdate(); }, 8000);
   // Программа живёт в трее неделями — одной проверки при запуске мало:
   // вышедшую позже версию она бы так и не увидела.
   setInterval(() => { if (!updateState.available) checkForUpdate(); }, 6 * 3600 * 1000).unref();

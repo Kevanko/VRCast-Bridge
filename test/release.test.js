@@ -122,11 +122,18 @@ test('обновление: чужой файл не ставится (подп�
   const временная = await mkdtemp(join(tmpdir(), 'vrcast-exe-'));
   const s = await запуститьСервер({ VRCAST_TEST_VERSION: '0.1.0', VRCAST_UPDATE_API: релиз.api, VRCAST_EXE: join(временная, 'VRCast Bridge.exe') });
   try {
+    const started = Date.now();
     await s.api('/api/update/check', {});
     await s.api('/api/update/apply', {});
     const st = await s.ждать(x => x.update.swapReady || x.update.error, 150000, 1000);
     assert.equal(Boolean(st.update.swapReady), false, 'чужой файл не должен дойти до установки');
     assert.match(st.update.error, /подпись|издатель/i);
+    // Отложенная проверка запуска не должна стереть отказ до
+    // следующего опроса интерфейса или заново предложить тот же файл.
+    await new Promise(resolve => setTimeout(resolve, Math.max(0, started + 9500 - Date.now())));
+    const later = (await s.status()).update;
+    assert.equal(later.error, st.update.error);
+    assert.ok(!later.ready && !later.swapReady && !later.installing);
   } finally { await s.стоп(); релиз.закрыть(); await rm(временная, { recursive: true, force: true }); }
 });
 
