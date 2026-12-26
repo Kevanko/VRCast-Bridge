@@ -20,6 +20,15 @@ fn visible(ui:&Ui,shown:bool)->bool{
 }
 
 impl PhonePanel {
+    #[cfg(feature="qa")]
+    pub fn fixture(&mut self,ui:&mut Ui,info:&Value){
+        self.invalidate(ui);
+        if info.is_object(){
+            self.pending=true;
+            self.apply(ui,Some(self.generation),Some(info.clone()));
+        }
+    }
+
     fn invalidate(&mut self,ui:&mut Ui) {
         self.poll=None;
         self.generation=self.generation.wrapping_add(1);

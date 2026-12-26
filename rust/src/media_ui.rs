@@ -139,6 +139,7 @@ impl Bridge{
             y+=80.;
         }
         if mode=="region"{
+            f.mark("regionFields",b.row(y,106.));
             f.button("selectRegion",b.row(y,36.),"target","Выделить область мышью",Button::Normal,true,"");
             let cell=(b.w-18.)/4.;
             for (i,(id,name)) in [("regionX","X"),("regionY","Y"),("regionWidth","Ш"),("regionHeight","В")].iter().enumerate(){

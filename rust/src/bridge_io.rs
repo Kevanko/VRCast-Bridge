@@ -225,6 +225,7 @@ impl Bridge{
             else{self.checks.reset();}
         }
         if path=="/native/tracks"{self.ui.data["trackSaving"]=false.into();}
+        if matches!(path,"/api/servers"|"/api/servers/attach"){self.ui.data["serverAdding"]=false.into();}
         if path.starts_with("/api/collections"){self.ui.data["collBusy"]=false.into();}
         if path=="/api/config" && let Some(rev)=reply.revision{self.ui.acknowledge(rev);}
         let result=match reply.result{
@@ -291,6 +292,9 @@ impl Bridge{
             "/api/cache/clear"=>self.ui.notice("Кеш очищен",false),
             "/api/servers"|"/api/servers/attach"=>{
                 self.ui.expand.remove("addServerToggle");
+                if self.ui.panel==Panel::Settings && self.ui.section=="setNet"{
+                    self.ui.focus="addServerToggle".into();
+                }
                 for key in ["serverName","serverHost","serverKey","serverPassword"]{self.inputs.remove(key);}
                 self.ui.notice("Сервер подключён",false);
             }

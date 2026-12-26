@@ -277,6 +277,8 @@ impl Bridge{
                 y+=82.;
                 if lan{
                     let card=b.row(y,194.);
+                    f.mark("phoneCard",card);
+                    f.mark("phoneQr",card.at(19.,19.,156.,156.));
                     f.plate(card,16.,p.surface,1.,p.edge);
                     let url=string(&ui.data["phoneUrl"],"");
                     if let Some(code)=&self.phone.code{
@@ -294,6 +296,7 @@ impl Bridge{
                     f.paragraph(right.row(46.,40.),"Пульт откроется в браузере, ставить ничего не нужно. Телефон и компьютер — в одной сети Wi-Fi.",13.,400.,20.,p.muted,false);
                     let label=if url.is_empty(){string(&ui.data["phoneNote"],"Проверяю адрес…")}else{url};
                     f.button("phoneLinkCopy",right.row(89.,32.),"copy",label,Button::Plain,!url.is_empty(),"Скопировать адрес");
+                    f.mark("phonePin",right.row(132.,36.).trim(125.));
                     f.text(right.row(132.,36.),&format!("и введите код {}",string(&ui.data["pin"],"--- ---")),14.,600.,p.text);
                     f.button("phonePinNew",right.row(132.,36.).end(125.),"refresh","Новый код",Button::Normal,true,"");
                     y+=216.;
@@ -345,11 +348,15 @@ impl Bridge{
         let servers=c["servers"].as_array().map(Vec::as_slice).unwrap_or_default();
         f.text(b.row(y,18.2),"Свой сервер",13.,600.,p.muted);
         y+=32.19;
-        let list=b.row(y,70.28*servers.len().max(1) as f32);
+        let empty="Сервера пока нет.\nОн даёт постоянную ссылку — раздать её можно один раз и больше не менять.";
+        let text_h=20.14*f.scale;
+        let list=b.row(y,if servers.is_empty(){
+            30.+text_h*f.wrapped(empty,b.w-30.,13.,400.).len() as f32
+        }else{70.28*servers.len() as f32});
         f.mark("serverList",list);
         if servers.is_empty(){
             f.dashed(list,12.,rgba(0),p.edge_strong);
-            f.center(list,"Серверов пока нет",13.,400.,p.muted);
+            f.paragraph(list.inset(15.,15.),empty,13.,400.,text_h,p.muted,true);
         }
         for (i,s) in servers.iter().enumerate(){
             let id=string(&s["id"],"");
@@ -362,23 +369,35 @@ impl Bridge{
             f.button(&format!("removeServer:{id}"),row.end(44.).square(36.),"trash","",Button::Plain,!ui.running(),"Удалить");
         }
         y+=list.h+10.;
-        f.button("addServerToggle",b.row(y,36.).left(165.),"plus","Добавить сервер",Button::Normal,!ui.running(),"");
-        y+=46.;
-        if ui.expand.contains("addServerToggle"){
-            let deploy=ui.data["deploy"]==true;
-            f.segments(b.row(y,38.),&[("attach","Уже настроен"),("deploy","Настроить с нуля")],if deploy{"deploy"}else{"attach"},&[]);
+        let adding=ui.data["serverAdding"]==true;
+        if !ui.expand.contains("addServerToggle"){
+            f.button("addServerToggle",b.row(y,36.).left(165.),"plus","Добавить сервер",Button::Normal,!ui.running()&&!adding,"");
             y+=46.;
-            for (id,label) in [("serverHost","Адрес"),("serverName","Название"),if deploy{("serverPassword","Пароль root")}else{("serverKey","Ключ")}]{
-                let row=b.row(y,40.);
-                f.text(row.left(164.),label,14.,500.,p.text);
+        }else{
+            let deploy=ui.data["deploy"]==true;
+            let card=b.row(y,330.);
+            f.mark("addServerForm",card);
+            f.plate(card,12.,p.bg,1.,p.edge);
+            let form=card.inset(15.,15.);
+            let modes=form.row(0.,38.);
+            f.mark("addMode",modes);
+            f.segments(modes,&[("attach","Уже настроен"),("deploy","Настроить с нуля")],if deploy{"deploy"}else{"attach"},&[]);
+            let secret=if deploy{("serverPassword","Пароль root","нужен один раз, не сохраняем")}
+                else{("serverKey","Ключ","выдал сервер при установке")};
+            for (i,(id,label,placeholder)) in [("serverHost","Адрес","123.45.67.89"),
+                    ("serverName","Название","придумаем сами"),secret].into_iter().enumerate(){
+                let row=form.row(48.+72.*i as f32,62.);
+                f.text(row.row(0.,16.),label,13.,600.,p.soft);
                 let field=self.inputs.entry(id.into()).or_default();
                 field.secret=matches!(id,"serverPassword"|"serverKey");
-                field.paint(f,id,row.skip(164.),"",14.);
-                y+=48.;
+                field.paint(f,id,row.row(22.,40.),placeholder,14.);
             }
-            f.button("addServerCancel",b.row(y,36.).end(268.).left(116.),"","Отмена",Button::Normal,true,"");
-            f.button("addServerSubmit",b.row(y,36.).end(144.),"",if deploy{"Настроить"}else{"Подключить"},Button::Primary,!ui.busy,"");
-            y+=46.;
+            let actions=form.row(264.,36.);
+            let half=(form.w-8.)/2.;
+            f.button("addServerCancel",actions.left(half),"","Отмена",Button::Normal,!adding,"");
+            f.button("addServerSubmit",actions.end(half),"",if adding{"Подождите…"}else if deploy{"Настроить сервер"}else{"Подключить"},
+                Button::Primary,!adding&&!ui.busy&&!ui.running(),"");
+            y+=card.h+10.;
         }
         let delivery=&ui.status["delivery"];
         let route_change=delivery["routeChange"].as_str().unwrap_or_default();

@@ -172,6 +172,9 @@ impl Ui {
                 _=>{}
             }
         }
+        // A saved choice must be visible the first time its controls are
+        // opened. Do not reopen a manually collapsed section on every poll.
+        self.reveal_modes(&status["config"]);
         self.status=status;
         if queue_changed && !self.selected.is_empty() && !self.queue().iter().any(|row| row["id"]==self.selected) {
             self.selected.clear();
@@ -179,11 +182,22 @@ impl Ui {
     }
     pub fn choose(&mut self,patch:Value){
         if !self.pending_config.is_object(){self.pending_config=json!({});}
+        self.reveal_modes(&patch);
         if let Some(patch)=patch.as_object(){
             self.pending_config.as_object_mut().unwrap().extend(patch.clone());
             if let Some(config)=self.status["config"].as_object_mut(){config.extend(patch.clone());}
             self.config_revision+=1;
             self.config_at=Some(Instant::now());
+        }
+    }
+    fn reveal_modes(&mut self, config:&Value){
+        if matches!(config["captureMode"].as_str(),Some("region"|"desktop"))
+            && self.config()["captureMode"]!=config["captureMode"]{
+            self.expand.insert("captureMoreSummary".into());
+        }
+        if matches!(config["audioMode"].as_str(),Some("output"|"device"|"none"))
+            && self.config()["audioMode"]!=config["audioMode"]{
+            self.expand.insert("audioMoreSummary".into());
         }
     }
     pub fn notice(&mut self,text:impl Into<String>,error:bool){
@@ -274,6 +288,20 @@ mod tests{
         assert!(Quality::patch("videoBitrate3333").is_none());
         assert_eq!(Quality::patch("fps60"),Some(json!({"fps":60,"mediaFps":60})));
         for (id,q,_) in Quality::PRESETS{assert_eq!(Quality::read(&Quality::patch(id).unwrap()),q);}
+    }
+    #[test]
+    fn restored_advanced_modes_are_shown_without_overriding_subsequent_collapse(){
+        let status=json!({"config":{"captureMode":"region","audioMode":"device"}});
+        let mut ui=Ui::default();
+        ui.on_status(status.clone());
+        assert!(ui.expand.remove("captureMoreSummary"));
+        assert!(ui.expand.remove("audioMoreSummary"));
+        ui.on_status(status.clone());
+        assert!(ui.expand.is_empty());
+        ui.choose(json!({"audioMode":"none"}));
+        ui.on_status(status);
+        assert!(!ui.expand.contains("captureMoreSummary"));
+        assert!(ui.expand.contains("audioMoreSummary"));
     }
     #[test]
     fn stale_status_cannot_undo_pending_quality_changes(){

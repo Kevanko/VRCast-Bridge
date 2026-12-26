@@ -33,6 +33,10 @@ ACTIONS = {
     'moreLook':['openSettings','setLook','moreLookSummary'],
     'moreNet':['openSettings','setNet','serverAdvancedSummary'],
     'moreApp':['openSettings','setApp','appAdvancedSummary'],
+    'phoneReady':['openSettings','setPhone'],
+    'serverAttach':['openSettings','setNet','addServerToggle'],
+    'serverDeploy':['openSettings','setNet','addServerToggle','deploy'],
+    **{m:['screenTab'] for m in ('areaSource','appSource','deviceSource','silentSource')},
     **{s: ['openSettings', s] for s in reference.CASES if s.startswith('set')},
 }
 for _case in reference.CASES:
@@ -60,6 +64,13 @@ REQUIRED = {
     'moreLook':['settingsDialog','moreLookSummary'],
     'moreApp':['settingsDialog','appAdvancedSummary'],
     'moreNet':['settingsDialog','serverAdvancedSummary'],
+    'phoneReady':['phoneCard','phoneQr','phoneLinkCopy','phonePin','phonePinNew'],
+    'serverAttach':['serverHost','serverName','serverKey','addServerSubmit'],
+    'serverDeploy':['serverHost','serverName','serverPassword','addServerSubmit'],
+    'areaSource':['captureMoreCards','capture:region','regionX','regionWidth','selectRegion'],
+    'appSource':['windowPickerButton','audio:process','capture:window'],
+    'deviceSource':['audioCards','audio:device','audio:none'],
+    'silentSource':['audioCards','audio:device','audio:none'],
 }
 
 

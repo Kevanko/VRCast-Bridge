@@ -40,6 +40,10 @@ CASES = {
     'screenDirty': ['#screenTab'], 'moreLook': ['#openSettings','[data-section="setLook"]','#moreLook summary'],
     'moreNet': ['#openSettings','[data-section="setNet"]','#serverAdvanced summary'],
     'moreApp': ['#openSettings','[data-section="setApp"]','#appAdvanced summary'],
+    'phoneReady':['#openSettings','[data-section="setPhone"]'],
+    'serverAttach':['#openSettings','[data-section="setNet"]','#addServerToggle'],
+    'serverDeploy':['#openSettings','[data-section="setNet"]','#addServerToggle','[data-mode="deploy"]'],
+    **{m:['#screenTab'] for m in ('areaSource','appSource','deviceSource','silentSource')},
     **{f'palette-{key}': [] for key in ('minimal','minimal-light','night','broadcast','projector','stage','terminal','matrix')},
     **{section: ['#openSettings', f'[data-section="{section}"]']
        for section in ('setNet', 'setLook', 'setPhone', 'setDisk', 'setApp', 'setHelp')},
@@ -48,6 +52,8 @@ ORIGINS = ('http://127.0.0.1:4717',)
 SIZES = [(1180, 760), (980, 640), (1440, 900)]
 IDLE = json.loads((HERE / 'idle.json').read_text('utf-8'))
 ACTIVE = IDLE
+SOURCES = {'monitors': [], 'windows': [], 'audioOutputs': [], 'audioDevices': []}
+PAIRING = {'addresses':[ORIGINS[0]],'lanAccess':True,'pin':'000000'}
 TRACKS = {'id':'clip1', 'audio':[{'index':0,'lang':'rus','codec':'aac'},{'index':1,'lang':'eng','codec':'aac'}],
           'audioTrack':0,'subtitles':[], 'external':[{'path':'sample.ru.srt','name':'sample.ru.srt','lang':'ru'}],
           'subtitle':None,'subStyle':'normal'}
@@ -61,6 +67,14 @@ FAILED_LINK = {'ok':False,'checks':[
 
 def scenario(name):
     state = copy.deepcopy(IDLE)
+    if name == 'phoneReady':
+        state['config']['lanAccess']=True
+    if name == 'areaSource':
+        state['config'].update(captureMode='region',regionX=-200,regionY=100)
+    if name == 'appSource':
+        state['config'].update(captureMode='window',audioMode='process')
+    if name in ('deviceSource','silentSource'):
+        state['config']['audioMode']='device' if name=='deviceSource' else 'none'
     if name.startswith('palette-'):
         state['config']['theme'] = name[len('palette-'):]
     if name == 'larger':
@@ -99,7 +113,8 @@ def scenario(name):
         state['captureDirty'] = name == 'screenDirty'
     pointer, _, press = POINTER.get(name, ('', '', False))
     return {'status':state,'lang':'en' if name=='english' else 'ru','ambient':name=='ambient',
-            'pointer':pointer, 'press':press,
+            'pointer':pointer, 'press':press, 'sources':SOURCES,
+            'pairing':PAIRING if name=='phoneReady' else None,
             'tracks':TRACKS if name in ('current','paused','linkError') else None,
             'check':FAILED_LINK if name=='linkError' else None}
 
@@ -119,13 +134,13 @@ def respond(route):
         return route.fulfill(content_type='font/ttf', path=FONTS[path.split('/')[-1]][1])
     if path.startswith('/api/'):
         data = {
-            '/api/capture-sources': {'monitors': [], 'windows': [], 'audioOutputs': [], 'audioDevices': []},
+            '/api/capture-sources': SOURCES,
             '/api/capture-preview': {'unavailable': True},
             '/api/windows': [],
             '/api/collections': ACTIVE['collections'],
             '/api/queue/clip1/tracks': TRACKS,
             '/api/queue/clip2/tracks': dict(TRACKS,id='clip2',audio=[],external=[]),
-            '/api/lan-info': {'addresses': []},
+            '/api/lan-info': {'addresses': PAIRING['addresses'] if ACTIVE['config']['lanAccess'] else []},
             '/api/pair/pin': {'pin': '000000', 'phones': 0},
             '/api/logs': {'lines': []},
             '/api/link/check': FAILED_LINK,
@@ -151,7 +166,7 @@ FREEZE = """ms => {
 MEASURE = """() => {
  const result = {};
  for (const element of document.querySelectorAll(
-   '.app,.brand,.brand-mark,.linkbar,.topbar,.toolbar,.side,.stage,.tabs,.hero-form,.hero-tiles,.queue-empty,.statusbar,.settings-nav,.settings-body,.deck-copy,.drop-hero h1,.hero-form button,[id],[data-section],[data-preset],[data-output],button[data-value],.adv summary,.queue-item,.track-card,[data-trk]')) {
+   '.app,.brand,.brand-mark,.linkbar,.topbar,.toolbar,.side,.stage,.tabs,.hero-form,.hero-tiles,.queue-empty,.statusbar,.settings-nav,.settings-body,.deck-copy,.drop-hero h1,.hero-form button,[id],[data-section],[data-preset],[data-output],button[data-value],.adv summary,.queue-item,.track-card,[data-trk],[data-capture],[data-audio],[data-mode],.phone-copy,.phone-manual,.phone-copy b,.phone-copy small,.sub-title')) {
    const r = element.getBoundingClientRect();
    const style = getComputedStyle(element);
    if (!r.width || !r.height || style.visibility === 'hidden' || r.bottom <= 0 ||
@@ -159,7 +174,8 @@ MEASURE = """() => {
    const section = element.id && element.id.startsWith('set') && element.matches('section');
    const row = element.matches('.queue-item') ? 'item:' + element.dataset.id : '';
    const track = element.matches('[data-trk]') ? (element.dataset.trk==='audio'?'trackAudio':'trackSubtitle') : '';
-   const name = row || track || (section ? 'content-' + element.id : element.id) || element.dataset.section || element.dataset.preset ||
+   const card = element.dataset.capture ? 'capture:'+element.dataset.capture : element.dataset.audio ? 'audio:'+element.dataset.audio : '';
+   const name = row || track || card || element.dataset.mode || (section ? 'content-' + element.id : element.id) || element.dataset.section || element.dataset.preset ||
      element.dataset.output || (element.closest('[data-for]')?.dataset.for || '') + (element.dataset.value || '') ||
      (element.matches('.adv summary') ? element.parentNode.id + 'Summary' :
      element.matches('.hero-form button') ? 'heroAdd' : element.classList[0] || element.tagName);
@@ -221,6 +237,8 @@ def capture(folder, full):
                     page.locator(sel).first.evaluate('node => node.click()')
                 if name == 'screenDirty':
                     page.locator('#monitorSource').dispatch_event('change')
+                if name == 'phoneReady':
+                    page.wait_for_function("() => document.querySelector('#phoneLinkCopy').dataset.url.endsWith('/m')",timeout=5000)
                 page.wait_for_timeout(30)
                 page.evaluate('() => document.fonts.ready')
                 if ACTIVE['queue']:

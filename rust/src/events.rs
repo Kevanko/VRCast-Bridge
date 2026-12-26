@@ -157,6 +157,10 @@ impl Bridge{
                         "collectionNewName"=>self.activate("newCollection",w,cx),
                         "collectionRename"=>self.commit_collection_name(),
                         "renameField"=>self.activate("confirmOk",w,cx),
+                        "serverHost"|"serverName"|"serverPassword"|"serverKey" if self.ui.panel==Panel::Settings
+                            && self.ui.section=="setNet" && self.ui.expand.contains("addServerToggle")=>{
+                            self.activate("addServerSubmit",w,cx);
+                        },
                         _=>self.commit_field(cx),
                     }
                 },
@@ -270,6 +274,8 @@ impl Bridge{
         if let Some(desktop)=&self.desktop{
             let collection=path.starts_with("/api/collections") && method!="GET";
             if collection && self.ui.data["collBusy"]==true{return;}
+            let server_add=matches!(path,"/api/servers"|"/api/servers/attach") && method=="POST";
+            if server_add && self.ui.data["serverAdding"]==true{return;}
             let revision=body["_revision"].as_u64();
             if desktop.commands.try_send((method.into(),path.into(),body)).is_err(){
                 if path=="/api/config" && let Some(rev)=revision{self.ui.acknowledge(rev);}
@@ -280,6 +286,8 @@ impl Bridge{
                 self.ui.notice("Пожалуйста, дождитесь завершения предыдущей команды.",true);
             }else if collection{
                 self.ui.data["collBusy"]=true.into();
+            }else if server_add{
+                self.ui.data["serverAdding"]=true.into();
             }else if matches!(path,"/api/start/queue"|"/api/start/screen"){
                 self.ui.busy=true;
             }
@@ -367,7 +375,14 @@ impl Bridge{
     pub fn activate(&mut self,id:&str,_w:&mut Window,cx:&mut Context<Self>){
         if self.setup.is_some(){self.setup_action(id,cx);return;}
         if let Some(patch)=Quality::patch(id){self.configure(patch,cx);return;}
-        if id.ends_with("Summary") || id=="addServerToggle"{
+        if id=="addServerToggle"{
+            if self.ui.running() || self.ui.data["serverAdding"]==true{return;}
+            self.ui.expand.insert(id.into());
+            self.ui.data["deploy"]=false.into();
+            self.ui.focus="serverHost".into();
+            return;
+        }
+        if id.ends_with("Summary"){
             self.ui.toggle(id);
             if id=="appAdvancedSummary" && self.ui.expand.contains(id){self.refresh_sources(false);}
             return;
@@ -541,9 +556,23 @@ impl Bridge{
             "phoneUnpair"=>self.confirm(id,"Забыть все устройства?","Для управления понадобится новый код.","Забыть"),
             "clearCache"=>self.confirm(id,"Очистить кеш?","Скачанные видео придётся загрузить заново.","Очистить"),
             "confirmOk"=>self.confirmed(),
-            "attach"|"deploy"=>self.ui.data["deploy"]=json!(id=="deploy"),
-            "addServerCancel"=>{self.ui.expand.remove("addServerToggle");self.inputs.remove("serverPassword");self.inputs.remove("serverKey");}
+            "attach"|"deploy"=>{
+                if self.ui.data["serverAdding"]==true{return;}
+                self.ui.data["deploy"]=json!(id=="deploy");
+                self.inputs.remove(if id=="deploy"{"serverKey"}else{"serverPassword"});
+            }
+            "addServerCancel"=>{
+                self.ui.expand.remove("addServerToggle");
+                self.inputs.remove("serverPassword");self.inputs.remove("serverKey");
+                self.ui.focus="addServerToggle".into();
+            }
             "addServerSubmit"=>{
+                if self.ui.busy || self.ui.running() || self.ui.data["serverAdding"]==true{return;}
+                if self.value("serverHost").is_empty(){
+                    self.ui.focus="serverHost".into();
+                    self.ui.notice("Укажите адрес сервера.",true);
+                    return;
+                }
                 let deploy=self.ui.data["deploy"]==true;
                 let mut body=json!({"name":self.value("serverName"),"host":self.value("serverHost")});
                 if deploy{body["password"]=json!(self.inputs.remove("serverPassword").unwrap_or_default().value);}

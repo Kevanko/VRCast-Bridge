@@ -68,6 +68,8 @@ impl Bridge{
                         v.ui.prefs.ambient=fixture["ambient"]==true;
                         v.ui.data["tracks"]=fixture["tracks"].clone();
                         v.ui.on_status(status);
+                        v.phone.fixture(&mut v.ui,&fixture["pairing"]);
+                        v.ui.sources=fixture["sources"].clone();
                         let time=cmd["ms"].as_f64().unwrap_or(250.) as f32;
                         let pointer=fixture["pointer"].as_str().unwrap_or_default();
                         v.probe.as_mut().unwrap().pointer_time=(!pointer.is_empty()).then_some(time);
