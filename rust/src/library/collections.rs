@@ -306,6 +306,17 @@ impl Collections {
         valid_loop(value).then_some(value)
     }
 
+    pub fn next_mode(&self, id: &str, remove: bool) -> Result<Option<Value>> {
+        let at = self.at(id)?;
+        let entry = if remove {
+            if self.active != id { return Ok(None); }
+            self.entries.get(at + 1).or_else(|| at.checked_sub(1).and_then(|i| self.entries.get(i)))
+        } else {
+            self.entries.get(at)
+        };
+        Ok(entry.and_then(|e| e.fields.get("loopMode")).filter(|v| valid_loop(v)).cloned())
+    }
+
     pub fn view(&self, full: bool) -> Value {
         let lists = self.entries.iter().map(|e| {
             let active = e.id == self.active;

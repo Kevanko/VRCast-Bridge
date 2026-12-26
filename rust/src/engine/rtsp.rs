@@ -1,0 +1,451 @@
+//! RTSP publishing for the bundled and user-managed MediaMTX servers.
+//! The H.264 and AAC access units are shared with HLS. In particular AAC stays
+//! AAC throughout publication, avoiding a second lossy encoder and its delay.
+
+use std::{
+    net::{IpAddr, Ipv4Addr},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use bytes::{BufMut, Bytes, BytesMut};
+use percent_encoding::percent_decode_str;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+    sync::broadcast::{Receiver, error::RecvError},
+    time::{sleep, timeout},
+};
+use url::Url;
+
+use super::transport::{self, Frame, TICKS};
+
+const MAX_RTP: usize = 1200;
+
+#[derive(Default, Clone, Copy)]
+pub(super) struct Stats {
+    pub pushing: bool,
+    pub live: bool,
+    pub rejected: bool,
+    pub backlog: f64,
+    pub congestion: u64,
+    pub reconnects: u64,
+    pub error: &'static str,
+}
+
+pub(super) type State = Arc<Mutex<Stats>>;
+
+fn update(state: &State, set: impl FnOnce(&mut Stats)) {
+    set(&mut state.lock().unwrap_or_else(|e| e.into_inner()));
+}
+
+struct Endpoint {
+    host: String,
+    port: u16,
+    channel: String,
+    uri: String,
+    user: String,
+    pass: String,
+    bind: Option<Ipv4Addr>,
+}
+
+impl Endpoint {
+    fn parse(raw: &str) -> Result<Self> {
+        let parsed = Url::parse(raw)?;
+        ensure!(parsed.scheme() == "rtsp" && parsed.query().is_none() && parsed.fragment().is_none(), "RTSP endpoint");
+        let host = parsed.host_str().context("RTSP host")?;
+        let port = parsed.port().unwrap_or(554);
+        let channel = parsed.path().trim_start_matches('/');
+        ensure!(!channel.is_empty() && channel.len() < 256 && channel.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')), "RTSP channel");
+        let uri = format!("rtsp://{host}:{port}/{channel}");
+        let user = percent_decode_str(parsed.username()).decode_utf8()?.into_owned();
+        let pass = percent_decode_str(parsed.password().unwrap_or_default()).decode_utf8()?.into_owned();
+        ensure!(!user.chars().any(|c| c.is_control() || matches!(c, '"' | ':' | '\\')), "RTSP username");
+        ensure!(!pass.chars().any(|c| c.is_control()), "RTSP password");
+        Ok(Self {
+            host: host.trim_matches(['[', ']']).to_owned(), port, channel: channel.to_owned(), uri, user, pass, bind: None,
+        })
+    }
+
+    async fn probe(&self) -> bool {
+        crate::delivery::probe_channel(&self.host, self.port, &self.channel, self.bind).await
+    }
+}
+
+fn nal_units(data: &[u8]) -> Vec<&[u8]> {
+    let mut list = Vec::new();
+    let mut start = None;
+    let mut zeros = 0;
+    for (index, &b) in data.iter().enumerate() {
+        if b == 1 && zeros >= 2 {
+            if let Some(first) = start && first < index - zeros {
+                list.push(&data[first..index - zeros]);
+            }
+            start = Some(index + 1);
+        }
+        if b == 0 { zeros += 1; } else { zeros = 0; }
+    }
+    if let Some(first) = start && first < data.len() { list.push(&data[first..]); }
+    list
+}
+
+fn sdp(frame: &Frame) -> Result<String> {
+    let units = nal_units(frame.as_ref());
+    let sps = units.iter().find(|nal| nal.len() >= 4 && nal[0] & 31 == 7).context("Нет SPS.")?;
+    let pps = units.iter().find(|nal| nal[0] & 31 == 8).context("Нет PPS.")?;
+    let profile = format!("{:02X}{:02X}{:02X}", sps[1], sps[2], sps[3]);
+    let params = format!("{},{}", STANDARD.encode(sps), STANDARD.encode(pps));
+    let id = rand::random::<u32>();
+    Ok(format!(
+        "v=0\r\no=- {id} 1 IN IP4 127.0.0.1\r\ns=VRCast Bridge\r\nc=IN IP4 0.0.0.0\r\nt=0 0\r\na=control:*\r\n\
+         m=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\na=fmtp:96 packetization-mode=1;sprop-parameter-sets={params};profile-level-id={profile}\r\na=control:trackID=0\r\n\
+         m=audio 0 RTP/AVP 97\r\na=rtpmap:97 MPEG4-GENERIC/48000/2\r\na=fmtp:97 streamtype=5;profile-level-id=1;mode=AAC-hbr;config=1190;SizeLength=13;IndexLength=3;IndexDeltaLength=3\r\na=control:trackID=1\r\n"
+    ))
+}
+
+struct Handshake<'a> {
+    endpoint: &'a Endpoint,
+    socket: TcpStream,
+    seq: u32,
+    session: String,
+    challenge: Option<String>,
+}
+
+fn header<'a>(response: &'a str, key: &str) -> Option<&'a str> {
+    response.lines().skip(1).filter_map(|line| line.split_once(':'))
+        .find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.trim())
+}
+
+impl<'a> Handshake<'a> {
+    async fn response(&mut self) -> Result<String> {
+        let mut data = Vec::with_capacity(512);
+        while !data.ends_with(b"\r\n\r\n") {
+            ensure!(data.len() < 16_384, "RTSP header length");
+            data.push(self.socket.read_u8().await?);
+        }
+        let response = String::from_utf8(data)?;
+        if let Some(len) = header(&response, "Content-Length") {
+            let count = len.parse::<usize>()?;
+            ensure!(count <= 65_536, "RTSP response length");
+            self.socket.read_exact(&mut vec![0; count]).await?;
+        }
+        Ok(response)
+    }
+
+    async fn request(&mut self, method: &str, suffix: &str, fields: &str, body: &str) -> Result<()> {
+        let endpoint = self.endpoint;
+        let uri = format!("{}{suffix}", endpoint.uri);
+        for attempt in 0..2 {
+            self.seq += 1;
+            let mut request = format!("{method} {uri} RTSP/1.0\r\nCSeq: {}\r\nUser-Agent: VRCast Bridge\r\n", self.seq);
+            if !self.session.is_empty() { request.push_str(&format!("Session: {}\r\n", self.session)); }
+            if let Some(prompt) = &self.challenge {
+                let mut auth = digest_auth::parse(prompt).map_err(|_| anyhow::anyhow!("RTSP challenge"))?;
+                let mut context = digest_auth::AuthContext::new(endpoint.user.as_str(), endpoint.pass.as_str(), uri.as_str());
+                context.method = method.into();
+                let auth = auth.respond(&context).map_err(|_| anyhow::anyhow!("RTSP authorization"))?.to_string();
+                ensure!(!auth.contains(['\r', '\n']), "RTSP auth header");
+                request.push_str(&format!("Authorization: {auth}\r\n"));
+            }
+            request.push_str(fields);
+            if !body.is_empty() { request.push_str(&format!("Content-Length: {}\r\n", body.len())); }
+            request.push_str("\r\n");
+            request.push_str(body);
+            self.socket.write_all(request.as_bytes()).await?;
+            let response = self.response().await?;
+            let code = response.split_ascii_whitespace().nth(1).unwrap_or_default();
+            if code == "401" && attempt == 0 {
+                let digest = response.lines().filter_map(|l| l.split_once(':'))
+                    .find(|(k,v)| k.eq_ignore_ascii_case("WWW-Authenticate") && v.trim().starts_with("Digest "));
+                self.challenge = Some(digest.context("RTSP Digest required")?.1.trim().to_owned());
+                continue;
+            }
+            ensure!(code == "200", "RTSP {code}");
+            if let Some(session) = header(&response, "Session") {
+                let id = session.split(';').next().unwrap_or_default();
+                ensure!(!id.is_empty() && id.bytes().all(|b| b.is_ascii_graphic()), "RTSP session");
+                self.session = id.to_owned();
+            }
+            return Ok(());
+        }
+        bail!("RTSP authentication")
+    }
+
+    async fn connect(endpoint: &'a Endpoint, info: &str) -> Result<TcpStream> {
+        let socket = if endpoint.bind.is_some() {
+            crate::delivery::connect_peer(&endpoint.host, endpoint.port, endpoint.bind).await?
+        } else {
+            TcpStream::connect((endpoint.host.as_str(), endpoint.port)).await?
+        };
+        socket.set_nodelay(true)?;
+        let mut h = Self { endpoint, socket, seq: 0, session: String::new(), challenge: None };
+        h.request("ANNOUNCE", "", "Content-Type: application/sdp\r\n", info).await?;
+        for i in 0..2 {
+            let transport = format!("Transport: RTP/AVP/TCP;unicast;interleaved={}-{};mode=record\r\n", i * 2, i * 2 + 1);
+            h.request("SETUP", &format!("/trackID={i}"), &transport, "").await?;
+        }
+        h.request("RECORD", "", "Range: npt=0.000-\r\n", "").await?;
+        Ok(h.socket)
+    }
+}
+
+struct Track {
+    channel: u8,
+    ssrc: u32,
+    seq: u16,
+    offset: u32,
+    packets: u32,
+    octets: u32,
+    first: Option<i64>,
+    last_report: Option<Instant>,
+}
+
+impl Track {
+    fn new(channel: u8) -> Self {
+        Self {
+            channel, ssrc: rand::random(), seq: rand::random(), offset: rand::random(),
+            packets: 0, octets: 0, first: None, last_report: None,
+        }
+    }
+
+    fn timestamp(&mut self, pts: i64) -> u32 {
+        let clock = self.first.map_or(pts, |last| transport::unwrap(pts, last));
+        self.first = Some(clock);
+        let ticks = if self.channel == 0 { clock } else { clock * 48_000 / TICKS };
+        self.offset.wrapping_add(ticks as u32)
+    }
+
+    fn packet(&mut self, out: &mut BytesMut, time: u32, marker: bool, extra: &[u8], data: &[u8]) {
+        let size = extra.len() + data.len();
+        out.put_u8(b'$');
+        out.put_u8(self.channel);
+        out.put_u16((12 + size) as u16);
+        out.put_u8(0x80);
+        out.put_u8((96 + self.channel / 2) | if marker { 0x80 } else { 0 });
+        out.put_u16(self.seq);
+        out.put_u32(time);
+        out.put_u32(self.ssrc);
+        out.extend_from_slice(extra);
+        out.extend_from_slice(data);
+        self.seq = self.seq.wrapping_add(1);
+        self.packets = self.packets.wrapping_add(1);
+        self.octets = self.octets.wrapping_add(size as u32);
+    }
+
+    fn picture(&mut self, out: &mut BytesMut, time: u32, data: &[u8]) {
+        let mut units = nal_units(data).into_iter().filter(|n| n[0] & 31 != 9).peekable();
+        while let Some(nal) = units.next() {
+            let last = units.peek().is_none();
+            if nal.len() <= MAX_RTP {
+                self.packet(out, time, last, &[], nal);
+            } else {
+                let chunks = nal[1..].chunks(MAX_RTP - 2);
+                let count = chunks.len();
+                for (i, chunk) in chunks.enumerate() {
+                    let end = i + 1 == count;
+                    let flag = if i == 0 { 0x80 } else if end { 0x40 } else { 0 };
+                    let fu = [(nal[0] & 0xe0) | 28, (nal[0] & 31) | flag];
+                    self.packet(out, time, last && end, &fu, chunk);
+                }
+            }
+        }
+    }
+
+    fn audio(&mut self, out: &mut BytesMut, mut time: u32, mut data: &[u8]) -> Result<()> {
+        while !data.is_empty() {
+            ensure!(data.len() >= 7 && data[0] == 0xff && data[1] & 0xf6 == 0xf0, "AAC ADTS");
+            let header_len = if data[1] & 1 == 1 { 7 } else { 9 };
+            let size = (usize::from(data[3] & 3) << 11) | (usize::from(data[4]) << 3) | usize::from(data[5] >> 5);
+            ensure!(size > header_len && size <= data.len(), "AAC packet length");
+            let len = (((size - header_len) as u16) << 3).to_be_bytes();
+            self.packet(out, time, true, &[0, 16, len[0], len[1]], &data[header_len..size]);
+            time = time.wrapping_add(1024);
+            data = &data[size..];
+        }
+        Ok(())
+    }
+
+    fn sender_report(&mut self, out: &mut BytesMut, time: u32, ntp: Duration) {
+        if self.last_report.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) { return; }
+        self.last_report = Some(Instant::now());
+        out.extend_from_slice(&[b'$', self.channel + 1, 0, 28, 0x80, 200, 0, 6]);
+        out.put_u32(self.ssrc);
+        out.put_u32((ntp.as_secs() + 2_208_988_800) as u32);
+        out.put_u32(((u64::from(ntp.subsec_nanos()) << 32) / 1_000_000_000) as u32);
+        out.put_u32(time);
+        out.put_u32(self.packets);
+        out.put_u32(self.octets);
+    }
+}
+
+async fn wait_for_idr(input: &mut Receiver<Bytes>) -> Result<Frame> {
+    loop {
+        match input.recv().await {
+            Ok(chunk) => {
+                if let Some(frame) = transport::elementary(&chunk) && frame.key {
+                    return Ok(frame);
+                }
+            }
+            Err(RecvError::Lagged(_)) => continue,
+            Err(RecvError::Closed) => bail!("RTSP input closed"),
+        }
+    }
+}
+
+async fn publish(endpoint: &Endpoint, input: &mut Receiver<Bytes>, state: &State) -> Result<()> {
+    let first = wait_for_idr(input).await?;
+    let info = sdp(&first)?;
+    let socket = timeout(Duration::from_secs(8), Handshake::connect(endpoint, &info)).await??;
+    update(state, |s| { s.pushing = true; s.rejected = false; s.error = ""; });
+    let (mut reader, mut writer) = socket.into_split();
+    let mut discard = tokio::io::sink();
+    let read = tokio::io::copy(&mut reader, &mut discard);
+    tokio::pin!(read);
+    let mut video = Track::new(0);
+    let mut audio = Track::new(2);
+    let mut out = BytesMut::with_capacity(64 * 1024);
+    let mut next = Some(first);
+    if input.len() > 25 {
+        *input = input.resubscribe();
+        next = Some(wait_for_idr(input).await?);
+    }
+    let origin = next.as_ref().unwrap().pts;
+    let wall = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    let mut last_pts = origin;
+    let mut measured = Instant::now();
+    loop {
+        let f = match next.take() {
+            Some(frame) => frame,
+            None => {
+                let item = tokio::select! {
+                    _ = &mut read => bail!("RTSP connection closed"),
+                    item = input.recv() => item,
+                };
+                match item {
+                    Ok(bytes) => {
+                        let Some(frame) = transport::elementary(&bytes) else { continue; };
+                        frame
+                    }
+                    Err(RecvError::Lagged(_)) => {
+                        // Never rejoin in the middle of a predicted picture.
+                        *input = input.resubscribe();
+                        update(state, |s| s.congestion += 1);
+                        wait_for_idr(input).await?
+                    }
+                    Err(RecvError::Closed) => return Ok(()),
+                }
+            }
+        };
+        let track = if f.video { &mut video } else { &mut audio };
+        let time = track.timestamp(f.pts);
+        out.clear();
+        if f.video { track.picture(&mut out, time, f.as_ref()); }
+        else { track.audio(&mut out, time, f.as_ref())?; }
+        last_pts = transport::unwrap(f.pts, last_pts);
+        // Both sender reports use one origin; network jitter must not become
+        // permanent AV skew in the viewer.
+        let relative = Duration::from_secs_f64((last_pts - origin).max(0) as f64 / TICKS as f64);
+        track.sender_report(&mut out, time, wall + relative);
+        timeout(Duration::from_secs(4), writer.write_all(&out)).await??;
+        if measured.elapsed() >= Duration::from_millis(500) {
+            measured = Instant::now();
+            update(state, |s| s.backlog = input.len() as f64 / 80.0);
+        }
+    }
+}
+
+async fn readiness(endpoint: &Endpoint, state: &State) {
+    loop {
+        sleep(Duration::from_millis(500)).await;
+        if !state.lock().unwrap_or_else(|e| e.into_inner()).pushing { continue; }
+        let ready = endpoint.probe().await;
+        update(state, |s| s.live = ready);
+        if ready { sleep(Duration::from_secs(15)).await; }
+    }
+}
+
+pub(super) async fn run(raw: String, bind: Option<Ipv4Addr>, mut input: Receiver<Bytes>, state: State) {
+    let Ok(mut endpoint) = Endpoint::parse(&raw) else {
+        update(&state, |s| s.error = "Неверный адрес канала RTSP.");
+        return;
+    };
+    endpoint.bind = bind;
+    let local = endpoint.host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
+    let mut failures = 0;
+    loop {
+        let now = Instant::now();
+        let result = tokio::select! {
+            result = publish(&endpoint, &mut input, &state) => result,
+            _ = readiness(&endpoint, &state) => break,
+        };
+        let Err(error) = result else { break; };
+        let message = error.to_string();
+        update(&state, |s| {
+            s.live = false;
+            s.pushing = false;
+            s.rejected = message == "RTSP 400";
+            s.reconnects += 1;
+            s.backlog = 0.0;
+            s.error = match message.as_str() {
+                "RTSP 401" | "RTSP 403" => "Сервер отклонил публикацию. Проверьте ключ.",
+                "RTSP 400" => "Сервер отклонил имя канала.",
+                _ if local => "Открываю локальный канал RTSP.",
+                _ => "Восстанавливаю канал RTSP.",
+            };
+        });
+        if input.is_closed() { return; }
+        failures = if now.elapsed() > Duration::from_secs(8) { 0 } else { (failures + 1).min(10) };
+        let delay = if failures <= 3 { 700 } else { 1500 * (failures - 2) };
+        sleep(Duration::from_millis(delay)).await;
+        input = input.resubscribe();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn credentials_are_never_part_of_the_public_uri() {
+        let endpoint = Endpoint::parse("rtsp://vrcast:fixture%23only@127.0.0.1:5848/room_1").unwrap();
+        assert_eq!(endpoint.uri, "rtsp://127.0.0.1:5848/room_1");
+        assert_eq!(endpoint.pass, "fixture#only");
+        assert!(Endpoint::parse("rtsp://127.0.0.1:5848/bad%0D%0A").is_err());
+    }
+
+    #[test]
+    fn video_fragments_fit_the_path_and_mark_exactly_one_end() {
+        let mut data = vec![0, 0, 1, 9, 0xf0, 0, 0, 0, 1, 0x67, 1, 0, 0, 1, 0x65];
+        data.extend(vec![0x11; 3000]);
+        let mut out = BytesMut::new();
+        let mut track = Track::new(0);
+        track.picture(&mut out, 123, &data);
+        assert_eq!(track.packets, 4);
+        for i in 0..4 {
+            let length = usize::from(u16::from_be_bytes([out[2], out[3]]));
+            assert!(length <= 1212);
+            let packet = out.split_to(length + 4);
+            assert_eq!(packet[5] & 0x80 != 0, i == 3);
+            assert_eq!(packet[8..12], 123_u32.to_be_bytes());
+            if i != 0 {
+                assert_eq!(packet[16] & 31, 28);
+                assert_eq!(packet[17] & 0xc0, [0, 0x80, 0, 0x40][i]);
+            }
+        }
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn adts_is_unwrapped_without_decoding_or_double_priming() {
+        let mut out = BytesMut::new();
+        let mut track = Track::new(2);
+        let frame = [0xff, 0xf1, 0x4c, 0x80, 1, 0x5f, 0xfc, 1, 2, 3];
+        track.audio(&mut out, 40, &frame.repeat(2)).unwrap();
+        assert_eq!(&out[16..23], &[0, 16, 0, 24, 1, 2, 3]);
+        assert_eq!(track.packets, 2);
+        assert_eq!(&out[31..35], &1064_u32.to_be_bytes());
+        assert!(track.audio(&mut out, 0, &[0xff; 3]).is_err());
+    }
+}

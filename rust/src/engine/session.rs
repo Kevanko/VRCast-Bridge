@@ -1,0 +1,785 @@
+//! Single owner of the media clock. Replacing a producer drops its entire
+//! bounded pipe before granting the new producer permission to publish.
+
+use std::{
+    collections::VecDeque,
+    future::pending,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result, ensure};
+use serde_json::{Value, json};
+use tokio::{
+    sync::mpsc,
+    task::JoinHandle,
+    time::{MissedTickBehavior, interval, sleep_until},
+};
+use tokio_util::task::AbortOnDropHandle;
+
+use super::{
+    Action, Command, Event, Shared, ffmpeg::{self, Features},
+    hls::Segmenter,
+    output::{self, Outputs},
+    producer::{self, Failures, Loop, Message, Producer, Setup, Source, Still},
+    profile::{self, Encoder, Limits, Profile, level, number, speed},
+    screen::{self, Audio, Visibility},
+    transport::{Frame, Mux, TICKS},
+};
+
+enum Signal {
+    Features(Features),
+    Hardware(Encoder),
+    Standby(u64, Result<Still>),
+    Paused(u64, Result<Still>),
+    Hot(u64, bool),
+    Window(u64, Visibility),
+}
+
+type Worker = AbortOnDropHandle<()>;
+
+#[derive(Default)]
+struct Quality {
+    freezes: u64,
+    freeze_seconds: f64,
+    freeze: Option<Instant>,
+    corrections: u64,
+    slow: u64,
+    worst_ratio: Option<f64>,
+    max_lag: f64,
+    lag_spells: u32,
+    last_change: Option<Instant>,
+    last_pressure: u64,
+    events: VecDeque<Value>,
+}
+
+impl Quality {
+    fn note(&mut self, kind: &str, detail: &str) {
+        if self.events.len() >= 12 { self.events.pop_front(); }
+        self.events.push_back(json!({"kind":kind,"detail":detail,"at":chrono::Utc::now().timestamp_millis()}));
+    }
+}
+
+struct Session {
+    state: Arc<Shared>,
+    signals: mpsc::UnboundedSender<Signal>,
+    settings: Value,
+    hardware: Encoder,
+    gpu_failed: bool,
+    features: Features,
+    limits: Limits,
+    audio: Audio,
+    outputs: Outputs,
+    hls: Segmenter,
+    mux: Mux,
+    origin: Option<Instant>,
+    last_emit: Option<Instant>,
+    wanted: Option<Source>,
+    next: Option<Source>,
+    playing: Option<Producer>,
+    pending: Option<Producer>,
+    preroll: Option<Producer>,
+    frame: Option<(i64, Frame)>,
+    advanced: bool,
+    started: Option<Instant>,
+    paused: bool,
+    revision: u64,
+    standby: Option<Still>,
+    still: Option<Loop>,
+    still_generation: u64,
+    build: Option<Worker>,
+    freeze: Option<Worker>,
+    controls: Option<Worker>,
+    window: Option<Worker>,
+    probe: Option<Worker>,
+    encoder_probe: Option<Worker>,
+    probed: bool,
+    source_failures: Failures,
+    quality: Quality,
+    retry: Option<Instant>,
+    last_check: Instant,
+    last_ready: (bool, bool, bool),
+    last_error: String,
+}
+
+async fn read(slot: &mut Option<Producer>) -> Message {
+    if let Some(producer) = slot {
+        producer.receiver.recv().await
+            .unwrap_or_else(|| Message::Error("Компонент эфира неожиданно остановился.".into(), false))
+    } else {
+        pending().await
+    }
+}
+
+pub(super) async fn run(state: Arc<Shared>, settings: Value, mut commands: mpsc::Receiver<Command>) {
+    let (signals, mut events) = mpsc::unbounded_channel();
+    let mut session = Session {
+        outputs: Outputs::new(state.transport.clone()),
+        hls: Segmenter::new(state.hls.clone()),
+        state, settings, signals,
+        hardware: Encoder::Cpu, gpu_failed: false, features: Features::default(),
+        limits: Limits::default(), audio: Audio::default(), mux: Mux::default(),
+        origin: None, last_emit: None, wanted: None, next: None, playing: None, pending: None,
+        preroll: None, frame: None, advanced: false, started: None, paused: false, revision: 0,
+        standby: None, still: None, still_generation: 0, build: None, freeze: None,
+        controls: None, window: None, probe: None, encoder_probe: None, probed: false,
+        source_failures: Failures::default(), quality: Quality::default(),
+        retry: None, last_check: Instant::now(), last_ready: (false, false, false), last_error: String::new(),
+    };
+    session.state.hls.configure(&session.settings);
+    session.prepare();
+    session.publish_status(true);
+    let mut health = interval(Duration::from_millis(250));
+    health.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    loop {
+        let due = session.due();
+        let wake = due.unwrap_or_else(Instant::now);
+        tokio::select! {
+            command = commands.recv() => {
+                let Some(command) = command else { break; };
+                if matches!(command.action, Action::Shutdown) {
+                    commands.close();
+                    let state = session.state.clone();
+                    drop(session);
+                    state.preview.close();
+                    let _ = command.done.send(Ok(()));
+                    return;
+                }
+                let result = session.action(command.action);
+                session.publish_status(true);
+                let _ = command.done.send(result);
+            }
+            incoming = read(&mut session.pending) => session.arrival(incoming),
+            packet = read(&mut session.playing), if session.frame.is_none() => session.next_frame(packet),
+            Some(signal) = events.recv() => session.signal(signal),
+            _ = sleep_until(wake.into()), if due.is_some() => session.emit(),
+            _ = health.tick() => session.tick(),
+        }
+    }
+    session.state.preview.close();
+}
+
+impl Session {
+    fn profile(&self) -> Profile {
+        let encoder = if self.gpu_failed { Encoder::Cpu } else { self.hardware };
+        Profile::from_settings(&self.settings, encoder, self.limits)
+    }
+
+    fn setup(&self) -> Setup {
+        Setup {
+            tools: self.state.tools.clone(),
+            profile: self.profile(),
+            features: self.features,
+            settings: self.settings.clone(),
+            audio: self.audio.clone(),
+        }
+    }
+
+    fn event(&self, event: Event) { let _ = self.state.events.send(event); }
+
+    fn prepare(&mut self) {
+        let p = self.profile();
+        let tools = &self.state.tools;
+        self.outputs.configure(tools, &self.settings, p.height);
+        if !self.probed && self.probe.is_none() && tools.path("ffmpeg").is_file() {
+            let tx = self.signals.clone();
+            let tools = tools.clone();
+            self.probe = Some(abort_on_drop(tokio::spawn(async move {
+                let _ = tx.send(Signal::Features(Features::detect(&tools).await));
+            })));
+        }
+        if self.encoder_probe.is_none() && profile::gpu_allowed(&self.settings) && tools.path("ffmpeg").is_file() {
+            let tx = self.signals.clone();
+            let tools = tools.clone();
+            self.encoder_probe = Some(abort_on_drop(tokio::spawn(async move {
+                let _ = tx.send(Signal::Hardware(ffmpeg::detect_encoder(&tools).await));
+            })));
+        }
+        if !self.standby.as_ref().is_some_and(|s| s.profile.height == p.height && s.profile.fps == p.fps)
+            && self.build.is_none() && tools.path("ffmpeg").is_file()
+        {
+            self.still_generation += 1;
+            let generation = self.still_generation;
+            let tx = self.signals.clone();
+            let tools = tools.clone();
+            let features = self.features;
+            self.build = Some(abort_on_drop(tokio::spawn(async move {
+                let result = Still::build(&tools, p, features, ffmpeg::STANDBY).await;
+                let _ = tx.send(Signal::Standby(generation, result));
+            })));
+        }
+    }
+
+    fn elapsed(&self) -> f64 {
+        let Some(source) = &self.wanted else { return 0.; };
+        let duration = self.started.map_or(0., |start| start.elapsed().as_secs_f64());
+        (source.position() + duration * speed(&self.settings)).min(source.duration().unwrap_or(f64::MAX))
+    }
+
+    fn clock(&self) -> i64 {
+        self.origin.map_or(0, |time| (time.elapsed().as_secs_f64() * TICKS as f64).round() as i64)
+    }
+
+    fn target(&mut self, p: Profile) -> i64 {
+        self.origin.get_or_insert_with(Instant::now);
+        // Keep a single monotonic epoch through source and encoder changes.
+        // Never add a per-handoff safety margin, which accumulates as delay.
+        self.mux.next(p.frame_ticks()).max(self.clock() - p.frame_ticks())
+    }
+
+    fn fallback(&mut self) {
+        if self.playing.is_none() && let Some(cache) = self.standby.clone() {
+            self.still = Some(cache.start(self.target(cache.profile)));
+        }
+    }
+
+    fn clear_playing(&mut self) {
+        self.playing = None;
+        self.frame = None;
+    }
+
+    fn invalidate(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+        self.controls = None;
+        self.window = None;
+        self.retry = None;
+        self.freeze = None;
+        self.preroll = None;
+        self.pending = None;
+    }
+
+    fn stop(&mut self) {
+        self.invalidate();
+        self.clear_playing();
+        self.started = None;
+        self.wanted = None;
+        self.next = None;
+        self.advanced = false;
+        self.paused = false;
+        self.limits = Limits::default();
+        self.gpu_failed = false;
+        self.state.preview.close();
+        self.prepare();
+        self.fallback();
+    }
+
+    fn open(&mut self, source: Source, advanced: bool, preroll: Option<Producer>) {
+        self.invalidate();
+        // Never continue showing a desktop after a switch away from screen.
+        if self.playing.as_ref().is_some_and(|p| matches!(p.source, Source::Screen))
+            && !matches!(source, Source::Screen)
+        {
+            self.clear_playing();
+            self.fallback();
+        }
+        self.advanced = advanced;
+        self.paused = false;
+        self.started = None;
+        self.last_error.clear();
+        let mut incoming = preroll.unwrap_or_else(|| Producer::open(self.setup(), source.clone()));
+        incoming.opened = Instant::now();
+        self.wanted = Some(source);
+        self.pending = Some(incoming);
+    }
+
+    fn restart(&mut self) {
+        if self.paused { return; }
+        if let Some(mut source) = self.wanted.clone() {
+            source.seek(self.elapsed());
+            self.open(source, self.advanced, None);
+        }
+    }
+
+    fn prefetch(&mut self) {
+        if self.preroll.is_some() || self.pending.is_some() || self.paused || self.playing.is_none() { return; }
+        let Some(next) = self.next.clone() else { return; };
+        let Some(duration) = self.wanted.as_ref().and_then(Source::duration) else { return; };
+        if (duration - self.elapsed()) / speed(&self.settings) <= 1.8 {
+            self.preroll = Some(Producer::open(self.setup(), next));
+        }
+    }
+
+    fn pause(&mut self, position: f64, from_file: bool) -> Result<()> {
+        let mut source = self.wanted.clone().context("Нет активного видео.")?;
+        ensure!(matches!(source, Source::Queue { .. }), "Пауза доступна только в очереди.");
+        source.seek(position);
+        let gop = self.hls.last_gop();
+        self.invalidate();
+        self.clear_playing();
+        self.started = None;
+        self.paused = true;
+        self.wanted = Some(source.clone());
+        self.fallback();
+        let setup = self.setup();
+        let tx = self.signals.clone();
+        let revision = self.revision;
+        self.freeze = Some(abort_on_drop(tokio::spawn(async move {
+            let result = producer::frozen(setup, source, gop, from_file).await;
+            let _ = tx.send(Signal::Paused(revision, result));
+        })));
+        Ok(())
+    }
+
+    fn configure(&mut self, config: Value) -> Result<()> {
+        let old_profile = self.profile();
+        let old_position = self.elapsed();
+        let old_speed = speed(&self.settings);
+        let old_volume = level(&self.settings);
+        let is_screen = matches!(self.wanted, Some(Source::Screen));
+        let capture_changed = is_screen && screen::needs_restart(&self.settings, &config);
+        if capture_changed { screen::validate(&config)?; }
+        let quality_changed = ["quality", "fps", "mediaQuality", "mediaFps", "encoderMode", "outputMode", "videoBitrate", "autoQuality"]
+            .iter().any(|k| self.settings[*k] != config[*k]);
+        if quality_changed { self.limits = Limits::default(); }
+        if self.settings["encoderMode"] != config["encoderMode"] { self.gpu_failed = false; }
+        self.settings = config;
+        *self.state.settings.write().unwrap_or_else(|e| e.into_inner()) = self.settings.clone();
+        self.state.hls.configure(&self.settings);
+        self.prepare();
+        if self.paused {
+            if self.profile() != old_profile { self.pause(old_position, true)?; }
+            return Ok(());
+        }
+        if self.wanted.is_none() { return Ok(()); }
+        let new_speed = speed(&self.settings);
+        let new_volume = level(&self.settings);
+        let tempo = (new_speed != old_speed).then_some(new_speed);
+        let volume = (new_volume != old_volume).then_some(new_volume);
+        if tempo.is_some() && !is_screen {
+            if let Some(ref mut source) = self.wanted { source.seek(old_position); }
+            if self.started.is_some() { self.started = Some(Instant::now()); }
+        }
+        if old_profile != self.profile() || capture_changed {
+            self.restart();
+        } else if is_screen {
+            self.audio.adjust(&self.settings);
+        } else if tempo.is_some() || volume.is_some() {
+            self.preroll = None;
+            if self.pending.is_none() && self.controls.is_none()
+                && let Some(control) = self.playing.as_ref().and_then(|p| p.control)
+            {
+                let revision = self.revision;
+                let tx = self.signals.clone();
+                self.controls = Some(abort_on_drop(tokio::spawn(async move {
+                    let ok = control.apply(tempo, volume).await.is_ok();
+                    let _ = tx.send(Signal::Hot(revision, ok));
+                })));
+            } else {
+                self.restart();
+            }
+        }
+        Ok(())
+    }
+
+    fn action(&mut self, action: Action) -> Result<()> {
+        match action {
+            Action::Play(source) => {
+                if matches!(source, Source::Screen) { screen::validate(&self.settings)?; }
+                ensure!(self.state.tools.path("ffmpeg").is_file(), "FFmpeg ещё не установлен.");
+                self.next = None;
+                self.source_failures = Failures::default();
+                if self.wanted.is_none() { self.quality = Quality::default(); self.prepare(); }
+                self.open(source, false, None);
+            }
+            Action::Next(next) => {
+                self.next = next;
+                self.preroll = None;
+                self.prefetch();
+            }
+            Action::Pause if !self.paused => self.pause(self.elapsed(), false)?,
+            Action::Resume if self.paused => {
+                if let Some(source) = self.wanted.clone() { self.open(source, false, None); }
+            }
+            Action::Pause | Action::Resume => {}
+            Action::Seek(position) => {
+                let mut source = self.wanted.clone().context("Нет активного видео.")?;
+                ensure!(source.duration().is_some(), "У прямого эфира нет перемотки.");
+                source.seek(position);
+                if self.paused { self.pause(position, true)?; } else { self.open(source, false, None); }
+            }
+            Action::Stop => self.stop(),
+            Action::Configure(config) => self.configure(config)?,
+            Action::Shutdown => unreachable!(),
+        }
+        Ok(())
+    }
+
+    fn arrival(&mut self, message: Message) {
+        let Some(mut incoming) = self.pending.take() else { return; };
+        match message {
+            Message::First(frame, control, visibility) => {
+                let target = self.target(incoming.profile);
+                incoming.delta = target - frame.pts;
+                incoming.control = control;
+                incoming.visibility = visibility;
+                incoming.opened = Instant::now();
+                self.clear_playing();
+                self.still = None;
+                self.frame = Some((target, frame));
+                self.playing = Some(incoming);
+                self.started = Some(Instant::now());
+                self.last_emit = Some(Instant::now());
+                self.quality.lag_spells = 0;
+                self.last_error.clear();
+                self.publish_status(true);
+                if self.advanced {
+                    self.advanced = false;
+                    if let Some(source) = &self.wanted { self.event(Event::Advanced(source.id().to_owned())); }
+                }
+                self.prefetch();
+            }
+            Message::Error(error, gpu) => self.failure(incoming, error, gpu),
+            _ => self.failure(incoming, "Нет первого кадра.".into(), false),
+        }
+    }
+
+    fn failure(&mut self, failed: Producer, error: String, gpu: bool) {
+        let id = failed.source.id().to_owned();
+        if gpu && !self.gpu_failed {
+            self.gpu_failed = true;
+            self.quality.note("encoder", "Ошибка видеокарты. Продолжаю на процессоре.");
+            self.restart();
+            self.publish_status(true);
+            return;
+        }
+        // A failed screen selection must not stop a previously playing video.
+        if self.playing.is_some() && self.pending.is_none() {
+            if let Some(previous) = &self.playing {
+                let mut source = previous.source.clone();
+                let elapsed = previous.opened.elapsed().as_secs_f64() * speed(&self.settings);
+                source.seek(source.position() + elapsed);
+                self.wanted = Some(source);
+                self.started = Some(Instant::now());
+                self.advanced = false;
+            }
+        } else if matches!(failed.source, Source::Screen) && self.source_failures.retry() {
+            self.fallback();
+            self.retry = Some(Instant::now() + Duration::from_secs(1));
+            self.last_error = error;
+            self.publish_status(true);
+            return;
+        } else {
+            self.stop();
+        }
+        self.last_error = error.clone();
+        self.publish_status(true);
+        self.event(Event::Failed(id, error));
+    }
+
+    fn next_frame(&mut self, message: Message) {
+        if let Message::Unit(unit) = message {
+            if let Some(source) = &self.playing {
+                let time = source.delta + unit.pts;
+                let last = if unit.video { self.mux.video } else { self.mux.audio };
+                if last.is_none_or(|last| time > last) {
+                    self.frame = Some((time, unit));
+                }
+            }
+            return;
+        }
+        let Some(previous) = self.playing.take() else { return; };
+        self.frame = None;
+        if self.pending.is_some() {
+            self.fallback();
+            return;
+        }
+        match message {
+            Message::End if matches!(previous.source, Source::Queue { .. }) => {
+                let ended = previous.source.id().to_owned();
+                if let Some(next) = self.next.take() {
+                    let preroll = self.preroll.take();
+                    self.open(next, true, preroll);
+                    // Do not insert standby between two pre-rolled files.
+                    // Give even an unprepared local file one short opening
+                    // window. The health tick fills any longer wait.
+                } else {
+                    self.stop();
+                    self.publish_status(true);
+                    self.event(Event::Ended(ended));
+                }
+            }
+            Message::Error(error, gpu) => self.failure(previous, error, gpu),
+            _ => self.failure(previous, "Захват экрана остановился.".into(), false),
+        }
+    }
+
+    fn signal(&mut self, event: Signal) {
+        match event {
+            Signal::Features(features) => {
+                self.features = features;
+                self.probed = true;
+                self.probe = None;
+            }
+            Signal::Hardware(encoder) => {
+                self.hardware = encoder;
+                if encoder != Encoder::Cpu && self.wanted.is_some() && !self.gpu_failed && profile::gpu_allowed(&self.settings) {
+                    self.restart();
+                }
+            }
+            Signal::Standby(generation, result) if generation == self.still_generation => {
+                self.build = None;
+                match result {
+                    Ok(still) => {
+                        let p = self.profile();
+                        if still.profile.height == p.height && still.profile.fps == p.fps {
+                            self.standby = Some(still);
+                            if !self.paused { self.fallback(); }
+                        } else { self.prepare(); }
+                    }
+                    Err(error) => {
+                        self.last_error = error.to_string();
+                        self.quality.note("standby", &self.last_error);
+                    }
+                }
+            }
+            Signal::Paused(revision, result) if self.paused && revision == self.revision => {
+                self.freeze = None;
+                match result {
+                    Ok(still) => self.still = Some(still.start(self.target(still.profile))),
+                    Err(error) => self.quality.note("pause", &error.to_string()),
+                }
+            }
+            Signal::Hot(revision, ok) if revision == self.revision => {
+                self.controls = None;
+                if !ok { self.restart(); }
+            }
+            Signal::Window(revision, visibility) if revision == self.revision => {
+                self.window = None;
+                if self.playing.as_ref().is_some_and(|p| p.visibility != visibility) && self.pending.is_none() {
+                    self.restart();
+                }
+            }
+            _ => return,
+        }
+        self.publish_status(true);
+    }
+
+    fn due(&self) -> Option<Instant> {
+        let origin = self.origin?;
+        let time = if let Some((pts, _)) = self.frame {
+            pts
+        } else if self.playing.is_none() {
+            self.still.as_ref()?.time()
+        } else { return None; };
+        origin.checked_add(Duration::from_secs_f64(time.max(0) as f64 / TICKS as f64))
+    }
+
+    fn write(&mut self, time: i64, frame: Frame) {
+        let key = frame.key;
+        let bytes = self.mux.emit(frame, time);
+        self.hls.feed(time, key, &bytes);
+        let _ = self.state.transport.send(bytes);
+        self.last_emit = Some(Instant::now());
+    }
+
+    fn emit(&mut self) {
+        if let Some((time, frame)) = self.frame.take() {
+            self.write(time, frame);
+            return;
+        }
+        if self.playing.is_some() { return; }
+        // Idle standby and pause need no frame timer per audio sample block.
+        // One wake-up delivers up to 40 ms of the same pre-encoded image.
+        let limit = self.clock() + 3600;
+        for _ in 0..8 {
+            let Some(still) = &mut self.still else { return; };
+            let time = still.time();
+            if time > limit { break; }
+            let frame = still.take();
+            self.write(time, frame);
+        }
+    }
+
+    fn tick(&mut self) {
+        if let Some(pending) = &self.pending {
+            let wait = pending.opened.elapsed().as_secs_f64();
+            if wait > 4. && self.playing.is_some() {
+                self.clear_playing();
+                self.fallback();
+            }
+            if self.playing.is_none() && self.still.is_none() && wait >= 0.15 { self.fallback(); }
+            if wait > 18. {
+                if let Some(late) = self.pending.take() {
+                    self.failure(late, "Источник не прислал кадры вовремя.".into(), false);
+                }
+                return;
+            }
+        }
+        if self.retry.is_some_and(|t| t <= Instant::now()) { self.restart(); }
+        self.prefetch();
+        let check = self.last_check.elapsed() >= Duration::from_millis(950);
+        if check {
+            self.last_check = Instant::now();
+            self.monitor();
+        }
+        if check || self.wanted.is_some() { self.publish_status(false); }
+    }
+
+    fn monitor(&mut self) {
+        if self.standby.is_none() && self.build.is_none() && self.last_error.is_empty() {
+            self.prepare();
+        }
+        let Some(playing) = self.playing.as_ref() else { return; };
+        if self.pending.is_some() || self.paused { return; }
+        let age = playing.opened.elapsed().as_secs_f64();
+        let screen = matches!(playing.source, Source::Screen);
+        let active_profile = playing.profile;
+        let idle = self.last_emit.map_or(0.0, |time| time.elapsed().as_secs_f64());
+        if screen && self.settings["captureMode"] == "window" && self.window.is_none() {
+            let settings = self.settings.clone();
+            let tx = self.signals.clone();
+            let revision = self.revision;
+            let previous = playing.visibility;
+            self.window = Some(abort_on_drop(tokio::spawn(async move {
+                let mut visibility = screen::visibility(&settings).await.unwrap_or(previous);
+                if visibility != previous {
+                    tokio::time::sleep(Duration::from_millis(700)).await;
+                    visibility = screen::visibility(&settings).await.unwrap_or(previous);
+                }
+                let _ = tx.send(Signal::Window(revision, visibility));
+            })));
+        }
+        if idle >= 1.5 {
+            self.quality.freeze.get_or_insert_with(Instant::now);
+        } else if let Some(start) = self.quality.freeze.take() {
+            self.quality.freezes += 1;
+            self.quality.freeze_seconds += start.elapsed().as_secs_f64();
+            self.quality.note("freeze", "Восстановлен непрерывный поток кадров.");
+        }
+        let edge_lag = self.edge_lag();
+        self.quality.max_lag = self.quality.max_lag.max(edge_lag.abs());
+        if idle >= 8. || (age > 8. && edge_lag.abs() > 5. && (screen || edge_lag < 0.)) {
+            if self.source_failures.retry() {
+                self.quality.corrections += 1;
+                self.quality.note("drift", "Возвращаю поток к живому краю.");
+                self.clear_playing();
+                self.fallback();
+                self.restart();
+            } else {
+                let id = self.wanted.as_ref().map(|s| s.id().to_owned()).unwrap_or_default();
+                self.stop();
+                self.last_error = "Источник перестал выдавать кадры.".into();
+                self.event(Event::Failed(id, self.last_error.clone()));
+            }
+            return;
+        }
+        if age < 8. { return; }
+        let health = self.state.hls.health();
+        let recent = self.quality.last_change.map_or(f64::MAX, |t| t.elapsed().as_secs_f64());
+        let ratio = health.ratio;
+        self.quality.worst_ratio = Some(self.quality.worst_ratio.unwrap_or(1.).min(ratio));
+        if self.settings["autoQuality"] != false && ratio < 0.90 && health.age.is_some_and(|s| s < 3.) {
+            self.quality.lag_spells += 1;
+        } else {
+            self.quality.lag_spells = 0;
+        }
+        if self.quality.lag_spells >= 5 && recent > 60. && self.limits.reduce(active_profile) {
+            self.quality.last_change = Some(Instant::now());
+            self.quality.lag_spells = 0;
+            self.quality.slow += 1;
+            self.quality.note("degrade", "Снижаю нагрузку только до конца эфира.");
+            self.prepare();
+            self.restart();
+            return;
+        }
+        let remote = self.outputs.remote_stats();
+        if self.settings["outputMode"] == "remote" && remote.live && number(&self.settings["videoBitrate"], 0.) == 0. {
+            if remote.congestion > self.quality.last_pressure && recent > 10. {
+                self.quality.last_pressure = remote.congestion;
+                let rate = (active_profile.bitrate * 7 / 10).max(800);
+                if rate < active_profile.bitrate {
+                    self.limits.uplink = Some(rate);
+                    self.quality.last_change = Some(Instant::now());
+                    self.quality.slow += 1;
+                    self.quality.note("remote-congestion", "Снижаю битрейт под канал до сервера.");
+                    self.restart();
+                }
+            } else if let Some(cap) = self.limits.uplink && remote.backlog < 0.2 && recent > 60. {
+                self.limits.uplink = None;
+                let target = self.profile().bitrate;
+                if cap * 5 / 4 < target { self.limits.uplink = Some(cap * 5 / 4); }
+                self.quality.last_change = Some(Instant::now());
+                self.restart();
+            }
+        }
+    }
+
+    fn edge_lag(&self) -> f64 {
+        let last = self.mux.video.unwrap_or_default().max(self.mux.audio.unwrap_or_default());
+        (self.clock() - last) as f64 / TICKS as f64
+    }
+
+    fn publish_status(&mut self, notify: bool) {
+        let settings = &self.settings;
+        let kind = self.wanted.as_ref().map(Source::kind);
+        let id = self.wanted.as_ref().map(Source::id).filter(|id| !id.is_empty());
+        let duration = self.wanted.as_ref().and_then(Source::duration);
+        let busy = self.pending.is_some() || self.retry.is_some();
+        let progress = id.map(|_| json!({"elapsed":self.elapsed(),"duration":duration,"buffered":null}));
+        let playback = json!({
+            "paused":self.paused, "busy":busy, "buffering":false, "revision":self.revision,
+            "speed":speed(settings), "loopMode":settings["loopMode"].as_str().unwrap_or("once"),
+            "canSeek":kind == Some("queue") && duration.is_some(),
+        });
+        let db = self.audio.level();
+        let sound = kind == Some("screen") && settings["audioMode"] != "none";
+        let phase = if !sound { "idle" } else if busy { "initializing" }
+            else if cfg!(windows) && settings["audioMode"] != "device" && db < -70. { "silent" } else { "capturing" };
+        let audio = json!({
+            "levelDb": db,"silent":db < -70., "phase":phase,
+            "requestedPid":if settings["audioMode"] == "process" { settings["audioProcessId"].clone() } else { json!("") },
+            "helperRunning":cfg!(windows) && sound && settings["audioMode"] != "device" && !busy,
+            "localMuted":settings["audioMode"] == "process" && settings["muteLocalApp"] == true,
+        });
+        let q = &self.quality;
+        let quality = json!({
+            "freezes":q.freezes, "freezeSeconds":q.freeze_seconds, "driftCorrections":q.corrections,
+            "slowSpells":q.slow, "worstRatio":q.worst_ratio.unwrap_or(1.0),
+            "currentFreezeSec":q.freeze.map_or(0.,|t|t.elapsed().as_secs_f64()),
+        });
+        let health = self.state.hls.health();
+        let stream = json!({
+            "ready":health.ready(), "segmentCount":health.count, "latest":health.latest, "updatedAt":health.updated,
+            "state":if health.ready() { "ready" } else if health.age.is_some_and(|age|age >= 4.) { "stalled" }
+                else if self.last_error.is_empty() { "starting" } else { "offline" },
+            "error":self.last_error,
+        });
+        let desired = self.profile();
+        let current = self.playing.as_ref().map_or(desired, |p| p.profile);
+        let gpu = self.hardware;
+        let perf = json!({
+            "encoder":current.encoder.label(), "hardware":current.encoder != Encoder::Cpu, "continuousQueue":true,
+            "outputProfile":current.describe(settings), "desiredProfile":desired.describe(settings),
+            "pendingProfile":current != desired, "targetBitrateKbps":desired.bitrate,
+            "bitrateLimited":f64::from(desired.bitrate) < number(&settings["videoBitrate"],0.),
+            "remoteBacklogSec":self.outputs.remote_stats().backlog,
+            "remoteBudgetKbps":self.limits.uplink.unwrap_or_else(||number(&settings["remoteBudgetKbps"],0.) as u32),
+            "remoteCapacityKbps":number(&settings["remoteCapacityKbps"],0.),
+            "encoderMode":settings["encoderMode"].as_str().unwrap_or("auto"),
+            "gpuLabel":if gpu == Encoder::Cpu { "" } else { gpu.label() },
+            "streamClock":self.clock() as f64 / TICKS as f64,
+            "edgeLagSec":self.edge_lag(), "realtimeRatio":health.ratio, "segmentAge":health.age,
+            "liveLatencySec":self.edge_lag().abs(), "maxLiveLatencySec":q.max_lag,
+            "quality":quality, "events":q.events,
+        });
+        let rtsp = self.outputs.status(settings);
+        let ready = (health.ready(), rtsp["live"] == true, rtsp["remote"]["live"] == true);
+        let port = output::http_port(settings);
+        let hls = format!("http://127.0.0.1:{port}/stream/live.m3u8");
+        let address = if ready.1 { rtsp["url"].as_str().unwrap_or(&hls) } else { &hls };
+        let local = settings["outputMode"] != "remote" && settings["outputMode"] != "tunnel";
+        let status = json!({
+            "activeKind":kind, "running":kind.is_some(), "currentId":id, "progress":progress,
+            "playback":playback, "performance":perf, "audio":audio, "stream":stream, "rtsp":rtsp,
+            "linkReady":local && (ready.1 || (ready.0 && rtsp["url"] == "")),
+            "localPlaybackUrl":hls, "playbackUrl":address, "webrtcUrl":"",
+        });
+        *self.state.status.write().unwrap_or_else(|e| e.into_inner()) = status;
+        if notify || self.last_ready != ready {
+            self.last_ready = ready;
+            self.event(Event::Changed);
+        }
+    }
+}
+
+fn abort_on_drop(task: JoinHandle<()>) -> Worker { AbortOnDropHandle::new(task) }

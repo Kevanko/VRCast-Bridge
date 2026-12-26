@@ -97,6 +97,87 @@ fn verify(path: &Path, expected: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn release_asset_must_match_the_repository_filename_tag_and_digest() {
+        let ff = components().remove(0);
+        let digest = "f".repeat(64);
+        let url = format!("https://github.com/{}/releases/download/latest/{}", ff.repo, ff.asset);
+        let mut release = json!({"assets":[{"name":ff.asset, "digest":format!("sha256:{digest}"), "browser_download_url":url}]});
+        assert_eq!(asset_info(&ff, &release).unwrap().1, digest);
+        for address in [url.replace("github.com", "example.invalid"), url.replace("latest/", "other/"),
+            url.replace("https:", "http:"), format!("{url}.other")] {
+            release["assets"][0]["browser_download_url"] = json!(address);
+            assert!(asset_info(&ff, &release).is_err());
+        }
+        release["assets"][0]["browser_download_url"] = json!(url);
+        release["assets"][0]["digest"] = json!("sha256:truncated");
+        assert!(asset_info(&ff, &release).is_err());
+    }
+
+    async fn serve(response: &'static [u8]) -> (Url, tokio::task::JoinHandle<String>) {
+        let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = Url::parse(&format!("http://{}/synthetic", socket.local_addr().unwrap())).unwrap();
+        let task = tokio::spawn(async move {
+            let (mut client, _) = socket.accept().await.unwrap();
+            let mut request = vec![0; 4096];
+            let mut index = 0;
+            while !request[..index].ends_with(b"\r\n\r\n") && index < request.len() {
+                let read = client.read(&mut request[index..]).await.unwrap();
+                if read == 0 { break; }
+                index += read;
+            }
+            client.write_all(response).await.unwrap();
+            String::from_utf8_lossy(&request[..index]).to_ascii_lowercase()
+        });
+        (address, task)
+    }
+
+    #[tokio::test]
+    async fn interrupted_download_resumes_only_the_same_etag_and_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("part");
+        let meta = suffixed(&target, ".meta");
+        let client = Client::builder().no_proxy().build().unwrap();
+        let digest = format!("{:x}", Sha256::digest(b"abcdef"));
+        let (url, task) = serve(b"HTTP/1.1 206 Partial Content\r\nETag: \"v1\"\r\nContent-Length: 3\r\nContent-Range: bytes 3-5/6\r\nConnection: close\r\n\r\ndef").await;
+        let key = format!("{:x}", Sha256::digest(format!("{url}\n{digest}").as_bytes()));
+        write_json(&meta, &json!({"key":key, "total":6, "tag":"\"v1\""})).unwrap();
+        std::fs::write(&target, b"abc").unwrap();
+        attempt(&client, &url, &target, &digest).await.unwrap();
+        let request = task.await.unwrap();
+        assert!(request.contains("range: bytes=3-"));
+        assert!(request.contains("if-range: \"v1\""));
+        assert_eq!(std::fs::read(&target).unwrap(), b"abcdef");
+        assert!(!meta.exists());
+    }
+
+    #[tokio::test]
+    async fn resumed_response_with_new_entity_is_never_appended_or_installed() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("part");
+        let meta = suffixed(&target, ".meta");
+        let client = Client::builder().no_proxy().build().unwrap();
+        let digest = format!("{:x}", Sha256::digest(b"abcdef"));
+        let (url, task) = serve(b"HTTP/1.1 206 Partial Content\r\nETag: \"v2\"\r\nContent-Length: 3\r\nContent-Range: bytes 3-5/6\r\nConnection: close\r\n\r\ndef").await;
+        let key = format!("{:x}", Sha256::digest(format!("{url}\n{digest}").as_bytes()));
+        write_json(&meta, &json!({"key":key, "total":6, "tag":"\"v1\""})).unwrap();
+        std::fs::write(&target, b"abc").unwrap();
+        assert!(attempt(&client, &url, &target, &digest).await.is_err());
+        task.await.unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"abc");
+        assert!(!meta.exists());
+        let (url, task) = serve(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nxxxxxx").await;
+        let error = attempt(&client, &url, &target, &digest).await.unwrap_err();
+        task.await.unwrap();
+        assert!(error.to_string().contains("Контрольная сумма"));
+    }
+}
+
 pub(super) fn resume_from(meta: &Value, key: &str, size: u64) -> Option<(u64, u64, String)> {
     let total = meta["total"].as_u64()?;
     let tag = meta["tag"].as_str()?;
@@ -142,7 +223,7 @@ async fn attempt(client: &Client, url: &Url, target: &Path, digest: &str) -> Res
             ensure!(length <= MAX_DOWNLOAD, "Размер компонента больше допустимого.");
             if meta.try_exists()? { tokio::fs::remove_file(&meta).await?; }
             // Drop old bytes before persisting a strong validator for the new version.
-            if size > 0 { tokio::fs::remove_file(target).await?; }
+            if target.try_exists()? { tokio::fs::remove_file(target).await?; }
             if length > 0 && strong_tag(tag) {
                 write_json(&meta, &json!({"key": key, "total": length, "tag": tag}))?;
             }
@@ -153,7 +234,7 @@ async fn attempt(client: &Client, url: &Url, target: &Path, digest: &str) -> Res
             bail!("GitHub ответил {}.", status.as_u16());
         }
     };
-    let mut file = tokio::fs::OpenOptions::new().create(true).append(true).open(target).await?;
+    let mut file = tokio::fs::OpenOptions::new().create_new(received == 0).append(true).open(target).await?;
     ensure!(file.metadata().await?.len() == received, "Размер частичного файла изменился.");
     while let Some(chunk) = response.chunk().await.map_err(|_| anyhow::anyhow!("Загрузка прервалась."))? {
         received += chunk.len() as u64;

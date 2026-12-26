@@ -459,3 +459,101 @@ async fn synthetic_media_pipeline() {
     let img = media::thumbnail(&app.0.layout, item, &movie).await.unwrap();
     assert!(queue::valid_thumb(dir.path(), &img));
 }
+
+#[tokio::test]
+async fn large_legacy_queue_is_preserved_and_live_updates_share_rows() {
+    let dir = fixture();
+    let count = queue::MAX_ITEMS + 2;
+    profile(&dir, "queue.json", Value::Array((0..count).map(row).collect()));
+    let app = open(&dir);
+    let initial = app.queue();
+    assert_eq!(initial.len(), count);
+    assert_eq!(app.status_summary()["collections"]["collections"][0]["count"], count);
+    assert!(app.status_summary().get("queue").is_none());
+    for volume in [0.2, 0.6, 0.7, 1.0] {
+        app.configure(json!({"mediaVolume": volume})).await.unwrap();
+        assert!(Arc::ptr_eq(&initial, &app.queue()));
+    }
+    assert!(app.request("POST", "/api/queue/import", json!([row(9000)])).await.is_err());
+    assert!(Arc::ptr_eq(&initial, &app.queue()));
+    call(&app, "POST", "/api/queue/move", json!({"id":"id-0","to":100})).await;
+    assert_eq!(app.queue()[100]["id"], "id-0");
+    assert_eq!(initial[0]["id"], "id-0");
+    assert_eq!(app.queue().len(), count);
+    drop(app);
+    let restored = open(&dir);
+    assert_eq!(restored.queue().len(), count);
+    assert_eq!(restored.queue()[100]["id"], "id-0");
+}
+
+#[tokio::test]
+async fn oversized_import_does_not_replace_active_collection() {
+    let dir = fixture();
+    let app = open(&dir);
+    let original = app.snapshot().active().to_owned();
+    let mut import = json!({"name":"Other", "asCollection":true});
+    import["items"] = Value::Array((0..=queue::MAX_ITEMS).map(row).collect());
+    assert!(app.request("POST", "/api/queue/import", import).await.is_err());
+    assert_eq!(app.snapshot().active(), original);
+    assert!(app.queue().is_empty());
+    assert_eq!(app.status_summary()["collections"]["collections"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn latest_legacy_repeat_mode_in_config_wins_on_first_open() {
+    let dir = fixture();
+    let active = open(&dir).snapshot().active().to_owned();
+    profile(&dir, "config.json", json!({"loopMode":"one"}));
+    let app = open(&dir);
+    assert_eq!(app.config()["loopMode"], "one");
+    call(&app, "POST", "/api/collections", json!({"name":"Second"})).await;
+    app.configure(json!({"loopMode":"all"})).await.unwrap();
+    call(&app, "POST", &format!("/api/collections/{active}/activate"), Value::Null).await;
+    assert_eq!(app.config()["loopMode"], "one");
+    assert_eq!(disk_value(dir.path().join("config.json"))["loopMode"], "one");
+}
+
+#[tokio::test]
+async fn failed_collection_activation_does_not_change_config_or_live_queue() {
+    let dir = fixture();
+    let app = open(&dir);
+    app.configure(json!({"loopMode":"all"})).await.unwrap();
+    let active = app.snapshot().active().to_owned();
+    call(&app, "POST", "/api/collections", json!({"name":"Second"})).await;
+    app.configure(json!({"loopMode":"one"})).await.unwrap();
+    let previous = app.snapshot().active().to_owned();
+    let index = dir.path().join("collections/index.json");
+    fs::rename(&index, dir.path().join("index-before")).unwrap();
+    fs::create_dir(&index).unwrap();
+    assert!(app.request("POST", &format!("/api/collections/{active}/activate"), Value::Null).await.is_err());
+    assert_eq!(app.config()["loopMode"], "one");
+    assert_eq!(disk_value(dir.path().join("config.json"))["loopMode"], "one");
+    assert_eq!(app.snapshot().active(), previous);
+}
+
+#[tokio::test]
+async fn phone_upload_kept_until_last_collection_reference_is_removed() {
+    let dir = fixture();
+    let app = open(&dir);
+    let uploads = dir.path().join("uploads");
+    fs::create_dir(&uploads).unwrap();
+    let file = uploads.join("0123abcd-fixture.mp4");
+    let other = uploads.join("family-video.mp4");
+    fs::write(&file, b"example").unwrap();
+    fs::write(&other, b"keep").unwrap();
+    let item = json!({"sourceUrl":file,"id":"upload","local":true,"title":"fixture","probed":true,"duration":2,
+        "thumbnail":"https://example.invalid/fixture.jpg","hasAudio":true,"hasVideo":true});
+    let discard = json!({"sourceUrl":other,"id":"original","local":true});
+    let insert = item.clone();
+    app.change(move |store| store.lists.append(vec![insert], &store.config["loopMode"])).await.unwrap();
+    let first = app.snapshot().active().to_owned();
+    let view = call(&app, "POST", &format!("/api/collections/{first}/duplicate"), Value::Null).await;
+    let second = view["collections"][1]["id"].as_str().unwrap();
+    call(&app, "DELETE", "/api/queue", Value::Null).await;
+    assert!(file.is_file());
+    call(&app, "POST", &format!("/api/collections/{second}/activate"), Value::Null).await;
+    call(&app, "DELETE", "/api/queue/upload", Value::Null).await;
+    app.drop_uploads(&[item, discard]).await;
+    assert!(!file.exists());
+    assert!(other.is_file());
+}

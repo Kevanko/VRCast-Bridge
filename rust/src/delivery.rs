@@ -9,7 +9,6 @@ mod ssh;
 mod tunnel;
 mod viewer;
 
-use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -23,8 +22,8 @@ use tokio::sync::{Mutex, broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior};
 
-pub(crate) use network::probe_channel;
-use network::{Adapter, Bridge, Reach, Route};
+pub(crate) use network::{connect_peer, probe_channel};
+use network::{Adapter, Reach, Route};
 
 const PLAYER: &str = "LibVLC/3.0 VRCast";
 const UNAVAILABLE: &str = "Служба доставки остановлена.";
@@ -129,6 +128,7 @@ struct Air {
     local_available: bool,
     local_live: bool,
     remote_live: bool,
+    remote_url: String,
     pushing: bool,
     rejected: bool,
     rate: u32,
@@ -151,6 +151,7 @@ impl Air {
             local_url: string(&rtsp["url"]).to_owned(),
             local_available: rtsp["available"] == true, local_live: rtsp["live"] == true,
             remote_live: remote["live"] == true, pushing: remote["pushing"] == true,
+            remote_url: string(&remote["url"]).to_owned(),
             rejected: remote["channelRejected"] == true,
             rate: if rate != 0 { rate } else { number(&perf["targetBitrateKbps"]) },
             congestion: if backlog > 1.0 { 2 } else if backlog > 0.2 { 1 } else { 0 },
@@ -368,7 +369,6 @@ struct Runner {
     rx: mpsc::Receiver<Update>,
     adapters_job: Option<Task>,
     probes: Option<Task>,
-    bridge: Option<(String, u16, Ipv4Addr, Bridge)>,
     pool: Option<(Task, watch::Sender<tunnel::Settings>)>,
     pool_id: u64,
     tunnel: tunnel::Status,
@@ -387,7 +387,7 @@ impl Runner {
         Self {
             opts, config: Arc::new(config), revision: 0, active, adapters: Vec::new(),
             reach: Reach::default(), air, demand, tx, rx,
-            adapters_job: None, probes: None, bridge: None,
+            adapters_job: None, probes: None,
             pool: None, pool_id: 0, tunnel: tunnel::Status::default(),
             test: json!({"running":false, "current":"", "results":{}}), test_id: 0,
             test_job: None, capacity: servers::Capacity::default(), last_refresh: None,
@@ -439,7 +439,7 @@ impl Runner {
         let public_port = number(&self.config["port"]);
         let port = u16::try_from(public_port).ok().filter(|n| *n > 0).unwrap_or(self.opts.port);
         let local = format!("http://127.0.0.1:{port}/stream/live.m3u8");
-        let local_url = if air.local_url.is_empty() { &local } else { &air.local_url };
+        let local_url = if air.local_url.is_empty() || !air.local_available { &local } else { &air.local_url };
         let rtsp_port = url::Url::parse(&air.local_url).ok().and_then(|v| v.port()).unwrap_or(port.saturating_add(1));
         let mut rtsp = network::lan_links(&self.config, &self.adapters, rtsp_port);
         rtsp["available"] = air.local_available.into();
@@ -448,28 +448,30 @@ impl Runner {
         let target = self.target();
         let reachable = self.reach.get(id).map(|s| s.reachable);
         let remote_url = target.map(servers::play_url).unwrap_or_default();
+        let current_remote = air.remote_url.is_empty() || air.remote_url == remote_url;
+        let remote_live = air.remote_live && current_remote;
         rtsp["remote"] = if *mode == Mode::Remote {
-            json!({"configured":target.is_some(), "live":air.remote_live,
-                "pushing":air.pushing, "reachable":reachable, "channelRejected":air.rejected,
+            json!({"configured":target.is_some(), "live":remote_live,
+                "pushing":air.pushing && current_remote, "reachable":reachable, "channelRejected":air.rejected && current_remote,
                 "channel":target.map(servers::channel).unwrap_or_default(), "url":remote_url})
         } else { Value::Null };
         let tun = self.tunnel.public(&self.test, &self.config);
         let hls = string(&tun["url"]);
         let ready = match mode {
             Mode::Local => air.local_live || (air.ready && !air.local_available),
-            Mode::Remote => target.is_some() && reachable == Some(true) && air.remote_live && !air.rejected,
+            Mode::Remote => target.is_some() && reachable == Some(true) && remote_live && !air.rejected,
             Mode::Tunnel => tun["ready"] == true && air.ready,
         };
         let failed = match mode {
             Mode::Tunnel => self.tunnel.failed(),
-            Mode::Remote => reachable == Some(false) || air.rejected || target.is_none(),
+            Mode::Remote => reachable == Some(false) || (current_remote && air.rejected) || target.is_none(),
             Mode::Local => false,
         };
         let phase = if ready { "ready" } else if failed { "failed" }
             else if *mode == Mode::Tunnel && !hls.is_empty() { "verifying" } else { "preparing" };
         let error = match mode {
             Mode::Tunnel => string(&tun["error"]),
-            Mode::Remote if air.rejected => "Сервер не принял канал.",
+            Mode::Remote if current_remote && air.rejected => "Сервер не принял канал.",
             Mode::Remote if failed => "Сервер не отвечает.",
             _ => "",
         };
@@ -493,10 +495,12 @@ impl Runner {
             "servers":servers::public_list(&self.config, &self.reach),
             "remotePerformance":self.capacity.public(target, self.via_vpn()),
         });
-        let bridge = self.bridge.as_ref().map(|(_, _, _, b)| b.port);
-        let push = if self.opts.offline || (bound.is_some() && bridge.is_none()) {
+        let waiting_for_nic = self.last_refresh.is_none()
+            && (!string(&self.config["remoteBindName"]).is_empty()
+                || !string(&self.config["remoteBindAddress"]).is_empty());
+        let push = if self.opts.offline || waiting_for_nic {
             String::new()
-        } else { target.map(|s| servers::push_url(s, bridge)).unwrap_or_default() };
+        } else { target.map(|s| servers::push_url(s, None)).unwrap_or_default() };
         let engine = json!({
             "outputMode":mode.name(), "activeServerId":id, "remotePushUrl":push,
             "remoteBindAddress":network::route_string(bound),
@@ -524,15 +528,18 @@ impl Runner {
     fn refresh(&mut self) {
         if self.opts.offline || self.adapters_job.is_some() { return; }
         let tx = self.tx.clone();
-        let check = self.active.0 != Mode::Local || !servers::list(&self.config).is_empty();
+        // Enumerate source addresses first so a pinned route is never opened
+        // over the system path while its optional RTT check is still running.
+        let check = self.last_refresh.is_some()
+            && (self.active.0 != Mode::Local || !servers::list(&self.config).is_empty());
         self.adapters_job = Some(Task(tokio::spawn(async move {
             let _ = tx.send(Update::Adapters(network::refresh_adapters(check).await)).await;
         })));
-        self.last_refresh = Some(Instant::now());
     }
 
     fn probe(&mut self) {
-        if self.opts.offline || self.probes.is_some() || servers::list(&self.config).is_empty() { return; }
+        if self.opts.offline || self.last_refresh.is_none() || self.probes.is_some()
+            || servers::list(&self.config).is_empty() { return; }
         let tx = self.tx.clone();
         let (config, reach, routes, rev) = (self.config.clone(), self.reach.clone(), self.routes(), self.revision);
         self.probes = Some(Task(tokio::spawn(async move {
@@ -579,7 +586,7 @@ impl Runner {
         self.tunnel = tunnel::Status::default();
     }
 
-    async fn reconcile(&mut self) {
+    fn reconcile(&mut self) {
         let running = self.air.borrow().running;
         if (!running || !automatic(&self.config))
             && let Some(next) = choice(&self.config, &self.reach, self.opts.tools.has_tunnel())
@@ -588,22 +595,15 @@ impl Runner {
             self.cancel_test();
             self.capacity = servers::Capacity::default();
         }
-        let bind = self.bind();
-        let target = self.target();
-        let desired = target.zip(bind).map(|(s, ip)| (servers::host(s).to_owned(), servers::port(s), ip));
-        let matches = self.bridge.as_ref().map(|(h, p, a, _)| (h.clone(), *p, *a)) == desired;
-        if !matches {
-            self.bridge = None;
-            if let Some((host, port, ip)) = desired && !self.opts.offline
-                && let Ok(bridge) = Bridge::open(host.clone(), port, ip).await {
-                self.bridge = Some((host, port, ip, bridge));
-            }
-        }
         if self.active.0 != Mode::Tunnel || self.opts.offline || !self.opts.tools.has_tunnel() {
             if self.pool.is_some() { self.reset_pool(); }
             if self.active.0 == Mode::Tunnel {
                 self.tunnel = tunnel::Status::unavailable();
             } else { self.tunnel = tunnel::Status::default(); }
+            return;
+        }
+        if self.last_refresh.is_none() {
+            self.tunnel = tunnel::Status::starting();
             return;
         }
         let settings = tunnel::Settings::new(&self.config, self.routes(), &self.reach, self.test_job.is_some());
@@ -628,7 +628,9 @@ impl Runner {
         let changed_target = ["activeServerId", "outputMode", "deliveryAuto"].iter()
             .any(|k| self.config[*k] != config[*k]);
         let server_change = self.config["servers"] != config["servers"];
-        if changed_card || changed_target || server_change || self.config["tunnelProvider"] != config["tunnelProvider"] {
+        let routing_change = changed_card || changed_target || server_change
+            || self.config["tunnelProvider"] != config["tunnelProvider"];
+        if routing_change {
             self.cancel_test();
             self.probes = None;
             self.revision += 1;
@@ -648,13 +650,14 @@ impl Runner {
             self.capacity = servers::Capacity::default();
         }
         self.config = Arc::new(config);
-        if changed_card || changed_target || server_change { self.probe(); }
+        if routing_change { self.probe(); }
     }
 
     fn update(&mut self, event: Update) {
         match event {
             Update::Adapters(result) => {
                 self.adapters_job = None;
+                let initial = self.last_refresh.replace(Instant::now()).is_none();
                 if let Ok(cards) = result {
                     let before = self.routes();
                     self.adapters = cards;
@@ -668,6 +671,9 @@ impl Runner {
                     }
                 }
                 self.probe();
+                if initial && (self.active.0 != Mode::Local || !servers::list(&self.config).is_empty()) {
+                    self.refresh();
+                }
             }
             Update::Probed(rev, reach) if rev == self.revision => {
                 self.probes = None;
@@ -695,7 +701,7 @@ impl Runner {
                  signal: broadcast::Sender<()>) {
         let mut poll = tokio::time::interval(Duration::from_secs(15));
         poll.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        self.reconcile().await;
+        self.reconcile();
         self.publish(&output, &signal);
         loop {
             let mut configured = None;
@@ -726,7 +732,7 @@ impl Runner {
                 let air = self.air.borrow().clone();
                 self.capacity.observe(&air, number(&self.config["videoBitrate"]));
             }
-            self.reconcile().await;
+            self.reconcile();
             self.publish(&output, &signal);
             if let Some(reply) = configured { let _ = reply.send(()); }
             if let Some((reply, result)) = measured { let _ = reply.send(result); }
@@ -735,6 +741,116 @@ impl Runner {
         self.reset_pool();
         self.probes = None;
         self.adapters_job = None;
-        self.bridge = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    fn isolated() -> Options {
+        Options::new(PathBuf::new(), PathBuf::new(), 8901, true).unwrap()
+    }
+
+    fn profiles() -> Value {
+        json!({
+            "port": 8900, "activeServerId":"two", "deliveryAuto":true, "routeAuto":true,
+            "servers":[
+                {"id":"one","name":"One","host":"first.invalid","publishKey":"private-a","channel":"live"},
+                {"id":"two","name":"Two","host":"second.invalid","publishKey":"private-b","hostKey":"fingerprint","channel":"live"}
+            ],
+        })
+    }
+
+    #[test]
+    fn auto_keeps_manual_profiles_and_waits_for_server_probes() {
+        assert!(automatic(&json!({})));
+        assert!(!automatic(&json!({"outputMode":"remote"})));
+        assert!(!automatic(&json!({"outputMode":"tunnel"})));
+        assert!(!automatic(&json!({"outputMode":"local","deliveryAuto":false})));
+        let config = profiles();
+        let mut reach = Reach::new();
+        assert_eq!(choice(&config, &reach, true), None);
+        reach.insert("one".into(), network::Probe::default());
+        assert_eq!(choice(&config, &reach, true), None);
+        reach.insert("two".into(), network::Probe::default());
+        assert_eq!(choice(&config, &reach, true), Some((Mode::Tunnel,"two".into())));
+        assert_eq!(choice(&config, &reach, false), Some((Mode::Local,"two".into())));
+        reach.get_mut("one").unwrap().reachable = true;
+        assert_eq!(choice(&config, &reach, true), Some((Mode::Remote,"one".into())));
+        reach.get_mut("two").unwrap().reachable = true;
+        assert_eq!(choice(&config, &reach, true), Some((Mode::Remote,"two".into())));
+    }
+
+    #[tokio::test]
+    async fn stale_network_updates_and_manual_route_changes_cannot_announce_the_old_server() {
+        let (air, receiver) = watch::channel(Air::default());
+        let (_, demand) = watch::channel(Demand::default());
+        let mut runner = Runner::new(isolated(), profiles(), receiver, demand);
+        let mut reach = Reach::new();
+        reach.insert("two".into(), network::Probe { reachable:true, ..network::Probe::default() });
+        runner.update(Update::Probed(10, reach.clone()));
+        assert!(runner.reach.is_empty());
+        runner.update(Update::Probed(0, reach));
+        runner.reconcile();
+        air.send_replace(Air { running:true, remote_live:true, pushing:true,
+            remote_url:"rtspt://second.invalid:8554/live".into(), ..Air::default() });
+        assert_eq!(runner.snapshot().public["linkReady"], true);
+        let mut changed = profiles();
+        changed["servers"][1]["channel"] = "new-channel".into();
+        runner.apply_config(changed);
+        runner.reconcile();
+        let view = runner.snapshot();
+        assert_eq!(view.public["playbackUrl"], "rtspt://second.invalid:8554/new-channel");
+        assert_eq!(view.public["linkReady"], false);
+        assert_eq!(view.public["delivery"]["friendsCanSee"], false);
+        assert_eq!(view.public["rtsp"]["remote"]["live"], false);
+    }
+
+    #[tokio::test]
+    async fn public_listener_exposes_neither_control_routes_nor_unauthorized_speed_data() {
+        let handle = Delivery::start(isolated(), profiles()).unwrap();
+        let service = handle.routes();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let task = Task(tokio::spawn(async move { axum::serve(listener, service).await.unwrap() }));
+        let client = &handle.0.options.client;
+        for path in ["/api/status","/api/events","/api/pair","/api/servers/two/key",
+            "/api/config","/api/servers/speedtest","/stream/speedtest.bin","/stream/speedtest.bin?bad"] {
+            let response = client.get(format!("{endpoint}{path}")).send().await.unwrap();
+            assert_eq!(response.status(), 404, "{path}");
+        }
+        assert_eq!(client.post(format!("{endpoint}/api/servers")).send().await.unwrap().status(), 404);
+        let view = handle.status().to_string();
+        for secret in ["private-a","private-b","publishKey","hostKey","fingerprint"] {
+            assert!(!view.contains(secret));
+        }
+        assert!(handle.request("POST","/api/tunnels/test",json!({})).await.is_err());
+        assert!(handle.request("POST","/api/servers/attach",json!({})).await.is_err());
+        handle.shutdown().await;
+        drop(task);
+    }
+
+    #[tokio::test]
+    async fn timeline_updates_do_not_trigger_new_delivery_events() {
+        let config = json!({"port":8900,"deliveryAuto":false,"outputMode":"local"});
+        let delivery = Delivery::start(isolated(), config.clone()).unwrap();
+        let mut signal = delivery.subscribe();
+        let mut status = json!({"running":true,"currentId":"test","stream":{"ready":true},
+            "rtsp":{"live":true,"available":true,"url":"rtsp://127.0.0.1:8901/live"}});
+        delivery.on_engine_status(status.clone());
+        tokio::time::timeout(Duration::from_secs(3), signal.recv()).await.unwrap().unwrap();
+        assert_eq!(delivery.status()["linkReady"], true);
+        for n in 0..1000 {
+            status["progress"] = json!({"elapsed":n});
+            status["stream"]["latest"] = format!("segment-{n}.ts").into();
+            delivery.on_engine_status(status.clone());
+        }
+        delivery.configure(config.clone()).await.unwrap();
+        assert!(matches!(signal.try_recv(), Err(broadcast::error::TryRecvError::Empty)));
+        delivery.shutdown().await;
+        assert!(delivery.configure(config).await.is_err());
+        delivery.shutdown().await;
     }
 }

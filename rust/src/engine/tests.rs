@@ -1,0 +1,150 @@
+//! Integration tests run only on disposable CI runners with synthetic media.
+//! No desktop, microphone, system audio, user profile or external endpoint is used.
+
+use std::{path::Path, time::{Duration, Instant}};
+
+use anyhow::{Context, Result, ensure};
+use serde_json::{Value, json};
+use tokio::{net::TcpListener, time::sleep};
+
+use super::*;
+
+async fn wait_for(engine: &Engine, label: &str, seconds: u64, predicate: impl Fn(&Value) -> bool) -> Result<Value> {
+    let start = Instant::now();
+    loop {
+        let state = engine.status();
+        if predicate(&state) { return Ok(state); }
+        ensure!(start.elapsed() < Duration::from_secs(seconds), "Timeout {label}: {state}");
+        sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn settings(port: u16) -> Value {
+    json!({
+        "port":port,"outputMode":"local","quality":"480p","mediaQuality":"480p",
+        "fps":30,"mediaFps":30,"videoBitrate":1500,"encoderMode":"cpu","audioMode":"none",
+        "mediaVolume":1,"playbackSpeed":1,"loopMode":"once","lanAccess":false,"directAccess":false
+    })
+}
+
+async fn synthesize(tools: &Tools, path: &Path) -> Result<()> {
+    let mut cmd = tools.ffmpeg();
+    cmd.args(["-hide_banner","-loglevel","error","-f","lavfi","-i","testsrc2=size=854x480:rate=30",
+        "-f","lavfi","-i","sine=frequency=617:sample_rate=48000","-t","6",
+        "-c:v","libx264","-preset","ultrafast","-threads","2","-c:a","aac","-ac","2","-y"]).arg(path);
+    let output = ffmpeg::collect(cmd, None, 25).await?;
+    ensure!(output.status.success(), "Synthetic media: {}", String::from_utf8_lossy(&output.stderr));
+    Ok(())
+}
+
+async fn view_rtsp(tools: Tools, url: String) -> Result<(usize, usize)> {
+    let mut command = ffmpeg::command(tools.path("ffprobe"));
+    command.args(["-hide_banner", "-loglevel", "error", "-rtsp_transport", "tcp",
+        "-read_intervals", "%+11", "-show_entries", "packet=stream_index,pts_time", "-of", "json", "-i", &url]);
+    let output = ffmpeg::collect(command, None, 30).await?;
+    ensure!(output.status.success(), "RTSP reader: {}", String::from_utf8_lossy(&output.stderr));
+    let value: Value = serde_json::from_slice(&output.stdout)?;
+    let packets = value["packets"].as_array().context("RTSP packet list")?;
+    let mut counts = [0; 2];
+    let mut edges = [0.; 2];
+    for track in 0..2 {
+        let times: Vec<_> = packets.iter().filter(|p| p["stream_index"] == track)
+            .filter_map(|p| p["pts_time"].as_str()?.parse::<f64>().ok()).collect();
+        ensure!(times.len() > 200, "Too few samples for RTSP track {track}: {}", times.len());
+        let delta: Vec<_> = times.windows(2).map(|p| p[1] - p[0]).collect();
+        let gap = delta.iter().copied().fold(0.0, f64::max);
+        ensure!(delta.iter().all(|d| *d >= -0.00001), "RTSP clock reversal on track {track}");
+        ensure!(gap < 0.250, "RTSP gap of {gap:.4}s on track {track}");
+        counts[track] = times.len();
+        edges[track] = times[times.len() - 1] - times[0];
+        println!("RTSP track={track} samples={} span={:.3}s max_gap={gap:.4}s", times.len(), edges[track]);
+    }
+    ensure!((edges[0] - edges[1]).abs() < 0.5, "RTSP spans differ: {edges:?}");
+    Ok((counts[0], counts[1]))
+}
+
+async fn check_hls(base: &str) -> Result<()> {
+    let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(3)).build()?;
+    let playlist = format!("{base}/live.m3u8");
+    let headers = client.head(&playlist).send().await?.error_for_status()?;
+    ensure!(headers.headers()["cache-control"].to_str()?.contains("no-store"));
+    let body = client.get(&playlist).send().await?.error_for_status()?.text().await?;
+    ensure!(body.starts_with("#EXTM3U") && body.contains("PROGRAM-DATE-TIME"));
+    ensure!(!body.contains("DISCONTINUITY") && !body.contains("ENDLIST"));
+    let mut count = 0;
+    for name in body.lines().filter(|line| line.starts_with("segment-")) {
+        let bytes = client.get(format!("{base}/{name}")).send().await?.error_for_status()?.bytes().await?;
+        ensure!(bytes.len() % 188 == 0 && bytes.chunks_exact(188).all(|p| p[0] == 0x47));
+        let mut parser = transport::Parser::default();
+        let mut frames = parser.read(&bytes)?;
+        frames.extend(parser.end()?);
+        ensure!(frames.first().is_some_and(|f| f.key) && frames.iter().any(|f| !f.video),
+            "Segment requires IDR and AAC");
+        count += 1;
+    }
+    ensure!(count > 0 && count <= 4);
+    ensure!(client.get(format!("{base}/config.json")).send().await?.status().as_u16() == 404);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "CI VM with FFmpeg + ffprobe + MediaMTX 1.20.1"]
+async fn live_pipeline() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let tools = Tools { data: dir.path().to_path_buf(), directory: dir.path().join("tools") };
+    for name in ["ffmpeg", "ffprobe", "mediamtx"] {
+        ensure!(tools.path(name).is_file(), "{name} missing from VM tools");
+    }
+    let file = dir.path().join("кино sample.mp4");
+    synthesize(&tools, &file).await?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let mut config = settings(port);
+    let engine = Engine::new(tools.data.clone(), tools.directory.clone(), config.clone())?;
+    let router = engine.routes();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await });
+    let base = format!("http://127.0.0.1:{port}/stream");
+    let output = wait_for(&engine, "idle HLS + RTSP", 20, |v| v["stream"]["ready"] == true && v["rtsp"]["live"] == true).await?;
+    ensure!(engine.preview().await?.starts_with(b"\x89PNG"));
+    check_hls(&base).await?;
+    let url = output["rtsp"]["url"].as_str().context("RTSP URL")?.to_owned();
+    let viewer = tokio::spawn(view_rtsp(tools.clone(), url));
+    let media = json!({"combinedUrl":file,"cached":true,"hasVideo":true,"hasAudio":true,"duration":6.0});
+    engine.play("first".into(), media.clone(), 0.).await?;
+    let playing = |v:&Value| v["activeKind"] == "queue" && v["playback"]["busy"] == false;
+    wait_for(&engine, "play", 10, playing).await?;
+    let frame = engine.preview().await?;
+    ensure!(frame.starts_with(&[0xff, 0xd8]) && frame.ends_with(&[0xff, 0xd9]));
+    sleep(Duration::from_millis(700)).await;
+    engine.pause().await?;
+    ensure!(engine.status()["playback"]["paused"] == true);
+    engine.seek(1.25).await?;
+    sleep(Duration::from_millis(800)).await;
+    ensure!(engine.status()["progress"]["elapsed"] == 1.25, "Paused seek drifted");
+    engine.resume().await?;
+    wait_for(&engine, "resume", 8, playing).await?;
+    config["videoBitrate"] = json!(2500);
+    engine.configure(config).await?;
+    wait_for(&engine, "bitrate", 8, |v| playing(v) && v["performance"]["outputProfile"]["bitrateKbps"] == 2500).await?;
+    let mut events = engine.subscribe();
+    engine.queue_next("second".into(), media.clone()).await?;
+    let state = wait_for(&engine, "pre-roll", 11, |v| playing(v) && v["currentId"] == "second").await?;
+    let mut advanced = false;
+    while let Ok(event) = events.try_recv() {
+        if matches!(event, Event::Advanced(id) if id == "second") { advanced = true; }
+    }
+    ensure!(advanced, "Missing automatic queue transition");
+    ensure!(state["performance"]["quality"]["freezes"] == 0);
+    ensure!(state["performance"]["maxLiveLatencySec"].as_f64().unwrap_or_default() < 1.);
+    check_hls(&base).await?;
+    engine.queue_next("cancelled".into(), media).await?;
+    engine.queue_next(String::new(), Value::Null).await?;
+    let counts = viewer.await??;
+    println!("Native HLS + RTSP viewer packets={counts:?}, max edge lag={}s", state["performance"]["maxLiveLatencySec"]);
+    engine.stop().await?;
+    ensure!(engine.status()["running"] == false);
+    check_hls(&base).await?;
+    engine.shutdown().await?;
+    server.abort();
+    Ok(())
+}

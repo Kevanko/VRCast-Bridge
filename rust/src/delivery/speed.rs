@@ -1,5 +1,5 @@
 //! Bound and authenticate every speed response. A partial reply, stale URL,
- //! HTML page or FFmpeg's local socket buffer is not a throughput measurement.
+//! HTML page or FFmpeg's local socket buffer is not a throughput measurement.
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::process::Stdio;
@@ -192,7 +192,7 @@ pub(super) async fn measure_server(opts: &Options, target: &Value, bind: Route) 
     let transmission = async {
         let (source, addr) = listener.accept().await?;
         ensure!(addr.ip().is_loopback(), "Неожиданный отправитель");
-        let peer = network::connect(servers::host(target), servers::port(target), bind).await?;
+        let peer = network::connect_peer(servers::host(target), servers::port(target), bind).await?;
         Ok::<_, anyhow::Error>((source, peer))
     };
     let streams = tokio::select! {

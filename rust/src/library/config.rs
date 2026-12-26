@@ -57,13 +57,16 @@ fn closest_bitrate(n: f64) -> Value {
     json!(nearest.unwrap_or(0))
 }
 
-pub(super) fn load(layout: &Layout) -> Result<Value> {
+pub(super) fn load(layout: &Layout) -> Result<(Value, bool)> {
     let path = layout.data.join("config.json");
     let mut config = defaults();
+    let mut stored_loop = false;
     if let Some(saved) = read_json(&path)? {
         if let Some(values) = saved.as_object() {
             config["routeAuto"] = json!(false);
             config.as_object_mut().unwrap().extend(values.clone());
+            stored_loop = super::queue::valid_loop(&saved["loopMode"]);
+            if !stored_loop { config["loopMode"] = json!("once"); }
             config["videoBitrate"] = closest_bitrate(number(&saved["videoBitrate"]).unwrap_or(0.0));
             for field in ["servers", "pairedPhones"] {
                 if !config[field].is_array() {
@@ -77,7 +80,7 @@ pub(super) fn load(layout: &Layout) -> Result<Value> {
     if !config["deliveryAuto"].is_boolean() {
         config["deliveryAuto"] = json!(config["outputMode"] == "local");
     }
-    Ok(config)
+    Ok((config, stored_loop))
 }
 
 pub(super) fn patch(current: &Value, incoming: &Value) -> Result<Value> {

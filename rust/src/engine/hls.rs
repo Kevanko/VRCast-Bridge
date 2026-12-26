@@ -1,0 +1,281 @@
+//! Sliding in-memory HLS. Only IDR boundaries become segments. Completed
+//! segments are immutable so readers cannot observe partial files or interleave
+//! with a seek. Keep three extra segments for clients that just read the old list.
+
+use std::{
+    collections::VecDeque,
+    fmt::Write,
+    sync::{Arc, RwLock},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use axum::{
+    Router,
+    body::Body,
+    extract::{Path, State},
+    http::{StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::get,
+};
+use bytes::{Bytes, BytesMut};
+use serde_json::Value;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+
+use super::{profile::number, transport::TICKS};
+
+const KEEP: usize = 12;
+const HISTORY: usize = KEEP + 3;
+const MAX_SEGMENT: usize = 8 * 1024 * 1024;
+const MAX_HISTORY: usize = 40 * 1024 * 1024;
+
+#[derive(Clone, Default)]
+pub(super) struct Hls(Arc<RwLock<Ring>>);
+
+struct Segment {
+    index: u64,
+    seconds: f64,
+    date: String,
+    updated: Instant,
+    updated_ms: u64,
+    data: Bytes,
+}
+
+struct Ring {
+    entries: VecDeque<Segment>,
+    total: usize,
+    next: u64,
+    tunnel_offset: Option<f64>,
+}
+
+fn epoch() -> Duration {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default()
+}
+
+impl Default for Ring {
+    fn default() -> Self {
+        Self {
+            entries: VecDeque::with_capacity(HISTORY + 1),
+            total: 0,
+            next: epoch().as_micros() as u64,
+            tunnel_offset: None,
+        }
+    }
+}
+
+impl Ring {
+    fn add(&mut self, data: Bytes, seconds: f64, start_ms: i128) {
+        let date = OffsetDateTime::from_unix_timestamp_nanos(start_ms * 1_000_000)
+            .unwrap_or(OffsetDateTime::UNIX_EPOCH)
+            .format(&Rfc3339).unwrap_or_default();
+        self.total += data.len();
+        self.entries.push_back(Segment {
+            index: self.next,
+            seconds,
+            date,
+            updated: Instant::now(),
+            updated_ms: epoch().as_millis() as u64,
+            data,
+        });
+        self.next += 1;
+        while self.entries.len() > HISTORY || self.total > MAX_HISTORY {
+            if let Some(old) = self.entries.pop_front() {
+                self.total = self.total.saturating_sub(old.data.len());
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn playlist(&self, preview: bool) -> Option<String> {
+        let (limit, offset) = if preview {
+            (KEEP, 2.0)
+        } else if let Some(offset) = self.tunnel_offset {
+            (KEEP, offset)
+        } else {
+            (4, 1.5)
+        };
+        let start = self.entries.len().saturating_sub(limit);
+        let seq = self.entries.get(start)?.index;
+        let segments = self.entries.iter().skip(start);
+        let target = segments.clone().map(|s| s.seconds.round() as u64).max()?.max(1);
+        let mut body = format!(
+            "#EXTM3U\n#EXT-X-START:TIME-OFFSET=-{offset},PRECISE=YES\n#EXT-X-VERSION:6\n#EXT-X-TARGETDURATION:{target}\n#EXT-X-MEDIA-SEQUENCE:{seq}\n#EXT-X-INDEPENDENT-SEGMENTS\n"
+        );
+        for segment in segments {
+            let _ = writeln!(body,
+                "#EXT-X-PROGRAM-DATE-TIME:{}\n#EXTINF:{:.6},\nsegment-{}.ts",
+                segment.date, segment.seconds, segment.index
+            );
+        }
+        Some(body)
+    }
+
+    fn segment(&self, name: &str) -> Option<Bytes> {
+        let number = name.strip_prefix("segment-")?.strip_suffix(".ts")?;
+        if number.is_empty() || number.len() > 20 || !number.bytes().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        let index = number.parse::<u64>().ok()?;
+        self.entries.iter().find(|s| s.index == index).map(|s| s.data.clone())
+    }
+}
+
+pub(super) struct Segmenter {
+    hls: Hls,
+    buffer: BytesMut,
+    first: Option<i64>,
+    last_key: usize,
+    origin_ms: Option<i128>,
+}
+
+impl Segmenter {
+    pub fn new(hls: Hls) -> Self {
+        Self { hls, buffer: BytesMut::new(), first: None, last_key: 0, origin_ms: None }
+    }
+
+    pub fn last_gop(&self) -> Option<Bytes> {
+        self.first.map(|_| Bytes::copy_from_slice(&self.buffer[self.last_key..]))
+    }
+
+    pub fn feed(&mut self, pts: i64, key: bool, bytes: &[u8]) -> bool {
+        let mut published = false;
+        if key {
+            let origin = *self.origin_ms.get_or_insert_with(|| epoch().as_millis() as i128 - i128::from(pts / 90));
+            if let Some(start) = self.first
+                && pts - start >= TICKS * 3 / 4
+            {
+                let data = self.buffer.split().freeze();
+                let seconds = (pts - start) as f64 / TICKS as f64;
+                let date = origin + i128::from(start / 90);
+                self.hls.0.write().unwrap_or_else(|e| e.into_inner()).add(data, seconds, date);
+                self.first = None;
+                published = true;
+            }
+            self.first.get_or_insert(pts);
+            self.last_key = self.buffer.len();
+        }
+        if self.first.is_some() {
+            if self.buffer.len() + bytes.len() <= MAX_SEGMENT {
+                self.buffer.extend_from_slice(bytes);
+            } else {
+                // Refuse to retain an unbounded GOP from an unhealthy encoder.
+                // Resume only from the next independent random access point.
+                self.buffer = BytesMut::new();
+                self.first = None;
+            }
+        }
+        published
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Health {
+    pub count: usize,
+    pub latest: String,
+    pub updated: u64,
+    pub age: Option<f64>,
+    pub ratio: f64,
+}
+
+impl Health {
+    pub fn ready(&self) -> bool {
+        self.count > 0 && self.age.is_some_and(|age| age < 4.0)
+    }
+}
+
+impl Hls {
+    pub fn configure(&self, config: &Value) {
+        self.0.write().unwrap_or_else(|e| e.into_inner()).tunnel_offset =
+            (config["outputMode"] == "tunnel")
+                .then(|| number(&config["tunnelStartOffset"], 2.0).clamp(0.5, 6.0));
+    }
+
+    pub fn health(&self) -> Health {
+        let ring = self.0.read().unwrap_or_else(|e| e.into_inner());
+        let Some(last) = ring.entries.back() else { return Health::default(); };
+        let mut recent = ring.entries.iter().rev().take(6);
+        let first = recent.next_back().unwrap_or(last);
+        let real = last.updated.duration_since(first.updated).as_secs_f64();
+        let ratio = if real > 0.1 { recent.map(|s| s.seconds).sum::<f64>() / real } else { 1.0 };
+        Health {
+            count: ring.entries.len().min(KEEP),
+            latest: format!("segment-{}.ts", last.index),
+            updated: last.updated_ms,
+            age: Some(last.updated.elapsed().as_secs_f64()),
+            ratio,
+        }
+    }
+
+    pub fn routes(&self) -> Router {
+        Router::new()
+            .route("/stream/ping", get(|| async { ([("cache-control", "no-store")], "vrcast") }))
+            .route("/stream/{name}", get(serve))
+            .with_state(self.clone())
+    }
+}
+
+async fn serve(State(hls): State<Hls>, Path(name): Path<String>) -> Response {
+    let ring = hls.0.read().unwrap_or_else(|e| e.into_inner());
+    let result = match name.as_str() {
+        "live.m3u8" | "preview.m3u8" => ring.playlist(name.starts_with("preview"))
+            .map(|body| ("application/vnd.apple.mpegurl", Body::from(body))),
+        _ => ring.segment(&name).map(|data| ("video/mp2t", Body::from(data))),
+    };
+    let Some((content_type, body)) = result else {
+        return (StatusCode::NOT_FOUND, [("cache-control", "no-store")], "Поток ещё запускается.").into_response();
+    };
+    let mut response = Response::new(body);
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_TYPE, content_type.parse().unwrap());
+    headers.insert(header::CACHE_CONTROL, "no-cache, no-store, must-revalidate".parse().unwrap());
+    for name in ["cdn-cache-control", "cloudflare-cdn-cache-control", "surrogate-control"] {
+        headers.insert(name, "no-store".parse().unwrap());
+    }
+    headers.insert(header::PRAGMA, "no-cache".parse().unwrap());
+    headers.insert(header::EXPIRES, "0".parse().unwrap());
+    if ring.tunnel_offset.is_some() {
+        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*".parse().unwrap());
+    }
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn playlists_roll_without_losing_inflight_requests() {
+        let hls = Hls::default();
+        let mut mux = Segmenter::new(hls.clone());
+        assert!(!mux.feed(0, false, &[0x11]));
+        assert!(mux.last_gop().is_none());
+        for i in 0..=32 {
+            mux.feed(i * TICKS / 2, true, &[i as u8]);
+        }
+        let h = hls.health();
+        assert!(h.ready());
+        assert_eq!(h.count, KEEP);
+        let first = hls.0.read().unwrap().next - 16;
+        {
+            let ring = hls.0.read().unwrap();
+            assert!(ring.segment(&format!("segment-{first}.ts")).is_none());
+            assert_eq!(ring.segment(&format!("segment-{}.ts", first + 1)).unwrap().as_ref(), &[2, 3]);
+            let p = ring.playlist(false).unwrap();
+            assert_eq!(p.matches("#EXTINF").count(), 4);
+            assert!(p.contains(&format!("MEDIA-SEQUENCE:{}", first + 12)));
+            assert!(!p.contains("ENDLIST"));
+            assert!(p.contains("TIME-OFFSET=-1.5"));
+            assert!(ring.segment("../private").is_none());
+            assert!(ring.segment("segment-+9.ts").is_none());
+            assert!(ring.segment("segment-1.ts.tmp").is_none());
+            assert_eq!(ring.playlist(true).unwrap().matches("#EXTINF").count(), KEEP);
+        }
+        hls.configure(&json!({"outputMode":"tunnel","tunnelStartOffset":2.75}));
+        let playlist = hls.0.read().unwrap().playlist(false).unwrap();
+        assert!(playlist.contains("TIME-OFFSET=-2.75"));
+        assert_eq!(playlist.matches("#EXT-X-PROGRAM-DATE-TIME").count(), KEEP);
+        assert!(playlist.contains(&format!("MEDIA-SEQUENCE:{}", first + 4)));
+        assert_eq!(mux.last_gop().unwrap().as_ref(), &[32]);
+    }
+}

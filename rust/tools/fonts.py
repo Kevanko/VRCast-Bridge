@@ -21,7 +21,7 @@ def fetch(family):
     for name in (file, 'OFL.txt'):
         output = Path(os.environ['VRCAST_FONTS']) / folder / name
         output.parent.mkdir(exist_ok=True, parents=True)
-        for attempt in range(3):
+        for attempt in range(6):
             try:
                 with urlopen(f'https://raw.githubusercontent.com/google/fonts/{REV}/ofl/{folder}/{quote(name)}',
                              timeout=30) as response:
@@ -33,12 +33,12 @@ def fetch(family):
                 output.write_bytes(data)
                 break
             except Exception:
-                if attempt == 2:
+                if attempt == 5:
                     raise
-                time.sleep(2 + attempt)
+                time.sleep(2 ** attempt)
 
 
 if __name__ == '__main__':
-    with ThreadPoolExecutor(4) as pool:
+    with ThreadPoolExecutor(2) as pool:
         list(pool.map(fetch, FAMILIES))
     print('Font families with licenses:', len(FAMILIES))

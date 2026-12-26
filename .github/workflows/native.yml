@@ -16,7 +16,29 @@ env:
   VRCAST_NO_GPU: "1"
   VRCAST_NO_PREFETCH: "1"
 jobs:
+  typefaces:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/cache@v6
+        id: fonts
+        with:
+          path: rust/target/fonts
+          key: fonts-${{ hashFiles('rust/tools/fonts.py') }}
+      - if: steps.fonts.outputs.cache-hit != 'true'
+        env:
+          VRCAST_FONTS: rust/target/fonts
+        run: python rust/tools/fonts.py
+      - uses: actions/upload-artifact@v7
+        with:
+          name: typefaces
+          path: rust/target/fonts
+          retention-days: 1
   reference:
+    needs: typefaces
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -29,12 +51,14 @@ jobs:
           git diff --exit-code FETCH_HEAD HEAD -- public
           python -m pip install -q playwright
           python -m playwright install chromium --only-shell
+      - uses: actions/download-artifact@v8
+        with:
+          name: typefaces
+          path: ${{ runner.temp }}/fonts
       - name: Measure reference layouts
         env:
           VRCAST_FONTS: ${{ runner.temp }}/fonts
-        run: |
-          python rust/tools/fonts.py
-          python rust/qa/reference.py
+        run: python rust/qa/reference.py
       - uses: actions/upload-artifact@v7
         if: always()
         with:
@@ -42,6 +66,7 @@ jobs:
           path: ${{ runner.temp }}/reference/*.json
           retention-days: 1
   native:
+    needs: typefaces
     strategy:
       fail-fast: false
       matrix:
@@ -65,11 +90,14 @@ jobs:
           rustup default stable
           rustc --version
           cargo --version
+      - uses: actions/download-artifact@v8
+        with:
+          name: typefaces
+          path: rust/target/fonts
       - name: Provision original typefaces
         shell: bash
         run: |
           export VRCAST_FONTS="$(python -c 'import pathlib; print(pathlib.Path("target/fonts").resolve().as_posix())')"
-          python tools/fonts.py
           echo "VRCAST_FONTS=$VRCAST_FONTS" >> "$GITHUB_ENV"
       - uses: actions/cache/restore@v6
         id: cache
@@ -106,3 +134,13 @@ jobs:
       - name: Synthetic media import and probing
         if: runner.os == 'Linux'
         run: cargo test --locked --lib library::tests::synthetic_media_pipeline -- --ignored --nocapture
+      - name: HLS and RTSP broadcast with synthetic video
+        if: runner.os == 'Linux'
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 4 https://github.com/bluenviron/mediamtx/releases/download/v1.20.1/mediamtx_v1.20.1_linux_amd64.tar.gz -o server.tar.gz
+          echo '81b143f55a5d23d4a8c028d52869c14ea4a59919900528698fcc97a747fd69c6  server.tar.gz' | sha256sum -c
+          tar xzf server.tar.gz mediamtx
+          export PATH="$RUNNER_TEMP:$PATH"
+          cd "$GITHUB_WORKSPACE/rust"
+          cargo test --locked --lib engine::tests::live_pipeline -- --ignored --nocapture

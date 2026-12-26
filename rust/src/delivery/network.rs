@@ -224,7 +224,7 @@ pub(super) async fn edge_ips(bind: Ipv4Addr) -> Vec<Ipv4Addr> {
         .collect()
 }
 
-pub(super) async fn connect(host: &str, port: u16, bind: Route) -> Result<TcpStream> {
+pub(crate) async fn connect_peer(host: &str, port: u16, bind: Route) -> Result<TcpStream> {
     ensure!(valid_host(host) && port > 0, "Некорректный адрес сервера");
     match bind {
         Some(local) => {
@@ -247,7 +247,7 @@ pub(crate) async fn probe_channel(host: &str, port: u16, channel: &str, bind: Ro
     }
     let ms = if channel.is_empty() { 3000 } else { 2500 };
     matches!(timeout(Duration::from_millis(ms), async {
-        let stream = connect(host, port, bind).await?;
+        let stream = connect_peer(host, port, bind).await?;
         rtsp_response(stream, host, port, channel).await
     }).await, Ok(Ok(true)))
 }
@@ -297,7 +297,7 @@ pub(super) async fn probe_routes(host: &str, port: u16, routes: &[Route], prior:
     }
 }
 
-/// FFmpeg and PuTTY do not expose a compatible per-destination source address
+/// PuTTY does not expose a compatible per-destination source address
 /// option. Keep this loopback-only forwarder scoped to its exact peer.
 pub(super) struct Bridge {
     pub port: u16,
@@ -319,7 +319,7 @@ impl Bridge {
                         let host = host.clone();
                         active.spawn(async move {
                             let Ok(Ok(mut peer)) = timeout(Duration::from_secs(8),
-                                connect(&host, port, Some(bind))).await else { return };
+                                connect_peer(&host, port, Some(bind))).await else { return };
                             let _ = local.set_nodelay(true);
                             let _ = peer.set_nodelay(true);
                             let _ = tokio::io::copy_bidirectional(&mut local, &mut peer).await;

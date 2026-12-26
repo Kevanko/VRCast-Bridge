@@ -1,0 +1,318 @@
+//! Bounded encoder pipes. Opening a new producer is independent of the current
+//! one. The actor commits a source switch only after the new IDR has arrived.
+
+use std::{collections::VecDeque, path::Path, sync::Arc, time::Instant};
+
+use anyhow::{Context, Result, ensure};
+use bytes::Bytes;
+use serde_json::Value;
+use tokio::{io::{AsyncRead, AsyncReadExt}, sync::mpsc, task::JoinHandle};
+
+use super::{
+    control::Control,
+    ffmpeg::{self, Features, Tools},
+    profile::{Encoder, Profile, number},
+    screen::{self, Audio, Visibility},
+    transport::{AUDIO_TICKS, Frame, Parser, TICKS},
+};
+
+#[derive(Clone)]
+pub(super) enum Source {
+    Queue { id: String, media: Value, position: f64 },
+    Screen,
+}
+
+impl Source {
+    pub fn from_media(id: String, media: Value, position: f64) -> Result<Self> {
+        ensure!(!id.is_empty(), "Не задан элемент очереди.");
+        ensure!(ffmpeg::media_source(&media).is_some(), "Не задан источник видео.");
+        ensure!(position.is_finite(), "Некорректная позиция.");
+        let mut source = Self::Queue { id, media, position: 0.0 };
+        source.seek(position);
+        Ok(source)
+    }
+
+    pub fn id(&self) -> &str {
+        match self { Self::Queue { id, .. } => id, Self::Screen => "" }
+    }
+
+    pub fn kind(&self) -> &'static str {
+        match self { Self::Queue { .. } => "queue", Self::Screen => "screen" }
+    }
+
+    pub fn duration(&self) -> Option<f64> {
+        match self {
+            Self::Queue { media, .. } if media["live"] != true => {
+                let value = number(&media["duration"], 0.);
+                (value > 0.).then_some(value)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn position(&self) -> f64 {
+        match self { Self::Queue { position, .. } => *position, Self::Screen => 0. }
+    }
+
+    pub fn seek(&mut self, value: f64) {
+        let limit = self.duration().map_or(f64::MAX, |v| (v - 0.05).max(0.));
+        if let Self::Queue { position, media, .. } = self {
+            *position = if media["live"] == true { 0. } else { value.clamp(0., limit) };
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct Setup {
+    pub tools: Tools,
+    pub settings: Value,
+    pub profile: Profile,
+    pub features: Features,
+    pub audio: Audio,
+}
+
+pub(super) enum Message {
+    First(Frame, Option<Control>, Visibility),
+    Unit(Frame),
+    End,
+    Error(String, bool),
+}
+
+pub(super) struct Producer {
+    pub source: Source,
+    pub profile: Profile,
+    pub receiver: mpsc::Receiver<Message>,
+    pub opened: Instant,
+    pub control: Option<Control>,
+    pub visibility: Visibility,
+    pub delta: i64,
+    task: JoinHandle<()>,
+}
+
+impl Producer {
+    pub fn open(setup: Setup, source: Source) -> Self {
+        // Roughly 200 ms of audio + video. Full pipes naturally throttle local
+        // files without a second realtime clock or an unbounded Vec of frames.
+        let (sender, receiver) = mpsc::channel(20);
+        let profile = setup.profile;
+        let copy = source.clone();
+        let task = tokio::spawn(async move {
+            if let Err(error) = process(setup, copy, &sender).await {
+                let _ = sender.send(Message::Error(error.to_string(), false)).await;
+            }
+        });
+        Self { source, profile, receiver, opened: Instant::now(), control: None,
+            visibility: Visibility::Visible, delta: 0, task }
+    }
+}
+
+impl Drop for Producer {
+    fn drop(&mut self) { self.task.abort(); }
+}
+
+/// Drain all stderr but retain only diagnostic classes. File paths, auth
+/// headers, usernames and expiring media URLs must not escape this boundary.
+async fn classify(mut stderr: impl AsyncRead + Unpin) -> (String, bool) {
+    let mut gpu = false;
+    let mut reason = "FFmpeg не смог открыть или обработать источник.";
+    let mut buffer = [0; 4096];
+    while let Ok(n) = stderr.read(&mut buffer).await {
+        if n == 0 { break; }
+        let line = String::from_utf8_lossy(&buffer[..n]).to_ascii_lowercase();
+        if ["nvenc", "h264_amf", "h264_qsv", "cuda_error", "cannot load nvcuda", "device lost",
+            "device creation failed", "failed to initialise vaapi", "no capable devices"].iter().any(|key| line.contains(key))
+        {
+            gpu = true;
+            reason = "Видеокарта не запустила кодировщик.";
+        } else if line.contains("no such file") {
+            reason = "Не найден файл или компонент захвата.";
+        } else if line.contains("timed out") {
+            reason = "Источник слишком долго не отвечает.";
+        } else if line.contains("403 forbidden") || line.contains("401 unauthorized") {
+            reason = "Источник отклонил ссылку. Откройте её заново.";
+        } else if line.contains("matches no streams") {
+            reason = "Выбранная дорожка недоступна.";
+        } else if line.contains("no such filter") {
+            reason = "В этой сборке FFmpeg отсутствует нужный фильтр.";
+        }
+    }
+    (reason.to_owned(), gpu)
+}
+
+async fn process(setup: Setup, source: Source, sender: &mpsc::Sender<Message>) -> Result<()> {
+    let Setup { settings, tools, profile, features, audio } = setup;
+    let (mut child, control, _guards, visibility) = match source {
+        Source::Screen => {
+            let (child, guards, visibility) = screen::spawn(&tools, &settings, profile, features, &audio).await?;
+            (child, None, Some(guards), visibility)
+        }
+        Source::Queue { media, position, .. } => {
+            let control = if features.zmq { Control::allocate().await.ok() } else { None };
+            let args = ffmpeg::queue(&settings, &media, profile, position, features, control)?;
+            let child = tools.ffmpeg().args(args).spawn().context("FFmpeg не запустился.")?;
+            (child, control, None, Visibility::Visible)
+        }
+    };
+    let mut stdout = child.stdout.take().context("FFmpeg не открыл выход.")?;
+    let stderr = child.stderr.take().context("FFmpeg не открыл диагностику.")?;
+    let diagnostic = tokio::spawn(classify(stderr));
+    let mut parser = Parser::default();
+    let mut data = vec![0; 64 * 1024];
+    let mut started = false;
+    let mut first_pts = 0;
+    loop {
+        let n = stdout.read(&mut data).await?;
+        let units = if n > 0 { parser.read(&data[..n])? } else { parser.end()? };
+        for unit in units {
+            let message = if !started {
+                if !unit.key { continue; }
+                first_pts = unit.pts;
+                started = true;
+                Message::First(unit, control, visibility)
+            } else {
+                if unit.pts < first_pts { continue; }
+                Message::Unit(unit)
+            };
+            if sender.send(message).await.is_err() { return Ok(()); }
+        }
+        if n == 0 { break; }
+    }
+    let status = child.wait().await?;
+    if status.success() && started {
+        let _ = sender.send(Message::End).await;
+    } else {
+        let (reason, gpu) = diagnostic.await?;
+        let _ = sender.send(Message::Error(reason, gpu && profile.encoder != Encoder::Cpu)).await;
+    }
+    Ok(())
+}
+
+pub(super) const LOOP_TICKS: i64 = 144_000;
+
+#[derive(Clone)]
+pub(super) struct Still {
+    frames: Arc<Vec<(i64, Frame)>>,
+    pub profile: Profile,
+}
+
+impl Still {
+    pub async fn build(tools: &Tools, p: Profile, features: Features, image: &[u8]) -> Result<Self> {
+        let mut cmd = tools.ffmpeg();
+        cmd.args(ffmpeg::still(p, features));
+        let output = ffmpeg::collect(cmd, Some(image), 15).await?;
+        ensure!(output.status.success(), "FFmpeg не подготовил заставку.");
+        let mut parser = Parser::default();
+        let mut units = parser.read(&output.stdout)?;
+        units.extend(parser.end()?);
+        let mut frames = Vec::new();
+        let mut video = 0;
+        let mut audio = 0;
+        let mut started = false;
+        let mut last_audio = None;
+        for frame in units {
+            if frame.key { started = true; }
+            if !started { continue; }
+            let time = if frame.video {
+                video += 1;
+                (video - 1) * p.frame_ticks()
+            } else {
+                audio += 1;
+                last_audio = Some(frame.clone());
+                (audio - 1) * AUDIO_TICKS
+            };
+            if time < LOOP_TICKS { frames.push((time, frame)); }
+        }
+        ensure!(video * p.frame_ticks() >= LOOP_TICKS && audio >= 72, "Неполная заставка.");
+        while audio * AUDIO_TICKS < LOOP_TICKS {
+            frames.push((audio * AUDIO_TICKS, last_audio.clone().context("Нет звука в заставке.")?));
+            audio += 1;
+        }
+        frames.sort_by_key(|(pts, unit)| (*pts, !unit.video));
+        ensure!(frames.first().is_some_and(|(_, f)| f.key), "Заставка без ключевого кадра.");
+        Ok(Self { frames: Arc::new(frames), profile: p })
+    }
+
+    pub fn start(&self, target: i64) -> Loop {
+        Loop { still: self.clone(), offset: target, index: 0 }
+    }
+}
+
+pub(super) struct Loop {
+    still: Still,
+    offset: i64,
+    index: usize,
+}
+
+impl Loop {
+    pub fn time(&self) -> i64 {
+        self.offset + self.still.frames[self.index].0
+    }
+
+    pub fn take(&mut self) -> Frame {
+        let unit = self.still.frames[self.index].1.clone();
+        self.index += 1;
+        if self.index == self.still.frames.len() {
+            self.index = 0;
+            self.offset += LOOP_TICKS;
+        }
+        unit
+    }
+}
+
+pub(super) async fn frozen(
+    setup: Setup,
+    source: Source,
+    gop: Option<Bytes>,
+    from_file: bool,
+) -> Result<Still> {
+    let Source::Queue { media, position, .. } = source else { anyhow::bail!("Нет кадра очереди."); };
+    let mut cmd = setup.tools.ffmpeg();
+    cmd.args(ffmpeg::base());
+    let local = ffmpeg::media_source(&media).filter(|s| Path::new(s).is_absolute());
+    let input = if (from_file || gop.is_none()) && local.is_some() {
+        cmd.args(["-ss", &format!("{position:.3}"), "-i", local.as_deref().unwrap_or_default()]);
+        None
+    } else {
+        let bytes = gop.context("Стоп-кадр ещё не получен.")?;
+        let mut parser = Parser::default();
+        let frames = parser.read(&bytes)?.into_iter().chain(parser.end()?).filter(|f| f.video).count();
+        ensure!(frames > 0, "Нет кадра для паузы.");
+        cmd.args(["-f", "mpegts", "-i", "pipe:0", "-vf", &format!("select=eq(n\\,{})", frames - 1)]);
+        Some(bytes)
+    };
+    cmd.args(["-an", "-frames:v", "1", "-c:v", "png", "-threads", "1", "-f", "image2pipe", "pipe:1"]);
+    let png = ffmpeg::collect(cmd, input.as_deref(), 4).await?;
+    ensure!(png.status.success() && png.stdout.starts_with(b"\x89PNG"), "Не удалось получить стоп-кадр.");
+    Still::build(&setup.tools, setup.profile, setup.features, &png.stdout).await
+}
+
+#[derive(Default)]
+pub(super) struct Failures(VecDeque<Instant>);
+
+impl Failures {
+    pub fn retry(&mut self) -> bool {
+        while self.0.front().is_some_and(|t| t.elapsed().as_secs() >= 60) { self.0.pop_front(); }
+        if self.0.len() >= 3 { return false; }
+        self.0.push_back(Instant::now());
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use super::*;
+
+    #[test]
+    fn retries_are_bounded_and_live_sources_cannot_be_seeked() {
+        let mut retries = Failures::default();
+        for _ in 0..3 { assert!(retries.retry()); }
+        assert!(!retries.retry());
+        let mut live = Source::from_media("id".into(), json!({"live":true,"combinedUrl":"https://example.test/stream.m3u8"}), 30.).unwrap();
+        live.seek(500.);
+        assert_eq!(live.position(), 0.);
+        assert!(live.duration().is_none());
+        assert_eq!(LOOP_TICKS * 5, TICKS * 8);
+        assert_eq!(LOOP_TICKS % AUDIO_TICKS, 0);
+    }
+}

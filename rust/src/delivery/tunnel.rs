@@ -68,6 +68,10 @@ impl Default for Status {
 }
 
 impl Status {
+    pub fn starting() -> Self {
+        Self { state: "starting", ..Self::default() }
+    }
+
     pub fn unavailable() -> Self {
         Self { state: "error", error: "Компоненты публичной ссылки не найдены.".into(), ..Self::default() }
     }
@@ -202,7 +206,7 @@ impl Pool {
     fn new(opts: Options, settings: Settings, air: Air, tx: mpsc::Sender<Event>) -> Self {
         Self {
             opts, settings, air, tx, slots:BTreeMap::new(),
-            status:Status { state:"starting", ..Status::default() },
+            status:Status::starting(),
             serial:0, active_epoch:0, deadline:None, hold:None, previous:None,
             recovery:VecDeque::new(), pause_until:None, grace:Instant::now(), video_at:None,
             video_job:None, video_fails:0, demand_job:None, last_request:None,
@@ -350,7 +354,7 @@ impl Pool {
         self.deadline = None;
         self.hold = None;
         self.video_at = self.air.ready.then(|| Instant::now() + ms(800));
-        slot.ping_at = Some(Instant::now() + ms(1500));
+        if slot.ping.is_none() { slot.ping_at = Some(Instant::now() + ms(1500)); }
         slot.ping_fails = 0;
         if let Some((from, old, reason)) = self.previous.take() && old != base {
             let reason = match reason {
@@ -739,6 +743,9 @@ pub(super) async fn test_all(opts: Options, routes: Vec<Route>, tx: mpsc::Sender
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::{Router, routing::get, http::StatusCode};
+    use std::sync::{Arc, atomic::{AtomicU8, Ordering}};
+    use tokio::net::TcpListener;
     use std::path::PathBuf;
 
     fn pool() -> Pool {
@@ -802,5 +809,78 @@ mod tests {
         assert_eq!(pool.status.watch["state"], "failed");
         assert!(pool.pause_until.is_some());
         assert_eq!(pool.status.provider, Some(Provider::Cloudflare));
+    }
+
+    async fn pull(pool: &mut Pool, rx: &mut mpsc::Receiver<Event>) {
+        pool.video_at = Some(Instant::now());
+        pool.tick();
+        let event = tokio::time::timeout(secs(4), rx.recv()).await.unwrap().unwrap();
+        assert!(matches!(event, Event::Video(..)));
+        pool.handle(event);
+    }
+
+    #[tokio::test]
+    async fn synthetic_public_origin_rejects_bad_ts_and_recovers_without_restarting() {
+        let fault = Arc::new(AtomicU8::new(0));
+        let mode = fault.clone();
+        let router = Router::new()
+            .route("/stream/ping", get(|| async { "vrcast" }))
+            .route("/stream/live.m3u8", get(|| async {
+                "#EXTM3U\n#EXT-X-START:TIME-OFFSET=-2.5\n#EXTINF:1,\nsegment-88.ts\n"
+            }))
+            .route("/stream/segment-88.ts", get(move || {
+                let mode = mode.clone();
+                async move {
+                    let mut data = vec![0u8; 188 * 121];
+                    for byte in data.iter_mut().step_by(188) { *byte = 0x47; }
+                    match mode.load(Ordering::Acquire) {
+                        1 => (StatusCode::OK, b"<html>not a transport stream</html>".to_vec()),
+                        2 => { data.pop(); (StatusCode::OK, data) }
+                        3 => (StatusCode::BAD_GATEWAY, vec![]),
+                        _ => (StatusCode::OK, data),
+                    }
+                }
+            }));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = Task(tokio::spawn(async move { axum::serve(listener, router).await.unwrap() }));
+        let mut pool = pool();
+        let (tx, mut rx) = mpsc::channel(8);
+        pool.tx = tx;
+        pool.air.running = true;
+        pool.air.rate = 2200;
+        pool.status.base = origin.clone();
+        for slot in pool.slots.values_mut() {
+            slot.base = origin.clone();
+            slot.ping_at = None;
+        }
+        let epoch = pool.active_epoch;
+        pull(&mut pool, &mut rx).await;
+        assert_eq!(pool.status.serves, Some(true));
+        assert_eq!(pool.status.metrics["durationSec"], 1.0);
+        let initially = pool.status.public(&json!({}), &json!({}));
+        assert_eq!(initially["ready"], true);
+        assert_eq!(initially["url"], format!("{origin}/stream/live.m3u8"));
+
+        fault.store(1, Ordering::Release);
+        pull(&mut pool, &mut rx).await;
+        assert_eq!(pool.status.serves, Some(true), "one failure is not an outage");
+        fault.store(2, Ordering::Release);
+        pull(&mut pool, &mut rx).await;
+        assert_eq!(pool.status.serves, Some(false));
+        assert!(pool.status.error.contains("неполный сегмент"));
+        let ping = media::ping(&pool.opts.client, &origin, None).await;
+        assert!(ping.is_ok());
+        pool.ping(Provider::Serveo, ping);
+        assert_eq!(pool.status.public(&json!({}), &json!({}))["ready"], false);
+        fault.store(0, Ordering::Release);
+        pull(&mut pool, &mut rx).await;
+        assert_eq!(pool.status.serves, Some(true));
+        assert_eq!(pool.video_fails, 0);
+        assert_eq!(pool.active_epoch, epoch);
+        assert_eq!(pool.status.watch["state"], "ok");
+        assert_eq!(pool.status.provider, Some(Provider::Serveo));
+        assert!(pool.air.running);
+        drop(server);
     }
 }

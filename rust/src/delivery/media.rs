@@ -122,7 +122,7 @@ impl Playlist {
         if end < start { return (None, None); }
         let at = if self.offset < 0.0 { end } else { start };
         let playing = (at + self.offset * 1000.0).clamp(start, end);
-        let age = |pos| Some((((now as f64).max(end) - pos) / 100.0_f64).round() / 10.0);
+        let age = |pos: f64| Some((((now as f64).max(end) - pos) / 100.0_f64).round() / 10.0);
         (age(playing), age(start))
     }
 }

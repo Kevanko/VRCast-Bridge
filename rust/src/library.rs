@@ -74,13 +74,32 @@ impl Store {
         Ok(())
     }
 
-    fn sync_mode(&mut self) -> Result<()> {
-        if let Some(mode) = self.lists.mode()
-            && mode != &self.config["loopMode"]
-        {
-            self.config["loopMode"] = mode.clone();
-            write_json(&self.layout.data.join("config.json"), &self.config)?;
+    fn persist_active_mode(&mut self) -> Result<()> {
+        // 0.62.x saved the most recent repeat change in config.json first,
+        // without updating the collection until the next queue mutation.
+        if self.lists.mode() != Some(&self.config["loopMode"]) {
+            self.lists.save(self.lists.queue.as_ref().clone(), &self.config["loopMode"])?;
         }
+        Ok(())
+    }
+
+    fn switch(&mut self, id: &str, remove: bool) -> Result<()> {
+        if !remove && self.lists.active == id { return Ok(()); }
+        let mode = self.lists.next_mode(id, remove)?;
+        if !remove { self.persist_active_mode()?; }
+        let config_path = self.layout.data.join("config.json");
+        let next = mode.filter(|mode| mode != &self.config["loopMode"]).map(|mode| {
+            let mut cfg = self.config.clone();
+            cfg["loopMode"] = mode;
+            cfg
+        });
+        if let Some(cfg) = &next { write_json(&config_path, cfg)?; }
+        let result = if remove { self.lists.remove(id) } else { self.lists.activate(id) };
+        if let Err(error) = result {
+            if next.is_some() { write_json(&config_path, &self.config)?; }
+            return Err(error);
+        }
+        if let Some(cfg) = next { self.config = cfg; }
         Ok(())
     }
 
@@ -149,9 +168,9 @@ impl Library {
     pub fn open(data_dir: PathBuf, tools_dir: PathBuf) -> Result<Self> {
         let layout = Layout::new(data_dir, tools_dir)?;
         let profile = layout.prepare()?;
-        let mut config = config::load(&layout)?;
+        let (mut config, stored_loop) = config::load(&layout)?;
         let lists = Collections::open(&layout.data, &config["loopMode"])?;
-        if let Some(mode) = lists.mode() { config["loopMode"] = mode.clone(); }
+        if !stored_loop && let Some(mode) = lists.mode() { config["loopMode"] = mode.clone(); }
         let store = Store { layout: layout.clone(), config, lists, _profile: profile };
         let snapshot = Arc::new(store.snapshot(None));
         let client = Client::builder().user_agent("VRCast-Bridge")
@@ -306,23 +325,29 @@ impl Library {
         let action = action.to_owned();
         let method = method.to_owned();
         let (mut view, with_status, changed, removed) = self.change(move |store| {
-            let lists = &mut store.lists;
-            let previous = lists.active.clone();
-            let old_queue = lists.queue.clone();
+            let previous = store.lists.active.clone();
+            let old_queue = store.lists.queue.clone();
             let name = body["name"].as_str().unwrap_or_default();
             let mut removed = false;
             let status = match (method.as_str(), id.as_str(), action.as_str()) {
                 ("GET", "", "") => false,
-                ("POST", "", "") => { lists.create(name, vec![], &store.config["loopMode"])?; true }
-                ("POST", id, "activate") => { lists.activate(id)?; true }
-                ("POST", id, "clear") => { removed = id == previous; lists.clear(id)?; true }
-                ("POST", id, "duplicate") => { lists.duplicate(id)?; false }
-                ("PATCH", id, "") => { lists.rename(id, name)?; false }
-                ("DELETE", id, "") => { removed = id == previous; lists.remove(id)?; true }
+                ("POST", "", "") => {
+                    store.persist_active_mode()?;
+                    store.lists.create(name, vec![], &store.config["loopMode"])?;
+                    true
+                }
+                ("POST", id, "activate") => { store.switch(id, false)?; true }
+                ("POST", id, "clear") => { removed = id == previous; store.lists.clear(id)?; true }
+                ("POST", id, "duplicate") => {
+                    if id == previous { store.persist_active_mode()?; }
+                    store.lists.duplicate(id)?;
+                    false
+                }
+                ("PATCH", id, "") => { store.lists.rename(id, name)?; false }
+                ("DELETE", id, "") => { removed = id == previous; store.switch(id, true)?; true }
                 _ => bail!("Неизвестная команда коллекции."),
             };
-            let changed = previous != lists.active || removed;
-            if changed { store.sync_mode()?; }
+            let changed = previous != store.lists.active || removed;
             let discarded = if removed { Some(old_queue) } else { None };
             Ok((store.lists.view(true), status, changed, discarded))
         }).await?;
@@ -397,6 +422,7 @@ impl Library {
                     let count = rows.len();
                     if body["asCollection"] == true {
                         let name = body["name"].as_str().filter(|s| !s.is_empty()).unwrap_or("Импорт");
+                        store.persist_active_mode()?;
                         store.lists.create(name, rows, &store.config["loopMode"])?;
                     } else {
                         store.append(rows, &active)?;

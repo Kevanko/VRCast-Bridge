@@ -1,0 +1,178 @@
+//! Native VRCast broadcast engine. UI control messages, source preparation,
+//! the media clock and RTSP clients use separate bounded channels. No Node
+//! service, browser or loopback API is required for the native desktop client.
+
+mod control;
+mod ffmpeg;
+mod hls;
+mod output;
+mod preview;
+mod producer;
+mod profile;
+mod rtsp;
+mod screen;
+mod session;
+mod sources;
+mod transport;
+#[cfg(test)]
+mod tests;
+
+use std::{path::PathBuf, sync::{Arc, RwLock}};
+
+use anyhow::{Context, Result, ensure};
+use axum::Router;
+use bytes::Bytes;
+use serde_json::{Value, json};
+use tokio::sync::{broadcast, mpsc, oneshot};
+
+use ffmpeg::Tools;
+use hls::Hls;
+use preview::Preview;
+use producer::Source;
+
+#[derive(Clone, Debug)]
+pub enum Event {
+    Changed,
+    Ended(String),
+    Advanced(String),
+    Failed(String, String),
+}
+
+#[derive(Clone)]
+pub struct Engine {
+    state: Arc<Shared>,
+    commands: mpsc::Sender<Command>,
+}
+
+struct Shared {
+    tools: Tools,
+    settings: RwLock<Value>,
+    status: RwLock<Value>,
+    events: broadcast::Sender<Event>,
+    transport: broadcast::Sender<Bytes>,
+    hls: Hls,
+    preview: Preview,
+}
+
+enum Action {
+    Play(Source),
+    Next(Option<Source>),
+    Pause,
+    Resume,
+    Seek(f64),
+    Stop,
+    Configure(Value),
+    Shutdown,
+}
+
+struct Command {
+    action: Action,
+    done: oneshot::Sender<Result<()>>,
+}
+
+impl Engine {
+    /// Construct inside the application's Tokio runtime. Heavy probe work runs
+    /// after construction and cannot delay the initial GPUI window.
+    pub fn new(data_dir: PathBuf, tools_dir: PathBuf, config: Value) -> Result<Self> {
+        let handle = tokio::runtime::Handle::try_current().context("Нет рабочего потока эфира.")?;
+        let (commands, rx) = mpsc::channel(32);
+        let state = Arc::new(Shared {
+            tools: Tools { data: data_dir, directory: tools_dir },
+            settings: RwLock::new(config.clone()),
+            status: RwLock::new(json!({
+                "activeKind":null,"running":false,"currentId":null,"progress":null,
+                "playback":{"busy":false,"paused":false},
+                "stream":{"ready":false,"state":"starting","segmentCount":0},
+                "rtsp":{"available":false,"live":false,"url":""},
+                "performance":{"hardware":false,"encoder":"Процессор"}
+            })),
+            events: broadcast::channel(64).0,
+            transport: broadcast::channel(128).0,
+            hls: Hls::default(),
+            preview: Preview::default(),
+        });
+        handle.spawn(session::run(state.clone(), config, rx));
+        Ok(Self { state, commands })
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<Event> {
+        self.state.events.subscribe()
+    }
+
+    /// Complete TS access units, with PAT + PMT preceding every IDR.
+    pub fn subscribe_transport(&self) -> broadcast::Receiver<Bytes> {
+        self.state.transport.subscribe()
+    }
+
+    pub fn status(&self) -> Value {
+        self.state.status.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn routes(&self) -> Router { self.state.hls.routes() }
+
+    async fn dispatch(&self, action: Action) -> Result<()> {
+        let (done, result) = oneshot::channel();
+        self.commands.send(Command { action, done }).await
+            .map_err(|_| anyhow::anyhow!("Эфир завершён."))?;
+        result.await.context("Компонент эфира остановлен.")?
+    }
+
+    pub async fn play(&self, id: String, media: Value, position: f64) -> Result<()> {
+        self.dispatch(Action::Play(Source::from_media(id, media, position)?)).await
+    }
+
+    /// Pre-open the successor near EOF, keeping only a short bounded pre-roll.
+    /// Empty id + null clears the queued successor after a reorder or removal.
+    pub async fn queue_next(&self, id: String, media: Value) -> Result<()> {
+        let next = if id.is_empty() && media.is_null() {
+            None
+        } else {
+            Some(Source::from_media(id, media, 0.)?)
+        };
+        self.dispatch(Action::Next(next)).await
+    }
+
+    pub async fn screen(&self) -> Result<()> { self.dispatch(Action::Play(Source::Screen)).await }
+    pub async fn pause(&self) -> Result<()> { self.dispatch(Action::Pause).await }
+    pub async fn resume(&self) -> Result<()> { self.dispatch(Action::Resume).await }
+
+    pub async fn seek(&self, position: f64) -> Result<()> {
+        ensure!(position.is_finite(), "Некорректная позиция.");
+        self.dispatch(Action::Seek(position)).await
+    }
+
+    pub async fn stop(&self) -> Result<()> { self.dispatch(Action::Stop).await }
+
+    pub async fn configure(&self, config: Value) -> Result<()> {
+        ensure!(config.is_object(), "Некорректные настройки эфира.");
+        self.dispatch(Action::Configure(config)).await
+    }
+
+    pub async fn sources(&self) -> Result<Value> { sources::list(&self.state.tools).await }
+
+    pub async fn windows(&self) -> Result<Value> {
+        Ok(Value::Array(sources::windows().await?))
+    }
+
+    /// A snapshot of the selected capture target, only on explicit request.
+    pub async fn capture_preview(&self) -> Result<Vec<u8>> {
+        ensure!(!self.commands.is_closed(), "Эфир завершён.");
+        let config = self.state.settings.read().unwrap_or_else(|e| e.into_inner()).clone();
+        screen::preview(&self.state.tools, &config).await
+    }
+
+    /// The broadcast preview uses the same TS as the viewer. Idle requests
+    /// return the release artwork directly and never launch a decoder.
+    pub async fn preview(&self) -> Result<Vec<u8>> {
+        ensure!(!self.commands.is_closed(), "Эфир завершён.");
+        if self.state.status.read().unwrap_or_else(|e| e.into_inner())["running"] != true {
+            return Ok(ffmpeg::STANDBY.to_vec());
+        }
+        self.state.preview.read(&self.state.tools, &self.state.transport).await
+    }
+
+    pub async fn shutdown(&self) -> Result<()> {
+        if self.commands.is_closed() { return Ok(()); }
+        self.dispatch(Action::Shutdown).await
+    }
+}

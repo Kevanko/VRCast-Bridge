@@ -1,0 +1,400 @@
+//! FFmpeg process boundaries. Untrusted paths and headers stay separate argv
+//! entries, and child stderr (which may contain signed URLs) stays private.
+
+use std::{
+    env, ffi::OsStr, path::{Path, PathBuf}, process::{Output, Stdio}, time::Duration,
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::Value;
+use tokio::{io::AsyncWriteExt, process::Command, time::timeout};
+
+use super::{
+    control::Control,
+    profile::{Encoder, Profile, level, number, speed},
+};
+
+pub(super) const STANDBY: &[u8] = include_bytes!("../../../public/standby.png");
+pub(super) const SILENCE: &str = "anullsrc=channel_layout=stereo:sample_rate=48000";
+
+#[derive(Clone)]
+pub(super) struct Tools {
+    pub data: PathBuf,
+    pub directory: PathBuf,
+}
+
+impl Tools {
+    pub fn path(&self, name: &str) -> PathBuf {
+        let file = format!("{name}{}", env::consts::EXE_SUFFIX);
+        let mut dirs = vec![self.directory.clone(), self.data.join("tools")];
+        if let Ok(exe) = env::current_exe()
+            && let Some(base) = exe.parent()
+        {
+            dirs.push(base.to_path_buf());
+            dirs.push(base.join("tools"));
+        }
+        if let Some(path) = env::var_os("PATH") {
+            dirs.extend(env::split_paths(&path).filter(|p| p.is_absolute()));
+        }
+        dirs.into_iter().map(|dir| dir.join(&file)).find(|path| path.is_file())
+            .unwrap_or_else(|| self.directory.join(file))
+    }
+
+    pub fn ffmpeg(&self) -> Command {
+        command(self.path("ffmpeg"))
+    }
+}
+
+pub(super) fn command(name: impl AsRef<OsStr>) -> Command {
+    let mut child = Command::new(name);
+    child.kill_on_drop(true).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(windows)]
+    child.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    child
+}
+
+/// For short, bounded operations only. Live producers are streamed, never
+/// accumulated with wait_with_output.
+pub(super) async fn collect(mut cmd: Command, input: Option<&[u8]>, seconds: u64) -> Result<Output> {
+    timeout(Duration::from_secs(seconds), async move {
+        if input.is_some() { cmd.stdin(Stdio::piped()); }
+        let mut child = cmd.spawn().context("Не удалось запустить компонент эфира.")?;
+        let stdin = child.stdin.take();
+        let write = async move {
+            if let (Some(mut pipe), Some(bytes)) = (stdin, input) {
+                pipe.write_all(bytes).await?;
+            }
+            Ok::<_, std::io::Error>(())
+        };
+        let (output, _) = tokio::try_join!(child.wait_with_output(), write)?;
+        Ok::<_, anyhow::Error>(output)
+    }).await.context("Компонент эфира не ответил вовремя.")?
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Features {
+    pub zmq: bool,
+    pub priming: bool,
+}
+
+impl Features {
+    pub async fn detect(tools: &Tools) -> Self {
+        let mut filters = tools.ffmpeg();
+        filters.args(["-hide_banner", "-filters"]);
+        let mut noise = tools.ffmpeg();
+        noise.args(["-hide_banner", "-h", "bsf=noise"]);
+        let (filters, noise) = tokio::join!(collect(filters, None, 4), collect(noise, None, 4));
+        let filters = filters.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+        Self {
+            zmq: filters.split_whitespace().any(|w| w == "azmq")
+                && filters.split_whitespace().any(|w| w == "zmq"),
+            priming: noise.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("-drop ")),
+        }
+    }
+}
+
+pub(super) async fn detect_encoder(tools: &Tools) -> Encoder {
+    for encoder in [Encoder::Nvenc, Encoder::Amf { idr: true }, Encoder::Amf { idr: false }, Encoder::Qsv] {
+        let mut cmd = tools.ffmpeg();
+        cmd.args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=s=640x360:d=0.1",
+            "-frames:v", "1", "-vf", "format=nv12", "-c:v", encoder.codec()]);
+        if encoder == (Encoder::Amf { idr: true }) {
+            cmd.args(["-forced_idr", "1", "-header_spacing", "15"]);
+        }
+        cmd.args(["-f", "null", "-"]);
+        if collect(cmd, None, 8).await.is_ok_and(|o| o.status.success()) {
+            return encoder;
+        }
+    }
+    Encoder::Cpu
+}
+
+pub(super) fn push(args: &mut Vec<String>, values: &[&str]) {
+    args.extend(values.iter().map(|s| (*s).to_string()));
+}
+
+pub(super) fn base() -> Vec<String> {
+    ["-hide_banner", "-loglevel", "error", "-nostdin", "-filter_threads", "1", "-filter_complex_threads", "1"]
+        .map(String::from).into()
+}
+
+fn encode(args: &mut Vec<String>, p: Profile, still: bool) {
+    // The cached still lasts 1.6 seconds: 75 complete AAC frames and either
+    // 48 or 96 video frames. Four 0.4 second GOPs divide it exactly.
+    let gop = if still { p.fps * 2 / 5 } else { p.fps / 2 }.to_string();
+    let rate = format!("{}k", p.bitrate);
+    let mut max = rate.clone();
+    let mut buffer = rate.clone();
+    let encoder = if still { Encoder::Cpu } else { p.encoder };
+    push(args, &["-c:v", encoder.codec()]);
+    match encoder {
+        Encoder::Nvenc => {
+            push(args, &["-preset", "p3", "-tune", "ll", "-rc-lookahead", "0", "-rc",
+                if p.remote { "cbr" } else { "vbr" }, "-forced-idr", "1"]);
+            if !p.remote {
+                max = format!("{}k", (p.bitrate * 3).div_ceil(2));
+                buffer = format!("{}k", p.bitrate * 2);
+            }
+        }
+        Encoder::Amf { idr } => {
+            push(args, &["-usage", "lowlatency", "-quality", "speed", "-rc", "cbr"]);
+            if idr { push(args, &["-forced_idr", "1", "-header_spacing", &gop]); }
+        }
+        Encoder::Qsv => push(args, &["-preset", "veryfast", "-async_depth", "1"]),
+        Encoder::Cpu => {
+            let threads = std::thread::available_parallelism().map_or(2, |v| v.get() / 2).clamp(2, 8);
+            push(args, &["-preset", if p.light || still { "ultrafast" } else { "veryfast" },
+                "-tune", "zerolatency", "-threads", &if still { 2 } else { threads }.to_string(),
+                "-sc_threshold", "0"]);
+            if still { push(args, &["-x264-params", "subme=0:me=dia:analyse=none"]); }
+        }
+    }
+    push(args, &["-profile:v", "main", "-level:v", if p.height > 720 && p.fps > 30 { "4.2" } else { "4.1" },
+        "-b:v", &rate, "-maxrate", &max, "-bufsize", &buffer, "-g", &gop, "-keyint_min", &gop, "-bf", "0",
+        "-pix_fmt", if encoder == Encoder::Qsv { "nv12" } else { "yuv420p" }]);
+}
+
+pub(super) fn output(args: &mut Vec<String>, p: Profile, still: bool, features: Features) {
+    push(args, &["-sn", "-dn", "-map_chapters", "-1", "-map_metadata", "-1",
+        "-r", &p.fps.to_string(), "-fps_mode", "cfr"]);
+    encode(args, p, still);
+    push(args, &["-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2"]);
+    if features.priming { push(args, &["-bsf:a", "noise=drop='eq(n,0)'"]); }
+    push(args, &["-max_muxing_queue_size", "4096", "-max_interleave_delta", "150000",
+        "-mpegts_start_pid", "256", "-mpegts_pmt_start_pid", "4096",
+        "-mpegts_flags", "+resend_headers", "-pes_payload_size", "0", "-omit_video_pes_length", "0",
+        "-muxdelay", "0", "-muxpreload", "0", "-flush_packets", "1", "-f", "mpegts", "pipe:1"]);
+}
+
+pub fn still(p: Profile, features: Features) -> Vec<String> {
+    let mut args = base();
+    let fps = p.fps.to_string();
+    let vf = format!("{},format=yuv420p,loop=loop=-1:size=1:start=0,setpts=N/({fps}*TB)", p.scale());
+    push(&mut args, &["-framerate", &fps, "-f", "image2pipe", "-i", "pipe:0",
+        "-f", "lavfi", "-i", SILENCE, "-map", "0:v:0", "-map", "1:a:0",
+        "-vf", &vf, "-t", "1.600"]);
+    output(&mut args, p, true, features);
+    args
+}
+
+fn escaped(value: &str) -> String {
+    let mut out = String::new();
+    for c in value.chars() {
+        let c = if c == '\\' { '/' } else { c };
+        if c == '\'' || c == ':' { out.push_str("\\\\"); }
+        if matches!(c, '\'' | ',' | ';' | '[' | ']') { out.push('\\'); }
+        out.push(c);
+    }
+    out
+}
+
+fn subtitles(media: &Value, source: &str) -> Option<String> {
+    let subtitle = &media["subtitle"];
+    let mut selection = String::new();
+    let path = match subtitle["kind"].as_str()? {
+        "external" => subtitle["path"].as_str()?,
+        "embedded" if !source.contains("://") => {
+            selection = format!(":si={}", subtitle["index"].as_u64().unwrap_or_default());
+            source
+        }
+        _ => return None,
+    };
+    if path.is_empty() || path.contains("://") { return None; }
+    let size = match media["subStyle"].as_str() {
+        Some("small") => 14,
+        Some("large") => 24,
+        _ => 18,
+    };
+    let (font, dir) = if cfg!(windows) {
+        ("Arial", Some(format!("{}/Fonts", env::var("WINDIR").unwrap_or_else(|_| "C:/Windows".into()))))
+    } else {
+        ("DejaVu Sans", ["/usr/share/fonts/truetype/dejavu", "/usr/share/fonts/dejavu", "/usr/share/fonts/TTF"]
+            .iter().find(|dir| Path::new(dir).join("DejaVuSans.ttf").is_file()).map(|s| s.to_string()))
+    };
+    let fonts = dir.map_or_else(String::new, |dir| format!(":fontsdir={}", escaped(&dir)));
+    let style = format!("FontName={font},FontSize={size},PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=1,Outline=2,Shadow=0,MarginV=14");
+    Some(format!("subtitles=filename={}{selection}{fonts}:force_style={}", escaped(path), escaped(&style)))
+}
+
+fn headers(media: &Value) -> String {
+    let mut out = String::new();
+    if let Some(fields) = media["headers"].as_object() {
+        for (name, value) in fields {
+            if matches!(name.to_ascii_lowercase().as_str(), "referer" | "user-agent" | "origin" | "cookie")
+                && let Some(text) = value.as_str()
+                && text.len() <= 8192
+                && !text.chars().any(|c| c.is_control())
+            {
+                out.push_str(&format!("{name}: {text}\r\n"));
+            }
+        }
+    }
+    out
+}
+
+pub(super) fn source(media: &Value, key: &str) -> Option<String> {
+    media[key].as_str().filter(|s| !s.is_empty()).map(str::to_owned)
+}
+
+pub(super) fn media_source(media: &Value) -> Option<String> {
+    ["combinedUrl", "videoUrl", "audioUrl"].iter().find_map(|key| source(media, key))
+}
+
+fn input(args: &mut Vec<String>, media: &Value, path: &str, position: f64, hw: bool) -> Result<()> {
+    ensure!(!path.is_empty() && !path.contains('\0'), "Пустой или недопустимый источник.");
+    let remote = path.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        || path.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://"));
+    if !remote && (!Path::new(path).is_absolute() || path.contains("://")) {
+        bail!("Неподдерживаемый тип источника.");
+    }
+    if position > 0.0 && media["live"] != true {
+        push(args, &["-ss", &format!("{position:.3}")]);
+    }
+    if remote {
+        let fields = headers(media);
+        if !fields.is_empty() { push(args, &["-headers", &fields]); }
+        push(args, &["-protocol_whitelist", "http,https,tcp,tls,crypto,data,httpproxy",
+            "-rw_timeout", "15000000", "-reconnect", "1", "-reconnect_streamed", "1",
+            "-reconnect_delay_max", "3"]);
+        if media["live"] == true && path.to_ascii_lowercase().contains(".m3u8") {
+            push(args, &["-live_start_index", "-1"]);
+        }
+    }
+    if hw { push(args, &["-hwaccel", "auto"]); }
+    push(args, &["-i", path]);
+    Ok(())
+}
+
+pub(super) fn pts_expression(speed: f64) -> String {
+    format!("if(isnan(PREV_OUTPTS),PTS/{speed},PREV_OUTPTS+(PTS-PREV_INPTS)/{speed})")
+}
+
+pub(super) fn queue(
+    settings: &Value,
+    media: &Value,
+    p: Profile,
+    position: f64,
+    features: Features,
+    control: Option<Control>,
+) -> Result<Vec<String>> {
+    let mut args = base();
+    push(&mut args, &["-fflags", "+genpts"]);
+    let video = source(media, "videoUrl");
+    let audio = source(media, "audioUrl");
+    let split = video.is_some() && audio.is_some() && video != audio;
+    let real_video = split || media["hasVideo"].as_bool().unwrap_or(video.is_some() || audio.is_none());
+    let real_audio = split || media["hasAudio"].as_bool().unwrap_or(audio.is_some() || video.is_none());
+    ensure!(real_video || real_audio, "Нет звуковой или видеодорожки.");
+    let hw = p.encoder != Encoder::Cpu && real_video;
+    let path = media_source(media).context("Не задан источник видео.")?;
+    if let (Some(v), Some(a), true) = (video, audio, split) {
+        input(&mut args, media, &v, position, hw)?;
+        input(&mut args, media, &a, position, false)?;
+    } else {
+        input(&mut args, media, &path, position, hw)?;
+    }
+    let v = usize::from(!real_video);
+    let a = usize::from(split || !real_audio);
+    if !real_video {
+        push(&mut args, &["-f", "lavfi", "-i",
+            &format!("color=c=0x080611:s={}x{}:r={}", p.width(), p.height, p.fps)]);
+    }
+    if !real_audio { push(&mut args, &["-f", "lavfi", "-i", SILENCE]); }
+    let tempo = speed(settings);
+    let volume = level(settings);
+    let mut vf = p.scale();
+    let mut tail = format!("setpts@media_pts='{}'", pts_expression(tempo));
+    let mut af = format!(
+        "aresample=48000:async=1000:first_pts=0,atempo@media_tempo={tempo},volume@media_volume={volume:.3},alimiter=limit=0.97:level=disabled:latency=1,asetpts=N/SR/TB"
+    );
+    if let Some(control) = control {
+        tail.push_str(&control.video_filter());
+        af.push_str(&control.audio_filter());
+    }
+    let sub = &media["subtitle"];
+    let use_sub = !split && real_video;
+    if use_sub && sub["kind"] == "embedded" && sub["bitmap"] == true {
+        let index = sub["index"].as_u64().unwrap_or(0);
+        let canvas = vf.replace(",pad=", ",format=yuva420p,pad=").replace(",setsar=1", ":color=black@0,setsar=1");
+        let graph = format!("[{v}:V:0]{vf}[v0];[{v}:s:{index}]{canvas}[s0];[v0][s0]overlay=0:0:eof_action=pass:repeatlast=1:format=auto,{tail}[vout]");
+        push(&mut args, &["-filter_complex", &graph, "-map", "[vout]"]);
+    } else {
+        if use_sub && let Some(filter) = subtitles(media, &path) {
+            if position > 0.0 {
+                vf.push_str(&format!(",setpts=PTS+{position:.3}/TB,{filter},setpts=PTS-STARTPTS"));
+            } else {
+                vf.push_str(&format!(",{filter}"));
+            }
+        }
+        push(&mut args, &["-map", &format!("{v}:V:0"), "-vf", &format!("{vf},{tail}")]);
+    }
+    let track = if !split && real_audio { number(&media["audioTrack"], 0.0) as u32 } else { 0 };
+    push(&mut args, &["-map", &format!("{a}:a:{track}"), "-shortest", "-af", &af]);
+    output(&mut args, p, false, features);
+    Ok(args)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use super::*;
+    use super::super::profile::Limits;
+
+    fn make(media: Value, mut profile: Profile) -> Vec<String> {
+        profile.remote = true;
+        queue(&json!({"playbackSpeed":1.25, "mediaVolume":0}), &media,
+            profile, 2.5, Features { zmq:false, priming:true }, None).unwrap()
+    }
+
+    fn option<'a>(args: &'a [String], key: &str) -> &'a str {
+        &args[args.iter().position(|v| v == key).unwrap() + 1]
+    }
+
+    #[test]
+    fn encoders_honor_real_output_profile_and_manual_bitrate() {
+        let mut p = Profile::from_settings(&json!({"quality":"1080p","videoBitrate":2500}), Encoder::Cpu, Limits::default());
+        for encoder in [Encoder::Nvenc, Encoder::Amf { idr: true }, Encoder::Qsv, Encoder::Cpu] {
+            p.encoder = encoder;
+            let args = make(json!({"combinedUrl":"https://example.test/clip.mp4"}), p);
+            assert_eq!(option(&args, "-c:v"), encoder.codec());
+            assert_eq!(option(&args, "-b:v"), "2500k");
+            assert_eq!(option(&args, "-maxrate"), "2500k");
+            assert_eq!(option(&args, "-level:v"), "4.2");
+            assert_eq!(option(&args, "-g"), "30");
+            assert_eq!(option(&args, "-bf"), "0");
+            assert_eq!(option(&args, "-bsf:a"), "noise=drop='eq(n,0)'");
+            assert_eq!(option(&args, "-pix_fmt"), if encoder == Encoder::Qsv { "nv12" } else { "yuv420p" });
+            assert!(option(&args, "-af").contains("volume@media_volume=0.000"));
+        }
+    }
+
+    #[test]
+    fn split_stream_inputs_seek_together_and_headers_cannot_inject_lines() {
+        let p = Profile::from_settings(&Value::Null, Encoder::Cpu, Limits::default());
+        let args = make(json!({"videoUrl":"https://example.test/v","audioUrl":"https://example.test/a",
+            "audioTrack":9,"headers":{"Origin":"https://example.test","X-Unknown":"hidden","Cookie":"one\r\nBad: header"}}), p);
+        assert!(args.contains(&"1:a:0".to_owned()));
+        assert_eq!(args.iter().filter(|v| *v == "-ss").count(), 2);
+        assert_eq!(args.iter().filter(|v| *v == "-headers").count(), 2);
+        assert_eq!(option(&args, "-headers"), "Origin: https://example.test\r\n");
+        assert!(!args.join(" ").contains("Bad: header"));
+    }
+
+    #[test]
+    fn text_and_bitmap_subtitles_follow_seek_and_platform_escaping() {
+        let p = Profile::from_settings(&Value::Null, Encoder::Cpu, Limits::default());
+        let args = make(json!({"combinedUrl":"https://example.test/a", "audioTrack":2,
+            "subtitle":{"kind":"external","path":"C:\\Tom's [v1], file.srt"}}), p);
+        assert!(args.contains(&"0:a:2".to_owned()));
+        let filter = option(&args, "-vf");
+        assert!(filter.contains(r"C\\:/Tom\\\'s \[v1\]\, file.srt"));
+        assert!(filter.contains("setpts=PTS+2.500/TB"));
+        let args = make(json!({"combinedUrl":"https://example.test/a","subtitle":{"kind":"embedded","index":1,"bitmap":true}}), p);
+        assert!(option(&args, "-filter_complex").contains("[0:s:1]"));
+        let args = make(json!({"audioUrl":"https://example.test/a","hasVideo":false}), p);
+        assert!(args.contains(&"1:V:0".to_string()));
+        assert!(args.contains(&"0:a:0".to_string()));
+        let args = make(json!({"videoUrl":"https://example.test/v","hasAudio":false}), p);
+        assert!(args.contains(&"1:a:0".to_string()));
+    }
+}
