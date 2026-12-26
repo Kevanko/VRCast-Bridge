@@ -46,7 +46,9 @@ KERNEL.OpenProcess.argtypes = (wt.DWORD, wt.BOOL, wt.DWORD)
 KERNEL.OpenProcess.restype = wt.HANDLE
 KERNEL.CloseHandle.argtypes = (wt.HANDLE,)
 KERNEL.QueryProcessCycleTime.argtypes = (wt.HANDLE, c.POINTER(c.c_ulonglong))
+KERNEL.GetProcessTimes.argtypes = (wt.HANDLE, *(c.POINTER(c.c_ulonglong),)*4)
 MIB = 1024 * 1024
+ENCODERS = {}
 
 
 def fetch(url, name, sha256):
@@ -238,6 +240,7 @@ def measure(proc, mode, seconds, title):
     samples = []
     cores = {}
     ticks = {}
+    roles = {}
     cycle_costs = Counter()
     costs = Counter()
     totals = 0
@@ -249,7 +252,13 @@ def measure(proc, mode, seconds, title):
                 t = p.cpu_times()
                 now = t.user+t.system
                 tick = cycles(p.pid)
-                name = p.name().lower()
+                if key not in roles:
+                    name = p.name().lower()
+                    if name == "ffmpeg.exe":
+                        args = p.cmdline()
+                        name += "/encode" if "libx264" in args else "/copy" if "copy" in args else "/aux"
+                    roles[key] = name
+                name = roles[key]
                 if tick is not None:
                     cycle_costs[name] += max(0, tick-ticks.get(key, tick))
                     ticks[key] = tick
@@ -324,6 +333,8 @@ def stream_profile(url, title, root):
                              pacing=[tag for tag in ("realtime", "arealtime", "fps=", "aresample", "scale=")
                                      if any(tag in arg for arg in args)])
                 settings.append(props)
+                if props["pinned"] and props.get("-c:v") == "libx264" and title.endswith("-warm"):
+                    ENCODERS.setdefault(title.split("-")[0], args[1:])
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             pass
     print("PROFILE", title, track, "fps", round(fps,2), "video_kbps", round(rate,1),
@@ -424,6 +435,64 @@ def session(executable, title, env):
         assert not alive and app.returncode == 0
 
 
+def isolated_encoder_trials():
+    # Replay the two encoders with the same synthetic input and the original
+    # output settings. Remove private control endpoints and the surrounding
+    # UI, queues and relays. A fixed number of frames makes the work comparable
+    # even when Windows accounts for short wakeups at different timer ticks.
+    assert ENCODERS.keys() == {"published", "gpui"}
+    for args in ENCODERS.values():
+        assert args.count("-i") == 1 and args[-3:] == ["-f", "mpegts", "pipe:1"]
+        assert os.path.samefile(args[args.index("-i")+1], ROOT / "sample.mp4")
+
+    def replay(source, threads, below_normal, paced):
+        opts = list(ENCODERS[source])
+        for key in ("-vf", "-af"):
+            index = opts.index(key)+1
+            value = opts[index].split(",zmq=")[0].split(",azmq=")[0]
+            if not paced:
+                value = value.replace(",realtime=limit=8", "").replace(",arealtime=limit=8", "")
+            opts[index] = value
+        if "-filter_threads" in opts:
+            opts[opts.index("-filter_threads")+1] = str(threads)
+        else:
+            opts[:0] = ["-filter_threads", str(threads)]
+        count = 300 if paced else 600
+        opts[-3:-3] = ["-frames:v", str(count)]
+        priority = sp.BELOW_NORMAL_PRIORITY_CLASS if below_normal else sp.NORMAL_PRIORITY_CLASS
+        start = time.perf_counter()
+        with sp.Popen([str(ROOT / "ffmpeg.exe"), "-nostats", "-progress", "pipe:2", *opts],
+                      stdout=sp.DEVNULL, stderr=sp.PIPE, creationflags=priority) as child:
+            handle = KERNEL.OpenProcess(0x1000, False, child.pid)
+            assert handle
+            try:
+                try:
+                    _, progress = child.communicate(timeout=40)
+                except sp.TimeoutExpired:
+                    child.kill()
+                    child.wait(timeout=5)
+                    raise RuntimeError("Encoder trial timed out") from None
+                elapsed = time.perf_counter()-start
+                assert child.returncode == 0, child.returncode
+                frames = [int(line[6:]) for line in progress.splitlines() if line.startswith(b"frame=")]
+                assert frames[-1] == count, frames[-1:]
+                ticks = c.c_ulonglong()
+                times = [c.c_ulonglong() for _ in range(4)]
+                assert KERNEL.QueryProcessCycleTime(handle, c.byref(ticks))
+                assert KERNEL.GetProcessTimes(handle, *(c.byref(t) for t in times))
+                cpu = (times[2].value+times[3].value)/10_000_000
+            finally:
+                KERNEL.CloseHandle(handle)
+        print("ENCODE", source, "paced", paced, "filter_threads", threads, "below_normal", below_normal,
+              "frames", count, "seconds", round(elapsed, 2), "cpu_ms_frame", round(cpu*1000/count, 3),
+              "mcycles_frame", round(ticks.value/(1e6*count), 3))
+
+    variants = [("published", 0, False), ("gpui", 1, True), ("gpui", 1, False), ("gpui", 0, False)]
+    for paced, order in [(False, variants), (False, reversed(variants)), (True, variants)]:
+        for variant in order:
+            replay(*variant, paced)
+
+
 def main():
     prerequisites()
     profiles = {key: profile(key) for key in ["published", "gpui"]}
@@ -444,6 +513,7 @@ def main():
             print("CHANGE", tag, phase, {field: round(results["gpui"][phase][field]-results["published"][phase][field], 2)
                   for field in ("tree_uss_mib", "tree_private_mib", "single_core_pct", "mcycles_s")})
     assert not errors, errors
+    isolated_encoder_trials()
 
 
 if __name__ == "__main__":

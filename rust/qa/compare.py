@@ -139,33 +139,61 @@ def region(image):
     sample = image[::max(1, image.shape[0]//48), ::max(1, image.shape[1]//64)]
     bg = np.median(sample, axis=(0, 1))
     # Text and icons are useful landmarks independent of container geometry.
-    ys, xs = np.where(image[:, :, 1] > min(225, max(78, bg[1]+54)))
+    green = image[:, :, 1]
+    ys, xs = np.where(green < bg[1]-54 if bg[1] > 170 else green > min(225, max(78, bg[1]+54)))
     ink = [int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max()), len(xs)] if xs.size else []
     return {'bg': bg.tolist(), 'ink': ink}
+
+
+def best_shift(a, b):
+    # Offset to apply to the native content. Compare high-contrast shapes
+    # inside the same reference bounds, independent of solid background hue.
+    # Leave the actual full-frame difference and pass criteria untouched.
+    rows, cols = a.shape
+    if min(rows, cols) < 10 or rows*cols > 35000:
+        return None
+    y, x = np.where(np.abs(a[3:-3,3:-3]-int(np.median(a[::3,::3]))) >= 46)
+    if len(x) < 20:
+        return None
+    step = max(1, len(x)//400)
+    y, x = y[::step]+3, x[::step]+3
+    dy, dx = np.mgrid[-3:4,-3:4].reshape(2,49,1)
+    errors = np.abs(a[y,x]-b[y-dy,x-dx]).mean(axis=1)
+    index = np.argmin(errors+.15*(abs(dy[:,0])+abs(dx[:,0])))
+    if errors[24]-errors[index] < 2:
+        return None
+    return [int(dx[index,0]), int(dy[index,0]), round(float(errors[24]-errors[index]), 2)]
 
 
 def compare(original, actual, reference_rects, rects, required, detail):
     assert original.shape == actual.shape
     delta = np.abs(original.astype(np.int16) - actual.astype(np.int16))
     diff = delta.max(axis=2)
-    positions, parts, colors = {}, {}, {}
+    positions, parts, colors, shifts = {}, {}, {}, {}
+    if detail:
+        gray = [i[:,:,1].astype(np.int16) for i in [original,actual]]
     for key in required:
         assert key in rects and key in reference_rects, key
     for key in rects.keys() & reference_rects.keys():
         r = reference_rects[key]['r']
         positions[key] = round(max(abs(a-b) for a,b in zip(r,rects[key])), 3)
         x,y,w,h = map(round,r)
-        sub = diff[max(0,y):y+h,max(0,x):x+w]
+        area = np.s_[max(0,y):max(0,y+h),max(0,x):max(0,x+w)]
+        sub = diff[area]
         if sub.size:
             parts[key] = round(float((sub > 24).mean()*100), 3)
             if detail:
-                colors[key] = [region(i[max(0,y):y+h,max(0,x):x+w]) for i in [original,actual]]
+                colors[key] = [region(i[area]) for i in [original,actual]]
+                if parts[key] > 1:
+                    shift = best_shift(*(g[area] for g in gray))
+                    if shift:
+                        shifts[key] = shift
     return {
         'mae': round(float(delta.mean()), 4),
         'different': round(float((diff > 0).mean()*100), 4),
         'over24': round(float((diff > 24).mean()*100), 4),
         'max_geometry_delta': max(positions.values()),
-        'positions': positions, 'regions_over24': parts, 'colors': colors,
+        'positions': positions, 'regions_over24': parts, 'colors': colors, 'shifts': shifts,
         'rects': rects,
         'rgb_mean': [np.round(i.mean((0,1)),2).tolist() for i in [original,actual]],
     }
@@ -202,7 +230,7 @@ def run():
                     # In 0.62.6 the notification takes the main grid row and a
                     # tool download can grow the window beyond its client area.
                     # Keep both raw diffs and separately enforce usable controls.
-                    if name in ('newLink','downloading','update'):
+                    if name in ('newLink','downloading','diskLow','update'):
                         for item in ['toolbar','monitor','openSettings','goLive','queueTab','playerSettings','statusbar']:
                             x,y,rw,rh = frame['rects'][item]
                             assert rw>0 and rh>0 and x>=0 and y>=0 and x+rw<=w+.1 and y+rh<=h+.1, (name,item,x,y,rw,rh)
