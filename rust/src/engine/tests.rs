@@ -190,9 +190,11 @@ async fn preview_pipeline() -> Result<()> {
     ensure!(engine.local_open("file".into(), media.clone()).await.is_err());
     wait_for(&engine,"broadcast",10,|v| v["running"] == true && engine.preview_frame().is_some()
         && v["progress"]["elapsed"].as_f64().is_some_and(|s|s > 0.6)).await?;
+    let pause_start=Instant::now();
     engine.pause().await?;
     let frozen = |v:&Value| v["playback"]["stillReady"] == true && engine.preview_frame().is_some();
     let paused = wait_for(&engine,"air paused",8,frozen).await?;
+    let freeze_ms=pause_start.elapsed().as_millis();
     ensure!(paused["performance"]["events"].as_array().is_some_and(|events|
         events.iter().all(|e| e["kind"] != "pause")), "Current GOP freeze failed");
     for position in [1.1,4.2,0.3,2.5] { engine.seek(position).await?; }
@@ -257,7 +259,7 @@ async fn preview_pipeline() -> Result<()> {
     engine.local_control("stop",0.).await?;
     ensure!(engine.status()["localPreview"].is_null());
     engine.shutdown().await?;
-    println!("PREVIEW 800x450 BGRA, local and HTTP pause/seek, live/private track and subtitle switch, stereo peak={peak:.5}, frozen_frame_mae={mae:.3}");
+    println!("PREVIEW 800x450 BGRA, local and HTTP pause/seek, live/private track and subtitle switch, stereo peak={peak:.5}, frozen_frame_mae={mae:.3}, pause_to_preview_ms={freeze_ms}");
     Ok(())
 }
 

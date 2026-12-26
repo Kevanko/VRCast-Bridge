@@ -55,6 +55,7 @@ impl Bridge{
                         }
                     }else if cmd["keep"]!=true{
                         v.ui=Ui::default();
+                        v.checks.fixture(&cmd["fixture"]["check"]);
                         v.inputs.clear();
                         let fixture=&cmd["fixture"];
                         let status=if fixture["status"].is_object(){fixture["status"].clone()}
@@ -89,8 +90,13 @@ impl Bridge{
         }
         let marks:std::collections::BTreeMap<_,_>=frame.marks.iter().map(|(k,r)|(k,[r.x,r.y,r.w,r.h])).collect();
         let s=&self.ui.status;
+        // Never expose clipboard text to the probe. Check equality only in a
+        // disposable profile after starting the local synthetic stream.
+        let copied=self.desktop.is_some() && self.ui.running() && !self.ui.link().is_empty()
+            && cx.read_from_clipboard().and_then(|item|item.text()).as_deref()==Some(self.ui.link());
         let info=json!({"running":self.ui.running(),"ready":self.ui.ready(),"busy":self.ui.busy,
             "renders":probe.renders,"updates":probe.updates,"software":self.software,
+            "linkVerified":self.checks.passed(),"checking":self.checks.pending(),"linkCopied":copied,
             "queue":self.ui.queue().len(),"frame":self.preview.is_some(),"preview":self.ui.prefs.preview,
             "hasLocal":!self.ui.local_preview.is_empty(),"paused":s["playback"]["paused"],
             "track":self.ui.data["tracks"]["audioTrack"],"subtitles":self.ui.data["tracks"]["subtitle"]["kind"],

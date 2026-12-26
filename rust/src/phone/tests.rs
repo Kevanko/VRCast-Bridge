@@ -162,6 +162,79 @@ async fn browser_assets_discovery_and_stream_are_read_only() {
 }
 
 #[tokio::test]
+async fn successful_pairing_resets_consecutive_errors_but_not_the_shared_budget() {
+    let fixture = Fixture::open().await;
+    for batch in [4, 4, 4, 3] {
+        let valid = fixture.pin().await;
+        // A four-digit value cannot equal a rotating six-digit code.
+        for _ in 0..batch {
+            assert_eq!(fixture.post("/api/pair", json!({"code":"1234"}), "").await.status(), 403);
+        }
+        let status = fixture.post("/api/pair", json!({"code":valid}), "").await.status();
+        assert_eq!(status.as_u16(), if batch == 3 { 429 } else { 200 });
+    }
+}
+
+fn luminance(theme: &str, variable: &str) -> f64 {
+    let value = theme.split_once(&format!("--{variable}:#")).unwrap().1.split(';').next().unwrap();
+    let hex = match value.len() {
+        3 => value.chars().flat_map(|c| [c,c]).collect::<String>(),
+        6 => value.to_owned(),
+        _ => panic!("missing navigation color"),
+    };
+    let linear = |i: usize| {
+        let v = f64::from(u8::from_str_radix(&hex[i..i+2],16).unwrap()) / 255.0;
+        if v <= 0.04045 { v/12.92 } else { ((v+0.055)/1.055).powf(2.4) }
+    };
+    0.2126*linear(0) + 0.7152*linear(2) + 0.0722*linear(4)
+}
+
+#[tokio::test]
+async fn served_navigation_and_theme_changes_reach_an_already_paired_browser() {
+    let fixture = Fixture::open().await;
+    let token = fixture.pair().await;
+    let before = fixture.mock.library.config();
+    let html = fixture.get("/m/", "").await.text().await.unwrap();
+    let script = fixture.get("/m/m.js", "").await.text().await.unwrap();
+    let css = fixture.get("/m/m.css", "").await.text().await.unwrap();
+    let palette = fixture.get("/m/themes.css", "").await.text().await.unwrap();
+    assert_eq!(html.matches("data-tab=").count(), 4);
+    for tab in ["Now","Queue","Links","More"] {
+        let (button, hidden) = if tab == "Now" { (" class=\"on\"", "") } else { ("", " hidden") };
+        assert!(html.contains(&format!("<button data-tab=\"{tab}\"{button}>")));
+        assert!(html.contains(&format!("<section id=\"tab{tab}\" class=\"tab\"{hidden}>")));
+    }
+    assert!(script.contains("t.hidden = t.id !== 'tab' + name"));
+    assert!(script.contains("b.classList.toggle('on', b.dataset.tab === name)"));
+    assert!(script.contains("applyTheme(cfg.theme)"));
+    assert!(css.contains("nav button.on{color:var(--text)}"));
+    assert!(css.contains("nav button.on .ic{color:var(--accent-strong)}"));
+    let mut themes = 0;
+    for rule in palette.split(":root").skip(1) {
+        let theme = rule.split('}').next().unwrap();
+        if !theme.contains("--bg:#") { continue; }
+        themes += 1;
+        let bg = luminance(theme, "bg");
+        let contrast = |color: &str| {
+            let fg = luminance(theme, color);
+            (fg.max(bg)+0.05)/(fg.min(bg)+0.05)
+        };
+        assert!(contrast("text") >= 4.5 && contrast("text") > contrast("faint"));
+        assert!(contrast("accent-strong") >= 3.0 && contrast("faint") >= 4.5);
+    }
+    assert_eq!(themes, 9);
+    assert_eq!(before, fixture.mock.library.config());
+    assert!(fixture.mock.calls.lock().unwrap().is_empty());
+    let mut stream = fixture.get("/api/events", &token).await;
+    assert_eq!(event(&mut stream).await["config"]["theme"], "midnight");
+    fixture.mock.library.configure(json!({"theme":"minimal-light","uiLang":"en"})).await.unwrap();
+    let _ = fixture.mock.events.send(());
+    let changed = event(&mut stream).await;
+    assert_eq!(changed["config"]["theme"], "minimal-light");
+    assert_eq!(changed["config"]["uiLang"], "en");
+}
+
+#[tokio::test]
 async fn one_time_pairing_sanitized_controls_revocation_and_sse() {
     let fixture = Fixture::open().await;
     let pin = fixture.pin().await;

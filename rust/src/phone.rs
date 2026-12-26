@@ -7,6 +7,8 @@ mod view;
 
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, target_os = "linux"))]
+mod pipeline;
 
 use std::convert::Infallible;
 use std::future::Future;
@@ -277,8 +279,12 @@ async fn remote<S: Control>(State((phone, service)): State<(Phone, S)>, req: Req
         ("POST", "/api/queue/upload") => return media::upload(&phone, device, req, &service).await,
         ("GET", "/api/collections/folder") => return Json(json!({"ok":true})).into_response(),
         ("GET", "/api/collections") => {
-            let view = service.status();
-            return Json(view::response(&path, &view["collections"], &view)).into_response();
+            // The compact status omits duration and artwork. Ask the same
+            // read-only library view as the desktop collection chooser.
+            let Ok(lists) = phone.0.library.request("GET", &path, json!({})).await
+                else { return operation_failed(&path) };
+            if !phone.valid(&device) { return phone.unauthenticated(); }
+            return Json(view::response(&path, &lists, &Value::Null)).into_response();
         }
         _ => {}
     }
@@ -292,7 +298,8 @@ async fn remote<S: Control>(State((phone, service)): State<(Phone, S)>, req: Req
     let Ok(result) = service.execute(&method, &path, body).await else { return operation_failed(&path) };
     if !phone.valid(&device) { return phone.unauthenticated(); }
     let data = view::response(&path, &result, &service.status());
-    let code = if method == "POST" && path == "/api/queue" && result.get("added").is_some() {
+    let code = if method == "POST" && (path == "/api/collections"
+        || path == "/api/queue" && result.get("added").is_some()) {
         StatusCode::CREATED
     } else { StatusCode::OK };
     (code, Json(data)).into_response()

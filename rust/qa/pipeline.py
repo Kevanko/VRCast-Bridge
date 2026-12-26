@@ -216,12 +216,14 @@ def run():
         app.wait('decoder closed', lambda f, s: not s['hasLocal'] and not s['frame'] and not s['preview'])
         app.click('goLive')
         app.wait('broadcast begins', lambda f, s: s['running'] and s['elapsed'] is not None and s['elapsed'] > .4)
+        app.wait('exact viewer link on disposable clipboard', lambda f,s:s['linkCopied'])
         viewer = build_opener(ProxyHandler({}))
         with viewer.open(f'http://127.0.0.1:{port}/stream/live.m3u8',timeout=5) as response:
             assert b'.ts' in response.read(65000)
         begin = app.frame()['state']
         time.sleep(6)
         app.paint_stats(begin,6,'live')
+        app.wait('automatic stream verification', lambda f,s:s['linkVerified'] and not s['checking'],24)
         app.click('togglePause')
         app.wait('on-air pause', lambda f, s: s['paused'] and s['running'])
         app.click('trackAudio')

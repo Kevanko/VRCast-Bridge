@@ -51,6 +51,15 @@ impl Bridge {
             if l.short{96.}else{108.}
         }else{0.};
         l=Layout::new(w,h,deck_height);
+        let banner=crate::links::changed_link(ui).is_some();
+        if banner{
+            let shift=53.;
+            l.toolbar=l.toolbar.offset(0.,shift);
+            for area in [&mut l.stage,&mut l.side,&mut l.player]{
+                area.y+=shift;
+                area.h=(area.h-shift).max(0.);
+            }
+        }
         let p=f.palette;
         f.fill(l.window,0.,p.bg);
         if ui.prefs.ambient{self.ambient.paint(&mut f,l.player);}
@@ -80,6 +89,7 @@ impl Bridge {
         self.monitor(&mut f,l);
         self.deck(&mut f,l);
         self.sidebar(&mut f,l);
+        if banner{crate::links::changed_banner(&self.ui,&mut f,l.window.row(l.top.bottom(),53.));}
         f.scale=user_scale.min(1.);
         let logs_width=if f.english || f.scale!=1.{46.+f.measure("Журнал",12.,500.)}else{89.};
         let logs=rect(l.footer.right()-logs_width-12.,l.footer.cy()-12.5,logs_width,26.);
@@ -232,16 +242,18 @@ impl Bridge {
         let active=if self.ui.running(){&perf["outputProfile"]}else{&perf["desiredProfile"]};
         let q=self.ui.quality();
         let label=format!("{} · {}",string(&active["quality"],&format!("{}p",q.height)),active["fps"].as_u64().unwrap_or(q.fps));
-        let extra=if l.narrow{0.}else if f.english || f.scale!=1.{f.measure("Качество",13.,500.)+8.}else{68.};
+        let small=l.narrow || (l.window.w<=1400. && self.ui.running() && self.checks.visible());
+        let extra=if small{0.}else if f.english || f.scale!=1.{f.measure("Качество",13.,500.)+8.}else{68.};
         let width=(if label=="720p · 60" && f.scale==1.{57.}else{f.measure(&label,13.,600.)})+extra+52.;
         let b=l.toolbar.end(width).centered(width,40.);
         f.hit("playerSettings",b,Role::Button,true,"Что уходит в эфир");
         f.button_bg(b,10.,f.hover=="playerSettings");
-        if !l.narrow{f.text(b.col(15.,extra),"Качество",13.,500.,p.muted);}
+        if !small{f.text(b.col(15.,extra),"Качество",13.,500.,p.muted);}
         let text=b.skip(15.+extra).trim(37.);
         f.mark("qualityLabel",text.centered(text.w,13.*f.scale));
         f.text(text.inset(-1.,0.),&label,13.,600.,p.text);
         f.icon(b.col(width-29.,14.),"chevron",14.,p.muted);
+        self.check_toggle(f,l,b);
     }
 
     fn monitor(&mut self,f:&mut Frame,l:Layout){

@@ -149,7 +149,7 @@ impl Frame {
         // The shipping desktop uses these anchors for popup placement.
         // Only the hosted comparison harness needs every other rectangle.
         #[cfg(not(feature="qa"))]
-        if !matches!(id,"speedSelect"|"loopSelect"|"collectionButton"|"linkbar"){return;}
+        if !matches!(id,"speedSelect"|"loopSelect"|"collectionButton"|"linkbar"|"checkChip"){return;}
         let mapped=self.transform.map(r);
         self.marks.insert(id.to_string(),mapped);
     }

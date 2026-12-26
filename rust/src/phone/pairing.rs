@@ -22,7 +22,7 @@ const MAX_CLIENTS: usize = 20;
 #[derive(Default)]
 pub(super) struct Pairing {
     current: Option<(String, Instant)>,
-    failures: VecDeque<(IpAddr, Instant)>,
+    failures: VecDeque<(Option<IpAddr>, Instant)>,
 }
 
 impl Pairing {
@@ -43,7 +43,15 @@ impl Pairing {
 
     fn limited(&mut self, peer: IpAddr) -> bool {
         self.failures.retain(|(_, at)| at.elapsed() < WINDOW);
-        self.failures.len() >= 15 || self.failures.iter().filter(|(ip, _)| *ip == peer).count() >= 5
+        self.failures.len() >= 15 || self.failures.iter().filter(|(ip, _)| *ip == Some(peer)).count() >= 5
+    }
+
+    fn accepted(&mut self, peer: IpAddr) {
+        // A successful pairing clears that peer's consecutive failures.
+        // Keep the five-minute global counter independent, just like 0.62.
+        for (ip, _) in &mut self.failures {
+            if *ip == Some(peer) { *ip = None; }
+        }
     }
 }
 
@@ -126,7 +134,7 @@ impl Phone {
         });
         if !enabled { return Err((StatusCode::FORBIDDEN, "Пульт выключен.")); }
         if !one_use && !stable {
-            pairing.failures.push_back((ip, Instant::now()));
+            pairing.failures.push_back((Some(ip), Instant::now()));
             return Err((StatusCode::FORBIDDEN, if has_pin { "Неверный PIN." }
                 else { "Неверный код. Он показан в настройках программы на ПК." }));
         }
@@ -144,6 +152,7 @@ impl Phone {
         paired.insert(0, device);
         self.save(paired).await.map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR,"Не удалось сохранить привязку."))?;
         pairing.rotate();
+        pairing.accepted(ip);
         Ok(json!({"token":token}))
     }
 
@@ -207,9 +216,11 @@ mod tests {
         state.current.as_mut().unwrap().1 = Instant::now() - LIFE;
         assert_ne!(state.code(), original);
         let peer = IpAddr::V4(Ipv4Addr::LOCALHOST);
-        for _ in 0..5 { state.failures.push_back((peer, Instant::now())); }
+        for _ in 0..5 { state.failures.push_back((Some(peer), Instant::now())); }
         assert!(state.limited(peer));
-        for n in 2..12 { state.failures.push_back((IpAddr::from([192,168,0,n]), Instant::now())); }
+        state.accepted(peer);
+        assert!(!state.limited(peer));
+        for n in 2..12 { state.failures.push_back((Some(IpAddr::from([192,168,0,n])), Instant::now())); }
         assert!(state.limited(IpAddr::from([10,0,0,1])));
         for (_, at) in &mut state.failures { *at = Instant::now() - WINDOW; }
         assert!(!state.limited(peer));

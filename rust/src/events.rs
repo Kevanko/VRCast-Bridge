@@ -226,7 +226,8 @@ impl Bridge{
         if let Some(desktop)=&self.desktop{
             let revision=body["_revision"].as_u64();
             if desktop.commands.try_send((method.into(),path.into(),body)).is_err(){
-                if let Some(rev)=revision{self.ui.acknowledge(rev);}
+                if path=="/api/config" && let Some(rev)=revision{self.ui.acknowledge(rev);}
+                if path=="/api/link/check"{self.checks.reset();}
                 if path=="/native/tracks"{self.ui.data["trackSaving"]=false.into();}
                 if matches!(path,"/api/queue/inspect"|"/api/queue"){self.ui.data["adding"]=false.into();}
                 self.ui.notice("Пожалуйста, дождитесь завершения предыдущей команды.",true);
@@ -368,6 +369,12 @@ impl Bridge{
             "heroAdd"=>self.add_url("heroUrl"),
             "addButton"=>self.add_url("mediaUrl"),
             "copyUrl"=>self.copy(self.ui.link().to_owned(),cx),
+            "linkChangedClose"|"linkChangedCopy"=>{
+                if let Some(at)=crate::links::changed_link(&self.ui){
+                    if id=="linkChangedCopy"{self.copy(self.ui.link().to_owned(),cx);}
+                    self.ui.prefs.link_changed_seen=at;
+                }
+            }
             "questCopy"=>self.copy(string(&self.ui.status["delivery"]["quest"]["url"],"").into(),cx),
             "phoneLinkCopy"=>self.copy(string(&self.ui.data["phoneUrl"],"").into(),cx),
             "playerSettings"=>self.ui.toggle_panel(Panel::Quality),
@@ -405,8 +412,9 @@ impl Bridge{
                 self.commit_field(cx);self.flush();
                 if self.ui.tab==Tab::Screen{self.post("/api/start/screen",json!({}));}
                 else{self.post("/api/start/queue",json!({"id":self.ui.selected}));}
+                if id=="goLive" && self.ui.busy{self.checks.launch(self.ui.running());}
             },
-            "stopLive"=>self.post("/api/stop",json!({})),
+            "stopLive"=>{self.checks.reset();self.post("/api/stop",json!({}));}
             "togglePause" if !self.ui.running()=>self.post("/native/control-local",json!({"action":"toggle"})),
             "togglePause"=>self.post("/api/playback",json!({"action":if self.ui.status["playback"]["paused"]==true{"resume"}else{"pause"}})),
             "previousTrack"|"nextTrack" if !self.ui.running()=>{
@@ -441,7 +449,11 @@ impl Bridge{
                     self.ui.notice("Не нашёл карту с интернетом мимо VPN — выберите вручную",true);
                 }
             }
-            "deliveryCheck"=>self.post("/api/link/check",json!({})),
+            "deliveryCheck"|"checkAgain"=>{
+                if id=="deliveryCheck"{self.ui.close();}
+                self.check_now();
+            }
+            "checkChip"=>self.ui.toggle_panel(Panel::Check),
             "testTunnels"=>self.post("/api/tunnels/test",json!({})),
             "serverSpeedTest"=>self.post("/api/servers/speedtest",json!({})),
             "directAccess"|"muteLocalApp"=>self.configure(json!({(id):self.ui.config()[id]!=true}),cx),

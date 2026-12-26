@@ -315,7 +315,9 @@ pub(super) fn input(args: &mut Vec<String>, media: &Value, path: &str, position:
         bail!("Неподдерживаемый тип источника.");
     }
     if position > 0.0 && media["live"] != true {
-        push(args, &["-ss", &format!("{position:.3}")]);
+        // A 30/60-fps boundary rarely lands on an exact millisecond. Seeking
+        // even slightly past it can discard the first video frame of a cut.
+        push(args, &["-ss", &format!("{position:.6}")]);
     }
     if remote {
         let fields = headers(media);
@@ -377,9 +379,13 @@ pub(super) fn queue(
     // muxer's late-frame duplication heuristic.
     let mut tail = format!("settb=AVTB,setpts@media_pts='{}',fps=fps={}:round=near",
         pts_expression(tempo),p.fps);
-    let mut af = format!(
-        "aresample=48000:async=1000:first_pts=0,atempo@media_tempo={tempo},volume@media_volume={volume:.3},alimiter=limit=0.97:level=disabled:latency=1,asetpts=N/SR/TB"
-    );
+    // At nominal speed WSOLA can still shorten leading silence and offset
+    // the first cue. Keep it only for non-unit speed or hot tempo commands.
+    let mut af = String::from("aresample=48000:async=1000:first_pts=0");
+    if tempo!=1. || control.is_some() {
+        af.push_str(&format!(",atempo@media_tempo={tempo}"));
+    }
+    af.push_str(&format!(",volume@media_volume={volume:.3},alimiter=limit=0.97:level=disabled:latency=1,asetpts=N/SR/TB"));
     if media["live"] != true {
         // Pace both tracks before encoding. A full OS pipe is still a
         // hard bound, but should not be the normal way to throttle workers.
@@ -401,7 +407,9 @@ pub(super) fn queue(
     } else {
         if use_sub && let Some(filter) = subtitles(media, &path) {
             if position > 0.0 {
-                vf.push_str(&format!(",setpts=PTS+{position:.3}/TB,{filter},setpts=PTS-STARTPTS"));
+                // Render at file time, then restore the incoming timeline.
+                // STARTPTS would erase a legitimate late video track.
+                vf.push_str(&format!(",settb=AVTB,setpts=PTS+{position:.6}/TB,{filter},setpts=PTS-{position:.6}/TB"));
             } else {
                 vf.push_str(&format!(",{filter}"));
             }
@@ -427,6 +435,20 @@ mod tests {
 
     fn option<'a>(args: &'a [String], key: &str) -> &'a str {
         &args[args.iter().position(|v| v == key).unwrap() + 1]
+    }
+
+    #[tokio::test]
+    async fn seek_precision_and_neutral_tempo_preserve_the_clock() {
+        let p=Profile::from_settings(&Value::Null, Encoder::Cpu, Limits::default());
+        let media=json!({"combinedUrl":"https://example.test/clip.mp4"});
+        let build=|speed,control|queue(&json!({"playbackSpeed":speed}),&media,p,53./30.,
+            Features::default(),control).unwrap();
+        let plain=build(1.,None);
+        assert_eq!(option(&plain,"-ss"),"1.766667");
+        assert!(!option(&plain,"-af").contains("atempo"));
+        assert!(option(&build(0.5,None),"-af").contains("atempo@media_tempo=0.5"));
+        let hot=build(1.,Some(Control::allocate().await.unwrap()));
+        assert!(option(&hot,"-af").contains("atempo@media_tempo=1,"));
     }
 
     #[test]
@@ -470,7 +492,8 @@ mod tests {
         assert!(filter.contains("fps=fps=60:round=near,realtime=limit=8"));
         assert!(option(&args,"-af").ends_with(",arealtime=limit=8"));
         assert!(filter.contains(r"C\\:/Tom\\\'s \[v1\]\, file.srt"));
-        assert!(filter.contains("setpts=PTS+2.500/TB"));
+        assert!(filter.contains("setpts=PTS+2.500000/TB"));
+        assert!(filter.contains("setpts=PTS-2.500000/TB"));
         let args = make(json!({"combinedUrl":"https://example.test/a","subtitle":{"kind":"embedded","index":1,"bitmap":true}}), p);
         assert!(option(&args, "-filter_complex").contains("[0:s:1]"));
         let args = make(json!({"audioUrl":"https://example.test/a","hasVideo":false}), p);

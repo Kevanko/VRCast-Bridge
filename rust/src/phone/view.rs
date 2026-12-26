@@ -54,6 +54,65 @@ fn collections(value: &Value) -> Value {
     json!({"active":string(&value["active"]), "collections":lists})
 }
 
+fn numeric(value: &Value, names: &[&str]) -> Value {
+    let mut out = fields(value, names);
+    if let Some(fields) = out.as_object_mut() {
+        fields.retain(|_, v| v.is_number() || v.is_boolean() || v.is_null());
+    }
+    out
+}
+
+fn measurement(test: &Value) -> Value {
+    if !test.is_object() { return Value::Null; }
+    let mut out = numeric(test, &["running","kbps","ttfbMs","at"]);
+    if !string(&test["error"]).is_empty() {
+        // Native errors may carry an address or a tool path.
+        out["error"] = "Не удалось измерить скорость.".into();
+    }
+    out
+}
+
+fn tunnel(tunnel: &Value) -> Value {
+    let mut view = fields(tunnel, &["state","provider","serves","verifying","expiresInMinutes"]);
+    view["url"] = url(&tunnel["url"], false).into();
+    view["ready"] = (tunnel["ready"] == true).into();
+    let providers = ["cloudflare","serveo","pinggy"];
+    view["speeds"] = numeric(&tunnel["speeds"], &providers);
+    let test = &tunnel["test"];
+    let mut results = json!({});
+    for key in providers {
+        if test["results"][key].is_object() {
+            results[key] = measurement(&test["results"][key]);
+        }
+    }
+    let current = string(&test["current"]);
+    let current = if current == "all" || providers.contains(&current) { current } else { "" };
+    view["test"] = json!({"running":test["running"] == true,"current":current,"results":results});
+    view["metrics"] = if tunnel["metrics"].is_object() {
+        numeric(&tunnel["metrics"], &["checkedAt","segmentMs","throughputMbps","durationSec",
+            "audienceLatencySec","audienceLatencyMaxSec"])
+    } else { Value::Null };
+    view
+}
+
+/// The mobile browser rewrites 127.0.0.1 to its LAN host. A desktop RTSP
+/// listener restricted to loopback would become an unreachable LAN link.
+/// The same phone listener already serves read-only HLS when LAN is on.
+fn player(value: &Value, lan_rtsp: bool) -> String {
+    let link = url(&value["playbackUrl"], false);
+    if !lan_rtsp && Url::parse(&link).is_ok_and(|parsed| {
+        matches!(parsed.scheme(), "rtsp" | "rtspt") && parsed.host_str() == Some("127.0.0.1")
+    }) {
+        let fallback = url(&value["localPlaybackUrl"], false);
+        if Url::parse(&fallback).is_ok_and(|parsed| parsed.scheme() == "http"
+            && parsed.host_str() == Some("127.0.0.1") && parsed.path() == "/stream/live.m3u8") {
+            return fallback;
+        }
+        return String::new();
+    }
+    link
+}
+
 pub(super) fn status(value: &Value) -> Value {
     let mut view = fields(value, &["appVersion","port","running","activeKind","currentId","linkReady"]);
     let config = &value["config"];
@@ -61,7 +120,7 @@ pub(super) fn status(value: &Value) -> Value {
         "quality","fps","mediaQuality","mediaFps","videoBitrate","encoderMode",
         "theme","uiLang","uiFont","mediaVolume","loopMode","playbackSpeed"]);
     settings["servers"] = Value::Array(items(&config["servers"]).iter()
-        .map(|s| fields(s, &["id","name","reachable","permanentLink"])).collect());
+        .map(|s| fields(s, &["id","name","reachable","permanentLink","owner"])).collect());
     view["config"] = settings;
     view["queue"] = rows(&value["queue"]);
     view["collections"] = collections(&value["collections"]);
@@ -70,17 +129,24 @@ pub(super) fn status(value: &Value) -> Value {
         fields(&value["progress"], &["elapsed","duration","buffered"])
     } else { Value::Null };
     let perf = &value["performance"];
-    let mut performance = fields(perf, &["pendingProfile","bitrateLimited","targetBitrateKbps","remoteBudgetKbps"]);
+    let mut performance = numeric(perf, &["pendingProfile","bitrateLimited","targetBitrateKbps",
+        "remoteBudgetKbps","remoteCapacityKbps","remoteBacklogSec"]);
+    performance["remoteSpeedTest"] = measurement(&perf["remoteSpeedTest"]);
     for prop in ["outputProfile", "desiredProfile"] {
         performance[prop] = if perf[prop].is_object() { fields(&perf[prop], &["quality","fps","bitrateKbps"]) }
             else { Value::Null };
     }
     view["performance"] = performance;
-    let lan: Vec<_> = items(&value["rtsp"]["lanUrls"]).iter().map(|v| url(v, false))
-        .filter(|s| !s.is_empty()).collect();
-    view["rtsp"] = json!({"lanUrls":lan, "live":value["rtsp"]["live"] == true});
-    view["playbackUrl"] = url(&value["playbackUrl"], false).into();
-    view["tunnel"] = json!({"url":url(&value["tunnel"]["url"], false), "ready":value["tunnel"]["ready"] == true});
+    let rtsp = &value["rtsp"];
+    let live = rtsp["live"] == true;
+    let lan: Vec<_> = items(&rtsp["lanUrls"]).iter().map(|v| url(v, false))
+        .filter(|s| live && !s.is_empty()).collect();
+    view["playbackUrl"] = player(value, !lan.is_empty()).into();
+    let remote = if rtsp["remote"].is_object() {
+        numeric(&rtsp["remote"], &["configured","reachable","pushing","live","channelRejected"])
+    } else { Value::Null };
+    view["rtsp"] = json!({"lanUrls":lan,"live":live,"remote":remote});
+    view["tunnel"] = tunnel(&value["tunnel"]);
     view["stream"] = fields(&value["stream"], &["ready","state","segmentCount"]);
     view["delivery"] = fields(&value["delivery"], &["mode","phase","ready","auto","friendsCanSee"]);
     view
@@ -156,6 +222,54 @@ impl Phone {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_phone_gets_hls_instead_of_an_inaccessible_loopback_rtsp_port() {
+        let mut raw = json!({
+            "playbackUrl":"rtspt://127.0.0.1:8554/live",
+            "localPlaybackUrl":"http://127.0.0.1:8553/stream/live.m3u8",
+            "rtsp":{"live":true,"lanUrls":[]}
+        });
+        assert_eq!(status(&raw)["playbackUrl"], raw["localPlaybackUrl"]);
+        raw["rtsp"]["lanUrls"] = json!(["rtspt://192.168.10.11:8554/live"]);
+        assert_eq!(status(&raw)["playbackUrl"], raw["playbackUrl"]);
+        raw["rtsp"]["live"] = false.into();
+        let view = status(&raw);
+        assert_eq!(view["playbackUrl"], raw["localPlaybackUrl"]);
+        assert_eq!(view["rtsp"]["lanUrls"], json!([]));
+        raw["localPlaybackUrl"] = "http://127.0.0.1:8553/api/status".into();
+        assert_eq!(status(&raw)["playbackUrl"], "");
+        for link in ["https://public.invalid/stream/live.m3u8", "rtspt://public.invalid:8554/channel"] {
+            raw["playbackUrl"] = link.into();
+            assert_eq!(status(&raw)["playbackUrl"], link);
+        }
+    }
+
+    #[test]
+    fn paired_diagnostics_keep_measurements_without_tool_paths_or_stream_secrets() {
+        let raw = json!({
+            "performance":{"remoteSpeedTest":{"running":false, "kbps":3600,"ttfbMs":77,
+                "error":"private-path", "server":"private-host"},"remoteBacklogSec":0.25},
+            "tunnel":{"test":{"running":true,"current":"all","results":{
+                "cloudflare":{"kbps":5000,"ttfbMs":250,"path":"private-tool"},
+                "serveo":{"error":"private-service"},"pinggy":{"kbps":"private-name"},
+                "private-host":{"kbps":123}}},
+                "speeds":{"cloudflare":7000,"private-service":123},
+                "metrics":{"audienceLatencySec":2.5,"address":"private-host"}},
+            "rtsp":{"remote":{"live":true,"pushing":true,"url":"rtspt://private-host/secret"}},
+            "config":{"servers":[{"id":"a","owner":"Bridge","user":"private-user"}]}
+        });
+        let safe = status(&raw);
+        assert!(!safe.to_string().contains("private"));
+        assert_eq!(safe["config"]["servers"][0]["owner"], "Bridge");
+        assert_eq!(safe["performance"]["remoteSpeedTest"]["kbps"], 3600);
+        assert_eq!(safe["performance"]["remoteBacklogSec"], 0.25);
+        assert_eq!(safe["tunnel"]["test"]["results"]["cloudflare"]["ttfbMs"], 250);
+        assert!(safe["tunnel"]["test"]["results"]["serveo"]["error"].is_string());
+        assert_eq!(safe["tunnel"]["speeds"]["cloudflare"], 7000);
+        assert_eq!(safe["tunnel"]["metrics"]["audienceLatencySec"], 2.5);
+        assert_eq!(safe["rtsp"]["remote"]["live"], true);
+    }
 
     #[test]
     fn local_paths_credentials_and_admin_settings_never_enter_a_mobile_snapshot() {

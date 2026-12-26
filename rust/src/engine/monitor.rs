@@ -168,7 +168,7 @@ impl Monitor {
             owner: Weak::new(), generation:0, tools:self.tools.clone(), stream:self.stream.clone(),
             events:self.events.clone(), clip:Some(clip), paused:false, sound:true,
         };
-        decoder.decode(true, Some(&device)).await?;
+        decoder.decode(true, Some(&device), None).await?;
         Ok(device.peak())
     }
 
@@ -287,7 +287,11 @@ impl Monitor {
         let worker = if p.capture && !p.live {
             self.runtime.spawn(job.capture(p.target.clone()))
         } else {
-            self.runtime.spawn(job.run())
+            // A pause can publish its only fresh IDR synchronously after
+            // this method returns. Subscribe before scheduling the decoder
+            // or it can miss the frame and wait for the next 400 ms GOP.
+            let input=p.live.then(||self.stream.subscribe());
+            self.runtime.spawn(job.run(input))
         };
         p.decoder = Some(AbortOnDropHandle::new(worker));
     }
@@ -399,7 +403,7 @@ impl Decoder {
         }
     }
 
-    async fn run(self) {
+    async fn run(self, mut input: Option<broadcast::Receiver<Bytes>>) {
         let source = self.clip.as_ref();
         let video = source.is_none_or(|c| c.video);
         let speaker = if self.sound {
@@ -429,7 +433,7 @@ impl Decoder {
                 sleep(Duration::from_secs_f64((c.duration-c.position).min(31_536_000.))).await;
                 break Ok(());
             }
-            let result = self.decode(video, speaker.as_ref()).await;
+            let result = self.decode(video, speaker.as_ref(), input.take()).await;
             if result.is_ok() || source.is_some() || retries >= 2 { break result; }
             retries += 1;
             sleep(Duration::from_millis(300)).await;
@@ -447,7 +451,8 @@ impl Decoder {
         });
     }
 
-    async fn decode(&self, video: bool, speaker: Option<&audio::Speaker>) -> Result<()> {
+    async fn decode(&self, video: bool, speaker: Option<&audio::Speaker>,
+        subscribed: Option<broadcast::Receiver<Bytes>>) -> Result<()> {
         let mut command = self.tools.ffmpeg();
         command.args(["-hide_banner","-nostdin","-nostats","-loglevel","quiet",
             "-filter_threads","1","-filter_complex_threads","1","-threads","1"]);
@@ -461,7 +466,7 @@ impl Decoder {
             None => {
                 command.stdin(Stdio::piped()).args(["-fflags","+discardcorrupt",
                     "-probesize","300000","-analyzeduration","150000","-f","mpegts","-i","pipe:0"]);
-                Some(self.stream.subscribe())
+                Some(subscribed.unwrap_or_else(||self.stream.subscribe()))
             }
         };
         if video {
@@ -511,7 +516,10 @@ impl Decoder {
                         if unit.len() < 3*188 || unit[1] & 31 != 0 || unit[2] != 0 { continue; }
                         synced = true;
                     }
-                    if stdin.write_all(&unit).await.is_err() { break; }
+                    // This unit starts with PAT/PMT and contains a whole
+                    // independent video picture. EOF completes demux probing
+                    // immediately. No second GOP or silent audio is needed.
+                    if stdin.write_all(&unit).await.is_err() || self.paused { break; }
                 }
             }
             Ok::<_, anyhow::Error>(())

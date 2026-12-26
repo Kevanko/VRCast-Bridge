@@ -1,5 +1,5 @@
 use crate::{
-    Bridge,geometry::{Layout,rect},model::{Panel,string},painting::{Button,Frame,Role},
+    Bridge,geometry::{Layout,rect},model::{Panel,string},painting::{Frame,Role},
 };
 use gpui::Context;
 use serde_json::{Value,json};
@@ -141,25 +141,5 @@ impl Bridge{
             }
             return;
         }
-        let data=&self.ui.data;
-        let rename=string(&data["confirm"]["action"],"").starts_with("rename");
-        let (id,heading,desc,ok,cancel,submit)=match panel{
-            Panel::Confirm=>("confirmDialog",string(&data["confirm"]["title"],"Точно?"),string(&data["confirm"]["detail"],""),
-                string(&data["confirm"]["ok"],"Удалить"),"Отмена","confirmOk"),
-            Panel::Update=>("updateDialog","Новая версия",string(&self.ui.status["update"]["notes"],""),"Обновить","Позже","applyUpdate"),
-            Panel::Server=>("serverDialog","Сервер","Постоянная ссылка","Сохранить","Отмена","saveServer"),
-            Panel::Add=>("addDialog",string(&data["inspect"]["title"],"Добавить в очередь"),string(&data["inspect"]["message"],""),"Добавить","Отмена","addConfirm"),
-            _=>("checkMenu","Проверка ссылки",string(&data["message"],""),"Проверить снова","Закрыть","deliveryCheck"),
-        };
-        let r=l.window.centered(480.,if rename{198.}else{178.});
-        f.popup(id,r,panel,self.ui.panel_elapsed(),self.ui.closing);
-        let b=r.inset(21.,21.);
-        f.text(b.row(0.,24.),heading,16.,700.,p.text);
-        if rename{
-            self.inputs.entry("renameField".into()).or_default().paint(f,"renameField",b.row(42.,40.),"Название",14.);
-        }else{f.paragraph(b.row(36.,54.),desc,13.,400.,18.,p.soft,false);}
-        let actions=b.row(b.h-36.,36.);
-        f.button("confirmCancel",actions.col(b.w-252.,112.),"",cancel,Button::Normal,true,"");
-        f.button(submit,actions.end(132.),"",ok,if panel==Panel::Confirm&&!rename{Button::Danger}else{Button::Primary},true,"");
     }
 }

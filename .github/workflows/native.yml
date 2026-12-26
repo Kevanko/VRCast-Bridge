@@ -300,6 +300,9 @@ jobs:
       - name: Collection switch and missing source while broadcasting
         if: always() && steps.media.outcome == 'success'
         run: cargo test --locked --lib service::tests::collection_playback_pipeline -- --ignored --exact --nocapture
+      - name: Pair an isolated phone and control the actual media service
+        if: always() && steps.media.outcome == 'success'
+        run: cargo test --locked --lib phone::pipeline::paired_http_playback_pipeline -- --ignored --exact --nocapture
       - name: Decode matching video and audio cues over RTSP and delayed HLS
         if: always() && steps.media.outcome == 'success'
         run: cargo test --locked --lib engine::tests::av_sync_pipeline -- --ignored --nocapture

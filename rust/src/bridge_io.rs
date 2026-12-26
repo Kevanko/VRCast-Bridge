@@ -174,7 +174,12 @@ impl Bridge{
         if running!=self.ui.running(){
             self.replace_image(None,cx);
             self.started=Instant::now();
+            if !self.ui.running(){
+                self.checks.reset();
+                if self.ui.panel==Panel::Check{self.ui.close();}
+            }
         }
+        self.check_progress(cx);
         let version=string(&self.ui.status["update"]["version"],"");
         if !self.ui.running() && self.ui.panel==Panel::None && self.ui.status["update"]["available"]==true
             && !version.is_empty() && version!=self.ui.prefs.skip_version
@@ -210,9 +215,17 @@ impl Bridge{
             self.finish_server(path,reply.result,cx);
             return;
         }
-        if path.starts_with("/api/start/"){self.ui.busy=false;}
+        if path=="/api/link/check"{
+            self.check_done(reply.revision,reply.result);
+            return;
+        }
+        if path.starts_with("/api/start/"){
+            self.ui.busy=false;
+            if reply.result.is_ok(){self.checks.accepted();self.check_progress(cx);}
+            else{self.checks.reset();}
+        }
         if path=="/native/tracks"{self.ui.data["trackSaving"]=false.into();}
-        if let Some(rev)=reply.revision{self.ui.acknowledge(rev);}
+        if path=="/api/config" && let Some(rev)=reply.revision{self.ui.acknowledge(rev);}
         let result=match reply.result{
             Ok(data)=>data,
             Err(error)=>{
@@ -292,11 +305,6 @@ impl Bridge{
                 self.ui.expand.remove("addServerToggle");
                 for key in ["serverName","serverHost","serverKey","serverPassword"]{self.inputs.remove(key);}
                 self.ui.notice("Сервер подключён",false);
-            }
-            "/api/link/check"=>{
-                self.ui.data["message"]=result["message"].clone();
-                self.ui.data["check"]=result;
-                self.ui.open(Panel::Check);
             }
             "/api/config"=>{
                 if self.ui.panel==Panel::Settings && self.ui.section=="setPhone"{

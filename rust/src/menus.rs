@@ -63,6 +63,7 @@ impl Bridge {
             Panel::Quality=>self.quality_menu(f,l),
             Panel::Delivery=>self.delivery_menu(f,l),
             Panel::Collections=>self.collection_menu(f),
+            Panel::Check=>self.check_menu(f,l),
             Panel::Settings=>self.settings(f),
             Panel::Logs=>{
                 let logs=ui.status["logs"].as_array().or_else(||ui.data["logs"].as_array());

@@ -39,6 +39,7 @@ pub struct Preferences {
     pub ambient:bool,pub preview:bool,pub muted:bool,pub hide_hint:bool,
     pub bounds:Option<[f32;4]>,pub maximized:bool,
     pub skip_version:String,pub snooze_until:i64,
+    pub link_changed_seen:u64,
 }
 
 impl Default for Preferences {
@@ -46,7 +47,7 @@ impl Default for Preferences {
         Self{
             theme:"midnight".into(),font:String::new(),scale:1., lang:"auto".into(),
             ambient:false,preview:false,muted:true,hide_hint:false,bounds:None,maximized:false,
-            skip_version:String::new(),snooze_until:0,
+            skip_version:String::new(),snooze_until:0,link_changed_seen:0,
         }
     }
 }
@@ -195,7 +196,7 @@ impl Ui {
         self.pressed.clear();
         self.hover.clear();
         if self.section.is_empty(){self.section="setNet".into();}
-        self.scroll.remove("panel");
+        self.scroll.remove("panelScroll");
     }
     pub fn close(&mut self){
         if self.panel.dialog() && !self.closing && self.animation_ms.is_none(){

@@ -37,7 +37,8 @@ fn mime(path: &Path) -> &'static str {
         "mp3" => "audio/mpeg",
         "m4a" => "audio/mp4",
         "wav" => "audio/wav",
-        "ogg" | "oga" => "audio/ogg",
+        "aac" => "audio/aac",
+        "ogg" | "oga" | "opus" => "audio/ogg",
         "flac" => "audio/flac",
         _ => "application/octet-stream",
     }
@@ -125,6 +126,14 @@ pub(super) async fn upload<S: Control>(phone: &Phone, device: Device, request: R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_media_types_match_the_phone_player() {
+        for (file, kind) in [("clip.AAC","audio/aac"), ("clip.opus","audio/ogg"),
+            ("clip.M4A","audio/mp4"), ("clip.mp4","video/mp4"), ("clip.webm","video/webm")] {
+            assert_eq!(mime(Path::new(file)), kind);
+        }
+    }
 
     #[test]
     fn bounded_single_media_ranges() {

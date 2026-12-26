@@ -9,6 +9,7 @@ mod edit;
 mod events;
 mod geometry;
 mod language;
+mod links;
 mod media_ui;
 mod menus;
 mod painting;
@@ -34,6 +35,7 @@ struct Bridge {
     ui:Ui,
     software:bool,
     ambient:ambient::Ambient,
+    checks:links::Checks,
     handle:FocusHandle,
     hits:Vec<Hit>,
     inputs:BTreeMap<String,edit::Edit>,
@@ -59,6 +61,7 @@ impl Bridge {
         let mut bridge=Self{
             software:window.gpu_specs().is_none_or(|gpu|gpu.is_software_emulated),
             ambient:Default::default(),
+            checks:Default::default(),
             ui:Ui::default(),handle,hits:vec![],inputs:BTreeMap::new(),edit_line:None,
             scroll_limits:BTreeMap::new(),preview:None,pictures:BTreeMap::new(),started:Instant::now(),
             desktop,tray,setup:install.as_ref().map(setup::Setup::new),notice_timer:None,tooltip:None,

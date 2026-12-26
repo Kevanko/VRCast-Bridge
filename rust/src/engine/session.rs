@@ -226,8 +226,7 @@ impl Session {
     fn elapsed(&self) -> f64 {
         let Some(source) = &self.wanted else { return 0.; };
         let duration = self.started.map_or(0., |start| start.elapsed().as_secs_f64());
-        let waiting = self.controls.is_some() || self.pending.as_ref().is_some_and(|p|p.handoff.is_some());
-        let tempo = if waiting && let Some(active)=self.playing.as_ref() { active.tempo } else { speed(&self.settings) };
+        let tempo = self.playing.as_ref().map_or_else(|| speed(&self.settings), |active|active.tempo);
         (source.position() + duration * tempo).min(source.duration().unwrap_or(f64::MAX))
     }
 
@@ -337,9 +336,7 @@ impl Session {
     fn restart(&mut self) {
         if self.paused { return; }
         if let Some(mut source) = self.wanted.clone() {
-            let now=Instant::now();
-            let elapsed=self.elapsed();
-            if let Some((at,position))=self.file_handoff(&source,elapsed) {
+            if let Some((at,position))=self.file_handoff(&source) {
                 // Continue displaying the old source while preparing a file
                 // frame slightly in the future. Opening at the current time
                 // and then waiting for FFmpeg repeats its startup latency
@@ -350,19 +347,17 @@ impl Session {
                 let mut incoming=Producer::open(self.setup(),source);
                 incoming.handoff=Some(at);
                 self.pending=Some(incoming);
-                if let Some(old)=self.wanted.as_mut() { old.seek(elapsed); }
-                self.started=Some(now);
                 return;
             }
-            source.seek(elapsed);
+            source.seek(self.elapsed());
             self.open(source, self.advanced, None);
         }
     }
 
-    fn file_handoff(&self, source:&Source, elapsed:f64) -> Option<(Instant,f64)> {
+    fn file_handoff(&self, source:&Source) -> Option<(Instant,f64)> {
         let length=source.file_duration()?;
         let active=self.playing.as_ref()?;
-        if !active.published || active.source.id()!=source.id() || self.started.is_none()
+        if !active.published || active.source.id()!=source.id()
             || self.quality.freeze.is_some() || self.pending.as_ref().is_some_and(|p|p.handoff.is_none())
             || self.still.is_some()
         {
@@ -372,7 +367,10 @@ impl Session {
         let target=self.mux.video? + TICKS*3/10;
         let left=target-self.clock();
         if left<TICKS/6 { return None; }
-        let position=elapsed + left as f64/TICKS as f64*active.tempo;
+        // Anchor to presentation instants. Measuring from encoder startup
+        // instead can count an already scheduled standby frame as playback.
+        let due=self.origin?.checked_add(Duration::from_secs_f64(target as f64/TICKS as f64))?;
+        let position=source.position()+due.checked_duration_since(self.started?)?.as_secs_f64()*active.tempo;
         if position+0.15>=length { return None; }
         let at=self.origin?.checked_add(Duration::from_secs_f64((target-step/3) as f64/TICKS as f64))?;
         Some((at,position))
@@ -552,9 +550,7 @@ impl Session {
                 self.still = None;
                 self.frame = Some((target, frame));
                 self.playing = Some(incoming);
-                self.started = if handoff {
-                    self.origin.and_then(|t|t.checked_add(Duration::from_secs_f64(target as f64/TICKS as f64)))
-                } else {Some(Instant::now())};
+                self.started=self.origin.and_then(|t|t.checked_add(Duration::from_secs_f64(target as f64/TICKS as f64)));
                 self.last_emit = Some(Instant::now());
                 self.quality.lag_spells = 0;
                 self.last_error.clear();
