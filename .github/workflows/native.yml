@@ -393,7 +393,7 @@ jobs:
         id: windows-compare
         timeout-minutes: 14
         run: |
-          python -m pip install -q playwright pillow numpy psutil
+          python -m pip install -q playwright pillow numpy psutil --only-binary=zxing-cpp zxing-cpp
           python -m playwright install chromium --only-shell
           python -X utf8 -u qa/compare.py
       - uses: actions/upload-artifact@v7
@@ -406,7 +406,7 @@ jobs:
         if: always() && runner.os == 'Linux' && steps.desktop.outcome == 'success'
         id: display
         run: |
-          python -m pip install -q playwright pillow numpy psutil
+          python -m pip install -q playwright pillow numpy psutil --only-binary=zxing-cpp zxing-cpp
           python -m playwright install chromium --only-shell
           export XDG_RUNTIME_DIR="$RUNNER_TEMP/desktop"
           mkdir -m 700 -p "$XDG_RUNTIME_DIR"

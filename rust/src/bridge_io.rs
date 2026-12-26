@@ -225,6 +225,7 @@ impl Bridge{
             else{self.checks.reset();}
         }
         if path=="/native/tracks"{self.ui.data["trackSaving"]=false.into();}
+        if path=="/api/pair/rename"{self.ui.data["phoneSaving"]=false.into();}
         if matches!(path,"/api/servers"|"/api/servers/attach"){self.ui.data["serverAdding"]=false.into();}
         if path.starts_with("/api/collections"){self.ui.data["collBusy"]=false.into();}
         if path=="/api/config" && let Some(rev)=reply.revision{self.ui.acknowledge(rev);}
@@ -262,7 +263,8 @@ impl Bridge{
                 self.clear_phone();
                 self.ui.notice("Код сменился",false);
             }
-            "/api/pair/clear"=>self.ui.notice("Все устройства забыты",false),
+            "/api/pair/rename"=>self.finish_phone_edit(),
+            "/api/pair/clear"=>{self.finish_phone_edit();self.ui.notice("Все устройства забыты",false);}
             "/api/queue/inspect"=>{
                 if result["kind"]=="anime"{
                     self.begin_add(result);

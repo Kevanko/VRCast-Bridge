@@ -238,6 +238,13 @@ def run():
                                             if name.startswith('set') else REQUIRED['idle'])
                     results[key] = compare(original, native, metrics, frame['rects'], required, ms == 250)
                     result = results[key]
+                    if name == 'phoneReady' and ms == 250:
+                        import zxingcpp
+                        expected = reference.PAIRING['addresses'][0]+'/m#'+reference.PAIRING['pin']
+                        for label, pixels in [('reference',original),('native',native)]:
+                            codes = zxingcpp.read_barcodes(np.ascontiguousarray(pixels[:,:,1]))
+                            assert any(code.text == expected for code in codes), (label,'Unreadable QR',w,h)
+                        print('QR decoded both fixture images',w,h,flush=True)
                     # In 0.62.6 the notification takes the main grid row and a
                     # tool download can grow the window beyond its client area.
                     # Keep both raw diffs and separately enforce usable controls.

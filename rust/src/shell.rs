@@ -128,8 +128,13 @@ impl Bridge {
         let state=&ui.status;
         let (pad,gap)=if l.narrow{(14.,12.)}else{(20.,16.)};
         let row=l.top.inset(pad,0.).offset(0.,-0.5);
-        let brand_size=if l.narrow{34.}else{44.+if f.font=="Golos Text"{111.34*f.scale}
-            else{f.measure("VRCast Bridge",16.,if f.theme=="terminal"{400.}else{700.})}};
+        let (face,weight,spacing)=match f.theme.as_str(){
+            "minimal"|"minimal-light" if f.font=="Geist"=>("Playfair Display",600.,-0.01),
+            "terminal"=>(f.font,400.,-0.03),
+            "stage"=>(f.font,500.,-0.03),
+            _=>(f.font,700.,-0.01),
+        };
+        let brand_size=if l.narrow{34.}else{44.+f.measure_face("VRCast Bridge",face,16.,weight,spacing)};
         let brand=row.left(brand_size).centered(brand_size,34.);
         f.mark("brand",brand);
         let logo=brand.left(34.);
@@ -145,7 +150,7 @@ impl Bridge {
             let height=height*(keys[j]+(keys[j+1]-keys[j])*ease_in_out(phase.fract()));
             f.fill(logo.at(8.+i as f32*7.,22.-height,4.,height),2.,p.on_accent.opacity(alpha));
         }
-        if !l.narrow{f.text(brand.skip(44.).inset(-1.5,0.),"VRCast Bridge",16.,if f.theme=="terminal"{400.}else{700.},p.text);}
+        if !l.narrow{f.tracked(brand.skip(44.),"VRCast Bridge",face,16.,weight,p.text,TextAlign::Left,spacing);}
         let settings=row.end(36.).square(36.);
         f.button("openSettings",settings,"gear","",Button::Normal,true,"Настройки");
         let mut end=settings.x-10.;
@@ -333,16 +338,23 @@ impl Bridge {
             f.dashed(r,16.,if light{p.bg}else{mix(rgb(0),p.bg,0.70)},if light{p.edge}else{p.edge_strong});
             let width=(r.w-50.).clamp(0.,620.);
             let font_size=24.;
-            let weight=if f.theme=="terminal"{400.}else{700.};
+            let (face,weight,spacing)=match f.theme.as_str(){
+                "minimal"|"minimal-light" if f.font=="Geist"=>("Playfair Display",600.,-0.01),
+                "terminal"=>(f.font,400.,-0.03),
+                _=>(f.font,700.,-0.01),
+            };
             let line_height=font_size*1.25*f.scale;
             let title_text="Вставьте ссылку или перетащите файл";
-            let title_height=line_height*f.wrapped(title_text,width,font_size,weight).len().max(1) as f32;
+            let lines=f.wrap_face(title_text,width,face,font_size,weight,spacing);
+            let title_height=line_height*lines.len().max(1) as f32;
             let tile_height=74.+37.8*f.scale;
             let hero=r.centered(width,title_height+18.+48.+18.+tile_height);
             f.mark("dropHero",hero);
             let title=hero.row(0.,title_height);
             f.mark("H1",title);
-            f.paragraph(title,title_text,font_size,weight,line_height,p.text,true);
+            for (i,line) in lines.iter().enumerate(){
+                f.tracked(title.row(i as f32*line_height,line_height),line,face,font_size,weight,p.text,TextAlign::Center,spacing);
+            }
             let form=hero.row(title_height+18.,48.);
             f.mark("heroForm",form);
             let submit=form.end(46.+if f.english || f.scale!=1.{f.measure("Добавить",15.,500.)}else{72.});

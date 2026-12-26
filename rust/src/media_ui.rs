@@ -18,8 +18,11 @@ impl Frame {
         let p=self.palette;
         self.fill(r.row(0.,1.),0.,p.edge);
         self.hit(id,r.row(1.,r.h-1.),Role::Button,true,text);
-        self.text(r.skip(4.),text,if r.h>=41.{14.}else{13.},600.,if self.hover==id{p.text}else{p.soft});
-        let i=r.end(22.);
+        let inline=id=="audioMoreSummary";
+        let row=r.row(1.,r.h-1.).inset(if inline{12.}else{4.},0.);
+        self.text(row.trim(22.),text,if r.h>=41.{14.}else{13.},if inline{500.}else{600.},
+            if self.hover==id{p.text}else if inline{p.muted}else{p.soft});
+        let i=row.end(14.);
         self.icon(i,if open{"chevron-up"}else{"chevron"},14.,p.muted);
     }
     pub fn slider(&mut self,id:&str,r:Rect,value:f32,buffered:f32,enabled:bool,tip:&str){
@@ -90,13 +93,14 @@ impl Bridge{
         let old=f.clip;
         f.clip=old.intersect(scroll_area);
         f.hit("screenScroll",scroll_area,Role::Scroll,true,"");
+        f.scroll_scope=Some(("screenScroll",scroll_area));
         let scroll=self.ui.scroll.get("screenScroll").copied().unwrap_or(0.);
         let b=r.inset(20.,0.).offset(0.,-scroll);
         let mut y=0.;
         let extra=self.ui.expand.contains("captureMoreSummary");
         for (i,pair) in [[("monitor","Весь экран"),("window","Окно")],[("region","Область"),("desktop","Все мониторы")]].iter().enumerate(){
             if i==1{
-                f.mark("captureMore",b.row(y,37.));
+                f.mark("captureMore",b.row(y,if extra{115.}else{37.}));
                 f.summary("captureMoreSummary",b.row(y,37.),"Ещё",extra);
                 y+=if extra{43.}else{53.};
                 if !extra{break;}
@@ -107,10 +111,15 @@ impl Bridge{
                 let selected=mode==*value;
                 let id=format!("capture:{value}");
                 f.hit(&id,card,Role::Button,true,label);
-                f.plate(card,12.,if selected{p.accent_soft}else{p.surface},1.,if selected{p.accent_line}else{p.edge});
-                f.center(card,label,14.,600.,if selected{p.text}else{p.soft});
+                let old=f.press(&id,card,0.985);
+                f.plate(card,12.,if selected{p.accent_soft}else{p.surface},1.,
+                    if selected{p.accent}else{mix(p.edge,p.edge_strong,f.heat(&id))});
+                let label_box=card.inset(15.,0.);
+                let lines=f.wrapped(label,label_box.w,14.,600.).len() as f32;
+                f.paragraph(label_box.centered(label_box.w,18.*lines),label,14.,600.,18.,p.text,false);
+                f.transform=old;
             }
-            y+=84.;
+            y+=if i==0{84.}else{88.};
         }
         let (monitor,_)=self.capture_labels();
         if mode=="monitor"{
@@ -139,26 +148,27 @@ impl Bridge{
             y+=80.;
         }
         if mode=="region"{
-            f.mark("regionFields",b.row(y,106.));
+            let label_h=16.8*f.scale;
+            f.mark("regionFields",b.row(y,84.+label_h));
             f.button("selectRegion",b.row(y,36.),"target","Выделить область мышью",Button::Normal,true,"");
             let cell=(b.w-18.)/4.;
             for (i,(id,name)) in [("regionX","X"),("regionY","Y"),("regionWidth","Ш"),("regionHeight","В")].iter().enumerate(){
-                let cell=b.at(i as f32*(cell+6.),y+46.,cell,60.);
-                f.text(cell.row(0.,16.),name,12.,500.,p.muted);
-                self.inputs.entry(id.to_string()).or_insert_with(||Edit::from(cfg[id.to_owned()].to_string())).paint(f,id,cell.row(20.,40.),"",13.);
+                let cell=b.at(i as f32*(cell+6.),y+44.,cell,40.+label_h);
+                f.text(cell.row(0.,label_h),name,12.,400.,p.muted);
+                self.inputs.entry(id.to_string()).or_insert_with(||Edit::from(cfg[id.to_owned()].to_string())).paint(f,id,cell.row(label_h+4.,36.),"",13.);
             }
-            y+=122.;
+            y+=100.+label_h;
         }
         f.text(b.row(y,16.),"Звук в эфире",13.,600.,p.soft);
         y+=24.;
         let extra=self.ui.expand.contains("audioMoreSummary");
         let cards=b.row(y,if extra{219.}else{111.});
         f.mark("audioCards",cards);
-        f.plate(cards,12.,p.surface,1.,p.edge);
+        f.plate(cards,12.,rgba(0),1.,p.edge);
         y+=1.;
         for (i,(value,label,_)) in AUDIO.iter().enumerate(){
             if i==2{
-                f.mark("audioMore",b.row(y,37.).inset(1.,0.));
+                f.mark("audioMore",b.row(y,if extra{145.}else{37.}).inset(1.,0.));
                 f.summary("audioMoreSummary",b.row(y,37.).inset(1.,0.),"Ещё",extra);
                 y+=37.;
                 if !extra{break;}
@@ -166,11 +176,17 @@ impl Bridge{
             let row=b.row(y,36.).inset(1.,0.);
             let id=format!("audio:{value}");
             f.hit(&id,row,Role::Button,true,label);
-            if f.hover==id{f.fill(row,8.,p.raise);}
+            let pressed=f.press(&id,row,0.985);
+            let on=audio==*value;
+            let heat=f.heat(&id);
+            if on || heat>0.{f.fill(row,if i==0 || i==4{10.}else{0.},if on{p.accent_soft}else{p.surface.opacity(heat)});}
+            if i>0{f.fill(row.row(0.,1.),0.,p.edge);}
+            let row=if i>0{row.row(1.,35.)}else{row};
             let radio=row.col(12.,16.).square(16.);
-            f.border(radio,8.,1.,if audio==*value{p.accent_strong}else{p.edge_strong});
-            if audio==*value{f.fill(radio.square(8.),4.,p.accent);}
-            f.text(row.skip(38.),label,13.,500.,p.soft);
+            f.border(radio,8.,1.5,if on{p.accent}else{p.faint});
+            if on{f.fill(radio.square(8.),4.,p.accent);}
+            f.text(row.skip(40.).trim(12.),label,14.,if on{500.}else{400.},if on{p.text}else{mix(p.soft,p.text,heat)});
+            f.transform=pressed;
             y+=36.;
         }
         y+=9.;
@@ -221,7 +237,7 @@ impl Bridge{
         }
         let limit=(y-scroll_area.h+24.).max(0.);
         self.scroll_limits.insert("screenScroll".into(),limit);
-        if scroll>limit{self.ui.scroll.insert("screenScroll".into(),limit);}
+        f.scroll_scope=None;
         f.clip=old;
         if live{
             let area=r.row(r.h-footer,footer);

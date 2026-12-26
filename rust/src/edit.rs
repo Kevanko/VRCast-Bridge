@@ -95,7 +95,7 @@ impl Edit {
         let active=f.focus==id;
         f.hit(id,r,Role::Input,true,placeholder);
         f.field_bg(r,if r.h>=48.{12.}else{10.},f.hover==id,active);
-        let inner=r.inset(13.,0.);
+        let inner=r.inset(if matches!(id,"regionX"|"regionY"|"regionWidth"|"regionHeight"){9.}else{13.},0.);
         let old=f.clip;
         f.clip=old.intersect(inner);
         if self.value.is_empty(){f.text(inner,placeholder,size,400.,p.faint);}

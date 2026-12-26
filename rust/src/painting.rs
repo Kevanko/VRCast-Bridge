@@ -26,6 +26,7 @@ pub enum Role {
 pub struct Hit {
     pub id:String,
     pub area:Rect,
+    pub reveal:Option<(&'static str,f32)>,
     pub role:Role,
     pub enabled:bool,
     pub tip:String,
@@ -35,6 +36,24 @@ impl Hit {
     pub fn focusable(&self) -> bool {
         self.enabled && matches!(self.role,Role::Button|Role::Input|Role::Slider|Role::Row)
     }
+}
+
+// Keep offscreen controls in the tab order without widening their pointer
+// target. The original (unscaled) offset survives an opening transition.
+fn reveal_offset(view:Rect,control:Rect)->f32{
+    let gap=8_f32.min(((view.h-control.h)*0.5).max(0.));
+    if control.y<view.y+gap{control.y-view.y-gap}
+    else if control.bottom()>view.bottom()-gap{control.bottom()-view.bottom()+gap}
+    else{0.}
+}
+
+#[test]
+fn keyboard_scroll_accounts_for_both_edges_and_leaves_visible_inputs_alone(){
+    let view=rect(50.,100.,200.,200.);
+    assert_eq!(reveal_offset(view,view.row(-40.,40.)),-48.);
+    assert_eq!(reveal_offset(view,view.row(200.,40.)),48.);
+    assert_eq!(reveal_offset(view,view.row(30.,40.)),0.);
+    assert_eq!(reveal_offset(view,view.row(165.,40.)),13.);
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -71,6 +90,7 @@ pub struct Frame {
     pub transform:Transition,
     pub clip:Rect,
     pub hits:Vec<Hit>,
+    pub scroll_scope:Option<(&'static str,Rect)>,
     pub focus:String,
     pub hover:String,
     pub feedback:crate::motion::Feedback,
@@ -106,7 +126,7 @@ impl Frame {
         Self {
             palette:artwork::theme(theme), theme:theme.to_owned(), font:family,
             scale:scale.clamp(0.75,1.5)*boost, transform:Transition::rest(),
-            clip:bounds, hits:Vec::with_capacity(48), window:bounds,
+            clip:bounds, hits:Vec::with_capacity(48), scroll_scope:None, window:bounds,
             hover:String::new(),feedback:Default::default(),focus:String::new(),keyboard:false,english:false,
             system:window.text_system().clone(),commands:Vec::with_capacity(200),
             edit_line:None,marks:Default::default(),pictures:Vec::new(),
@@ -160,8 +180,11 @@ impl Frame {
     pub fn hit(&mut self,id:&str,area:Rect,role:Role,enabled:bool,tip:&str) {
         self.mark(id,area);
         let clipped=self.transform.map(area.intersect(self.clip));
-        if !clipped.visible() { return; }
-        self.hits.push(Hit{id:id.to_owned(),area:clipped,role,enabled,tip:tip.to_owned()});
+        let reveal=self.scroll_scope.filter(|(_,view)|enabled && area.visible()
+            && area.x<view.right() && area.right()>view.x && role!=Role::Scroll)
+            .map(|(key,view)|(key,reveal_offset(view,area))).filter(|(_,y)|*y!=0.);
+        if !clipped.visible() && reveal.is_none(){return;}
+        self.hits.push(Hit{id:id.to_owned(),area:clipped,role,enabled,tip:tip.to_owned(),reveal});
         if self.keyboard && self.focus==id && enabled {
             self.border(area.inset(-3.,-3.),9.,2.,self.palette.accent_strong);
         }
@@ -284,10 +307,16 @@ impl Frame {
     }
     pub fn measure(&self,text:&str,size:f32,weight:f32)->f32{
         let text=crate::language::translate(text,self.english);
-        let width:f32=self.line(&text,self.font,size,weight,self.palette.text).width.into();
-        width/self.transform.zoom
+        self.measure_face(&text,self.font,size,weight,0.)
+    }
+    pub fn measure_face(&self,text:&str,face:&'static str,size:f32,weight:f32,spacing:f32)->f32{
+        let width:f32=self.line(text,face,size,weight,self.palette.text).width.into();
+        width/self.transform.zoom+spacing*size*self.scale*text.chars().count() as f32
     }
     pub fn wrapped(&self,text:&str,max:f32,size:f32,weight:f32)->Vec<String>{
+        self.wrap_face(text,max,self.font,size,weight,0.)
+    }
+    pub fn wrap_face(&self,text:&str,max:f32,face:&'static str,size:f32,weight:f32,spacing:f32)->Vec<String>{
         let text=crate::language::translate(text,self.english);
         let mut out=Vec::new();
         for paragraph in text.split('\n') {
@@ -297,7 +326,7 @@ impl Frame {
                 let mut next=line.clone();
                 next.push(' ');
                 next.push_str(word);
-                if self.measure(&next,size,weight)<=max {line=next;} else {
+                if self.measure_face(&next,face,size,weight,spacing)<=max {line=next;} else {
                     out.push(line);
                     line=word.to_owned();
                 }
@@ -317,14 +346,42 @@ impl Frame {
         self.verbatim(r,&translated,family,size,weight,color,align);
     }
     pub fn verbatim(&mut self,r:Rect,text:&str,family:&'static str,size:f32,weight:f32,color:Rgba,align:TextAlign) {
+        self.tracked(r,text,family,size,weight,color,align,0.);
+    }
+    pub fn tracked(&mut self,r:Rect,text:&str,family:&'static str,size:f32,weight:f32,color:Rgba,align:TextAlign,spacing:f32) {
         if text.is_empty() || !r.intersect(self.clip).visible(){return;}
-        let mut line=self.line(text,family,size,weight,color);
+        let shape=|s:&str|{
+            let line=self.line(s,family,size,weight,color);
+            if spacing==0.{return line;}
+            // GPUI caches shared shaping results. Keep the cached line intact,
+            // and space whole clusters, including their combining marks.
+            let len=line.len();
+            let mut line=line.with_len(len);
+            if let Some(layout)=Arc::<gpui::LineLayout>::get_mut(&mut line){
+                let mut advance=px(0.);
+                let mut cluster=None;
+                let step=layout.font_size*spacing;
+                for run in &mut layout.runs{
+                    run.glyphs=std::mem::take(&mut run.glyphs).into_iter().map(|mut glyph|{
+                        if cluster!=Some(glyph.index){
+                            if cluster.is_some(){advance+=step;}
+                            cluster=Some(glyph.index);
+                        }
+                        glyph.position.x+=advance;
+                        glyph
+                    }).collect();
+                }
+                if cluster.is_some(){layout.width+=advance+step;}
+            }
+            line
+        };
+        let mut line=shape(text);
         let target=self.transform.map(r);
         if f32::from(line.width)>target.w+1. {
             let dots=f32::from(self.line("…",family,size,weight,color).width);
             let mut end=line.index_for_x(px((target.w-dots).max(0.))).unwrap_or(line.text.len());
             while !line.text.is_char_boundary(end){end-=1;}
-            line=self.line(&format!("{}…",&line.text[..end]),family,size,weight,color);
+            line=shape(&format!("{}…",&line.text[..end]));
         }
         self.push(Primitive::Label(target,line,align));
     }

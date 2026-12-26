@@ -171,6 +171,7 @@ impl Bridge{
         let body=inside.skip(220.);
         f.mark("settingsBody",body);
         f.hit("panelScroll",body,Role::Scroll,true,"");
+        f.scroll_scope=Some(("panelScroll",body));
         f.clip=body;
         let scroll=ui.scroll.get("panelScroll").copied().unwrap_or(0.);
         let b=body.inset(32.,24.).offset(0.,-scroll);
@@ -274,54 +275,9 @@ impl Bridge{
                 let lan=c["lanAccess"]==true;
                 let row=f.setting(b.row(y,73.4),260.,"Доступ с телефона","Пока пульт включён, в вашей сети можно смотреть эфир по ссылке без кода. Для управления нужен код.",false);
                 f.select("phoneAccess",row,if lan{"Включён"}else{"Выключен"},true);
-                y+=82.;
-                if lan{
-                    let card=b.row(y,194.);
-                    f.mark("phoneCard",card);
-                    f.mark("phoneQr",card.at(19.,19.,156.,156.));
-                    f.plate(card,16.,p.surface,1.,p.edge);
-                    let url=string(&ui.data["phoneUrl"],"");
-                    if let Some(code)=&self.phone.code{
-                        let area=card.at(19.,19.,156.,156.);
-                        f.fill(area,12.,rgb(0xffffff));
-                        let module=136./code.width() as f32;
-                        for cy in 0..code.width(){for cx in 0..code.width(){
-                            if code[(cx,cy)]==qrcode::Color::Dark{
-                                f.fill(area.at(10.+cx as f32*module,10.+cy as f32*module,module,module),0.,rgb(0));
-                            }
-                        }}
-                    }
-                    let right=card.skip(197.).trim(18.);
-                    f.text(right.row(18.,22.),"Наведите камеру телефона на код",16.,700.,p.text);
-                    f.paragraph(right.row(46.,40.),"Пульт откроется в браузере, ставить ничего не нужно. Телефон и компьютер — в одной сети Wi-Fi.",13.,400.,20.,p.muted,false);
-                    let label=if url.is_empty(){string(&ui.data["phoneNote"],"Проверяю адрес…")}else{url};
-                    f.button("phoneLinkCopy",right.row(89.,32.),"copy",label,Button::Plain,!url.is_empty(),"Скопировать адрес");
-                    f.mark("phonePin",right.row(132.,36.).trim(125.));
-                    f.text(right.row(132.,36.),&format!("и введите код {}",string(&ui.data["pin"],"--- ---")),14.,600.,p.text);
-                    f.button("phonePinNew",right.row(132.,36.).end(125.),"refresh","Новый код",Button::Normal,true,"");
-                    y+=216.;
-                }
-                f.text(b.row(y,18.),"Запомненные устройства",13.,600.,p.muted);
-                y+=12.;
-                let phones=c["pairedPhones"].as_array().map(Vec::as_slice).unwrap_or_default();
-                if phones.is_empty(){
-                    let row=b.row(y,18.);
-                    f.mark("pairedEmpty",row);
-                    f.text(row,"Пока ни одного. Устройство запомнится после первого входа по коду.",12.,400.,p.muted);
-                    y+=18.;
-                }else{
-                    y+=12.;
-                    for phone in phones{
-                        let key=string(&phone["id"],"");
-                        let row=b.row(y,40.);
-                        f.text(row.trim(84.),string(&phone["name"],"Телефон"),14.,500.,p.text);
-                        f.button(&format!("renamePhone:{key}"),row.col(row.w-80.,36.),"pencil","",Button::Plain,true,"Переименовать");
-                        f.button(&format!("removePhone:{key}"),row.end(36.),"trash","",Button::Plain,true,"Забыть");
-                        y+=46.;
-                    }
-                    f.button("phoneUnpair",b.row(y,36.).left(230.),"trash","Забыть все устройства",Button::Danger,true,"");
-                    y+=36.;
-                }
+                y+=73.38;
+                if lan{y+=self.phone_card(f,b.row(y,0.))+22.;}
+                y+=self.paired_devices(f,b.row(y,0.));
             },
             "setHelp"=>{
                 for (i,(title,body)) in [
@@ -337,6 +293,7 @@ impl Bridge{
             _=>{ y=self.network_settings(f,b,y); },
         }
         self.scroll_limits.insert("panelScroll".into(),(y+76.-body.h).max(0.));
+        f.scroll_scope=None;
         let close=body.at(body.w-52.,24.,36.,36.);
         f.button("closeSettings",close,"close","",Button::Plain,true,"Закрыть");
     }

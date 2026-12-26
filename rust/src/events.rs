@@ -109,7 +109,9 @@ impl Bridge{
                 return;
             }
         }
-        if key=="escape" && self.ui.panel==Panel::Collections && self.ui.data["collEdit"].is_string(){
+        if key=="escape" && self.ui.panel==Panel::Settings && self.ui.section=="setPhone" && self.ui.data["phoneEdit"].is_string(){
+            if self.ui.data["phoneSaving"]!=true{self.finish_phone_edit();}
+        }else if key=="escape" && self.ui.panel==Panel::Collections && self.ui.data["collEdit"].is_string(){
             self.cancel_collection_edit();
         }else if key=="escape"{
             if self.ui.panel!=Panel::None{self.dismiss();}else{self.ui.focus.clear();}
@@ -127,6 +129,7 @@ impl Bridge{
                     .map(|j|if shift{(j+n-1)%n}else{(j+1)%n}).unwrap_or(if shift{n-1}else{0});
                 self.ui.focus=targets[i].id.clone();
                 self.ui.keyboard=true;
+                self.reveal_focus();
             }
         }else if let Some(field)=self.active_edit(){
             match (ctrl,key){
@@ -157,6 +160,7 @@ impl Bridge{
                         "collectionNewName"=>self.activate("newCollection",w,cx),
                         "collectionRename"=>self.commit_collection_name(),
                         "renameField"=>self.activate("confirmOk",w,cx),
+                        "phoneName"=>self.activate("savePhone",w,cx),
                         "serverHost"|"serverName"|"serverPassword"|"serverKey" if self.ui.panel==Panel::Settings
                             && self.ui.section=="setNet" && self.ui.expand.contains("addServerToggle")=>{
                             self.activate("addServerSubmit",w,cx);
@@ -187,6 +191,13 @@ impl Bridge{
         }else{return;}
         cx.stop_propagation();
         cx.notify();
+    }
+    fn reveal_focus(&mut self){
+        if let Some((id,delta))=self.hits.iter().find(|h|h.id==self.ui.focus).and_then(|h|h.reveal)
+            && let Some(max)=self.scroll_limits.get(id){
+            let at=self.ui.scroll.entry(id.into()).or_default();
+            *at=(*at+delta).clamp(0.,*max);
+        }
     }
     fn slider_key(&mut self,key:&str,cx:&mut Context<Self>){
         let id=self.ui.focus.clone();
@@ -231,6 +242,7 @@ impl Bridge{
             let next=match key{"home"=>0,"end"=>group.len()-1,"up"|"left"=>(i+group.len()-1)%group.len(),_=>(i+1)%group.len()};
             self.ui.focus=group[next].into();
             self.ui.keyboard=true;
+            self.reveal_focus();
             self.activate(group[next],w,cx);
             break;
         }
@@ -288,6 +300,8 @@ impl Bridge{
                 self.ui.data["collBusy"]=true.into();
             }else if server_add{
                 self.ui.data["serverAdding"]=true.into();
+            }else if path=="/api/pair/rename"{
+                self.ui.data["phoneSaving"]=true.into();
             }else if matches!(path,"/api/start/queue"|"/api/start/screen"){
                 self.ui.busy=true;
             }
@@ -340,6 +354,7 @@ impl Bridge{
         if self.ui.panel==Panel::Collections{self.cancel_collection_edit();}
         if self.ui.panel==Panel::Server{self.close_server();return;}
         if self.ui.panel==Panel::Add{self.ui.data["adding"]=false.into();}
+        if self.ui.panel==Panel::Settings{self.finish_phone_edit();}
         self.clear_phone();
         for id in ["serverKey","serverPassword","renameField"]{self.inputs.remove(id);}
         self.ui.close();
@@ -364,8 +379,6 @@ impl Bridge{
             "clear"=>self.post(&format!("/api/collections/{key}/clear"),json!({})),
             "clearCache"=>self.post("/api/cache/clear",json!({})),
             "phoneUnpair"=>self.post("/api/pair/clear",json!({})),
-            "renamePhone"=>self.post("/api/pair/rename",json!({"id":key,"name":name})),
-            "removePhone"=>self.post("/api/pair/remove",json!({"id":key})),
             "removeServer"=>self.post(&format!("/api/servers/{key}/remove"),json!({"password":""})),
             _=>{}
         }
@@ -553,6 +566,17 @@ impl Bridge{
             "importQueue"=>self.pick_files(true,cx),
             "exportQueue"=>self.export(cx),
             "phonePinNew"=>self.post("/api/pair/pin/rotate",json!({})),
+            "cancelPhone"=>self.finish_phone_edit(),
+            "savePhone"=>{
+                if self.ui.data["phoneSaving"]==true{return;}
+                let Some(key)=self.ui.data["phoneEdit"].as_str() else{return};
+                let name=self.value("phoneName").chars().take(40).collect::<String>();
+                if name.is_empty(){self.ui.focus="phoneName".into();return;}
+                if self.ui.config()["pairedPhones"].as_array().is_some_and(|phones|
+                    phones.iter().any(|phone|phone["id"]==key && phone["name"]==name)){
+                    self.finish_phone_edit();
+                }else{self.post("/api/pair/rename",json!({"id":key,"name":name}));}
+            }
             "phoneUnpair"=>self.confirm(id,"Забыть все устройства?","Для управления понадобится новый код.","Забыть"),
             "clearCache"=>self.confirm(id,"Очистить кеш?","Скачанные видео придётся загрузить заново.","Очистить"),
             "confirmOk"=>self.confirmed(),
@@ -609,14 +633,10 @@ impl Bridge{
                 "collection"=>{self.post(&format!("/api/collections/{key}/activate"),json!({}));}
                 "duplicate"=>self.post(&format!("/api/collections/{key}/duplicate"),json!({})),
                 "rename"=>self.start_collection_edit(key),
-                "renamePhone"=>{
-                    self.inputs.insert("renameField".into(),Edit::default());
-                    self.confirm(id,"Переименовать","","Сохранить");
-                    self.ui.focus="renameField".into();
-                }
+                "renamePhone"=>self.edit_phone_name(key),
                 "clear"=>self.confirm(id,"Очистить коллекцию?","Все ролики исчезнут из списка.","Очистить"),
                 "delete"=>self.confirm(id,"Удалить коллекцию?","Файлы на компьютере сохранятся.","Удалить"),
-                "removePhone"=>self.confirm(id,"Забыть устройство?","Для подключения понадобится новый код.","Забыть"),
+                "removePhone"=>self.post("/api/pair/remove",json!({"id":key})),
                 "speed"=>{self.post("/api/playback",json!({"action":"speed","speed":key.parse::<f64>().unwrap_or(1.)}));self.ui.close();}
                 "loop"=>{self.post("/api/playback",json!({"action":"loop","mode":key}));self.ui.close();}
                 "capture"=>{

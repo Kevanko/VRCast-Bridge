@@ -137,6 +137,16 @@ impl Render for Bridge {
             else{self.compose(window,cx)};
         self.visible_pictures(std::mem::take(&mut frame.pictures),cx);
         self.hits=std::mem::take(&mut frame.hits);
+        // A collapsed group or a larger window can remove the content that
+        // used to occupy the current scroll position. Repaint once at the
+        // new end instead of waiting for an unrelated input event.
+        for id in ["panelScroll","screenScroll"]{
+            if let Some(at)=self.ui.scroll.get_mut(id) && let Some(max)=self.scroll_limits.get(id)
+                && *at>*max && self.hits.iter().any(|h|h.id==id && h.role==Role::Scroll){
+                *at=*max;
+                cx.notify();
+            }
+        }
         self.edit_line=frame.edit_line.take();
         let cursor=self.hits.iter().rev().find(|h|h.id==self.ui.hover && h.enabled)
             .map_or(gpui::CursorStyle::Arrow,|h|match h.role{

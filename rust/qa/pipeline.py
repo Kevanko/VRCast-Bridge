@@ -236,6 +236,31 @@ def run():
         for theme in ('minimal-light', 'midnight'):
             app.click('theme:' + theme)
             app.wait('apply ' + theme, lambda f, s: f['theme'] == theme and not s['pending'])
+        app.click('setNet')
+        app.click('serverAdvancedSummary')
+        app.click('addServerToggle')
+        app.wait('attach form focuses address',lambda f,s: f['focus']=='serverHost' and 'serverKey' in f['rects'])
+        app.click('deploy')
+        app.wait('server form switch only', lambda f,s: 'serverPassword' in f['rects'] and 'serverKey' not in f['rects'])
+        app.click('addServerCancel')
+        app.click('addServerToggle')
+        start = app.wait('reopen in attach mode',lambda f,s: f['focus']=='serverHost' and 'serverKey' in f['rects'])
+        # No credentials or real network changes. Tab past the end of the
+        # visible panel, including controls that initially have no hit area.
+        for _ in range(16):
+            app.key('Tab')
+            frame = app.frame()
+            if frame['focus']=='tunnelProviderSelect':
+                break
+        assert frame['focus']=='tunnelProviderSelect', frame['focus']
+        _, y, _, h = frame['rects']['tunnelProviderSelect']
+        _, top, _, height = frame['rects']['settingsBody']
+        assert top <= y and y+h <= top+height
+        assert y < start['rects']['tunnelProviderSelect'][1]
+        print('passed tab into previously clipped settings',flush=True)
+        app.click('setNet')
+        app.click('addServerCancel')
+        app.click('serverAdvancedSummary')
         for section in ('setHelp', 'setPhone', 'setDisk'):
             app.click(section)
             app.wait('navigate to ' + section, lambda f,s: f['section'] == section and f['panel'] == 'Settings')

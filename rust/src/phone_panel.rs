@@ -1,6 +1,6 @@
 //! Only the visible pairing panel needs a periodic address and PIN refresh.
-use crate::{Bridge, model::{Panel, Ui}};
-use gpui::{Context, Task};
+use crate::{Bridge, edit::Edit, geometry::Rect, model::{Panel, Ui,string},painting::{Button,Frame,Role}};
+use gpui::{Context, Task, TextAlign, rgb};
 use serde_json::{Value,json};
 use std::time::Duration;
 
@@ -69,6 +69,155 @@ impl PhonePanel {
 }
 
 impl Bridge{
+    pub fn phone_card(&self,f:&mut Frame,r:Rect)->f32{
+        let p=f.palette;
+        let url=string(&self.ui.data["phoneUrl"],"");
+        let address=if url.is_empty(){string(&self.ui.data["phoneNote"],"Проверяю адрес…")}else{url};
+        let pin=string(&self.ui.data["pin"],"--- ---");
+        let title="Наведите камеру телефона на код";
+        let description="Пульт откроется в браузере, ставить ничего не нужно. Телефон и компьютер — в одной сети Wi-Fi.";
+        let col=r.skip(197.).trim(19.);
+        let heading_h=22.39*f.scale;
+        let heading=heading_h*f.wrapped(title,col.w,16.,600.).len() as f32;
+        let line_h=19.5*f.scale;
+        let body=line_h*f.wrapped(description,col.w,13.,400.).len() as f32;
+        let label_h=18.19*f.scale;
+        let pin_h=(23.*f.scale).round()+8.;
+        let mono="JetBrains Mono";
+        let link_w=52.+f.measure_face(address,mono,13.,400.,0.);
+        let pin_w=20.+f.measure_face(pin,mono,18.,600.,0.12);
+        let mut cells=[Rect::default();4];
+        let mut heights=[0_f32;4];
+        let mut row=0;
+        let mut left=0.;
+        for (i,(width,h)) in [(f.measure("Или откройте",13.,400.),label_h),(link_w,34.),
+                (f.measure("и введите код",13.,400.),label_h),(pin_w,pin_h)].into_iter().enumerate(){
+            let width=width.min(col.w);
+            if left>0. && left+width>col.w{row+=1;left=0.;}
+            cells[i]=col.at(left,row as f32,width,h);
+            heights[row]=heights[row].max(h);
+            left+=width+8.;
+        }
+        let manual=heights.iter().sum::<f32>()+row as f32*8.;
+        let content=heading+body+manual+30.+32.;
+        let card=r.row(0.,38.+content.max(156.));
+        f.mark("phoneCard",card);
+        f.plate(card,16.,p.surface,1.,p.edge);
+        let area=card.skip(19.).left(156.).square(156.);
+        f.mark("phoneQr",area);
+        f.fill(area,12.,rgb(0xffffff));
+        if let Some(code)=&self.phone.code{
+            let width=code.width();
+            let pos=|n:usize|10.+(136.*n as f32/width as f32).round();
+            // Merge adjacent dark modules into uninterrupted horizontal runs.
+            // Rounded shared boundaries avoid seams on fractional DPI scales.
+            for y in 0..width{
+                let mut x=0;
+                while x<width{
+                    if code[(x,y)]!=qrcode::Color::Dark{x+=1;continue;}
+                    let start=x;
+                    while x<width && code[(x,y)]==qrcode::Color::Dark{x+=1;}
+                    f.fill(area.at(pos(start),pos(y),pos(x)-pos(start),pos(y+1)-pos(y)),0.,rgb(0));
+                }
+            }
+        }
+        let col=card.skip(197.).trim(19.).centered(col.w,content);
+        f.mark("phone-copy",col);
+        f.paragraph(col.row(0.,heading),title,16.,600.,heading_h,p.text,false);
+        f.paragraph(col.row(heading+10.,body),description,13.,400.,line_h,p.muted,false);
+        let start=col.row(heading+body+20.,manual);
+        f.mark("phone-manual",start);
+        for cell in &mut cells{
+            let index=(cell.y-r.y).round() as usize;
+            cell.y=start.y+heights[..index].iter().sum::<f32>()+index as f32*8.+(heights[index]-cell.h)/2.;
+        }
+        let [open,link,enter,badge]=cells;
+        f.text(open,"Или откройте",13.,400.,p.muted);
+        f.hit("phoneLinkCopy",link,Role::Button,!url.is_empty(),"Скопировать адрес");
+        let old=f.press("phoneLinkCopy",link,0.96);
+        f.plate(link,10.,p.bg,1.,if f.hover=="phoneLinkCopy"{p.accent_line}else{p.edge_strong});
+        let text=link.skip(13.).trim(39.);
+        f.mark("phoneLink",text.centered(text.w,(17.*f.scale).round()));
+        f.verbatim(text,address,mono,13.,400.,p.text,TextAlign::Left);
+        f.icon(link.trim(13.).end(16.),"copy",16.,p.muted);
+        f.transform=old;
+        f.text(enter,"и введите код",13.,400.,p.muted);
+        f.mark("phonePin",badge);
+        f.fill(badge,8.,p.raise);
+        f.tracked(badge,pin,mono,18.,600.,p.text,TextAlign::Center,0.12);
+        let new=col.row(content-32.,32.).left((22.+f.measure("Новый код",13.,500.)).min(col.w));
+        f.button("phonePinNew",new,"","Новый код",Button::Normal,true,"");
+        card.h
+    }
+
+    pub fn paired_devices(&mut self,f:&mut Frame,r:Rect)->f32{
+        let p=f.palette;
+        let mut y=18.19*f.scale;
+        f.mark("sub-title",r.row(0.,y));
+        f.text(r.row(0.,y),"Запомненные устройства",13.,600.,p.muted);
+        let phones=self.ui.config()["pairedPhones"].as_array().map(Vec::as_slice).unwrap_or_default();
+        if phones.is_empty(){
+            let hint="Пока ни одного. Устройство запомнится после первого входа по коду.";
+            let area=r.row(y+2.,18.*f.wrapped(hint,r.w,12.,400.).len() as f32);
+            f.mark("pairedEmpty",area);
+            f.paragraph(area,hint,12.,400.,18.,p.muted,false);
+            return y+2.+area.h;
+        }
+        y+=6.;
+        f.mark("pairedList",r.row(y,44.*phones.len() as f32));
+        for (i,phone) in phones.iter().enumerate(){
+            let key=string(&phone["id"],"");
+            let row=r.row(y,44.);
+            if i+1<phones.len(){f.fill(row.row(43.,1.),0.,p.edge);}
+            let active=self.ui.data["phoneEdit"]==key;
+            let title=string(&phone["name"],"Телефон");
+            let save=if active{"Сохранить"}else{"Переименовать"};
+            let cancel=if active{"Отмена"}else{"Забыть"};
+            let a=22.+f.measure(save,13.,500.);
+            let b=22.+f.measure(cancel,13.,500.);
+            let max=(row.w-a-b-20.).max(1.);
+            let width=if active{max.min(240.*f.scale)}else{max.min(f.measure_face(title,f.font,14.,600.,0.))};
+            let body=row.left(width);
+            let first=row.at(width+10.,6.,a,32.);
+            let second=row.at(width+20.+a,6.,b,32.);
+            if active{
+                let enabled=self.ui.data["phoneSaving"]!=true;
+                self.inputs.entry("phoneName".into()).or_default().paint(f,"phoneName",body.row(2.,40.),"",14.);
+                f.button("savePhone",first,"",save,Button::Plain,enabled,"");
+                f.button("cancelPhone",second,"",cancel,Button::Plain,enabled,"");
+            }else{
+                f.verbatim(body,title,f.font,14.,600.,p.text,TextAlign::Left);
+                f.button(&format!("renamePhone:{key}"),first,"",save,Button::Plain,true,"");
+                let forget=format!("removePhone:{key}");
+                f.hit(&forget,second,Role::Button,true,cancel);
+                f.center(second,cancel,13.,500.,p.live_text);
+            }
+            y+=44.;
+        }
+        let text="Забыть все устройства";
+        f.button("phoneUnpair",r.row(y+10.,36.).left(30.+f.measure(text,13.,500.)),"",text,Button::Normal,true,"");
+        y+46.
+    }
+
+    pub fn edit_phone_name(&mut self,key:&str){
+        if self.ui.data["phoneSaving"]==true{return;}
+        let Some(row)=self.ui.config()["pairedPhones"].as_array().and_then(|v|v.iter().find(|r|r["id"]==key)) else{return};
+        let mut edit=Edit::from(string(&row["name"],"").to_owned());
+        edit.limit=40;
+        edit.all();
+        self.ui.data["phoneEdit"]=key.into();
+        self.inputs.insert("phoneName".into(),edit);
+        self.ui.focus="phoneName".into();
+    }
+
+    pub fn finish_phone_edit(&mut self){
+        if let Some(id)=self.ui.data["phoneEdit"].as_str(){
+            if self.ui.section=="setPhone"{self.ui.focus=format!("renamePhone:{id}");}
+            self.ui.data["phoneEdit"]=Value::Null;
+        }
+        self.inputs.remove("phoneName");
+    }
+
     pub fn clear_phone(&mut self){
         self.phone.invalidate(&mut self.ui);
     }
