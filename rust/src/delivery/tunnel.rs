@@ -748,7 +748,7 @@ mod tests {
     use tokio::net::TcpListener;
     use std::path::PathBuf;
 
-    fn pool() -> Pool {
+    pub(super) fn pool() -> Pool {
         let opts = Options::new(PathBuf::new(), PathBuf::new(), 8100, true).unwrap();
         let settings = Settings::new(&json!({}), vec![None], &Reach::default(), false);
         let (tx, _) = mpsc::channel(8);
@@ -811,7 +811,7 @@ mod tests {
         assert_eq!(pool.status.provider, Some(Provider::Cloudflare));
     }
 
-    async fn pull(pool: &mut Pool, rx: &mut mpsc::Receiver<Event>) {
+    pub(super) async fn pull(pool: &mut Pool, rx: &mut mpsc::Receiver<Event>) {
         pool.video_at = Some(Instant::now());
         pool.tick();
         let event = tokio::time::timeout(secs(4), rx.recv()).await.unwrap().unwrap();
@@ -884,3 +884,7 @@ mod tests {
         drop(server);
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "relay.rs"]
+mod relay;

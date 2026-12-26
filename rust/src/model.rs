@@ -1,6 +1,7 @@
 use serde::{Deserialize,Serialize};
 use serde_json::{Value,json};
 use std::collections::{BTreeMap,BTreeSet};
+use std::sync::Arc;
 use std::time::Instant;
 
 pub fn string<'a>(v:&'a Value,default:&'a str)->&'a str{
@@ -31,7 +32,7 @@ impl Panel {
     }
 }
 
-#[derive(Clone,Debug,Deserialize,Serialize)]
+#[derive(Clone,Debug,Deserialize,Serialize,PartialEq)]
 #[serde(default,rename_all="camelCase")]
 pub struct Preferences {
     pub theme:String, pub font:String,pub scale:f32,pub lang:String,
@@ -90,6 +91,7 @@ impl Quality {
 #[derive(Default,Debug)]
 pub struct Ui {
     pub status:Value,
+    pub shared_queue:Option<Arc<Vec<Value>>>,
     pub prefs:Preferences,
     pub tab:Tab,
     pub panel:Panel,
@@ -117,7 +119,9 @@ pub struct Ui {
 
 impl Ui {
     pub fn running(&self)->bool { self.status["running"]==true }
-    pub fn queue(&self)->&[Value] { self.status["queue"].as_array().map(Vec::as_slice).unwrap_or_default() }
+    pub fn queue(&self)->&[Value] {
+        self.shared_queue.as_deref().or_else(||self.status["queue"].as_array()).map(Vec::as_slice).unwrap_or_default()
+    }
     pub fn first(&self)->bool{
         self.tab==Tab::Queue && !self.running() && self.local_preview.is_empty() && self.queue().is_empty()
     }
@@ -138,12 +142,34 @@ impl Ui {
         }
     }
     pub fn ready(&self)->bool{self.status["linkReady"]==true && !self.link().is_empty()}
-    pub fn on_status(&mut self,mut status:Value){
+    pub fn on_status(&mut self,status:Value){
+        self.shared_queue=None;
+        self.accept(status,true);
+    }
+    pub fn on_snapshot(&mut self,status:Value,queue:Arc<Vec<Value>>){
+        let changed=self.shared_queue.as_ref().is_none_or(|old|!Arc::ptr_eq(old,&queue));
+        self.shared_queue=Some(queue);
+        self.accept(status,changed);
+    }
+    pub fn acknowledge(&mut self,revision:u64){
+        if revision==self.config_revision{
+            self.pending_config=Value::Null;
+            self.config_at=None;
+        }
+    }
+    fn accept(&mut self,mut status:Value,queue_changed:bool){
         if let (Some(patch),Some(config))=(self.pending_config.as_object(),status["config"].as_object_mut()){
             config.extend(patch.clone());
         }
+        if !self.pressed.is_empty(){
+            match self.pressed.as_str(){
+                "mediaVolume"|"captureVolume"=>status["config"][&self.pressed]=self.status["config"][&self.pressed].clone(),
+                "seekBar"=>status["progress"]["elapsed"]=self.status["progress"]["elapsed"].clone(),
+                _=>{}
+            }
+        }
         self.status=status;
-        if !self.selected.is_empty() && !self.queue().iter().any(|row| row["id"]==self.selected) {
+        if queue_changed && !self.selected.is_empty() && !self.queue().iter().any(|row| row["id"]==self.selected) {
             self.selected.clear();
         }
     }
@@ -209,6 +235,24 @@ mod tests{
         ui.choose(Quality::patch("videoBitrate2500").unwrap());
         ui.on_status(status);
         assert_eq!(ui.quality(),Quality{height:480,fps:30,kbps:2500});
+    }
+    #[test]
+    fn snapshots_keep_large_queues_shared_and_ignore_late_acknowledgements(){
+        let queue=Arc::new((0..2000).map(|id|json!({"id":id.to_string()})).collect::<Vec<_>>());
+        let mut ui=Ui::default();
+        let status=json!({"config":{"mediaQuality":"720p","quality":"720p"}});
+        ui.on_snapshot(status.clone(),queue.clone());
+        ui.selected="1999".into();
+        ui.choose(Quality::patch("eco").unwrap());
+        ui.choose(Quality::patch("max").unwrap());
+        ui.acknowledge(1);
+        ui.on_snapshot(status.clone(),queue.clone());
+        assert_eq!(ui.quality().height,1080);
+        assert!(std::ptr::eq(ui.queue(),queue.as_slice()));
+        ui.acknowledge(2);
+        ui.on_snapshot(status,Arc::new(vec![]));
+        assert_eq!(ui.quality().height,720);
+        assert!(ui.selected.is_empty());
     }
     #[test]
     fn a_tunnel_address_alone_is_not_a_ready_viewer_link(){

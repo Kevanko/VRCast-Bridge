@@ -91,7 +91,11 @@ async fn listener_status(
         line.clear();
         if !matches!((&mut pipe).take(4096).read_until(b'\n', &mut line).await, Ok(n) if n > 0) { break; }
         let text = String::from_utf8_lossy(&line);
-        if text.contains("[RTSP]") && text.contains("listener opened") {
+        // The bundled 1.20.1 uses "started with listeners on". Keep the
+        // older wording for users retaining a compatible local installation.
+        if text.contains("[RTSP] started with listeners on ")
+            || text.contains("[RTSP] listener opened on ")
+        {
             *status.lock().unwrap_or_else(|e| e.into_inner()) = ServerStatus { running: true, error: "" };
             ready.send_replace(true);
         } else if text.contains("bind:") {
@@ -317,6 +321,9 @@ mod tests {
         listener_status(&b"ERR listen tcp 127.0.0.1:8554: bind: occupied\n"[..],status.clone(),ready.clone()).await;
         assert!(!*gate.borrow());
         assert!(status.lock().unwrap().error.contains("Порт"));
+        listener_status(&b"INF [RTSP] started with listeners on 127.0.0.1:8554 (TCP)\n"[..],status.clone(),ready.clone()).await;
+        assert!(*gate.borrow());
+        ready.send_replace(false);
         listener_status(&b"INF [RTSP] listener opened on 127.0.0.1:8554 (TCP)\n"[..],status.clone(),ready).await;
         assert!(*gate.borrow());
         assert!(status.lock().unwrap().running);

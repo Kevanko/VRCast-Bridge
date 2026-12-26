@@ -115,7 +115,7 @@ mod win {
         }).await;
         drop(stdin);
         drop(stdout);
-        let stopped = timeout(Duration::from_secs(3),child.wait_with_output()).await?;
+        let stopped = timeout(Duration::from_secs(3),child.wait_with_output()).await??;
         let diagnostics = String::from_utf8_lossy(&stopped.stderr);
         ensure!(read.is_ok_and(|r| r.is_ok()) && samples == 6 && stopped.status.success(),
             "No valid WGC samples for warp={warp}. Received {samples}. {diagnostics}");
