@@ -94,7 +94,7 @@ impl Store {
         let path = self.layout.data.join("config.json");
         self.lists.recovery.save(&path, &next)?;
         if next["loopMode"] != self.config["loopMode"]
-            && let Err(error) = self.lists.save(self.lists.queue.as_ref().clone(), &next["loopMode"])
+            && let Err(error) = self.lists.set_mode(&next["loopMode"])
         {
             self.lists.recovery.save(&path, &self.config)?;
             return Err(error);
@@ -107,7 +107,7 @@ impl Store {
         // 0.62.x saved the most recent repeat change in config.json first,
         // without updating the collection until the next queue mutation.
         if self.lists.mode() != Some(&self.config["loopMode"]) {
-            self.lists.save(self.lists.queue.as_ref().clone(), &self.config["loopMode"])?;
+            self.lists.set_mode(&self.config["loopMode"])?;
         }
         Ok(())
     }

@@ -183,7 +183,7 @@ impl Recovery {
         Ok(())
     }
 
-    pub fn save(&self, path: &Path, doc: &Value) -> Result<()> {
+    pub fn save<T: serde::Serialize + ?Sized>(&self, path: &Path, doc: &T) -> Result<()> {
         self.before_change()?;
         storage::write_json(path, doc)
     }

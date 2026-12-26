@@ -54,11 +54,24 @@ impl Frame{
         if separator{self.fill(r.row(0.,1.),0.,p.edge);}
         let text=r.trim(width+16.);
         let lines=if note.is_empty(){0.}else{self.wrapped(note,text.w,12.,400.).len() as f32};
-        let h=if lines==0.{20.}else{22.6+lines*17.4};
+        let line_h=17.39*self.scale;
+        let title_h=19.59*self.scale;
+        let h=if lines==0.{title_h}else{title_h+3.+lines*line_h};
         let body=text.centered(text.w,h);
-        self.text(body.row(0.,20.),title,14.,600.,p.text);
-        self.paragraph(body.row(22.6,lines*17.4),note,12.,400.,17.4,p.muted,false);
+        self.text(body.row(0.,title_h),title,14.,600.,p.text);
+        self.paragraph(body.row(title_h+3.,lines*line_h),note,12.,400.,line_h,p.muted,false);
         r.end(width).centered(width,40.)
+    }
+
+    fn advanced_setting(&mut self,area:Rect,y:&mut f32,width:f32,title:&str,note:&str,separator:bool,control_h:f32)->Rect{
+        let lines=self.wrapped(note,area.w-width-16.,12.,400.).len() as f32;
+        let content=(19.59*self.scale+3.+lines*17.39*self.scale).max(control_h);
+        let top=if separator{1.}else{0.};
+        let height=(16.+content).max(48.);
+        if separator{self.fill(area.row(*y,1.),0.,self.palette.edge);}
+        let row=self.setting(area.row(*y+top,height),width,title,note,false);
+        *y+=height+top+8.;
+        row
     }
 
     fn theme_choices(&mut self,r:Rect,themes:&[(&str,&str)]){
@@ -217,22 +230,32 @@ impl Bridge{
                     y+=4.;
                     let mode=string(&c["encoderMode"],"auto");
                     let gpu=string(&ui.status["performance"]["gpuLabel"],"Видеокарты не нашлось — считает процессор");
-                    let row=f.setting(b.row(y,56.),265.,"Кто кодирует видео",if mode=="cpu"{"Процессор: нагрузка выше, видеокарта свободна для игры"}else{gpu},false);
+                    let row=f.advanced_setting(b,&mut y,265.,"Кто кодирует видео",if mode=="cpu"{"Процессор: нагрузка выше, видеокарта свободна для игры"}else{gpu},false,38.);
                     f.segments(row.inset(0.,1.),&[("encoderModeauto","Авто"),("encoderModegpu","Видеокарта"),("encoderModecpu","Процессор")],&format!("encoderMode{mode}"),&[55.,102.,96.]);
-                    y+=56.;
-                    let row=f.setting(b.row(y,74.),238.,"Куда уводить звук при «Не слышать у себя»","Выход, который никто не слушает: звук идёт в эфир, а не в наушники",true);
-                    f.select("muteDevice",row.left(190.),string(&c["muteDevice"],"Авто"),true);
+                    let target=crate::choices::mute_target(ui);
+                    let note=target.map_or_else(||"Подходящего выхода нет — установите VB-CABLE или выберите другой выход".into(),
+                        |device|format!("Сейчас: {}. Звук приложения уходит туда и в программу, а не в наушники",string(&device["name"],"")));
+                    let options=crate::choices::mute_options(ui);
+                    let selected=options.iter().find(|row|row["patch"]["muteDevice"]==c["muteDevice"]).unwrap_or(&options[0]);
+                    let row=f.advanced_setting(b,&mut y,238.,"Куда уводить звук при «Не слышать у себя»",&note,true,40.);
+                    f.select("muteDevice",row.left(190.),string(&selected["label"],"Авто"),true);
                     f.button("refreshOutputs",row.end(40.),"refresh","",Button::Normal,true,"Обновить список");
-                    y+=74.;
-                    f.text(b.row(y,34.),"Нет подходящего выхода? Поставьте бесплатный VB-CABLE и обновите список.",12.,400.,p.muted);
-                    y+=34.;
-                    let row=f.setting(b.row(y,57.),111.,"Журнал","Поможет разобраться, если что-то пошло не так",true);
+                    let mut x=0.;
+                    let h=18.*f.scale;
+                    for (part,link) in [("Нет подходящего выхода? Поставьте бесплатный",false),("VB-CABLE",true),("и обновите список.",false)]{
+                        let width=f.measure(part,12.,400.);
+                        if x+width>b.w{x=0.;y+=h;}
+                        let area=b.at(x,y,width,h);
+                        if link{f.hit("vbCableLink",area,Role::Button,true,"https://vb-audio.com/Cable/");}
+                        f.text(area,part,12.,400.,if link{p.accent_strong}else{p.muted});
+                        x+=width+f.measure(" ",12.,400.);
+                    }
+                    y+=h+8.;
+                    let row=f.advanced_setting(b,&mut y,111.,"Журнал","Поможет разобраться, если что-то пошло не так",false,36.);
                     f.button("showLogs",row.inset(0.,2.),"log","Открыть",Button::Normal,true,"");
-                    y+=57.;
                     let port=ui.status["port"].as_u64().unwrap_or(4717);
-                    let row=f.setting(b.row(y,74.),260.,"Порт программы",&format!("Сейчас {port}. Менять нужно редко: от порта считаются и быстрые ссылки"),true);
+                    let row=f.advanced_setting(b,&mut y,260.,"Порт программы",&format!("Сейчас {port}. Менять нужно редко: от порта считаются и быстрые ссылки"),true,40.);
                     self.inputs.entry("portInput".into()).or_insert_with(||Edit::from(port.to_string())).paint(f,"portInput",row,"4717",14.);
-                    y+=74.;
                 }
             },
             "setDisk"=>{
@@ -368,18 +391,23 @@ impl Bridge{
         y+=28.+hint_height;
         let advanced=ui.expand.contains("serverAdvancedSummary");
         f.summary("serverAdvancedSummary",b.row(y,41.),"Дополнительно",advanced);
-        y+=53.;
+        y+=41.;
         if advanced{
-            let row=f.setting(b.row(y,56.),92.,"Скорость до сервера",string(&ui.data["serverSpeedHint"],"Ещё не мерили"),false);
-            f.button("serverSpeedTest",row.inset(0.,2.),"","Замерить",Button::Normal,!servers.is_empty()&&!ui.running(),"");
-            y+=56.;
-            let row=f.setting(b.row(y,56.),260.,"Сетевая карта","Авто · при сбое попробует напрямую, мимо VPN",true);
-            f.select("remoteAdapter",row,if c["routeAuto"]==true{"Авто"}else{string(&c["remoteBindName"],"Как в системе")},true);
-            y+=66.;
+            y+=4.;
+            let perf=&ui.status["performance"];
+            let busy=perf["remoteSpeedTest"]["running"]==true;
+            let row=f.advanced_setting(b,&mut y,92.,"Скорость до сервера",&crate::choices::speed_note(perf),false,36.);
+            f.button("serverSpeedTest",row.inset(0.,2.),"",if busy{"Меряю…"}else{"Замерить"},Button::Normal,
+                !busy && !string(&c["activeServerId"],"").is_empty() && !ui.running(),
+                if ui.running(){"Остановите эфир — замер займёт весь канал"}else{"Шесть секунд гоним тестовое видео на сервер и считаем скорость"});
+            let (label,hint)=crate::choices::adapter_field(ui);
+            let row=f.advanced_setting(b,&mut y,260.,"Сетевая карта",&hint,true,40.);
+            f.select("remoteAdapter",row,&label,ui.pending_config.get("remoteBindAddress").is_none());
         }
+        y+=12.;
         f.text(b.row(y,18.),"В вашей сети",13.,600.,p.muted);
         let row=f.setting(b.row(y+36.,91.),260.,"Доступ по RTSP","Все устройства в сети смогут смотреть без PIN. Для интернета нужен белый IP.",false);
-        let checkbox=row.centered(row.w,13.);
+        let checkbox=row.centered(row.w,13.).offset(-3.,0.);
         f.hit("directAccess",checkbox,Role::Button,true,"Доступ по RTSP");
         let control=checkbox.square(13.);
         f.plate(control,2.,p.surface,1.,p.muted);
@@ -392,12 +420,21 @@ impl Bridge{
             y+=8.;
             f.text(b.row(y,18.),"Быстрая ссылка",13.,600.,p.muted);
             y+=26.;
-            let row=f.setting(b.row(y,74.),299.,"Сервис","В «Авто» программа берёт самый быстрый из работающих",false);
-            f.select("tunnelProviderSelect",row.left(190.),match c["tunnelProvider"].as_str(){
-                Some("cloudflare")=>"Cloudflare",Some("pinggy")=>"Pinggy — ссылка на час",Some("serveo")=>"Serveo",_=>"Авто — самый быстрый"
-            },!ui.running());
-            f.button("testTunnels",row.end(101.).inset(0.,2.),"","Проверить",Button::Normal,!ui.running(),"");
-            y+=88.;
+            let tunnel=&ui.status["tunnel"];
+            let busy=tunnel["test"]["running"]==true;
+            let problem=crate::choices::tunnel_problem(&ui.status);
+            let note=problem.map_or_else(||"В «Авто» программа берёт самый быстрый из работающих".into(),
+                |vpn|format!("Cloudflare не пробился через VPN ({vpn}) — нажмите, чтобы пустить ссылки мимо VPN"));
+            let before=y;
+            let row=f.advanced_setting(b,&mut y,299.,"Сервис",&note,false,40.);
+            if problem.is_some(){
+                f.hit("tunnelSpeedNote",b.row(before+28.,y-before-44.).trim(315.),Role::Button,true,&note);
+            }
+            let label=crate::choices::provider_label(tunnel,string(&c["tunnelProvider"],"auto"));
+            f.select("tunnelProviderSelect",row.left(190.),&label,!ui.running() && ui.pending_config.get("tunnelProvider").is_none());
+            f.button("testTunnels",row.end(101.).inset(0.,2.),"",if busy{"Проверяю…"}else{"Проверить"},Button::Normal,
+                !ui.running()&&!busy,if ui.running(){"Остановите эфир, чтобы проверить сервисы"}else{"Поднять каждый сервис по очереди и измерить скорость"});
+            y+=6.;
             f.text(b.row(y,18.),"Выход в интернет из вашей сети",13.,600.,p.muted);
             y+=26.;
             let row=f.setting(b.row(y,56.),260.,"Белый IP","",false);

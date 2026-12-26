@@ -8,8 +8,9 @@ use super::recovery::Recovery;
 use super::storage::{id, now, suffixed};
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, SecondsFormat};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -167,6 +168,25 @@ struct InactiveItem {
     thumbnail: Option<String>,
     #[serde(default)]
     duration: Value,
+}
+
+// A repeat or title edit must not reconstruct the queue from its public,
+// normalized representation. Read the actual saved header on every edit,
+// and copy the validated JSON array into the atomic writer byte-for-byte.
+#[derive(Deserialize, Serialize)]
+struct ListHeader<'a> {
+    #[serde(flatten)]
+    fields: serde_json::Map<String, Value>,
+    #[serde(borrow)]
+    items: &'a RawValue,
+}
+
+fn read_header<'a>(bytes: &'a [u8], id: &str) -> Option<ListHeader<'a>> {
+    let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
+    let doc: ListHeader<'a> = serde_json::from_slice(bytes).ok()?;
+    if doc.fields.get("id")? != id || !doc.fields.get("name")?.is_string()
+        || !doc.items.get().starts_with('[') { return None; }
+    Some(doc)
 }
 
 impl Entry {
@@ -610,16 +630,41 @@ impl Collections {
         let at = self.at(id)?;
         let name = self.unique_name(&clean_name(name)?, |e| e.id == id);
         if self.entries[at].name == name { return Ok(()); }
+        self.update_header(id, "name", Value::String(name))
+    }
+
+    pub fn set_mode(&mut self, mode: &Value) -> Result<()> {
+        ensure!(valid_loop(mode), "Выберите режим повтора.");
+        self.update_header(&self.active.clone(), "loopMode", mode.clone())
+    }
+
+    fn update_header(&mut self, id: &str, key: &str, value: Value) -> Result<()> {
+        let at = self.at(id)?;
         let path = self.path(id);
-        // A rename changes only the document header. Preserve row extensions
-        // and avoid replacing the shared playback queue just to edit a name.
+        if let Some(raw) = super::storage::profile_hint(&path, 64 << 20)
+            && let Some(mut doc) = read_header(&raw, id)
+        {
+            doc.fields.insert(key.to_owned(), value);
+            doc.fields.insert("updatedAt".to_owned(), json!(now()));
+            self.recovery.save(&path, &doc)?;
+            let entry = &mut self.entries[at];
+            entry.name = doc.fields["name"].as_str().unwrap().to_owned();
+            entry.fields = Value::Object(doc.fields);
+            self.revision += 1;
+            return Ok(());
+        }
+        // Keep the historical recovery path for damaged, missing and large
+        // lists. A transient read error must still abort the settings write.
+        if key == "loopMode" {
+            return self.save(self.queue.as_ref().clone(), &value);
+        }
         let mut doc = if id == self.active {
             match read_doc(&path, id, &self.recovery)? {
                 Some(doc) => doc,
                 None => self.load(id)?,
             }
         } else { self.load(id)? };
-        doc["name"] = json!(name);
+        doc[key] = value;
         doc["updatedAt"] = json!(now());
         self.recovery.save(&path, &doc)?;
         self.entries[at] = Entry::new(&self.data, &doc);

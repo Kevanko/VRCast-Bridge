@@ -191,7 +191,7 @@ async fn cloudflare_two_viewers() -> Result<()> {
     // The production pool sees exactly one eligible connector. The normal
     // "testing" flag suppresses automatic speed samples. No playback exists.
     let settings = Settings::new(&json!({"tunnelProvider":"cloudflare"}), vec![None],
-        &Reach::default(), true);
+        &Reach::default(), true, &opts.tools);
     let (tx, mut rx) = mpsc::channel(8);
     let mut pool = Pool::new(opts, settings, Air::default(), tx);
     let result = timeout(secs(105), exchange(&mut pool, &mut rx, &state)).await;

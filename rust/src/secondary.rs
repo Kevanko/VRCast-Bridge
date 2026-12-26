@@ -30,8 +30,13 @@ fn selected_row(id:&str,choices:&[Value],ui:&crate::model::Ui)->usize{
         match id{
             "trackAudio"|"trackSubtitle"=>patch["_active"]==true,
             "windowPickerButton"=>patch["captureWindowHandle"]==config["captureWindowHandle"],
-            "remoteAdapter"=>patch["routeAuto"]==config["routeAuto"]
-                && (patch["routeAuto"]==true || patch["remoteBindAddress"]==config["remoteBindAddress"]),
+            "remoteAdapter"=>{
+                let address=string(&ui.status["network"]["chosen"],"");
+                if config["routeAuto"]==true{patch["routeAuto"]==true}
+                else if !address.is_empty(){patch["remoteBindAddress"]==address}
+                else if !string(&config["remoteBindName"],"").is_empty(){item["missing"]==true}
+                else{patch["routeAuto"]==false && patch["remoteBindAddress"]==""}
+            }
             "animeTeam"=>patch["team"]==ui.data["choice"]["team"],
             "animeEpisode"=>patch["episode"]==ui.data["choice"]["episode"],
             _=>patch.as_object().is_some_and(|p|p.iter().all(|(k,v)|v==&config[k.as_str()])),
@@ -149,15 +154,9 @@ impl Bridge{
                     add(string(&drive["label"],root),json!({"cacheRoot":root}));
                 }
             },
-            "remoteAdapter"=>{
-                add("Авто",json!({"routeAuto":true,"remoteBindAddress":"","remoteBindName":""}));
-                add("Как в системе",json!({"routeAuto":false,"remoteBindAddress":"","remoteBindName":""}));
-                for a in self.ui.status["network"]["adapters"].as_array().into_iter().flatten(){
-                    add(string(&a["name"],"Адаптер"),json!({"routeAuto":false,"remoteBindAddress":a["address"],"remoteBindName":a["name"]}));
-                }
-            },
-            "tunnelProviderSelect"=>for (name,value) in [("Авто — самый быстрый","auto"),("Cloudflare","cloudflare"),("Serveo","serveo"),("Pinggy — ссылка на час","pinggy")]{
-                add(name,json!({"tunnelProvider":value}));
+            "remoteAdapter"=>choices=crate::choices::adapter_options(&self.ui),
+            "tunnelProviderSelect"=>for value in crate::choices::PROVIDERS{
+                add(&crate::choices::provider_label(&self.ui.status["tunnel"],value),json!({"tunnelProvider":value}));
             },
             "windowPickerButton"=>choices=window_rows(&self.ui.sources["windows"]),
             "monitorSource"=>{
@@ -167,10 +166,10 @@ impl Bridge{
                     add(&text,json!({"captureMonitorId":row["id"]}));
                 }
             },
-            "audioOutput"|"muteDevice"=>{
-                let key=if id=="audioOutput"{"audioOutputId"}else{"muteDevice"};
-                add("Авто",json!({(key):""}));
-                for row in list("audioOutputs"){add(string(&row["name"],"Выход"),json!({(key):row["id"]}));}
+            "muteDevice"=>choices=crate::choices::mute_options(&self.ui),
+            "audioOutput"=>{
+                add("Выберите выход",json!({"audioOutputId":""}));
+                for row in list("audioOutputs"){add(string(&row["name"],"Выход"),json!({"audioOutputId":row["id"]}));}
             },
             "audioDevice"=>for row in list("audioDevices"){
                 let name=string(row,string(&row["name"],""));
@@ -193,7 +192,15 @@ impl Bridge{
         let current=data["selected"].as_u64().unwrap_or_default() as usize;
         let here=self.ui.focus.strip_prefix("option:").and_then(|v|v.parse().ok()).unwrap_or(current);
         let id=string(&data["id"],"");
-        let Some(next)=select_target(count,here,key,id=="windowPickerButton")else{self.ui.focus.clear();return};
+        let Some(mut next)=select_target(count,here,key,id=="windowPickerButton")else{self.ui.focus.clear();return};
+        if data["options"][next]["disabled"]==true{
+            let enabled=|i:&usize|data["options"][*i]["disabled"]!=true;
+            next=match key{
+                "down"|"right"|"pagedown"=>(next..count).find(enabled).unwrap_or(here),
+                "home"=>(0..count).find(enabled).unwrap_or(here),
+                _=>(0..=next).rev().find(enabled).unwrap_or(here),
+            };
+        }
         let (height,maximum)=row_size(id);
         let available=maximum-14.;
         let top=next as f32*height;
@@ -214,6 +221,7 @@ impl Bridge{
     }
     pub fn selected_option(&mut self,key:&str,cx:&mut Context<Self>){
         let Ok(i)=key.parse::<usize>()else{return};
+        if self.ui.data["select"]["options"][i]["disabled"]==true{return;}
         let mut value=self.ui.data["select"]["options"][i]["patch"].clone();
         if let Some(fields)=value.as_object_mut(){fields.remove("_active");}
         if let Some(id)=value.as_object_mut().and_then(|fields|fields.remove("_item")){
@@ -226,7 +234,11 @@ impl Bridge{
             if let Some(fields)=value.as_object(){
                 for (name,val) in fields{self.ui.data["choice"][name]=val.clone();}
             }
-        }else if value.is_object(){self.configure(value,cx);}
+        }else if value.is_object(){
+            let immediate=matches!(self.ui.data["select"]["id"].as_str(),Some("remoteAdapter"|"tunnelProviderSelect"|"phoneAccess"|"muteDevice"));
+            self.configure(value,cx);
+            if immediate{self.flush();}
+        }
         self.close_select();
     }
 
@@ -255,7 +267,11 @@ impl Bridge{
             let (step,max)=row_size(string(&data["id"],""));
             let h=(rows.len().max(1) as f32*step+14.).min(max);
             let y=if val("y")+val("h")+6.+h>l.window.h{val("y")-h-6.}else{val("y")+val("h")+6.};
-            let r=rect(val("x"),y.max(8.),val("w"),h);
+            let label_width=if picker{val("w")}else{
+                rows.iter().take(100).map(|row|f.measure(string(&row["label"],""),13.,500.)+42.)
+                    .fold(val("w"),f32::max).min((l.window.w-16.).min(520.))
+            };
+            let r=rect(val("x").min(l.window.w-label_width-8.).max(8.),y.max(8.),label_width,h);
             f.edit_line=None;
             f.popup(if picker{"windowPickerList"}else{"selectMenu"},r,panel,self.ui.panel_elapsed(),false);
             f.hit("selectScroll",r,Role::Scroll,true,"");
@@ -267,10 +283,11 @@ impl Bridge{
                 let row=r.row(7.+step*i as f32-dy,step).inset(7.,0.);
                 if !row.intersect(r).visible(){continue;}
                 let id=format!("option:{i}");
-                f.hit(&id,row,Role::Button,true,"");
+                let enabled=item["disabled"]!=true;
+                f.hit(&id,row,Role::Button,enabled,"");
                 let outer=f.press(&id,row,0.985);
                 if data["selected"]==i{f.fill(row,8.,p.accent_soft);}
-                else if f.hover==id{f.fill(row,8.,p.raise);}
+                else if enabled && f.hover==id{f.fill(row,8.,p.raise);}
                 if picker{
                     let handle=string(&item["patch"]["captureWindowHandle"],"");
                     let icon=row.col(8.,20.).square(20.);
@@ -279,7 +296,7 @@ impl Bridge{
                     let area=row.skip(38.).trim(8.);
                     f.verbatim(area.row(8.,16.),string(&item["label"],""),f.font,13.,500.,p.text,TextAlign::Left);
                     f.verbatim(area.row(24.,14.),string(&item["detail"],""),f.font,11.,400.,p.muted,TextAlign::Left);
-                }else{f.text(row.inset(8.,0.),string(&item["label"],""),13.,500.,p.text);}
+                }else{f.text(row.inset(8.,0.),string(&item["label"],""),13.,500.,if enabled{p.text}else{p.faint});}
                 f.transform=outer;
             }
             return;

@@ -1,5 +1,5 @@
 use crate::{
-    Bridge, edit::Edit, geometry::{Layout,Rect,rect}, model::{elapsed,string},
+    Bridge, edit::Edit, geometry::{Layout,Rect}, model::{elapsed,string},
     painting::{Button,Frame,Role,gradient,mix},
 };
 use gpui::{TextAlign,rgba};
@@ -44,13 +44,17 @@ impl Frame {
     pub fn switch(&mut self,id:&str,r:Rect,checked:bool,enabled:bool,title:&str,desc:&str){
         let p=self.palette;
         self.hit(id,r,Role::Button,enabled,title);
-        let text=r.trim(64.);
-        let top=r.cy()-if desc.is_empty(){10.}else{21.};
-        self.text(rect(text.x,top,text.w,20.),title,14.,600.,p.text);
-        if !desc.is_empty(){self.paragraph(rect(text.x,top+24.,text.w,r.h-20.),desc,12.,400.,17.4,p.muted,false);}
-        let b=r.end(42.).centered(42.,24.);
-        self.fill(b,12.,if checked {p.accent}else{p.edge_strong});
-        self.fill(b.at(if checked{21.}else{3.},3.,18.,18.),9.,if enabled{p.text}else{p.faint});
+        let text=r.skip(48.);
+        let opacity=self.transform.alpha;
+        if !enabled{self.transform.alpha*=0.5;}
+        let title_h=self.wrapped(title,text.w,14.,600.).len() as f32*19.59*self.scale;
+        self.paragraph(text.row(0.,title_h),title,14.,600.,19.59*self.scale,p.text,false);
+        self.paragraph(text.row(title_h+3.,r.h-title_h-3.),desc,12.,400.,18.*self.scale,p.muted,false);
+        let b=r.at(0.,1.,36.,20.);
+        self.mark(id,b);
+        self.fill(b,10.,if checked {p.accent}else{p.edge_strong});
+        self.fill(b.at(if checked{18.}else{2.},2.,16.,16.),8.,p.on_accent);
+        self.transform.alpha=opacity;
     }
 }
 
@@ -188,13 +192,31 @@ impl Bridge{
         if audio=="process"{
             f.text(b.row(y,16.),"У вас в наушниках",13.,500.,p.soft);
             let current=cfg["localAppVolume"].as_f64().unwrap_or(1.);
-            for (i,v) in [100,35,15,5].iter().enumerate(){
-                let width=b.w/4.;
-                f.button(&format!("localAppVolume:{v}"),b.at(i as f32*width,y+22.,width-2.,32.),"",&format!("{v}%"),
-                    if (current*100.).round()==*v as f64{Button::Primary}else{Button::Normal},true,"");
+            f.segments(b.row(y+22.,38.),&[("localAppVolume:100","100%"),("localAppVolume:35","35%"),
+                ("localAppVolume:15","15%"),("localAppVolume:5","5%")],
+                &format!("localAppVolume:{}",(current*100.).round()),&[]);
+            y+=72.;
+            f.fill(b.row(y,1.),0.,p.edge);
+            y+=13.;
+            let checked=cfg["muteLocalApp"]==true;
+            let missing=self.ui.sources["audioOutputs"].is_array() && crate::choices::mute_target(&self.ui).is_none();
+            let title="Не слышать приложение у себя";
+            let note="Звук приложения уходит в программу и не идёт в наушники, в эфире громкость прежняя. После остановки всё вернётся.";
+            let height=3.+f.scale*(f.wrapped(title,b.w-48.,14.,600.).len() as f32*19.59
+                +f.wrapped(note,b.w-48.,12.,400.).len() as f32*18.);
+            f.switch("muteLocalApp",b.row(y,height),checked,checked||!missing,title,note);
+            y+=height+8.;
+            if missing{
+                let info="Некуда увести звук: нужен беззвучный выход.";
+                let line_h=18.*f.scale;
+                let info_h=f.wrapped(info,b.w,12.,400.).len() as f32*line_h;
+                f.mark("muteSetupNote",b.row(y,info_h+line_h));
+                f.paragraph(b.row(y,info_h),info,12.,400.,line_h,p.muted,false);
+                let area=b.row(y+info_h,line_h).left(f.measure("Настроить",12.,500.));
+                f.hit("openMuteSettings",area,Role::Button,true,"Настроить");
+                f.text(area,"Настроить",12.,500.,p.accent_strong);
+                y+=line_h+info_h;
             }
-            f.switch("muteLocalApp",b.row(y+66.,90.),cfg["muteLocalApp"]==true,true,"Не слышать приложение у себя","Звук приложения уходит в программу и не идёт в наушники");
-            y+=164.;
         }
         let limit=(y-scroll_area.h+24.).max(0.);
         self.scroll_limits.insert("screenScroll".into(),limit);

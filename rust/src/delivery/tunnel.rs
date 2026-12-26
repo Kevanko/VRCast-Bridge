@@ -13,7 +13,7 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep_until};
 
 use super::{
-    Air, Demand, Options, Task, Update, media::{self, Budget, Failure, Sample},
+    Air, Demand, Options, Task, Tools, Update, media::{self, Budget, Failure, Sample},
     network::{self, Reach, Route}, now_ms, number,
     provider::{self, Provider}, servers, speed::{self, Speed}, string,
 };
@@ -28,15 +28,16 @@ pub(super) struct Settings {
     speeds: Value,
     own_server: String,
     testing: bool,
+    tools: Tools,
 }
 
 impl Settings {
-    pub fn new(config: &Value, routes: Vec<Route>, reach: &Reach, testing: bool) -> Self {
+    pub fn new(config: &Value, routes: Vec<Route>, reach: &Reach, testing: bool, tools: &Tools) -> Self {
         let own = servers::list(config).iter().find(|s|
             reach.get(string(&s["id"])).is_some_and(|p| p.reachable));
         Self {
             preferred: Provider::ALL.into_iter().find(|p| p.key() == string(&config["tunnelProvider"])),
-            speeds: config["tunnelSpeeds"].clone(), routes, testing,
+            speeds: config["tunnelSpeeds"].clone(), routes, testing, tools:tools.clone(),
             own_server: own.map(|s| string(&s["name"]).to_owned()).unwrap_or_default(),
         }
     }
@@ -383,6 +384,8 @@ impl Pool {
     }
 
     fn configure(&mut self, next: Settings) {
+        let changed_tools = self.opts.tools != next.tools;
+        if changed_tools { self.opts.tools.clone_from(&next.tools); }
         let changed_routes = self.settings.routes != next.routes;
         if changed_routes && self.status.provider.is_some()
             && (self.settings.routes.first() != next.routes.first() || !next.routes.contains(&self.status.bind)) {
@@ -409,6 +412,18 @@ impl Pool {
             for p in stale {
                 self.slots.remove(&p);
                 self.start(p, self.settings.routes[0]);
+            }
+        }
+        if changed_tools {
+            // The Windows package can boot Serveo from bundled Plink while
+            // cloudflared is still being prepared. Add a newly available
+            // connector in place, keeping the URL already sent to viewers.
+            for p in Provider::ALL {
+                if !self.slots.contains_key(&p) && p.available(&self.opts.tools)
+                    && (p != Provider::Pinggy || self.settings.preferred == Some(p)) {
+                    if self.settings.preferred == Some(p) && !self.air.running { self.manual_switch = true; }
+                    self.start(p,self.settings.routes[0]);
+                }
             }
         }
     }
@@ -956,7 +971,7 @@ mod tests {
 
     pub(super) fn pool() -> Pool {
         let opts = Options::new(PathBuf::new(), PathBuf::new(), 8100, true).unwrap();
-        let settings = Settings::new(&json!({}), vec![None], &Reach::default(), false);
+        let settings = Settings::new(&json!({}), vec![None], &Reach::default(), false, &opts.tools);
         let (tx, _) = mpsc::channel(8);
         let mut pool = Pool::new(opts, settings, Air { ready:true, ..Air::default() }, tx);
         for (id, p) in [Provider::Cloudflare, Provider::Serveo].into_iter().enumerate() {
@@ -972,6 +987,28 @@ mod tests {
 
     fn failure() -> Failure {
         Failure { message:"Нет видеосегмента".into(), definitive:true, timeout_duration:None }
+    }
+
+    #[tokio::test]
+    async fn newly_installed_connector_joins_the_pool_without_replacing_a_working_link() {
+        let mut pool = pool();
+        assert!(pool.opts.offline);
+        pool.air.running = true;
+        pool.serial = 2;
+        pool.slots.remove(&Provider::Cloudflare);
+        let base = pool.status.base.clone();
+        let epoch = pool.active_epoch;
+        let mut installed = pool.settings.clone();
+        installed.tools.cloudflared = Some(PathBuf::from("guest-stub-never-executed"));
+        pool.configure(installed.clone());
+        let serial = pool.slots[&Provider::Cloudflare].serial;
+        pool.handle(Event::Ready(Provider::Cloudflare,serial,"https://new.invalid".into(),None));
+        pool.configure(installed);
+        pool.choose();
+        assert_eq!(pool.slots[&Provider::Cloudflare].serial,serial);
+        assert_eq!(pool.status.provider,Some(Provider::Serveo));
+        assert_eq!(pool.status.base,base);
+        assert_eq!(pool.active_epoch,epoch);
     }
 
     #[tokio::test]

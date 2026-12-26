@@ -367,10 +367,15 @@ impl Bridge{
     pub fn activate(&mut self,id:&str,_w:&mut Window,cx:&mut Context<Self>){
         if self.setup.is_some(){self.setup_action(id,cx);return;}
         if let Some(patch)=Quality::patch(id){self.configure(patch,cx);return;}
-        if id.ends_with("Summary") || id=="addServerToggle"{self.ui.toggle(id);return;}
+        if id.ends_with("Summary") || id=="addServerToggle"{
+            self.ui.toggle(id);
+            if id=="appAdvancedSummary" && self.ui.expand.contains(id){self.refresh_sources(false);}
+            return;
+        }
         if SECTIONS.iter().any(|s|s.0==id){
             self.ui.section=id.into();
             self.ui.scroll.remove("panelScroll");
+            if id=="setApp" && self.ui.expand.contains("appAdvancedSummary"){self.refresh_sources(false);}
             return;
         }
         let (prefix,key)=id.split_once(':').unwrap_or(("",id));
@@ -389,11 +394,18 @@ impl Bridge{
             "outside"|"closeSettings"|"closeLogs"|"confirmCancel"|"addDialogClose"=>self.dismiss(),
             "updateLater"=>{self.ui.prefs.snooze_until=chrono::Utc::now().timestamp()+86400;self.dismiss();self.ui.notice("Напомню завтра",false);}
             "updateSkip"=>{self.ui.prefs.skip_version=string(&self.ui.status["update"]["version"],"").to_owned();self.dismiss();self.ui.notice("Эта версия пропущена",false);}
+            "vbCableLink"=>{
+                if self.desktop.is_some() && std::env::var_os("VRCAST_NO_OPEN").is_none(){
+                    cx.open_url("https://vb-audio.com/Cable/");
+                }
+            }
             "openSettings"|"manageServers"|"untrustedHelp"|"openMuteSettings"=>{
                 if id=="untrustedHelp"{self.ui.section="setHelp".into();}
                 if id=="manageServers"{self.ui.section="setNet".into();}
                 if id=="openMuteSettings"{self.ui.section="setApp".into();self.ui.expand.insert("appAdvancedSummary".into());}
                 self.ui.open(Panel::Settings);
+                if self.ui.section=="setApp" && self.ui.expand.contains("appAdvancedSummary"){self.refresh_sources(false);}
+                if id=="openMuteSettings"{self.ui.focus="muteDevice".into();}
             },
             "showLogsBar"|"showLogs"=>{
                 self.ui.open(Panel::Logs);
@@ -489,7 +501,7 @@ impl Bridge{
                 }else{self.configure(json!({"outputMode":id}),cx);self.ui.close();}
             },
             "deliveryFix"=>{self.post("/api/delivery/auto",json!({}));self.ui.close();}
-            "healthChip"=>{
+            "healthChip"|"tunnelSpeedNote"=>{
                 let adapter=self.ui.status["network"]["adapters"].as_array().into_iter().flatten()
                     .filter(|card|card["online"]==true && card["vpn"]!=true && card["address"].as_str().is_some_and(|s|!s.is_empty()))
                     .min_by(|a,b|{

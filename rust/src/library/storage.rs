@@ -7,7 +7,7 @@ use serde_json::Value;
 use std::{
     env,
     fs::{self, File, OpenOptions},
-    io::{BufReader, BufWriter, ErrorKind, Read, Write},
+    io::{BufWriter, ErrorKind, Read, Write},
     path::{Path, PathBuf},
 };
 use tempfile::NamedTempFile;
@@ -42,7 +42,7 @@ pub fn default_data_dir() -> PathBuf {
 pub(super) fn profile_hint(path: &Path, limit: u64) -> Option<Vec<u8>> {
     let meta = path.symlink_metadata().ok()?;
     if !meta.is_file() || redirected(&meta) || meta.len() > limit { return None; }
-    let mut raw = Vec::with_capacity(meta.len() as usize);
+    let mut raw = Vec::with_capacity(meta.len() as usize + 1);
     File::open(path).ok()?.take(limit + 1).read_to_end(&mut raw).ok()?;
     (raw.len() as u64 <= limit).then_some(raw)
 }
@@ -323,7 +323,7 @@ fn executable_file(path: &Path) -> bool {
     meta.is_file() && meta.len() > 0
 }
 
-pub(super) fn write_json(path: &Path, value: &Value) -> Result<()> {
+pub(super) fn write_json<T: serde::Serialize + ?Sized>(path: &Path, value: &T) -> Result<()> {
     let dir = path.parent().context("У файла нет родительской папки.")?;
     let mut tmp = NamedTempFile::new_in(dir)?;
     {
@@ -347,16 +347,18 @@ pub(super) fn read_json(path: &Path) -> Result<Option<Value>> {
 
 pub(super) fn read_checked(path: &Path, invalid: impl FnOnce(&Path) -> Result<()>) -> Result<Option<Value>> {
     check_file(path)?;
-    let file = match File::open(path) {
+    let mut file = match File::open(path) {
         Ok(file) => file,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err.into()),
     };
-    ensure!(file.metadata()?.is_file(), "Ожидался файл настроек или коллекции.");
+    let meta = file.metadata()?;
+    ensure!(meta.is_file(), "Ожидался файл настроек или коллекции.");
     // Do not quarantine files just because a drive is temporarily unavailable.
-    let mut read = BufReader::new(file);
-    let mut bytes = Vec::new();
-    read.read_to_end(&mut bytes)?;
+    // Reserve room for the EOF check without doubling the entire JSON
+    // allocation. A large legacy document can still grow past this hint.
+    let mut bytes = Vec::with_capacity(meta.len().min(64 << 20) as usize + 1);
+    file.read_to_end(&mut bytes)?;
     let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes);
     match serde_json::from_slice(bytes) {
         Ok(data) => Ok(Some(data)),

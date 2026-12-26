@@ -391,7 +391,8 @@ impl Library {
             }
             let mut changed = Vec::new();
             let mut drives = storage::DriveKinds::default();
-            let thumbs = existing_thumbs(&layout.data, &snap.queue).await;
+            let thumbs = existing_thumbs(&layout.data, &snap.queue, &stop).await;
+            let mut last_commit = Instant::now();
             for row in snap.queue.iter() {
                 if stop.is_cancelled() { return; }
                 let Some(source) = row["sourceUrl"].as_str() else { continue };
@@ -468,9 +469,11 @@ impl Library {
                     item["thumbnail"] = json!(cover);
                 } else { continue; }
                 if &item != row { changed.push(item); }
-                if changed.len() >= 12 {
+                if repair_due(snap.queue.len(), changed.len(), last_commit.elapsed()) {
+                    if stop.is_cancelled() { return; }
                     let Some(shared) = weak.upgrade() else { return };
                     let _ = Library(shared).commit_repairs(snap.active().to_owned(), std::mem::take(&mut changed)).await;
+                    last_commit = Instant::now();
                 }
             }
             if !changed.is_empty() && !stop.is_cancelled() && let Some(shared) = weak.upgrade() {
@@ -545,17 +548,37 @@ fn prefetch(queue: &[Value], playing: Option<&str>, broadcasting: bool, mode: &V
         .cloned().into_iter().collect()
 }
 
-/// One directory pass instead of thousands of Tokio filesystem tasks. Keep
-/// the small-list path cheap even when the thumbnail store is very large.
-async fn existing_thumbs(data: &Path, queue: &[Value]) -> Option<HashSet<PathBuf>> {
-    let wanted = queue.iter().filter(|row| row["local"] == true)
-        .filter_map(|row| queue::thumb_file(data, row["thumbnail"].as_str()?))
-        .collect::<HashSet<_>>();
-    if wanted.len() < 32 { return None; }
-    let dir = data.join("thumbs");
+/// Rewriting a full 10k-entry profile once per twelve repaired covers can
+/// amplify a single fast scan into 834 JSON writes. Group bursts by size,
+/// while still showing slow probes within the usual three-second interval.
+fn repair_due(rows: usize, changed: usize, since: Duration) -> bool {
+    changed > 0 && (changed >= rows.div_ceil(8).clamp(12, 2048) || since >= Duration::from_secs(3))
+}
+
+/// One directory pass instead of thousands of Tokio filesystem tasks.
+/// A large queue may also repeat just a few covers: check those paths once.
+async fn existing_thumbs(
+    data: &Path, queue: &Arc<Vec<Value>>, stop: &tokio_util::sync::CancellationToken,
+) -> Option<HashSet<PathBuf>> {
+    if queue.len() < 32 || stop.is_cancelled() { return None; }
+    let (data, rows, stop) = (data.to_owned(), queue.clone(), stop.clone());
     tokio::task::spawn_blocking(move || {
+        let mut wanted = HashSet::new();
+        for row in rows.iter().filter(|row| row["local"] == true) {
+            if stop.is_cancelled() { return None; }
+            if let Some(path) = row["thumbnail"].as_str().and_then(|url| queue::thumb_file(&data, url)) {
+                wanted.insert(path);
+            }
+        }
+        let dir = data.join("thumbs");
+        if !storage::ordinary_dir(&dir) { return Some(HashSet::new()); }
+        if wanted.len() < 32 {
+            wanted.retain(|path| !stop.is_cancelled() && path.symlink_metadata().is_ok_and(|m| m.is_file()));
+            return Some(wanted);
+        }
         let mut existing = HashSet::new();
         for entry in std::fs::read_dir(dir).ok()? {
+            if stop.is_cancelled() { return None; }
             let entry = entry.ok()?;
             let path = entry.path();
             if wanted.contains(&path) && entry.file_type().ok()?.is_file() {
@@ -695,6 +718,27 @@ mod tests {
         assert_eq!(prefetch(&queue,Some("old"),true,&once), queue[..1]);
     }
 
+    #[test]
+    fn repair_bursts_are_bounded_by_collection_size_and_elapsed_time() {
+        assert!(!repair_due(10000, 0, Duration::from_secs(10)));
+        assert!(!repair_due(10000, 12, Duration::from_secs(1)));
+        assert!(repair_due(10000, 1, Duration::from_secs(3)));
+        assert!(repair_due(50, 12, Duration::ZERO));
+        for count in [1000usize, 2000, 10000] {
+            let mut pending = 0;
+            let mut writes = 0;
+            for _ in 0..count {
+                pending += 1;
+                if repair_due(count, pending, Duration::ZERO) {
+                    pending = 0;
+                    writes += 1;
+                }
+            }
+            assert_eq!(writes, 8);
+            assert_eq!(pending, 0);
+        }
+    }
+
     #[tokio::test]
     async fn preview_index_excludes_missing_files_and_directories() {
         let root = tempfile::tempdir().unwrap();
@@ -705,8 +749,16 @@ mod tests {
         std::fs::write(dir.join("1.jpg"), b"fixture").unwrap();
         std::fs::write(dir.join("unrelated.jpg"), b"fixture").unwrap();
         std::fs::create_dir(dir.join("2.jpg")).unwrap();
-        assert!(existing_thumbs(root.path(), &rows[..2]).await.is_none());
-        assert_eq!(existing_thumbs(root.path(), &rows).await, Some(HashSet::from([dir.join("1.jpg")])));
+        let stop = tokio_util::sync::CancellationToken::new();
+        let tiny = Arc::new(rows[..2].to_vec());
+        let repeated = Arc::new(vec![rows[1].clone(); 1000]);
+        let large = Arc::new(rows);
+        assert!(existing_thumbs(root.path(), &tiny, &stop).await.is_none());
+        for list in [&large, &repeated] {
+            assert_eq!(existing_thumbs(root.path(), list, &stop).await, Some(HashSet::from([dir.join("1.jpg")])));
+        }
+        stop.cancel();
+        assert!(existing_thumbs(root.path(), &large, &stop).await.is_none());
         assert!(possible_picture(&json!({"hasVideo":false, "hasPicture":true})));
         let audio = media::parse_info(&json!({"streams":[{"codec_type":"audio","codec_name":"flac"}]}));
         assert!(!possible_picture(&audio));

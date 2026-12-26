@@ -8,7 +8,8 @@ use super::storage::{Layout, id};
 use anyhow::{Context, Result, bail, ensure};
 use regex::Regex;
 use serde_json::{Value, json};
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
@@ -178,43 +179,88 @@ pub(super) async fn valid_subtitle(subtitle: &Value) -> bool {
             Ok(Ok(meta)) if meta.is_file())
 }
 
-fn sidecar_entry(base: &str, name: &str, path: &Path) -> Option<(usize, String, Value)> {
+type RankedSidecar = (usize, String, Value);
+type SidecarList = HashMap<String, Vec<RankedSidecar>>;
+
+fn sidecar_entry(rest: &str, format: usize, name: &str, path: &Path) -> RankedSidecar {
     static LANGUAGE: LazyLock<Regex> = LazyLock::new(||
         Regex::new(r"^(?:[a-zа-я]{2,3}(?:-[a-z]{2})?|russian|русский|english)$").unwrap());
-    let lower = name.to_lowercase();
-    let format = SUB_EXTENSIONS.iter().position(|ext| lower.ends_with(*ext))?;
-    let rest = lower.strip_suffix(SUB_EXTENSIONS[format])?.strip_prefix(base)?;
-    if !rest.is_empty() && !rest.starts_with('.') { return None; }
     let lang = rest.split('.').find(|s| LANGUAGE.is_match(s)).unwrap_or_default();
     let rank = match lang {
         "ru" | "rus" | "russian" | "ru-ru" | "рус" | "русский" => 0,
         "" => 1,
         _ => 2,
     };
-    Some((rank * 10 + format, name.to_lowercase(),
-        json!({"path": path, "name": name, "ext": SUB_EXTENSIONS[format], "lang": lang})))
+    (rank * 10 + format, name.to_lowercase(),
+        json!({"path": path, "name": name, "ext": SUB_EXTENSIONS[format], "lang": lang}))
 }
 
 pub(super) async fn sidecars(file: &Path) -> Vec<Value> {
-    timeout(Duration::from_secs(3), find_sidecars(file)).await.unwrap_or_default()
-}
-
-async fn find_sidecars(file: &Path) -> Vec<Value> {
     let Some(base) = file.file_stem().and_then(|n| n.to_str()).map(str::to_lowercase) else { return vec![] };
     let Some(parent) = file.parent() else { return vec![] };
-    let Ok(mut entries) = tokio::fs::read_dir(parent).await else { return vec![] };
-    let mut found = Vec::new();
-    while let Ok(Some(entry)) = entries.next_entry().await {
-        let name = entry.file_name();
-        if let Some(name) = name.to_str()
-            && let Some(data) = sidecar_entry(&base, name, &entry.path())
-            && entry.file_type().await.is_ok_and(|t| t.is_file())
-        {
-            found.push(data);
-        }
+    let mut list = HashMap::from([(base, Vec::new())]);
+    if timeout(Duration::from_secs(3), scan_sidecars(parent, &mut list, false)).await.is_err() {
+        return vec![];
     }
+    let mut found = list.into_values().next().unwrap_or_default();
     found.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     found.into_iter().map(|(_, _, row)| row).collect()
+}
+
+/// Match only the selected basenames, including dotted titles. No directory
+/// listing survives the request. Imports retain one winner per movie.
+async fn scan_sidecars(parent: &Path, wanted: &mut SidecarList, best_only: bool) {
+    let Ok(mut entries) = tokio::fs::read_dir(parent).await else { return };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some((stem, ext)) = name.rsplit_once('.') else { continue };
+        let Some(format) = SUB_EXTENSIONS.iter().position(|s| s[1..].eq_ignore_ascii_case(ext)) else { continue };
+        let stem = stem.to_lowercase();
+        let mut prefix = stem.as_str();
+        let mut checked = false;
+        loop {
+            if let Some(matches) = wanted.get_mut(prefix) {
+                if !checked && !entry.file_type().await.is_ok_and(|t| t.is_file()) { break; }
+                checked = true;
+                let candidate = sidecar_entry(&stem[prefix.len()..], format, name, &entry.path());
+                if !best_only || matches.is_empty() {
+                    matches.push(candidate);
+                } else if (candidate.0, &candidate.1) < (matches[0].0, &matches[0].1) {
+                    matches[0] = candidate;
+                }
+            }
+            let Some((shorter, _)) = prefix.rsplit_once('.') else { break };
+            prefix = shorter;
+        }
+    }
+}
+
+fn subtitle_target(item: &Value) -> Option<(&Path, String)> {
+    if item["unavailable"] == true { return None; }
+    let file = Path::new(item["sourceUrl"].as_str()?);
+    Some((file.parent()?, file.file_stem()?.to_str()?.to_lowercase()))
+}
+
+pub(super) async fn attach_sidecars(items: &mut [Value]) -> usize {
+    let mut folders = HashMap::<PathBuf, SidecarList>::new();
+    for (folder, base) in items.iter().filter_map(subtitle_target) {
+        folders.entry(folder.to_owned()).or_default().entry(base).or_default();
+    }
+    for (folder, list) in &mut folders {
+        if timeout(Duration::from_secs(3), scan_sidecars(folder, list, true)).await.is_err() {
+            // An incomplete scan could select the wrong language.
+            list.clear();
+        }
+    }
+    for item in items {
+        if let Some((folder, base)) = subtitle_target(item)
+            && let Some(best) = folders[folder].get(&base).and_then(|v| v.first())
+        {
+            item["subtitle"] = json!({"kind":"external", "path":best.2["path"]});
+        }
+    }
+    folders.len()
 }
 
 pub(super) fn update_info(item: &mut Value, info: &Value) {
@@ -257,13 +303,11 @@ pub(super) async fn local_files(shared: &Shared, paths: &[Value]) -> Result<Vec<
         if let Ok((info, _)) = info {
             if info["hasAudio"] != true && info["hasVideo"] != true { continue; }
             update_info(&mut entry, &info);
-            if let Some(best) = sidecars(&file).await.first() {
-                entry["subtitle"] = json!({"kind": "external", "path": best["path"]});
-            }
         }
         added.push(entry);
     }
     ensure!(!added.is_empty(), "Не найдено поддерживаемых видео или аудиофайлов.");
+    attach_sidecars(&mut added).await;
     Ok(added)
 }
 

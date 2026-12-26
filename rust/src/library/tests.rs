@@ -120,6 +120,78 @@ async fn catalog_is_shared_for_settings_but_refreshes_after_a_real_collection_ed
     assert!(Arc::ptr_eq(&rows, &lib.queue()));
 }
 
+#[test]
+fn repeat_and_title_edits_keep_raw_rows_and_external_fields_without_rebuilding_playback() {
+    let dir = fixture();
+    let lists = dir.path().join("collections");
+    fs::create_dir(&lists).unwrap();
+    let id = storage::id();
+    profile(&dir, "collections/index.json", json!({"active":id,"order":[id]}));
+    profile(&dir, "config.json", json!({"loopMode":"once"}));
+    let path = lists.join(format!("{id}.json"));
+    profile(&dir, &format!("collections/{id}.json"), json!({
+        "id":id,"name":"Original","loopMode":"once","items":[row(7)]
+    }));
+    let app = open(&dir);
+    let queue = app.queue();
+    let keys = app.snapshot().keys.clone();
+    let revision = app.playlist_revision();
+    let items = r#"[  {"id":"id-7", "title":"Ролик 7", "direct":true,
+        "duration":60.00, "sourceUrl":"https://example.invalid/7.mp4",
+        "extra":{"note":"private-row", "sequence":[1,  2]}} ]"#;
+    let edited = format!("\u{feff}{{\"id\":\"{id}\",\"name\":\"Original\",\"loopMode\":\"once\",\
+        \"future\":{{\"keep\":true}},\"items\":{items}}}");
+    fs::write(&path, edited.as_bytes()).unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        app.configure(json!({"loopMode":"one"})).await.unwrap();
+        assert_ne!(app.playlist_revision(), revision);
+        assert!(fs::read_to_string(&path).unwrap().contains(items));
+        call(&app, "PATCH", &format!("/api/collections/{id}"), json!({"name":"Renamed"})).await;
+    });
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(text.contains(items));
+    let saved = disk_value(&path);
+    assert_eq!(saved["name"], "Renamed");
+    assert_eq!(saved["loopMode"], "one");
+    assert_eq!(saved["future"]["keep"], true);
+    assert!(Arc::ptr_eq(&queue, &app.queue()));
+    assert!(Arc::ptr_eq(&keys, &app.snapshot().keys));
+    assert!(!app.status().to_string().contains("private-row"));
+    let backup = dir.path().join(format!("recovery/0.62.x/collections/{id}.json"));
+    assert_eq!(fs::read(backup).unwrap(), edited.as_bytes());
+    drop(app);
+    let reopened = open(&dir);
+    assert_eq!(reopened.config()["loopMode"], "one");
+    assert_eq!(reopened.collections_view()["collections"][0]["name"], "Renamed");
+    assert_eq!(reopened.queue()[0]["id"], "id-7");
+}
+
+#[tokio::test]
+async fn repeat_edits_roll_back_config_on_io_error_and_restore_a_damaged_active_list() {
+    let dir = fixture();
+    profile(&dir, "queue.json", json!([row(1),row(2)]));
+    profile(&dir, "config.json", json!({"loopMode":"once"}));
+    let app = open(&dir);
+    let current = app.snapshot();
+    let path = dir.path().join(format!("collections/{}.json", current.active()));
+    fs::rename(&path, storage::suffixed(&path, ".blocked")).unwrap();
+    fs::create_dir(&path).unwrap();
+    assert!(app.configure(json!({"loopMode":"one"})).await.is_err());
+    assert_eq!(app.config()["loopMode"], "once");
+    assert_eq!(disk_value(dir.path().join("config.json"))["loopMode"], "once");
+    assert!(Arc::ptr_eq(&current.queue, &app.queue()));
+    assert!(!storage::suffixed(&path, ".bad").exists());
+    fs::remove_dir(&path).unwrap();
+    fs::write(&path, b"{").unwrap();
+    app.configure(json!({"loopMode":"one"})).await.unwrap();
+    let saved = disk_value(&path);
+    assert_eq!(saved["loopMode"], "one");
+    assert_eq!(saved["items"].as_array().unwrap().len(), 2);
+    assert_eq!(saved["items"][1]["id"], "id-2");
+    assert_eq!(fs::read(storage::suffixed(&path, ".bad")).unwrap(), b"{");
+}
+
 #[tokio::test]
 async fn service_transport_defers_status_only_and_public_requests_keep_the_original_schema() {
     let dir = fixture();
@@ -855,6 +927,41 @@ async fn sidecars_are_ranked_and_external_paths_belong_to_the_movie() {
     media::set_tracks(&mut item, &found, &json!({"audioTrack":0,"subtitle":null})).unwrap();
     assert!(item.get("subtitle").is_none());
     assert!(item.get("audioTrack").is_none());
+}
+
+#[tokio::test]
+async fn bulk_sidecars_scan_each_folder_once_and_keep_only_matching_winners() {
+    let dir = fixture();
+    let first = dir.path().join("first");
+    let other = dir.path().join("other");
+    fs::create_dir(&first).unwrap();
+    fs::create_dir(&other).unwrap();
+    for name in ["Серия.1.en.srt", "СЕРИЯ.1.ru.forced.ASS", "Серия.1.vtt",
+        "Серия.10.ru.srt", "Серия.2.rus.SSA", "Серия.3.ru.txt", "Серия.11.srt"] {
+        fs::write(first.join(name), b"synthetic").unwrap();
+    }
+    fs::create_dir(first.join("Серия.3.ru.srt")).unwrap();
+    fs::write(other.join("Серия.1.en.srt"), b"synthetic").unwrap();
+    let mut items: Vec<_> = (0..1000).map(|i|
+        json!({"sourceUrl":first.join(format!("Серия.{i}.mkv"))})).collect();
+    items.push(json!({"sourceUrl":other.join("Серия.1.mkv")}));
+    items.push(json!({"sourceUrl":first.join("Серия.1.mp4")}));
+    items.push(json!({"sourceUrl":first.join("Серия.1.mp4"),"unavailable":true}));
+    items.push(json!({"sourceUrl":dir.path().join("unknown.mp4"),"unavailable":true}));
+    assert_eq!(media::attach_sidecars(&mut items).await, 2);
+    assert_eq!(items[1]["subtitle"]["path"], json!(first.join("СЕРИЯ.1.ru.forced.ASS")));
+    assert_eq!(items[2]["subtitle"]["path"], json!(first.join("Серия.2.rus.SSA")));
+    assert_eq!(items[10]["subtitle"]["path"], json!(first.join("Серия.10.ru.srt")));
+    assert_eq!(items[1000]["subtitle"]["path"], json!(other.join("Серия.1.en.srt")));
+    assert_eq!(items[1001]["subtitle"], items[1]["subtitle"]);
+    assert_eq!(items.iter().filter(|v| v.get("subtitle").is_some()).count(), 6);
+    let list = media::sidecars(&first.join("Серия.1.mp4")).await;
+    assert_eq!(list.len(), 3);
+    assert_eq!(list[0]["path"], items[1]["subtitle"]["path"]);
+    assert_eq!(list[1]["ext"], ".vtt");
+    // Manual track selection must see subtitles created after an import.
+    fs::write(first.join("Серия.1.ru.srt"), b"new").unwrap();
+    assert_eq!(media::sidecars(&first.join("Серия.1.mp4")).await[0]["name"], "Серия.1.ru.srt");
 }
 
 #[test]

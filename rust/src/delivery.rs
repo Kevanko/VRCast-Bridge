@@ -436,7 +436,7 @@ enum Update {
 }
 
 #[derive(Clone, Copy)]
-enum RemoteStage { Checking, Publishing(Instant), Failed }
+enum RemoteStage { Checking, Publishing(Instant), Failed(Option<Instant>) }
 
 struct RemoteChange {
     id: String,
@@ -604,8 +604,8 @@ impl Runner {
             let (stage, reason) = match change.stage {
                 RemoteStage::Checking => ("checking","Проверяю новый маршрут. Пока работает прежнее подключение."),
                 RemoteStage::Publishing(_) => ("checking","Проверяю публикацию по новому маршруту."),
-                RemoteStage::Failed if ready => ("failed","Новый маршрут не подошёл. Сохранил прежнее подключение."),
-                RemoteStage::Failed => ("failed","Новый маршрут не подошёл. Восстанавливаю прежнее подключение."),
+                RemoteStage::Failed(_) if ready => ("failed","Новый маршрут не подошёл. Сохранил прежнее подключение."),
+                RemoteStage::Failed(_) => ("failed","Новый маршрут не подошёл. Восстанавливаю прежнее подключение."),
             };
             delivery["routeChange"] = stage.into();
             delivery["friendsReason"] = reason.into();
@@ -681,7 +681,8 @@ impl Runner {
     /// channel and source address. A background OPTIONS on a busy uplink
     /// is weaker evidence and must not tear down that live publication.
     fn confirmed_publisher(&self) -> Option<&network::Probe> {
-        if self.remote_change.is_some() || self.active.0 != Mode::Remote { return None; }
+        if self.active.0 != Mode::Remote || self.remote_change.as_ref().is_some_and(|change|
+            !matches!(change.stage, RemoteStage::Failed(None))) { return None; }
         let air = self.air.borrow();
         if !air.running || !air.pushing || !air.remote_live || air.rejected { return None; }
         let sample = self.reach.get(&self.active.1)?;
@@ -777,10 +778,10 @@ impl Runner {
                     }
                     return;
                 }
-                change.stage = RemoteStage::Failed;
+                change.stage = RemoteStage::Failed(Some(Instant::now() + Duration::from_secs(12)));
             }
             RemoteStage::Publishing(_) => return,
-            RemoteStage::Failed => {}
+            RemoteStage::Failed(_) => {}
         }
         reach.insert(change.id.clone(), change.previous.clone());
     }
@@ -792,13 +793,26 @@ impl Runner {
             self.remote_change = None;
             return;
         }
+        if let RemoteStage::Failed(deadline) = change.stage {
+            // Once the original publisher is back, it may serve indefinitely.
+            // If it subsequently disappears, a historic "reachable" result
+            // must not overwrite every future probe for this server.
+            if air.remote_live && air.pushing && !air.rejected && air.remote_bind == change.previous.bound {
+                change.stage = RemoteStage::Failed(None);
+            } else if deadline.is_none_or(|until| Instant::now() >= until) {
+                self.remote_change = None;
+                drop(air);
+                self.probe();
+            }
+            return;
+        }
         let RemoteStage::Publishing(deadline) = change.stage else { return };
         let current = self.reach.get(&change.id).is_some_and(|p| p.bound == air.remote_bind);
         if current && air.remote_live && !air.rejected {
             self.remote_change = None;
         } else if Instant::now() >= deadline || current && air.rejected {
             self.reach.insert(change.id.clone(),change.previous.clone());
-            change.stage = RemoteStage::Failed;
+            change.stage = RemoteStage::Failed(Some(Instant::now() + Duration::from_secs(12)));
         }
     }
 
@@ -823,7 +837,8 @@ impl Runner {
             self.tunnel = tunnel::Status::starting();
             return;
         }
-        let settings = tunnel::Settings::new(&self.config, self.routes(), &self.reach, self.test_job.is_some());
+        let settings = tunnel::Settings::new(&self.config, self.routes(), &self.reach,
+            self.test_job.is_some(), &self.opts.tools);
         if let Some((_, sender)) = self.pool.as_ref() {
             sender.send_if_modified(|current| {
                 if *current == settings { return false; }
@@ -957,7 +972,7 @@ impl Runner {
             let mut configured = None;
             let mut measured = None;
             let deadline = self.remote_change.as_ref().and_then(|change| match change.stage {
-                RemoteStage::Publishing(at) => Some(at), _ => None,
+                RemoteStage::Publishing(at) => Some(at), RemoteStage::Failed(at) => at, _ => None,
             });
             tokio::select! {
                 _ = tokio::time::sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => {}
@@ -1258,6 +1273,39 @@ mod tests {
             }
             assert_eq!(runner.snapshot().public["linkReady"], true, "{outcome}");
         }
+    }
+
+    #[tokio::test]
+    async fn rollback_does_not_keep_a_disconnected_publisher_pinned_forever() {
+        let current = Air {
+            running:true, remote_live:true, pushing:true, remote_url:"rtspt://second.invalid:8554/live".into(),
+            ..Air::default()
+        };
+        let (sender,air) = watch::channel(current.clone());
+        let (_,demand) = watch::channel(Demand::default());
+        let mut settings = profiles();
+        settings["deliveryAuto"] = false.into();
+        settings["outputMode"] = "remote".into();
+        let mut runner = Runner::new(isolated(),settings,air,demand);
+        let original = network::Probe { reachable:true, ..Default::default() };
+        runner.reach.insert("two".into(),original.clone());
+        runner.remote_change = Some(RemoteChange {
+            id:"two".into(), previous:original,
+            stage:RemoteStage::Failed(Some(Instant::now()+Duration::from_secs(12))),
+        });
+        runner.reconcile();
+        assert!(runner.confirmed_publisher().is_some());
+        assert_eq!(runner.snapshot().public["linkReady"], true);
+        sender.send_replace(Air {remote_live:false,pushing:false,..current});
+        runner.reconcile();
+        assert!(runner.remote_change.is_none());
+        let spare = Some(std::net::Ipv4Addr::LOCALHOST);
+        let mut reach = Reach::new();
+        reach.insert("two".into(),network::Probe {reachable:true,bound:spare,next:spare,..Default::default()});
+        runner.update(Update::Probed(runner.revision,reach));
+        runner.reconcile();
+        assert_eq!(runner.bind(),spare);
+        assert_eq!(runner.snapshot().public["linkReady"],false);
     }
 
     #[tokio::test]

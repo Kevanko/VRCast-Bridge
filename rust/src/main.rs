@@ -2,6 +2,7 @@
 
 mod ambient;
 mod artwork;
+mod choices;
 mod collections_ui;
 mod desktop;
 mod dialogs;
