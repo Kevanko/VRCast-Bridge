@@ -492,7 +492,7 @@ impl Library {
         if let Some(path) = self.0.cache.lock().unwrap().playing_item.as_ref()
             .and_then(|row| row["sourceUrl"].as_str())
         {
-            let playing = storage::file_key(Path::new(path));
+            let playing = queue::reference_key(path);
             pending.retain(|file| storage::file_key(file) != playing);
         }
         if pending.is_empty() { return; }
@@ -505,7 +505,7 @@ impl Library {
                     .map(|file| storage::file_key(file)).collect::<HashSet<_>>();
                 store.lists.visit_sources(|row| {
                     if !references.is_empty() && row["local"] == true && let Some(path) = row["sourceUrl"].as_str() {
-                        references.remove(&storage::file_key(Path::new(path)));
+                        references.remove(&queue::reference_key(path));
                     }
                 })?;
                 pending.retain(|file| references.contains(&storage::file_key(file)));

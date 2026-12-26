@@ -1246,6 +1246,40 @@ async fn phone_upload_kept_until_last_collection_reference_is_removed() {
 }
 
 #[tokio::test]
+async fn file_urls_in_inactive_and_recovery_lists_still_protect_phone_uploads() {
+    let dir = fixture();
+    let uploads = dir.path().join("uploads");
+    fs::create_dir(&uploads).unwrap();
+    let old = uploads.join("0123abcd-Серия #1%.mp4");
+    let current = uploads.join("0123abce-Серия #2%.mp4");
+    let unused = uploads.join("0123abcf-Серия #3%.mp4");
+    for path in [&old, &current, &unused] { fs::write(path, b"fixture").unwrap(); }
+    let file_url = |p:&Path| url::Url::from_file_path(p).unwrap().to_string();
+    let raw = |id:&str,path:&Path| json!({"id":id,"local":true,"title":"fixture",
+        "sourceUrl":file_url(path),"duration":4,"hasVideo":true,"probed":true});
+    let first = storage::id();
+    let other = storage::id();
+    fs::create_dir(dir.path().join("collections")).unwrap();
+    profile(&dir, "collections/index.json", json!({"active":first,"order":[first,other]}));
+    profile(&dir, &format!("collections/{first}.json"),
+        json!({"id":first,"name":"First","items":[raw("saved",&old)]}));
+    let second = format!("collections/{other}.json");
+    profile(&dir, &second,json!({"id":other,"name":"Second","items":[]}));
+    let app = open(&dir);
+    app.set_broadcast_active(true);
+    call(&app,"DELETE","/api/queue",Value::Null).await;
+    assert!(dir.path().join("recovery/0.62.x/.complete").is_file());
+    // This reference was created after the immutable rollback point.
+    profile(&dir, &second,json!({"id":other,"name":"Second","items":[raw("kept",&current)]}));
+    let candidates=[&old,&current,&unused].map(|p|json!({"local":true,"sourceUrl":p}));
+    app.drop_uploads(&candidates).await;
+    assert!(old.is_file() && current.is_file() && !unused.exists());
+    profile(&dir, &second,json!({"id":other,"name":"Second","items":[]}));
+    app.drop_uploads(&candidates).await;
+    assert!(old.is_file() && !current.exists());
+}
+
+#[tokio::test]
 async fn phone_media_paths_only_resolve_queue_ids_and_owned_thumbnails() {
     let dir = fixture();
     let app = open(&dir);

@@ -822,9 +822,13 @@ impl Runner {
         if (!running || !automatic(&self.config))
             && let Some(next) = choice(&self.config, &self.reach, self.opts.tools.has_tunnel())
             && self.active != next {
+            let leaving_local = self.active.0 == Mode::Local && next.0 != Mode::Local;
             self.active = next;
             self.cancel_test();
             self.capacity = servers::Capacity::default();
+            // Local-only operation deliberately skips internet checks. Refresh
+            // the adapter ranking now instead of waiting for the minute timer.
+            if leaving_local { self.refresh(); }
         }
         if self.active.0 != Mode::Tunnel || self.opts.offline || !self.opts.tools.has_tunnel() {
             if self.pool.is_some() { self.reset_pool(); }
@@ -1080,6 +1084,8 @@ mod tests {
             assert_eq!(pending.public["delivery"]["phase"],"preparing");
             assert_eq!(pending.engine["remotePushUrl"],"");
             assert!(runner.pool.is_none());
+            // The state-machine fixture supplies the final probe itself.
+            runner.opts.offline = true;
             runner.reach.insert("two".into(), network::Probe { reachable:true, ..Default::default() });
             runner.reconcile();
             let selected = runner.snapshot();

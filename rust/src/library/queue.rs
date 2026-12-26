@@ -68,6 +68,18 @@ pub(super) fn web_url(raw: &str) -> Option<Url> {
         && url.has_host() && url.username().is_empty() && url.password().is_none())
 }
 
+/// Legacy lists and recovery files may keep a local file URL even after
+/// the same active row was normalized to a filesystem path. Compare both
+/// spellings without looking up an offline drive or expanding cleanup scope.
+pub(super) fn reference_key(source: &str) -> PathBuf {
+    if source.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("file://"))
+        && let Some(path) = local_path(source)
+    {
+        return super::storage::file_key(&path);
+    }
+    super::storage::file_key(Path::new(source))
+}
+
 /// Only used for a trusted local picker or a row explicitly marked local.
 /// A URL pasted into the network endpoint must never open a desktop file.
 pub(super) fn local_path(raw: &str) -> Option<PathBuf> {

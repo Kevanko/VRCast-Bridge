@@ -241,7 +241,7 @@ impl Recovery {
                 for row in items.as_array().into_iter().flatten() {
                     if row["local"] != true { continue; }
                     let Some(source) = row["sourceUrl"].as_str() else { continue };
-                    let key = storage::file_key(Path::new(source));
+                    let key = super::queue::reference_key(source);
                     if key.parent() == Some(folder.as_path()) { uploads.insert(key); }
                 }
             };
