@@ -1,0 +1,628 @@
+//! Single in-process controller for GPUI, the authenticated remote and tests.
+//! No application commands are mounted on the public stream origin.
+use crate::{
+    delivery::Delivery,
+    engine::{Engine,Event},
+    library::{self,Library},
+    model::string,
+};
+use anyhow::{Context,Result,bail,ensure};
+use axum::{Router,body::Body,extract::Request,http::{Method,header},middleware::{self,Next},response::Response};
+use serde_json::{Value,json};
+use std::{
+    collections::VecDeque,
+    net::{Ipv4Addr,SocketAddr},path::{Path,PathBuf},
+    sync::{Arc,Mutex as StdMutex,atomic::{AtomicU64,AtomicU16,Ordering}},time::Duration,
+};
+use tokio::{net::TcpListener,sync::{Mutex,broadcast},task::JoinHandle};
+use tokio_util::sync::CancellationToken;
+
+#[derive(Clone)]
+pub struct Service(Arc<Inner>);
+
+struct Inner{
+    library:Library,
+    engine:Engine,
+    delivery:Delivery,
+    data:PathBuf,
+    port:AtomicU16,
+    public_port:u16,
+    events:broadcast::Sender<()>,
+    shutdown:CancellationToken,
+    settings:Mutex<Settings>,
+    transport:Mutex<()>,
+    generation:AtomicU64,
+    prefetch:StdMutex<Option<JoinHandle<()>>>,
+    logs:StdMutex<VecDeque<String>>,
+    downloading:StdMutex<Value>,
+    local_server:Mutex<Option<Listener>>,
+    phone:crate::phone::Phone,
+    configuration:Mutex<()>,
+}
+
+struct Settings{
+    saved:Value,
+    engine:Value,
+}
+
+struct Listener{
+    addr:SocketAddr,
+    cancel:CancellationToken,
+    handle:JoinHandle<()>,
+}
+
+impl Listener{
+    fn start(tcp:TcpListener,router:Router,shutdown:&CancellationToken)->Result<Self>{
+        let addr=tcp.local_addr()?;
+        let cancel=shutdown.child_token();
+        let stop=cancel.clone();
+        let handle=tokio::spawn(async move{
+            let _=axum::serve(tcp,router.into_make_service_with_connect_info::<SocketAddr>())
+                .with_graceful_shutdown(stop.cancelled_owned()).await;
+        });
+        Ok(Self{addr,cancel,handle})
+    }
+    async fn stop(mut self){
+        self.cancel.cancel();
+        if tokio::time::timeout(Duration::from_secs(2),&mut self.handle).await.is_err(){self.handle.abort();}
+    }
+}
+
+fn merge(dest:&mut Value,other:Value){
+    if let Value::Object(map)=other{
+        if !dest.is_object(){*dest=json!({});}
+        dest.as_object_mut().unwrap().extend(map);
+    }
+}
+
+fn effective(config:&Value,overrides:Value,port:u16)->Value{
+    let mut out=config.clone();
+    merge(&mut out,overrides);
+    // Only the push URL may contain a private publish key, and it is for
+    // the in-process RTSP component exclusively.
+    if let Some(fields)=out.as_object_mut(){
+        for name in ["servers","pairedPhones","deviceId","accessPin"]{fields.remove(name);}
+    }
+    out["port"]=port.into();
+    out
+}
+
+fn next_id(queue:&[Value],current:&str,mode:&str,direction:i8,automatic:bool)->Option<String>{
+    let Some(i)=queue.iter().position(|row|row["id"]==current) else {
+        // A collection change leaves the active media playing. The next
+        // choice belongs to the new collection, including in repeat mode.
+        return queue.first()?["id"].as_str().map(str::to_owned);
+    };
+    if automatic && mode=="one"{return Some(current.into());}
+    let n=queue.len() as isize;
+    let at=i as isize + direction as isize;
+    let at=if mode=="all"{at.rem_euclid(n)}else if automatic && !(0..n).contains(&at){return None;}else{at.clamp(0,n-1)};
+    queue[at as usize]["id"].as_str().map(str::to_owned)
+}
+
+fn port_of(c:&Value)->u16{
+    c["port"].as_u64().and_then(|v|v.try_into().ok()).filter(|v| (1024..=65400).contains(v)).unwrap_or(4717)
+}
+
+fn selected_port(config:&Value)->u16{
+    std::env::var("VRCAST_PORT").ok().and_then(|v|v.parse::<u16>().ok())
+        .filter(|v|(1024..=65400).contains(v)).unwrap_or_else(||port_of(config))
+}
+
+fn offline()->bool{std::env::var("VRCAST_OFFLINE").as_deref()==Ok("1")}
+
+fn lan_enabled(c:&Value)->bool{
+    !offline() && c["lanAccess"]==true
+}
+
+fn bind_address(port:u16,lan:bool)->SocketAddr{
+    (if lan{Ipv4Addr::UNSPECIFIED}else{Ipv4Addr::LOCALHOST},port).into()
+}
+
+impl Service{
+    pub async fn open(data:PathBuf,tools:PathBuf)->Result<Self>{
+        let library={
+            let (d,t)=(data.clone(),tools.clone());
+            tokio::task::spawn_blocking(move||Library::open(d,t)).await??
+        };
+        let mut saved=library.config();
+        let port=selected_port(&saved);
+        saved["port"]=port.into();
+        let local=TcpListener::bind(bind_address(port,lan_enabled(&saved))).await
+            .with_context(||format!("Порт {port} занят. Закройте второй экземпляр программы или выберите другой порт."))?;
+        let public=TcpListener::bind((Ipv4Addr::LOCALHOST,0)).await?;
+        let public_port=public.local_addr()?.port();
+        let delivery=Delivery::new(data.clone(),tools.clone(),public_port,saved.clone())?;
+        let settings=effective(&saved,delivery.engine_overrides(),port);
+        let engine=Engine::new(data.clone(),tools.clone(),settings.clone())?;
+        let phone=crate::phone::Phone::new(library.clone(),port);
+        let app=Self(Arc::new(Inner{
+            library,engine,delivery,data,port:AtomicU16::new(port),public_port,
+            events:broadcast::channel(16).0,shutdown:CancellationToken::new(),
+            settings:Mutex::new(Settings{saved,engine:settings}),
+            transport:Mutex::new(()),generation:AtomicU64::new(0),
+            prefetch:StdMutex::new(None),logs:StdMutex::new(VecDeque::with_capacity(150)),
+            downloading:StdMutex::new(json!({})),local_server:Mutex::new(None),
+            phone,configuration:Mutex::new(()),
+        }));
+        let _public=Listener::start(public,app.public_routes(),&app.0.shutdown)?;
+        // Dropping a Tokio join handle detaches the public task. Its own
+        // cancellation token is a child of this service's lifetime.
+        *app.0.local_server.lock().await=Some(Listener::start(local,app.local_routes(lan_enabled(&app.library().config())),&app.0.shutdown)?);
+        app.connect();
+        app.note("Программа запущена");
+        if !offline() && std::env::var("VRCAST_NO_TOOL_DOWNLOAD").as_deref()!=Ok("1"){
+            let state=app.0.library.status_summary();
+            if ["ffmpeg","ffprobe","mediamtx","ytdlp","cloudflared"].iter().any(|k|state["tools"][*k]!=true){
+                app.prepare(tools);
+            }
+        }
+        Ok(app)
+    }
+
+    pub fn engine(&self)->&Engine{&self.0.engine}
+    pub fn library(&self)->&Library{&self.0.library}
+    pub fn data_dir(&self)->&Path{&self.0.data}
+    pub fn port(&self)->u16{self.0.port.load(Ordering::Acquire)}
+    pub fn origin_port(&self)->u16{self.0.public_port}
+    pub fn subscribe(&self)->broadcast::Receiver<()>{self.0.events.subscribe()}
+    pub fn changed(&self){let _=self.0.events.send(());}
+    pub async fn capture_preview(&self)->Result<Vec<u8>>{self.engine().capture_preview().await}
+    pub fn note(&self,message:&str){
+        let now=chrono::Local::now();
+        let mut logs=self.0.logs.lock().unwrap();
+        if logs.len()==150{logs.pop_front();}
+        logs.push_back(format!("[{}] {message}",now.format("%H:%M:%S")));
+    }
+
+    fn local_routes(&self,lan:bool)->Router{
+        let viewer=self.engine().routes();
+        if lan{self.0.phone.protect(viewer.merge(self.0.phone.routes(self.clone())))}
+        else{viewer.merge(crate::phone::viewer_routes())}
+    }
+    fn public_routes(&self)->Router{
+        let delivery=self.0.delivery.clone();
+        let viewer=self.engine().routes().merge(delivery.routes());
+        let viewer=viewer.merge(crate::phone::viewer_routes());
+        viewer.layer(middleware::from_fn(move|request:Request<Body>,next:Next|{
+            let delivery=delivery.clone();
+            async move{
+                let segment=if request.method()==Method::GET &&
+                    request.headers().get(header::USER_AGENT).and_then(|h|h.to_str().ok())!=Some("LibVLC/3.0 VRCast"){
+                    request.uri().path().strip_prefix("/stream/segment-")
+                        .and_then(|s|s.strip_suffix(".ts")).and_then(|s|s.parse::<u64>().ok())
+                }else{None};
+                let response:Response=next.run(request).await;
+                if response.status().is_success() && let Some(n)=segment{delivery.on_segment(n);}
+                response
+            }
+        }))
+    }
+
+    fn prepare(&self,dir:PathBuf){
+        let v=self.clone();
+        tokio::spawn(async move{
+            *v.0.downloading.lock().unwrap()=json!({"tools":{"state":"work","percent":0,"label":"Компоненты"}});
+            v.changed();
+            tokio::select!{
+                _=v.0.shutdown.cancelled()=>return,
+                result=library::prepare_tools(&dir)=>{
+                    let report=if result.is_err(){
+                        v.note("Не удалось установить часть компонентов");
+                        json!({"tools":{"state":"error","label":"Проверьте доступ к источнику загрузки"}})
+                    }else{json!({})};
+                    *v.0.downloading.lock().unwrap()=report;
+                    v.library().refresh_tools();
+                    let _=v.sync(true).await;
+                    v.changed();
+                }
+            }
+        });
+    }
+
+    fn connect(&self){
+        let mut engine=self.engine().subscribe();
+        let mut delivery=self.0.delivery.subscribe();
+        let mut library=self.library().subscribe();
+        let app=self.clone();
+        tokio::spawn(async move{
+            let mut queue=app.library().queue();
+            app.0.delivery.on_engine_status(app.engine().status());
+            loop{
+                tokio::select!{
+                    biased;
+                    _=app.0.shutdown.cancelled()=>break,
+                    msg=engine.recv()=>{
+                        let state=app.engine().status();
+                        app.0.delivery.on_engine_status(state.clone());
+                        let active=state["currentId"].as_str().filter(|s|!s.is_empty());
+                        app.library().set_playing(active.map(str::to_owned));
+                        match msg{
+                            Ok(Event::Advanced(id))=>{
+                                app.note("Следующий ролик в эфире");
+                                app.schedule_next(&id);
+                            }
+                            Ok(Event::Ended(id))=>{
+                                if active.is_none(){
+                                    app.cancel_preload();
+                                    let app=app.clone();
+                                    let generation=app.0.generation.load(Ordering::Acquire);
+                                    tokio::spawn(async move{
+                                        if let Some(next)=app.adjacent(&id,1,true){
+                                            let _=app.start_item(&next,generation,0.).await;
+                                        }
+                                    });
+                                }
+                            }
+                            Ok(Event::Failed(_, _))=>app.note("Ошибка источника эфира"),
+                            Err(broadcast::error::RecvError::Closed)=>break,
+                            _=>{}
+                        }
+                    }
+                    msg=delivery.recv()=>{
+                        if matches!(msg,Err(broadcast::error::RecvError::Closed)){break;}
+                        if app.sync(false).await.is_err(){app.note("Не удалось применить настройки канала");}
+                    }
+                    msg=library.recv()=>{
+                        if matches!(msg,Err(broadcast::error::RecvError::Closed)){break;}
+                        let updated=app.library().queue();
+                        if !Arc::ptr_eq(&queue,&updated){
+                            queue=updated;
+                            let state=app.engine().status();
+                            if let Some(id)=state["currentId"].as_str().filter(|id|!id.is_empty()){
+                                app.schedule_next(id);
+                            }
+                        }
+                    }
+                }
+                app.changed();
+            }
+        });
+    }
+
+    fn cancel_preload(&self){
+        if let Some(h)=self.0.prefetch.lock().unwrap().take(){h.abort();}
+    }
+
+    fn adjacent(&self,id:&str,direction:i8,auto:bool)->Option<String>{
+        self.library().with_config(|config|next_id(&self.library().queue(),id,string(&config["loopMode"],"once"),direction,auto))
+    }
+
+    fn schedule_next(&self,current:&str){
+        let mut job=self.0.prefetch.lock().unwrap();
+        if let Some(old)=job.take(){old.abort();}
+        let app=self.clone();
+        let token=app.0.generation.load(Ordering::Acquire);
+        let id=self.adjacent(current,1,true);
+        *job=Some(tokio::spawn(async move{
+            if token!=app.0.generation.load(Ordering::Acquire){return;}
+            let _=app.engine().queue_next(String::new(),Value::Null).await;
+            let Some(id)=id else{return};
+            let Ok(media)=app.library().resolve(&id).await else{return};
+            let _lock=app.0.transport.lock().await;
+            if token==app.0.generation.load(Ordering::Acquire){
+                let _=app.engine().queue_next(id,media).await;
+            }
+        }));
+    }
+
+    pub fn summary(&self)->Value{
+        let mut status=self.library().status_summary();
+        merge(&mut status,self.engine().status());
+        let mut routing=self.0.delivery.status();
+        let remote=routing["remotePerformance"].take();
+        merge(&mut status["performance"],remote);
+        status["config"]["servers"]=routing["servers"].take();
+        if let Some(obj)=routing.as_object_mut(){obj.remove("servers");obj.remove("remotePerformance");}
+        merge(&mut status,routing);
+        status["config"]["outputMode"]=status["delivery"]["mode"].clone();
+        status["config"]["port"]=self.port().into();
+        status["appVersion"]=env!("CARGO_PKG_VERSION").into();
+        status["port"]=self.port().into();
+        status["toolDownloads"]=self.0.downloading.lock().unwrap().clone();
+        status
+    }
+    pub fn status(&self)->Value{
+        let mut s=self.summary();
+        s["queue"]=Value::Array(self.library().queue().as_ref().clone());
+        s
+    }
+    async fn sync(&self,force:bool)->Result<()>{
+        let mut settings=self.0.settings.lock().await;
+        let mut current=self.library().config();
+        current["port"]=self.port().into();
+        if force || settings.saved!=current {
+            self.0.delivery.configure(current.clone()).await?;
+            settings.saved=current.clone();
+        }
+        let config=effective(&current,self.0.delivery.engine_overrides(),self.port());
+        if force || settings.engine!=config{
+            self.engine().configure(config.clone()).await?;
+            settings.engine=config;
+        }
+        Ok(())
+    }
+
+    async fn rebind(&self,address:SocketAddr)->Result<()>{
+        let mut local=self.0.local_server.lock().await;
+        let previous=local.as_ref().map(|l|l.addr);
+        if previous==Some(address){return Ok(());}
+        let reuse=previous.is_some_and(|old|old.port()==address.port());
+        if reuse && let Some(old)=local.take(){self.0.phone.disconnect();old.stop().await;}
+        let tcp=match TcpListener::bind(address).await{
+            Ok(listener)=>listener,
+            Err(error)=>{
+                if reuse && let Some(old)=previous{
+                    let tcp=TcpListener::bind(old).await.context("Не удалось восстановить прежний порт")?;
+                    *local=Some(Listener::start(tcp,self.local_routes(old.ip().is_unspecified()),&self.0.shutdown)?);
+                }
+                return Err(error).context("Не удалось открыть выбранный порт");
+            }
+        };
+        let new=Listener::start(tcp,self.local_routes(address.ip().is_unspecified()),&self.0.shutdown)?;
+        self.0.port.store(address.port(),Ordering::Release);
+        self.0.phone.set_port(address.port());
+        if let Some(old)=local.replace(new){self.0.phone.disconnect();old.stop().await;}
+        Ok(())
+    }
+
+    async fn configure(&self,mut patch:Value)->Result<()>{
+        let _guard=self.0.configuration.lock().await;
+        ensure!(patch.is_object(),"Неверный формат настроек.");
+        let current=self.library().config();
+        let old=bind_address(self.port(),lan_enabled(&current));
+        let running=self.engine().status()["running"]==true;
+        if running{
+            for key in ["port","outputMode","activeServerId","tunnelProvider","deliveryAuto","routeAuto","remoteBindAddress","directAccess"]{
+                ensure!(patch.get(key).is_none_or(|v|current[key]==*v),"Сначала остановите показ.");
+            }
+        }
+        if patch.get("outputMode").is_some() && patch.get("deliveryAuto").is_none(){patch["deliveryAuto"]=false.into();}
+        let desired_port=if let Some(value)=patch.get("port"){
+            value.as_u64().and_then(|n|u16::try_from(n).ok()).filter(|n|(1024..=65400).contains(n))
+                .context("Порт должен быть от 1024 до 65400.")?
+        }else{old.port()};
+        let mut desired=current.clone();
+        merge(&mut desired,patch.clone());
+        let address=bind_address(desired_port,lan_enabled(&desired));
+        if address!=old{self.rebind(address).await?;}
+        if let Err(error)=self.library().configure(patch.clone()).await{
+            if address!=old{self.rebind(old).await?;}
+            return Err(error);
+        }
+        if let Err(error)=self.sync(false).await{
+            if address!=old{self.rebind(old).await?;}
+            let mut rollback=json!({});
+            for key in patch.as_object().unwrap().keys(){rollback[key]=current[key].clone();}
+            self.library().configure(rollback).await?;
+            self.sync(true).await?;
+            return Err(error);
+        }
+        if patch.get("loopMode").is_some() && let Some(id)=self.engine().status()["currentId"].as_str(){self.schedule_next(id);}
+        self.changed();
+        Ok(())
+    }
+    async fn start_item(&self,id:&str,generation:u64,position:f64)->Result<()>{
+        let media=self.library().resolve(id).await?;
+        let _guard=self.0.transport.lock().await;
+        ensure!(generation==self.0.generation.load(Ordering::Acquire),"Выбран другой источник.");
+        ensure!(self.library().queue().iter().any(|item|item["id"]==id),"Ролик удалён из очереди.");
+        self.engine().play(id.into(),media,position).await?;
+        self.library().set_playing(Some(id.to_owned()));
+        self.schedule_next(id);
+        self.note("Запуск ролика");
+        Ok(())
+    }
+    fn interrupt(&self)->u64{
+        let n=self.0.generation.fetch_add(1,Ordering::AcqRel)+1;
+        self.cancel_preload();
+        n
+    }
+    async fn play(&self,id:&str,position:f64)->Result<()>{
+        let generation=self.interrupt();
+        self.start_item(id,generation,position).await
+    }
+    async fn stop(&self)->Result<()>{
+        self.interrupt();
+        let _guard=self.0.transport.lock().await;
+        self.engine().stop().await?;
+        self.library().set_playing(None);
+        self.note("Показ остановлен");
+        Ok(())
+    }
+    async fn playback(&self,body:Value)->Result<()>{
+        let e=self.engine();
+        let state=e.status();
+        let id=string(&state["currentId"],"");
+        match string(&body["action"],""){
+            "loop"=>self.configure(json!({"loopMode":body["mode"]})).await?,
+            "speed"=>self.configure(json!({"playbackSpeed":body["speed"]})).await?,
+            "pause" if !id.is_empty()=>e.pause().await?,
+            "resume" if !id.is_empty()=>e.resume().await?,
+            "seek" if !id.is_empty()=>e.seek(body["position"].as_f64().context("Укажите позицию.")?.max(0.)).await?,
+            "jump"=>self.play(body["id"].as_str().context("Выберите ролик.")?,body["position"].as_f64().unwrap_or(0.)).await?,
+            "previous"|"next"=>{
+                let direction=if body["action"]=="previous"{-1}else{1};
+                let next=self.adjacent(id,direction,false).context("Очередь сейчас не играет.")?;
+                self.play(&next,0.).await?;
+            }
+            _=>bail!("Недоступная команда воспроизведения."),
+        }
+        Ok(())
+    }
+
+    pub async fn request(&self,method:&str,path:&str,body:Value)->Result<Value>{
+        ensure!(!self.0.shutdown.is_cancelled(),"Программа закрывается.");
+        let path=path.split('?').next().unwrap_or("");
+        let response=match (method,path){
+            ("GET","/api/status")=>return Ok(self.status()),
+            ("POST","/api/config")=>{
+                ensure!(["servers","pairedPhones","deviceId","remotePushUrl"].iter()
+                    .all(|k|body.get(*k).is_none()),"Параметр доступен только внутренней службе.");
+                self.configure(body).await?;
+                if !lan_enabled(&self.library().config()){self.note("Настройки сохранены");}
+                None
+            },
+            ("GET","/api/capture-sources")=>return self.engine().sources().await,
+            ("GET","/api/windows")=>return self.engine().windows().await,
+            ("GET","/api/logs")=>{
+                let logs=self.0.logs.lock().unwrap();
+                return Ok(json!({"lines":logs.iter().collect::<Vec<_>>()}));
+            },
+            ("POST","/api/start/queue"|"/api/start/screen")=>{
+                let status=self.summary();
+                ensure!(status["linkReady"]==true,"Ссылка ещё готовится. Дождитесь готовности канала.");
+                if path.ends_with("screen"){
+                    self.interrupt();
+                    let _guard=self.0.transport.lock().await;
+                    self.engine().screen().await?;
+                    self.note("Запуск показа экрана");
+                }else{
+                    let list=self.library().queue();
+                    let wanted=string(&body["id"],"");
+                    let selected=list.iter().find(|r|r["id"]==wanted).or(list.first()).context("Очередь пуста.")?;
+                    let id=selected["id"].as_str().context("Выберите ролик.")?;
+                    self.play(id,0.).await?;
+                }
+                None
+            }
+            ("POST","/api/skip")=>{self.playback(json!({"action":"next"})).await?;None}
+            ("POST","/api/playback")=>{self.playback(body).await?;None}
+            ("POST","/api/stop")=>{self.stop().await?;None}
+            _ if path=="/api/lan-info" || path.starts_with("/api/pair/")=>{
+                let mut out=self.0.phone.request(method,path,body).await?;
+                if path=="/api/lan-info" && method=="GET" && self.library().with_config(|c|c["lanAccess"]==true){
+                    merge(&mut out,self.0.phone.request("GET","/api/pair/pin",json!({})).await?);
+                }
+                self.changed();
+                return Ok(out);
+            },
+            _ if path.starts_with("/api/servers")||matches!(path,"/api/link/check"|"/api/tunnels/test"|"/api/delivery/auto")=>{
+                let mut reply=self.0.delivery.request(method,path,body).await?;
+                if let Some(fields)=reply.as_object_mut() && let Some(patch)=fields.remove("configPatch"){
+                    self.configure(patch).await?;
+                }
+                Some(reply)
+            }
+            _ if path.starts_with("/api/queue")||path.starts_with("/api/collections")||matches!(path,"/api/cache/clear"|"/api/parsers/check")=>{
+                self.library_request(method,path,body).await?
+            }
+            _=>bail!("Неизвестная команда."),
+        };
+        self.changed();
+        Ok(response.unwrap_or_else(||self.status()))
+    }
+    async fn library_request(&self,method:&str,path:&str,body:Value)->Result<Option<Value>>{
+        let state=self.engine().status();
+        let playing=state["activeKind"]=="queue";
+        let current=string(&state["currentId"],"").to_owned();
+        let position=state["progress"]["elapsed"].as_f64().unwrap_or(0.);
+        let original=self.library().queue();
+        let before=original.iter().position(|row|row["id"]==current);
+        let mut reply=self.library().request(method,path,body).await?;
+        if method=="GET" || path=="/api/queue/inspect" {return Ok(Some(reply));}
+        let queue=self.library().queue();
+        if playing && !Arc::ptr_eq(&original,&queue) && self.engine().status()["currentId"]==current{
+            if !queue.iter().any(|row|row["id"]==current){
+                let clearing=method=="DELETE" && path=="/api/queue"
+                    || method=="POST" && path.ends_with("/clear") && path.starts_with("/api/collections/")
+                        && path.split('/').nth(3)==reply["active"].as_str();
+                let removed=method=="DELETE" && path.starts_with("/api/queue/") && before.is_some();
+                if clearing || removed && queue.is_empty(){
+                    self.stop().await?;
+                }else if removed{
+                    let index=before.unwrap_or(0).min(queue.len()-1);
+                    let next=string(&queue[index]["id"],"");
+                    if self.play(next,0.).await.is_err(){self.stop().await?;}
+                }
+            }else if path==format!("/api/queue/{current}/tracks") && state["playback"]["paused"]!=true{
+                self.play(&current,position).await?;
+            }
+        }
+        if path.starts_with("/api/collections"){self.sync(false).await?;}
+        if reply.get("status").is_some(){reply["status"]=self.status();}
+        else if reply.get("queue").is_some() && reply.get("config").is_some(){return Ok(None);}
+        Ok(Some(reply))
+    }
+    pub async fn shutdown(&self){
+        if self.0.shutdown.is_cancelled(){return;}
+        self.0.shutdown.cancel();
+        self.0.phone.disconnect();
+        self.interrupt();
+        if let Some(listener)=self.0.local_server.lock().await.take(){listener.stop().await;}
+        let _=tokio::join!(self.engine().shutdown(),self.0.delivery.shutdown());
+    }
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn loop_selection_tracks_reorders_and_manual_boundaries(){
+        let list=vec![json!({"id":"b"}),json!({"id":"a"})];
+        assert_eq!(next_id(&list,"a","all",1,true).as_deref(),Some("b"));
+        assert_eq!(next_id(&list,"a","once",1,true),None);
+        assert_eq!(next_id(&list,"a","once",1,false).as_deref(),Some("a"));
+        assert_eq!(next_id(&list,"a","one",1,true).as_deref(),Some("a"));
+        assert_eq!(next_id(&list,"b","all",-1,false).as_deref(),Some("a"));
+        assert_eq!(next_id(&list,"missing","all",1,false).as_deref(),Some("b"));
+        assert_eq!(next_id(&list,"missing","one",1,true).as_deref(),Some("b"));
+        assert_eq!(next_id(&[],"missing","once",1,true),None);
+    }
+
+    async fn setup(dir:&Path)->Result<Service>{
+        let available=TcpListener::bind((Ipv4Addr::LOCALHOST,0)).await?;
+        let port=available.local_addr()?.port();
+        drop(available);
+        fs::write(dir.join("config.json"),serde_json::to_vec(&json!({
+            "port":port,"outputMode":"local","deliveryAuto":false,"lanAccess":false,
+            "quality":"480p","mediaQuality":"480p","fps":30,"mediaFps":30,"videoBitrate":1500,
+            "servers":[{"id":"private","name":"Server","publishKey":"test-private-field","host":"server.invalid"}],
+            "pairedPhones":[{"tokenHash":"private-phone-test-value","name":"Test","id":"a"}]
+        }))?)?;
+        Service::open(dir.to_owned(),dir.join("tools")).await
+    }
+
+    #[tokio::test]
+    async fn public_origin_and_loopback_do_not_expose_desktop_controls()->Result<()>{
+        if !offline(){return Ok(());}
+        let dir=tempfile::tempdir()?;
+        let service=setup(dir.path()).await?;
+        let client=reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(3)).build()?;
+        let serialized=service.status().to_string();
+        assert!(!serialized.contains("test-private-field"));
+        assert!(!serialized.contains("private-phone-test-value"));
+        for port in [service.origin_port(),service.port()]{
+            let base=format!("http://127.0.0.1:{port}");
+            assert!(client.get(format!("{base}/stream/ping")).send().await?.status().is_success());
+            for path in ["/api/status","/api/pair/pin","/api/config","/api/shutdown","/m/"]{
+                assert_eq!(client.get(format!("{base}{path}")).send().await?.status(),404);
+            }
+        }
+        assert!(service.request("POST","/api/config",json!({"pairedPhones":[]})).await.is_err());
+        service.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn port_conflict_does_not_replace_the_active_listener_or_settings()->Result<()>{
+        if !offline(){return Ok(());}
+        let dir=tempfile::tempdir()?;
+        let service=setup(dir.path()).await?;
+        let conflict=TcpListener::bind((Ipv4Addr::LOCALHOST,0)).await?;
+        let before=service.port();
+        let target=conflict.local_addr()?.port();
+        let patch=json!({"port":target});
+        assert!(service.request("POST","/api/config",patch.clone()).await.is_err());
+        assert_eq!(service.port(),before);
+        assert_eq!(port_of(&service.library().config()),before);
+        drop(conflict);
+        service.request("POST","/api/config",patch).await?;
+        assert_eq!(service.port(),target);
+        assert_eq!(port_of(&service.library().config()),target);
+        service.shutdown().await;
+        Ok(())
+    }
+}

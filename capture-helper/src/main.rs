@@ -10,7 +10,7 @@ use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Win32::Foundation::{HMODULE, HWND, RECT};
-use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
@@ -41,10 +41,39 @@ fn next_deadline(previous: Instant, period: Duration, now: Instant) -> Instant {
     if next + period <= now { now + period } else { next }
 }
 
+// WARP is the Direct3D software device supplied by Windows. The desktop
+// capture target stays exactly the selected HWND on either rendering path.
+fn capture_device(software_only: bool) -> Result<(ID3D11Device, ID3D11DeviceContext, bool)> {
+    let create = |driver| -> Result<_> {
+        let mut device = None;
+        let mut context = None;
+        unsafe {
+            D3D11CreateDevice(None, driver, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&[D3D_FEATURE_LEVEL_11_0]), D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut context))?;
+        }
+        Ok((
+            device.ok_or_else(windows::core::Error::empty)?,
+            context.ok_or_else(windows::core::Error::empty)?,
+            driver == D3D_DRIVER_TYPE_WARP,
+        ))
+    };
+    if !software_only {
+        if let Ok(device) = create(D3D_DRIVER_TYPE_HARDWARE) { return Ok(device); }
+    }
+    create(D3D_DRIVER_TYPE_WARP)
+}
+
 fn run() -> Result<()> {
     let hwnd_value = argument("--hwnd").and_then(|v| v.parse::<isize>().ok()).filter(|v| *v != 0)
         .ok_or_else(|| windows::core::Error::new(windows::core::HRESULT(0x80070057u32 as i32), "Не указан HWND"))?;
     let hwnd = HWND(hwnd_value as *mut _);
+    if std::env::args().any(|value| value == "--check-console") {
+        let console = unsafe { windows::Win32::System::Console::GetConsoleWindow() };
+        let visible = !console.0.is_null()
+            && unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(console).as_bool() };
+        println!("console_visible={visible}");
+        return Ok(());
+    }
     if std::env::args().any(|value| value == "--state") {
         let mut rect = RECT::default();
         let exists = unsafe { IsWindow(Some(hwnd)).as_bool() };
@@ -77,14 +106,8 @@ fn run() -> Result<()> {
     let output_height = output_dimension(argument("--height").and_then(|v| v.parse().ok()).unwrap_or(720));
     let fps = argument("--fps").and_then(|v| v.parse::<u32>().ok()).unwrap_or(30).clamp(1, 120);
 
-    let mut device = None;
-    let mut context = None;
-    unsafe {
-        D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-            Some(&[D3D_FEATURE_LEVEL_11_0]), D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut context))?;
-    }
-    let device = device.unwrap();
-    let context = context.unwrap();
+    let (device, context, software) = capture_device(std::env::args().any(|value| value == "--warp"))?;
+    if software { eprintln!("Windows software rendering (WARP)"); }
     let dxgi_device: IDXGIDevice = device.cast()?;
     let inspectable = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi_device)? };
     let winrt_device: IDirect3DDevice = inspectable.cast()?;
@@ -105,8 +128,11 @@ fn run() -> Result<()> {
     // Масштабирование и перевод в NV12 отдаём видеокарте. Если она этого не
     // умеет (старый драйвер, программный адаптер), остаётся прежний путь через
     // процессор — он медленнее, но работает везде.
-    let mut gpu = scaler::Scaler::new(&device, &context,
-        item_size.Width.max(1) as u32, item_size.Height.max(1) as u32, output_width, output_height).ok();
+    let init_scaler = |width, height| {
+        if software { return None; }
+        scaler::Scaler::new(&device, &context, width, height, output_width, output_height).ok()
+    };
+    let mut gpu = init_scaler(item_size.Width.max(1) as u32, item_size.Height.max(1) as u32);
     if gpu.is_none() { eprintln!("GPU scaling unavailable, using CPU path"); }
     let mut gpu_errors = 0u32;
     let mut последнее_состояние = "visible";
@@ -174,8 +200,7 @@ fn run() -> Result<()> {
                     && frame_pool.Recreate(&winrt_device, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, current).is_ok()
                 {
                     pool_size = current;
-                    gpu = scaler::Scaler::new(&device, &context, current.Width as u32,
-                        current.Height as u32, output_width, output_height).ok();
+                    gpu = init_scaler(current.Width as u32, current.Height as u32);
                     gpu_errors = 0;
                     if gpu.is_some() {
                         staging = None;
@@ -198,8 +223,7 @@ fn run() -> Result<()> {
             unsafe { source.GetDesc(&mut описание); }
             if let Some(масштабатор) = gpu.as_mut() {
                 if описание.Width != масштабатор.source_width() || описание.Height != масштабатор.source_height() {
-                    gpu = scaler::Scaler::new(&device, &context, описание.Width, описание.Height,
-                        output_width, output_height).ok();
+                    gpu = init_scaler(описание.Width, описание.Height);
                 }
                 let итог = gpu.as_mut().map(|м| м.blit(&device, &context, &source,
                     content.Width.max(1) as u32, content.Height.max(1) as u32, &mut latest));
@@ -329,6 +353,43 @@ fn bgra_to_nv12(bgra: &[u8], width: usize, height: usize, out: &mut [u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "Windows VM, software Direct3D device only"]
+    fn warp_texture_readback() -> Result<()> {
+        let (device, context, software) = capture_device(true)?;
+        assert!(software);
+        let (width, height) = (330, 186);
+        let mut pixels = vec![0u8; width * height * 4];
+        for row in pixels.chunks_exact_mut(width * 4) {
+            row[width * 2..].fill(0xff);
+        }
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: width as u32, Height: height as u32, MipLevels: 1, ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_STAGING, CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            ..Default::default()
+        };
+        let initial = D3D11_SUBRESOURCE_DATA {
+            pSysMem: pixels.as_ptr().cast(), SysMemPitch: (width * 4) as u32, SysMemSlicePitch: 0
+        };
+        let mut texture = None;
+        unsafe { device.CreateTexture2D(&desc, Some(&initial), Some(&mut texture))?; }
+        let texture = texture.ok_or_else(windows::core::Error::empty)?;
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        let mut bgra = vec![0; pixels.len()];
+        unsafe {
+            context.Map(&texture, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            copy_bgra(&mapped, width, height, width as u32, height as u32, &mut bgra);
+            context.Unmap(&texture, 0);
+        }
+        assert_eq!(bgra, pixels);
+        let mut nv12 = vec![0; scaler::nv12_size(width as u32, height as u32)];
+        bgra_to_nv12(&bgra, width, height, &mut nv12);
+        assert_eq!(nv12[0], 16);
+        assert!(nv12[width - 1] >= 234);
+        Ok(())
+    }
 
     #[test]
     fn nv12_even_dimensions_and_last_pixel() {

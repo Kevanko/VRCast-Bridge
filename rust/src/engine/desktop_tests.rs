@@ -1,0 +1,204 @@
+//! Window-capture checks for disposable hosted desktops only. Every selected
+//! handle belongs to a process-local generated test pattern. No desktop or
+//! other application window is ever selected or recorded.
+
+use super::*;
+
+fn isolated_runner() -> Result<()> {
+    ensure!(std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
+        && std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted"),
+        "This test needs a disposable GitHub-hosted desktop.");
+    Ok(())
+}
+
+#[cfg(windows)]
+mod win {
+    use std::{
+        process::Stdio, ptr,
+        sync::{Arc, atomic::{AtomicBool, Ordering}},
+        thread,
+    };
+
+    use tokio::{io::AsyncReadExt, time::timeout};
+    use windows_sys::Win32::{
+        Foundation::RECT,
+        Graphics::Gdi::{CreateSolidBrush, DeleteObject, FillRect, GetDC, ReleaseDC},
+        UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
+            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
+        },
+    };
+
+    use super::*;
+
+    pub(super) struct Pattern {
+        alive: Arc<AtomicBool>,
+        task: Option<thread::JoinHandle<()>>,
+        pub hwnd: String,
+    }
+
+    impl Drop for Pattern {
+        fn drop(&mut self) {
+            self.alive.store(false,Ordering::Relaxed);
+            if let Some(task) = self.task.take() { let _ = task.join(); }
+        }
+    }
+
+    impl Pattern {
+        pub fn new() -> Result<Self> {
+            let alive = Arc::new(AtomicBool::new(true));
+            let running = alive.clone();
+            let (send, receive) = std::sync::mpsc::sync_channel(1);
+            let task = thread::spawn(move || {
+                let class: Vec<_> = "STATIC\0".encode_utf16().collect();
+                let title: Vec<_> = "VRCast synthetic capture\0".encode_utf16().collect();
+                // SAFETY: all window and brush handles are owned by this
+                // thread. They are destroyed before the thread exits.
+                unsafe {
+                    let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                        class.as_ptr(), title.as_ptr(), WS_VISIBLE | WS_POPUP, 10, 10, 640, 360,
+                        ptr::null_mut(),ptr::null_mut(),ptr::null_mut(),ptr::null());
+                    if hwnd.is_null() { return; }
+                    if send.send((hwnd as usize).to_string()).is_err() {
+                        DestroyWindow(hwnd);
+                        return;
+                    }
+                    let mut msg = MSG::default();
+                    let dark = CreateSolidBrush(0x00101010);
+                    let light = CreateSolidBrush(0x00eeeeee);
+                    let start = Instant::now();
+                    while running.load(Ordering::Relaxed) {
+                        while PeekMessageW(&mut msg,ptr::null_mut(),0,0,PM_REMOVE) != 0 {
+                            TranslateMessage(&msg);
+                            DispatchMessageW(&msg);
+                        }
+                        let dc = GetDC(hwnd);
+                        if !dc.is_null() {
+                            let split = 240 + (start.elapsed().as_millis() / 5 % 160) as i32;
+                            FillRect(dc, &RECT { left:0,top:0,right:split,bottom:360 }, dark);
+                            FillRect(dc, &RECT { left:split,top:0,right:640,bottom:360 }, light);
+                            ReleaseDC(hwnd,dc);
+                        }
+                        thread::sleep(Duration::from_millis(32));
+                    }
+                    DeleteObject(light);
+                    DeleteObject(dark);
+                    DestroyWindow(hwnd);
+                }
+            });
+            let hwnd = receive.recv_timeout(Duration::from_secs(5))?;
+            Ok(Self { alive, task: Some(task), hwnd })
+        }
+    }
+
+    pub async fn read(executable: &Path, hwnd: &str, warp: bool) -> Result<()> {
+        let mut cmd = ffmpeg::command(executable);
+        cmd.args(["--hwnd",hwnd,"--width","320","--height","180","--fps","15"]).stdin(Stdio::piped());
+        if warp { cmd.arg("--warp"); }
+        let mut child = cmd.spawn()?;
+        let stdin = child.stdin.take();
+        let mut stdout = child.stdout.take().context("window capture output")?;
+        let mut pixels = vec![0; 320 * 180 * 3 / 2];
+        let mut samples = 0;
+        let mut splits = vec![];
+        let started = Instant::now();
+        let read = timeout(Duration::from_secs(7), async {
+            while samples < 6 {
+                stdout.read_exact(&mut pixels).await?;
+                let row = &pixels[90*320..91*320];
+                if row[280].saturating_sub(row[40]) > 120 {
+                    splits.push(row.iter().position(|v|*v > 120).unwrap_or_default());
+                    samples += 1;
+                }
+            }
+            Ok::<_,std::io::Error>(())
+        }).await;
+        drop(stdin);
+        drop(stdout);
+        let stopped = timeout(Duration::from_secs(3),child.wait_with_output()).await?;
+        let diagnostics = String::from_utf8_lossy(&stopped.stderr);
+        ensure!(read.is_ok_and(|r| r.is_ok()) && samples == 6 && stopped.status.success(),
+            "No valid WGC samples for warp={warp}. Received {samples}. {diagnostics}");
+        ensure!(splits.iter().any(|v| *v != splits[0]), "Capture frozen at the first frame.");
+        ensure!(!warp || diagnostics.contains("WARP"), "Software renderer not selected");
+        println!("WINDOW warp={warp} valid_frames={samples} elapsed_ms={} implementation={}",
+            started.elapsed().as_millis(), if diagnostics.contains("WARP") { "WARP" } else { "hardware-selected" });
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "GitHub-hosted Windows VM, own window only"]
+async fn windows_capture_pipeline() -> Result<()> {
+    isolated_runner()?;
+    let pattern = win::Pattern::new()?;
+    let path = std::path::PathBuf::from(std::env::var_os("VRCAST_CAPTURE_HELPER").context("helper path")?);
+    ensure!(path.is_file());
+    let mut cmd = ffmpeg::command(&path);
+    cmd.args(["--hwnd",&pattern.hwnd,"--check-console"]);
+    let result = ffmpeg::collect(cmd,None,5).await?;
+    ensure!(result.status.success() && String::from_utf8_lossy(&result.stdout).trim() == "console_visible=false",
+        "Window helper opened a console");
+    println!("WINDOW console_visible=false");
+    sleep(Duration::from_millis(300)).await;
+    win::read(&path,&pattern.hwnd,true).await?;
+    win::read(&path,&pattern.hwnd,false).await?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "GitHub-hosted Linux VM with an isolated Xvfb display"]
+async fn x11_capture_pipeline() -> Result<()> {
+    use x11rb::{
+        COPY_FROM_PARENT, connection::Connection,
+        protocol::xproto::{AtomEnum, ConnectionExt as _, CreateWindowAux, WindowClass},
+        wrapper::ConnectionExt as _,
+    };
+    isolated_runner()?;
+    ensure!(std::env::var("VRCAST_NO_GPU").as_deref() == Ok("0"));
+    let (connection, screen_id) = x11rb::connect(None)?;
+    let display = &connection.setup().roots[screen_id];
+    let window = connection.generate_id()?;
+    connection.create_window(COPY_FROM_PARENT as u8, window, display.root, 50, 50, 640, 360, 0,
+        WindowClass::INPUT_OUTPUT, COPY_FROM_PARENT, &CreateWindowAux::new().background_pixel(display.white_pixel))?.check()?;
+    connection.change_property8(x11rb::protocol::xproto::PropMode::REPLACE,window,AtomEnum::WM_NAME,
+        AtomEnum::STRING,b"VRCast synthetic window")?.check()?;
+    connection.map_window(window)?.check()?;
+    connection.flush()?;
+    let dir = tempfile::tempdir()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let mut config = settings(listener.local_addr()?.port());
+    config["captureMode"] = json!("window");
+    config["captureWindowHandle"] = json!(window.to_string());
+    let engine = Engine::new(dir.path().to_path_buf(), dir.path().join("tools"),config.clone())?;
+    let list = engine.windows().await?;
+    ensure!(list.as_array().is_some_and(|rows| rows.iter().any(|w| w["handle"] == window.to_string())));
+    let preview = engine.capture_preview().await?;
+    ensure!(preview.starts_with(&[0xff,0xd8]));
+    engine.screen().await?;
+    wait_for(&engine,"X11 producer",10,|s|s["activeKind"]=="screen" && s["playback"]["busy"]==false).await?;
+    let mut events = engine.subscribe();
+    let first = engine.status()["playback"]["revision"].as_u64().unwrap_or_default();
+    connection.unmap_window(window)?.check()?;
+    connection.flush()?;
+    wait_for(&engine,"minimized",7,|s|s["playback"]["revision"].as_u64().is_some_and(|r| r > first)
+        && s["playback"]["busy"] == false).await?;
+    let hidden = engine.status()["playback"]["revision"].as_u64().unwrap_or_default();
+    connection.map_window(window)?.check()?;
+    connection.flush()?;
+    wait_for(&engine,"restored",7,|s|s["playback"]["revision"].as_u64().is_some_and(|r| r > hidden)
+        && s["playback"]["busy"] == false).await?;
+    config["captureWindowHandle"] = json!("");
+    ensure!(engine.configure(config).await.is_err(), "empty selection accepted");
+    ensure!(engine.status()["activeKind"] == "screen");
+    while let Ok(event) = events.try_recv() {
+        ensure!(!matches!(event, Event::Failed(_, _)), "X11 producer failed");
+    }
+    engine.stop().await?;
+    engine.shutdown().await?;
+    connection.destroy_window(window)?.check()?;
+    println!("X11 capture, preview, minimize, restore and invalid selection verified in Xvfb");
+    Ok(())
+}

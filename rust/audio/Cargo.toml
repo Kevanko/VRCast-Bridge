@@ -1,0 +1,37 @@
+[package]
+name = "vrcast-audio-capture"
+version = "0.63.0-dev.1"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+description = "WASAPI loopback and per-application audio for VRCast Bridge"
+
+[dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+
+[target.'cfg(windows)'.dependencies]
+windows-core = "=0.61.2"
+windows = { version = "=0.61.3", features = [
+    "Win32_Foundation",
+    "Win32_Devices_FunctionDiscovery",
+    "Win32_Media_Audio",
+    "Win32_Media_KernelStreaming",
+    "Win32_Media_Multimedia",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_System_WinRT",
+    "Win32_UI_Shell_PropertiesSystem",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = "symbols"
+codegen-units = 1
+# Unwind the mixer guard on errors so the original settings are restored.
+panic = "unwind"

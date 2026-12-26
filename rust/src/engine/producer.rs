@@ -244,6 +244,8 @@ pub(super) struct Loop {
 }
 
 impl Loop {
+    pub fn profile(&self) -> Profile { self.still.profile }
+
     pub fn time(&self) -> i64 {
         self.offset + self.still.frames[self.index].0
     }

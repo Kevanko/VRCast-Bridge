@@ -9,6 +9,9 @@ use tokio::{net::TcpListener, time::sleep};
 
 use super::*;
 
+#[path = "desktop_tests.rs"]
+mod desktop;
+
 #[cfg(target_os = "linux")]
 #[path = "soak.rs"]
 mod soak;
@@ -52,6 +55,47 @@ async fn synthesize(tools: &Tools, path: &Path) -> Result<()> {
         "-c:v","libx264","-preset","ultrafast","-threads","2","-c:a","aac","-ac","2","-y"]).arg(path);
     let output = ffmpeg::collect(cmd, None, 25).await?;
     ensure!(output.status.success(), "Synthetic media: {}", String::from_utf8_lossy(&output.stderr));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "CI VM with FFmpeg + libx264"]
+async fn encoded_bitrate() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let tools = Tools { data:dir.path().to_path_buf(),directory:dir.path().join("tools") };
+    let capabilities = ffmpeg::Features::detect(&tools).await;
+    let mut previous = 0.;
+    for rate in [1500,2500,4500,8000] {
+        let config = json!({"outputMode":"local","quality":"720p","fps":60,"encoderMode":"cpu","videoBitrate":rate});
+        let profile = profile::Profile::from_settings(&config,profile::Encoder::Cpu,profile::Limits::default());
+        let mut args = ffmpeg::base();
+        ffmpeg::push(&mut args,&["-f","lavfi","-i","testsrc2=size=1280x720:rate=60:duration=5",
+            "-f","lavfi","-i","sine=frequency=617:sample_rate=48000:duration=5",
+            "-map","0:v","-map","1:a","-t","5"]);
+        ffmpeg::output(&mut args,profile,false,capabilities);
+        let mut command = tools.ffmpeg();
+        command.args(args);
+        let output = ffmpeg::collect(command,None,35).await?;
+        ensure!(output.status.success(),"{}",String::from_utf8_lossy(&output.stderr));
+        let mut parser = transport::Parser::default();
+        let mut frames = parser.read(&output.stdout)?;
+        frames.extend(parser.end()?);
+        let mut bytes = 0;
+        let mut pictures = 0;
+        let mut idr = 0;
+        for frame in frames.iter().filter(|f| f.video) {
+            let raw = transport::elementary(frame.as_ref()).context("incomplete H.264 frame")?;
+            bytes += raw.as_ref().len();
+            pictures += 1;
+            idr += usize::from(raw.key);
+        }
+        let kbps = bytes as f64 * 8. / 5000.;
+        println!("RATE requested_kbps={rate} measured_h264_kbps={kbps:.1} frames={pictures} idr={idr}");
+        ensure!(pictures == 300 && idr == 10,"unexpected cadence");
+        ensure!((kbps - f64::from(rate)).abs() < f64::from(rate)*0.20,"rate outside encoder tolerance");
+        ensure!(kbps > previous * 1.20,"real bitrate did not change");
+        previous = kbps;
+    }
     Ok(())
 }
 

@@ -16,6 +16,34 @@ env:
   VRCAST_NO_GPU: "1"
   VRCAST_NO_PREFETCH: "1"
 jobs:
+  device-helpers:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Lock audio dependencies
+        shell: bash
+        run: if [ ! -f rust/audio/Cargo.lock ]; then cargo generate-lockfile --manifest-path rust/audio/Cargo.toml; fi
+      - uses: actions/upload-artifact@v7
+        if: runner.os == 'Linux'
+        with:
+          name: audio-lock
+          path: rust/audio/Cargo.lock
+          retention-days: 1
+      - name: Synthetic PCM and session recovery
+        run: cargo test --locked --manifest-path rust/audio/Cargo.toml
+      - name: Compile native audio helper
+        if: runner.os == 'Windows'
+        run: cargo build --locked --release --manifest-path rust/audio/Cargo.toml
+      - name: Capture helper software renderer
+        if: always() && runner.os == 'Windows'
+        run: cargo test --locked --manifest-path capture-helper/Cargo.toml -- --include-ignored
   endurance:
     if: contains(github.event.head_commit.message, '(soak)')
     runs-on: ubuntu-24.04
@@ -170,6 +198,7 @@ jobs:
         if: runner.os == 'Linux'
         run: cargo test --locked --lib library::tests::synthetic_media_pipeline -- --ignored --nocapture
       - name: HLS and RTSP broadcast with synthetic video
+        id: broadcast
         if: runner.os == 'Linux'
         run: |
           cd "$RUNNER_TEMP"
@@ -177,10 +206,27 @@ jobs:
           echo '81b143f55a5d23d4a8c028d52869c14ea4a59919900528698fcc97a747fd69c6  server.tar.gz' | sha256sum -c
           tar xzf server.tar.gz mediamtx
           export PATH="$RUNNER_TEMP:$PATH"
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
           cd "$GITHUB_WORKSPACE/rust"
           cargo test --locked --lib engine::tests::live_pipeline -- --ignored --nocapture
+      - name: Source stall and recovery
+        if: steps.broadcast.outcome == 'success'
+        run: cargo test --locked --lib engine::tests::stalled_pipeline -- --ignored --nocapture
+      - name: Measure H264 bitrate and keyframes
+        if: always() && steps.broadcast.outcome == 'success'
+        run: cargo test --locked --lib engine::tests::encoded_bitrate -- --ignored --nocapture
+      - name: Local synthetic X11 surface
+        if: always() && steps.broadcast.outcome == 'success'
+        run: VRCAST_NO_GPU=0 xvfb-run -a -s '-screen 0 1280x720x24' cargo test --locked --lib engine::tests::desktop::x11_capture_pipeline -- --ignored --nocapture
+      - name: Local synthetic Windows surface
+        if: runner.os == 'Windows'
+        run: |
+          cargo build --locked --release --manifest-path ../capture-helper/Cargo.toml
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $env:VRCAST_CAPTURE_HELPER=(Resolve-Path -LiteralPath '../capture-helper/target/release/vrcast-window-capture.exe').Path
+          cargo test --locked --lib engine::tests::desktop::windows_capture_pipeline -- --ignored --nocapture
       - name: Compare native GPUI against v0.62.6 on isolated X11
-        if: runner.os == 'Linux'
+        if: always() && runner.os == 'Linux' && steps.broadcast.outcome == 'success'
         timeout-minutes: 12
         run: |
           python -m pip install -q playwright pillow numpy psutil

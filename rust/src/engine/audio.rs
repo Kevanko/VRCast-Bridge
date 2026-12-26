@@ -86,11 +86,18 @@ impl Hub {
         let data = tools.data.clone();
         tokio::spawn(async move {
             let mut chunk = [0; 3840];
+            let mut filled = 0;
             loop {
                 tokio::select! {
                     _ = cancel.cancelled() => break,
-                    result = stdout.read_exact(&mut chunk) => {
-                        if result.is_err() { break; }
+                    // read_exact can consume part of a stereo sample before
+                    // the controls branch wins. Keep that partial block.
+                    result = stdout.read(&mut chunk[filled..]) => {
+                        let Ok(n) = result else { break; };
+                        if n == 0 { break; }
+                        filled += n;
+                        if filled < chunk.len() { continue; }
+                        filled = 0;
                         let mut sum = 0.0;
                         for b in chunk.chunks_exact(32) {
                             let sample = f64::from(i16::from_le_bytes([b[0], b[1]])) / 32768.;
@@ -138,7 +145,12 @@ impl Hub {
                 loop {
                     match sub.recv().await {
                         Ok(chunk) => pipe.write_all(&chunk).await?,
-                        Err(broadcast::error::RecvError::Lagged(_)) => { sub = sub.resubscribe(); }
+                        // Preserve the sample clock through short backpressure
+                        // spells. A badly stalled encoder must start fresh.
+                        Err(broadcast::error::RecvError::Lagged(n)) if n <= 50 => {
+                            for _ in 0..n { pipe.write_all(&[0; 3840]).await?; }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => return Ok(()),
                         Err(broadcast::error::RecvError::Closed) => return Ok::<(), io::Error>(()),
                     }
                 }

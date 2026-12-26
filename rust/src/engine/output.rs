@@ -5,7 +5,6 @@ use std::{
     io::Write,
     net::Ipv4Addr,
     path::PathBuf,
-    process::Stdio,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -13,7 +12,10 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
 use serde_json::{Value, json};
-use tokio::{sync::broadcast, task::JoinHandle, time::sleep};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader},
+    sync::{broadcast, watch}, task::JoinHandle, time::sleep,
+};
 
 use super::{ffmpeg::{Tools, command}, profile::number, rtsp};
 
@@ -31,9 +33,31 @@ struct Publisher {
 }
 
 impl Publisher {
-    fn new(raw: String, bind: Option<Ipv4Addr>, tx: &broadcast::Sender<Bytes>) -> Self {
+    fn new(raw: String, bind: Option<Ipv4Addr>, tx: &broadcast::Sender<Bytes>, gate: Option<watch::Receiver<bool>>) -> Self {
         let state = rtsp::State::default();
-        let task = tokio::spawn(rtsp::run(raw.clone(), bind, tx.subscribe(), state.clone()));
+        let target = raw.clone();
+        let status = state.clone();
+        let data = tx.clone();
+        let mut initial = gate.as_ref().is_none_or(|ready| *ready.borrow()).then(|| tx.subscribe());
+        let task = tokio::spawn(async move {
+            let Some(mut ready) = gate else {
+                let source = initial.take().unwrap_or_else(|| data.subscribe());
+                return rtsp::run(target, bind, source, status).await;
+            };
+            loop {
+                // A port already owned by another program is not a valid
+                // local publisher endpoint. Wait for our own MediaMTX child
+                // to report a successful bind before sending even the SDP.
+                if ready.wait_for(|opened| *opened).await.is_err() { break; }
+                let source = initial.take().unwrap_or_else(|| data.subscribe());
+                tokio::select! {
+                    _ = rtsp::run(target.clone(), bind, source, status.clone()) => break,
+                    _ = ready.changed() => {
+                        *status.lock().unwrap_or_else(|e| e.into_inner()) = rtsp::Stats::default();
+                    }
+                }
+            }
+        });
         Self { state, task, raw, bind }
     }
 
@@ -56,6 +80,28 @@ struct ServerConfig {
     direct: bool,
 }
 
+async fn listener_status(
+    pipe: impl AsyncRead + Unpin,
+    status: Arc<Mutex<ServerStatus>>,
+    ready: watch::Sender<bool>,
+) {
+    let mut pipe = BufReader::new(pipe);
+    let mut line = Vec::with_capacity(4096);
+    loop {
+        line.clear();
+        if !matches!((&mut pipe).take(4096).read_until(b'\n', &mut line).await, Ok(n) if n > 0) { break; }
+        let text = String::from_utf8_lossy(&line);
+        if text.contains("[RTSP]") && text.contains("listener opened") {
+            *status.lock().unwrap_or_else(|e| e.into_inner()) = ServerStatus { running: true, error: "" };
+            ready.send_replace(true);
+        } else if text.contains("bind:") {
+            status.lock().unwrap_or_else(|e| e.into_inner()).error = "Порт RTSP занят. Измените порт приложения.";
+        } else if text.contains("inotify") {
+            status.lock().unwrap_or_else(|e| e.into_inner()).error = "В системе исчерпан лимит наблюдений inotify.";
+        }
+    }
+}
+
 impl ServerConfig {
     fn new(tools: &Tools, settings: &Value) -> Result<Self> {
         let port = local_port(settings);
@@ -73,7 +119,7 @@ impl ServerConfig {
         let rtsp = self.port;
         let rtp = (rtsp + 2) & !1;
         format!(
-            "logLevel: error\nrtspAddress: {address}:{rtsp}\nrtpAddress: {address}:{rtp}\n\
+            "logLevel: info\nrtspAddress: {address}:{rtsp}\nrtpAddress: {address}:{rtp}\n\
              rtcpAddress: {address}:{}\nmulticastRTPPort: {}\nmulticastRTCPPort: {}\n\
              rtspTransports: [tcp, udp]\nrtspAuthMethods: [digest]\n\
              rtmp: no\nhls: no\nwebrtc: no\nsrt: no\nmoq: no\napi: no\nmetrics: no\npprof: no\nplayback: no\n\
@@ -84,7 +130,7 @@ impl ServerConfig {
         )
     }
 
-    async fn run(self, password: String, status: Arc<Mutex<ServerStatus>>) -> Result<()> {
+    async fn run(self, password: String, status: Arc<Mutex<ServerStatus>>, gate: watch::Sender<bool>) -> Result<()> {
         tokio::fs::create_dir_all(&self.directory).await?;
         // Never put credentials on argv. A private, uniquely named config
         // belongs only to this child and is unlinked when the task ends.
@@ -95,18 +141,22 @@ impl ServerConfig {
         let mut failures = 0;
         loop {
             let start = Instant::now();
-            let child = command(&self.program).arg(&path).stdout(Stdio::null()).spawn()?;
-            *status.lock().unwrap_or_else(|e| e.into_inner()) = ServerStatus { running: true, error: "" };
-            let output = child.wait_with_output().await?;
-            let text = String::from_utf8_lossy(&output.stderr);
-            let error = if text.contains("bind:") {
-                "Порт RTSP занят. Измените порт приложения."
-            } else if text.contains("inotify") {
-                "В системе исчерпан лимит наблюдений inotify."
-            } else {
-                "Компонент RTSP остановился."
-            };
-            *status.lock().unwrap_or_else(|e| e.into_inner()) = ServerStatus { running: false, error };
+            let mut child = command(&self.program).arg(&path).spawn()?;
+            let info = child.stdout.take().context("MediaMTX stdout")?;
+            let errors = child.stderr.take().context("MediaMTX stderr")?;
+            // MediaMTX reports bind conflicts to stdout. Drain both streams
+            // without keeping per-viewer diagnostics for the entire session.
+            tokio::join!(
+                listener_status(info, status.clone(), gate.clone()),
+                listener_status(errors, status.clone(), gate.clone()),
+            );
+            gate.send_replace(false);
+            let _ = child.wait().await;
+            {
+                let mut status = status.lock().unwrap_or_else(|e| e.into_inner());
+                status.running = false;
+                if status.error.is_empty() { status.error = "Компонент RTSP остановился."; }
+            }
             failures = if start.elapsed() >= Duration::from_secs(20) { 1 } else { failures + 1 };
             if failures > 5 { return Ok(()); }
             sleep(Duration::from_millis(failures * 1500)).await;
@@ -119,6 +169,7 @@ struct Server {
     task: JoinHandle<()>,
     state: Arc<Mutex<ServerStatus>>,
     publisher: Publisher,
+    gate: watch::Receiver<bool>,
 }
 
 impl Drop for Server {
@@ -134,15 +185,16 @@ impl Server {
         let state = Arc::<Mutex<ServerStatus>>::default();
         let status = state.clone();
         let instance = config.clone();
+        let (ready, gate) = watch::channel(false);
         let task = tokio::spawn(async move {
-            if instance.run(password, status.clone()).await.is_err() {
+            if instance.run(password, status.clone(), ready).await.is_err() {
                 *status.lock().unwrap_or_else(|e| e.into_inner()) = ServerStatus {
                     running: false,
                     error: "Не удалось запустить компонент RTSP.",
                 };
             }
         });
-        Self { config, task, state, publisher: Publisher::new(raw, None, tx) }
+        Self { config, task, state, publisher: Publisher::new(raw, None, tx, Some(gate.clone())), gate }
     }
 }
 
@@ -168,20 +220,29 @@ impl Outputs {
         Self { tx, local: None, remote: None, height: 0 }
     }
 
-    pub fn configure(&mut self, tools: &Tools, settings: &Value, height: u32) {
+    pub fn configure(&mut self, tools: &Tools, settings: &Value) {
         let desired = ServerConfig::new(tools, settings).ok().filter(|s| s.program.is_file());
-        let resize = self.height != 0 && self.height != height;
-        self.height = height;
         if self.local.as_ref().map(|s| &s.config) != desired.as_ref() {
             self.local = None;
             self.local = desired.map(|config| Server::launch(config, &self.tx));
-        } else if resize && let Some(server) = self.local.as_mut() {
-            server.publisher = Publisher::new(server.publisher.raw.clone(), None, &self.tx);
         }
         let target = settings["remotePushUrl"].as_str().filter(|s| !s.is_empty() && settings["outputMode"] == "remote");
         let bind = settings["remoteBindAddress"].as_str().and_then(|s| s.parse::<Ipv4Addr>().ok());
-        if resize || self.remote.as_ref().map(|p| (p.raw.as_str(), p.bind)) != target.map(|s| (s, bind)) {
-            self.remote = target.map(|url| Publisher::new(url.to_owned(), bind, &self.tx));
+        if self.remote.as_ref().map(|p| (p.raw.as_str(), p.bind)) != target.map(|s| (s, bind)) {
+            self.remote = target.map(|url| Publisher::new(url.to_owned(), bind, &self.tx, None));
+        }
+    }
+
+    pub fn key_frame(&mut self, height: u32) {
+        // A setting can change while the old encoder is still on air. Reopen
+        // RTSP only on the first IDR carrying the new sequence headers.
+        let previous = std::mem::replace(&mut self.height, height);
+        if previous == 0 || previous == height { return; }
+        if let Some(server) = self.local.as_mut() {
+            server.publisher = Publisher::new(server.publisher.raw.clone(), None, &self.tx, Some(server.gate.clone()));
+        }
+        if let Some(remote) = self.remote.take() {
+            self.remote = Some(Publisher::new(remote.raw.clone(), remote.bind, &self.tx, None));
         }
     }
 
@@ -225,6 +286,16 @@ impl Outputs {
 }
 
 fn remote_play_url(settings: &Value) -> Result<(String, String)> {
+    if let Some(raw) = settings["remotePlaybackUrl"].as_str().filter(|s| !s.is_empty()) {
+        let link = url::Url::parse(raw)?;
+        ensure!(link.scheme() == "rtspt" && link.has_host() && link.username().is_empty()
+            && link.password().is_none() && link.query().is_none() && link.fragment().is_none(),
+            "Некорректная публичная ссылка.");
+        let channel = link.path().strip_prefix('/').unwrap_or_default();
+        ensure!(!channel.is_empty() && channel.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')),
+            "Некорректное имя канала.");
+        return Ok((channel.to_owned(),raw.to_owned()));
+    }
     let server = settings["servers"].as_array().into_iter().flatten()
         .find(|s| s["id"] == settings["activeServerId"]).context("Нет сервера.")?;
     let host = server["host"].as_str().context("Нет адреса.")?;
@@ -238,6 +309,18 @@ fn remote_play_url(settings: &Value) -> Result<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn publisher_waits_for_its_own_listener_and_reports_bind_errors() {
+        let (ready, gate) = watch::channel(false);
+        let status = Arc::<Mutex<ServerStatus>>::default();
+        listener_status(&b"ERR listen tcp 127.0.0.1:8554: bind: occupied\n"[..],status.clone(),ready.clone()).await;
+        assert!(!*gate.borrow());
+        assert!(status.lock().unwrap().error.contains("Порт"));
+        listener_status(&b"INF [RTSP] listener opened on 127.0.0.1:8554 (TCP)\n"[..],status.clone(),ready).await;
+        assert!(*gate.borrow());
+        assert!(status.lock().unwrap().running);
+    }
 
     #[test]
     fn lan_control_does_not_expose_video_and_rtp_is_always_even() {
@@ -259,5 +342,9 @@ mod tests {
         let config = json!({"activeServerId":"a","servers":[{"id":"a","host":"server.example","rtspPort":9000,"channel":"room"}],
             "remotePushUrl":"rtsp://private:key@127.0.0.1:8123/room"});
         assert_eq!(remote_play_url(&config).unwrap().1, "rtspt://server.example:9000/room");
+        let public = json!({"remotePlaybackUrl":"rtspt://server.example:9000/room"});
+        assert_eq!(remote_play_url(&public).unwrap().0,"room");
+        let private = json!({"remotePlaybackUrl":"rtspt://private:key@server.example:9000/room"});
+        assert!(remote_play_url(&private).is_err());
     }
 }

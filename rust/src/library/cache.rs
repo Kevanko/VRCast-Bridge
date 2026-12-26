@@ -70,6 +70,7 @@ impl Disk {
 pub(super) struct State {
     pub disk: Disk,
     pub playing: Option<(String, String)>,
+    pub playing_item: Option<Value>,
     pub downloading: HashMap<String, String>,
     pub backoff: HashMap<String, (u8, Instant)>,
     pub resolved: HashMap<String, (Instant, Value)>,

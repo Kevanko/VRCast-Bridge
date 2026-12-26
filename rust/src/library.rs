@@ -328,12 +328,23 @@ impl Library {
         let snap = self.snapshot();
         let mut cache = self.0.cache.lock().unwrap();
         if cache.playing.as_ref().map(|p| &p.0) == id.as_ref() { return; }
+        let previous = cache.playing_item.take();
+        cache.playing_item = id.as_deref().and_then(|id| snap.item(id).ok());
         cache.playing = id.map(|id| {
             let key = snap.keys.iter().find(|row| row.0 == id).and_then(|row| row.1.clone()).unwrap_or_default();
             (id, key)
         });
         let active = cache.playing.is_some();
         drop(cache);
+        if let Some(item) = previous
+            && item["local"] == true
+            && item["sourceUrl"].as_str().and_then(|s| Path::new(s).parent())
+                == Some(self.0.layout.data.join("uploads").as_path())
+            && tokio::runtime::Handle::try_current().is_ok()
+        {
+            let library = self.clone();
+            tokio::spawn(async move { library.drop_uploads(&[item]).await; });
+        }
         if active { self.warm_queue(); } else { self.scan_storage(false); }
     }
 
@@ -516,7 +527,17 @@ impl Library {
 
     pub async fn resolve(&self, id: &str) -> Result<Value> {
         let snap = self.snapshot();
-        let mut item = snap.item(id)?;
+        // Changing collections does not interrupt the current track. A seek or
+        // quality change can still reopen it until the engine advances.
+        let mut item = snap.item(id).or_else(|error| {
+            self.0.cache.lock().unwrap().playing_item.as_ref()
+                .filter(|item| item["id"] == id).cloned().ok_or(error)
+        })?;
+        if item["search"].is_string() && item["foundUrl"].is_null()
+            && let Some(local) = sources::matching_file(&snap.queue, &item)
+        {
+            item = local.clone();
+        }
         let source = item["sourceUrl"].as_str().context("Ролик не найден.")?.to_owned();
         if item["local"] == true {
             let path = Path::new(&source);

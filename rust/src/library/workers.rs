@@ -197,6 +197,13 @@ impl Library {
         let mut pending = items.iter().filter(|row| row["local"] == true)
             .filter_map(|row| row["sourceUrl"].as_str().map(PathBuf::from))
             .filter(|file| is_upload(&dir, file)).collect::<HashSet<_>>();
+        // A removed item can still have an open decoder. Defer deletion until
+        // set_playing observes the handoff, even on Unix where unlink succeeds.
+        if let Some(path) = self.0.cache.lock().unwrap().playing_item.as_ref()
+            .and_then(|row| row["sourceUrl"].as_str())
+        {
+            pending.remove(Path::new(path));
+        }
         if pending.is_empty() { return; }
         for delay in [0, 60, 150, 300, 600] {
             if delay != 0 { sleep(Duration::from_millis(delay)).await; }

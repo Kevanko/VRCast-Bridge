@@ -89,6 +89,7 @@ struct Session {
     still_generation: u64,
     build: Option<Worker>,
     freeze: Option<Worker>,
+    pause_started: Option<Instant>,
     controls: Option<Worker>,
     window: Option<Worker>,
     probe: Option<Worker>,
@@ -122,7 +123,7 @@ pub(super) async fn run(state: Arc<Shared>, settings: Value, mut commands: mpsc:
         limits: Limits::default(), audio: Audio::default(), mux: Mux::default(),
         origin: None, last_emit: None, wanted: None, next: None, playing: None, pending: None,
         preroll: None, frame: None, advanced: false, started: None, paused: false, revision: 0,
-        standby: None, still: None, still_generation: 0, build: None, freeze: None,
+        standby: None, still: None, still_generation: 0, build: None, freeze: None, pause_started: None,
         controls: None, window: None, probe: None, encoder_probe: None, probed: false,
         source_failures: Failures::default(), quality: Quality::default(),
         retry: None, last_check: Instant::now(), last_ready: (false, false, false), last_segment_ms: 0,
@@ -184,7 +185,7 @@ impl Session {
     fn prepare(&mut self) {
         let p = self.profile();
         let tools = &self.state.tools;
-        self.outputs.configure(tools, &self.settings, p.height);
+        self.outputs.configure(tools, &self.settings);
         if !self.probed && self.probe.is_none() && tools.path("ffmpeg").is_file() {
             let tx = self.signals.clone();
             let tools = tools.clone();
@@ -277,6 +278,7 @@ impl Session {
         self.window = None;
         self.retry = None;
         self.freeze = None;
+        self.pause_started = None;
         self.preroll = None;
         self.pending = None;
     }
@@ -342,7 +344,10 @@ impl Session {
         self.started = None;
         self.paused = true;
         self.wanted = Some(source.clone());
-        self.fallback();
+        // Do not flash the standby logo while extracting the paused picture.
+        // Readers have a short jitter buffer; backfill exactly the missing
+        // timestamps once the frozen loop is available.
+        self.pause_started = Some(Instant::now());
         let setup = self.setup();
         let tx = self.signals.clone();
         let revision = self.revision;
@@ -577,9 +582,16 @@ impl Session {
             }
             Signal::Paused(revision, result) if self.paused && revision == self.revision => {
                 self.freeze = None;
+                self.pause_started = None;
                 match result {
-                    Ok(still) => self.still = Some(still.start(self.target(still.profile))),
-                    Err(error) => self.quality.note("pause", &error.to_string()),
+                    Ok(still) => {
+                        self.origin.get_or_insert_with(Instant::now);
+                        self.still = Some(still.start(self.mux.next(still.profile.frame_ticks())));
+                    }
+                    Err(error) => {
+                        self.quality.note("pause", &error.to_string());
+                        if self.still.is_none() { self.fallback(); }
+                    }
                 }
             }
             Signal::Hot(revision, ok) if revision == self.revision => {
@@ -609,6 +621,11 @@ impl Session {
 
     fn write(&mut self, time: i64, frame: Frame) {
         let key = frame.key;
+        if key {
+            let profile = self.still.as_ref().map(Loop::profile)
+                .or_else(|| self.playing.as_ref().map(|p| p.profile));
+            if let Some(profile) = profile { self.outputs.key_frame(profile.height); }
+        }
         let bytes = self.mux.emit(frame, time);
         self.hls.feed(time, key, &bytes);
         let _ = self.state.transport.send(bytes);
@@ -634,6 +651,9 @@ impl Session {
     }
 
     fn tick(&mut self) {
+        if self.paused && self.still.is_none() && self.pause_started.is_some_and(|t|t.elapsed().as_millis() >= 350) {
+            self.fallback();
+        }
         self.guard_silence();
         if let Some(pending) = &self.pending {
             let wait = pending.opened.elapsed().as_secs_f64();

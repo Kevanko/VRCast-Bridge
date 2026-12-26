@@ -254,6 +254,7 @@ fn input(args: &mut Vec<String>, media: &Value, path: &str, position: f64, hw: b
         let fields = headers(media);
         if !fields.is_empty() { push(args, &["-headers", &fields]); }
         push(args, &["-protocol_whitelist", "http,https,tcp,tls,crypto,data,httpproxy",
+            "-probesize", "2000000", "-analyzeduration", "1200000",
             "-rw_timeout", "15000000", "-reconnect", "1", "-reconnect_streamed", "1",
             "-reconnect_delay_max", "3"]);
         if media["live"] == true && path.to_ascii_lowercase().contains(".m3u8") {

@@ -5,6 +5,7 @@ audio-helper/bin/
 audio-helper/obj/
 capture-helper/target/
 rust/target/
+rust/audio/target/
 *.exe
 
 # Сторонние компоненты качаются скриптом tools/fetch-tools.ps1

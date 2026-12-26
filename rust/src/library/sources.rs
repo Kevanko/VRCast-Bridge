@@ -242,6 +242,28 @@ pub(super) fn height(config: &Value) -> u16 {
     }
 }
 
+/// Match catalogue metadata against user-supplied media. Require an exact
+/// normalised title and rank alternate recordings by duration.
+pub(super) fn matching_file<'a>(queue: &'a [Value], track: &Value) -> Option<&'a Value> {
+    let clean = |title: &str| title.chars().filter(|ch| ch.is_alphanumeric())
+        .flat_map(char::to_lowercase).collect::<String>();
+    let query = clean(track["search"].as_str()?);
+    if query.is_empty() { return None; }
+    let wanted = number(&track["duration"]).filter(|n| *n > 0.);
+    queue.iter().filter(|item| item["local"] == true && item["unavailable"] != true && item["hasAudio"] != false)
+        .filter_map(|item| {
+            let source = item["sourceUrl"].as_str()?;
+            let filename = Path::new(source).file_stem()?.to_str()?;
+            let title = item["title"].as_str().unwrap_or_default();
+            if clean(filename) != query && clean(title) != query { return None; }
+            let distance = match (wanted, number(&item["duration"])) {
+                (Some(a), Some(b)) => (a - b).abs(),
+                _ => 25.,
+            };
+            (distance <= 25.).then_some((distance, item))
+        }).min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, item)| item)
+}
+
 fn playable_url(item: &Value) -> Result<&str> {
     if let Some(found) = item["foundUrl"].as_str().filter(|s| web_url(s).is_some()) {
         return Ok(found);

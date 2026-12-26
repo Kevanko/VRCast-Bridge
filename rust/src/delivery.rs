@@ -64,7 +64,7 @@ fn find_tool(dir: &Path, name: &str) -> Option<PathBuf> {
         .map(|p| p.join(&exe)).find(|p| p.is_file())
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 struct Tools {
     ffmpeg: Option<PathBuf>,
     ffprobe: Option<PathBuf>,
@@ -90,6 +90,7 @@ impl Tools {
 #[derive(Clone)]
 struct Options {
     data_dir: PathBuf,
+    tools_dir: PathBuf,
     tools: Tools,
     // This listener is public by design. It must expose only the stream,
     // disposable speed samples and the viewer, never the control API.
@@ -110,8 +111,17 @@ impl Options {
         Ok(Self {
             data_dir, port, client, offline,
             tools: if offline { Tools::default() } else { Tools::detect(&tools_dir) },
+            tools_dir,
             samples: speed::Samples::default(),
         })
+    }
+
+    fn refresh_tools(&mut self) -> bool {
+        if self.offline { return false; }
+        let next = Tools::detect(&self.tools_dir);
+        if next == self.tools { return false; }
+        self.tools = next;
+        true
     }
 }
 
@@ -270,7 +280,11 @@ impl Delivery {
     /// Called only by the local controller. Persist configPatch privately
     /// before calling configure. Neither configPatch nor /key may reach a LAN client.
     pub async fn request(&self, method: &str, path: &str, body: Value) -> Result<Value> {
-        let options = &self.0.options;
+        let mut current = self.0.options.clone();
+        if matches!(path, "/api/link/check" | "/api/servers") || path.ends_with("/remove") {
+            current.refresh_tools();
+        }
+        let options = &current;
         let view = self.0.current.borrow().clone();
         match (method, path) {
             ("POST", "/api/delivery/auto") => {
@@ -502,7 +516,7 @@ impl Runner {
             String::new()
         } else { target.map(|s| servers::push_url(s, None)).unwrap_or_default() };
         let engine = json!({
-            "outputMode":mode.name(), "activeServerId":id, "remotePushUrl":push,
+            "outputMode":mode.name(), "activeServerId":id, "remotePushUrl":push, "remotePlaybackUrl":remote_url,
             "remoteBindAddress":network::route_string(bound),
             "remoteBudgetKbps":self.capacity.budget(target, self.via_vpn()),
             "tunnelBudgetKbps":self.tunnel.budget, "tunnelStartOffset":self.tunnel.offset(),
@@ -622,6 +636,9 @@ impl Runner {
     }
 
     fn apply_config(&mut self, config: Value) {
+        if !self.air.borrow().running && self.opts.refresh_tools() && self.tunnel.failed() {
+            self.reset_pool();
+        }
         if *self.config == config { return; }
         let changed_card = ["routeAuto", "remoteBindName", "remoteBindAddress"].iter()
             .any(|k| self.config[*k] != config[*k]);
