@@ -59,7 +59,7 @@ async fn private_source(engine: &Engine, config: &Value) -> Result<()> {
     invalid["captureWindowHandle"] = json!("");
     engine.configure(invalid).await?;
     ensure!(engine.preview_frame().is_none());
-    wait_for(engine,"old capture closed",3,|v|exited(pid) && v["previewError"] != "").await?;
+    wait_for(engine,"old capture closed",3,|v|exited(pid) && v["previewError"].is_string()).await?;
     engine.configure(config.clone()).await?;
     wait_for(engine,"hot replacement",8,active).await?;
     let pid = engine.state.monitor.source_pid().context("capture process missing")?;

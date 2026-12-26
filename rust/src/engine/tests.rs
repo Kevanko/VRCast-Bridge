@@ -37,6 +37,20 @@ async fn remote_pipeline() -> Result<()> {
     soak::remote().await
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "Decode A/V markers from synthetic paced HLS and RTSP on Linux CI only"]
+async fn av_sync_pipeline() -> Result<()> {
+    soak::tunnel::sync_check().await
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "Two paced HTTP viewers under CPU load, all profiles, Linux CI only"]
+async fn tunnel_pipeline() -> Result<()> {
+    soak::tunnel::all().await
+}
+
 async fn wait_for(engine: &Engine, label: &str, seconds: u64, predicate: impl Fn(&Value) -> bool) -> Result<Value> {
     let start = Instant::now();
     loop {
@@ -102,22 +116,41 @@ async fn preview_pipeline() -> Result<()> {
     engine.preview_options(true,false);
     let seek = wait_for(&engine,"paused seek",8,ready).await?;
     ensure!(seek["localPreview"]["elapsed"] == 2.5 && seek["localPreview"]["paused"] == true);
-    ensure!(first != engine.preview_frame().context("local seek frame")?.2);
+    let reference = engine.preview_frame().context("local seek frame")?.2;
+    ensure!(first != reference);
     engine.play("live".into(), media.clone(),0.).await?;
     ensure!(engine.status()["localPreview"].is_null());
     ensure!(engine.local_open("file".into(), media.clone()).await.is_err());
-    wait_for(&engine,"broadcast",10,|v| v["running"] == true && engine.preview_frame().is_some()).await?;
+    wait_for(&engine,"broadcast",10,|v| v["running"] == true && engine.preview_frame().is_some()
+        && v["progress"]["elapsed"].as_f64().is_some_and(|s|s > 0.6)).await?;
     engine.pause().await?;
-    sleep(Duration::from_millis(600)).await;
-    wait_for(&engine,"air paused",8,|v| v["playback"]["paused"] == true && engine.preview_frame().is_some()).await?;
+    let frozen = |v:&Value| v["playback"]["stillReady"] == true && engine.preview_frame().is_some();
+    let paused = wait_for(&engine,"air paused",8,frozen).await?;
+    ensure!(paused["performance"]["events"].as_array().is_some_and(|events|
+        events.iter().all(|e| e["kind"] != "pause")), "Current GOP freeze failed");
+    engine.seek(2.5).await?;
+    wait_for(&engine,"air paused seek",8,frozen).await?;
+    let picture = engine.preview_frame().context("missing frozen picture")?.2;
+    ensure!(reference.len() == picture.len());
+    let mae = reference.iter().zip(picture.iter()).map(|(a,b)|u64::from(a.abs_diff(*b))).sum::<u64>() as f64
+        / picture.len() as f64;
+    ensure!(mae < 8., "Wrong paused frame, BGRA MAE {mae:.3}");
+    sleep(Duration::from_millis(330)).await;
+    ensure!(engine.preview_frame().is_some_and(|(_,_,frame)|frame.as_ptr() == picture.as_ptr()));
     engine.preview_options(false,false);
     ensure!(engine.preview_frame().is_none());
     engine.stop().await?;
-    engine.local_open("file".into(),media).await?;
+    let mut audio_only = media;
+    audio_only["hasVideo"] = json!(false);
+    engine.local_open("audio".into(),audio_only).await?;
+    engine.preview_options(true,false);
+    engine.local_control("play",0.).await?;
+    wait_for(&engine,"muted audio clock",3,|v|v["localPreview"]["elapsed"].as_f64().is_some_and(|s|s>0.2)).await?;
+    ensure!(engine.preview_frame().is_none());
     engine.local_control("stop",0.).await?;
     ensure!(engine.status()["localPreview"].is_null());
     engine.shutdown().await?;
-    println!("PREVIEW 800x450 BGRA, pause, hidden, play, seek, private/public isolation, stereo peak={peak:.5}");
+    println!("PREVIEW 800x450 BGRA, pause, hidden, play, seek, private/public isolation, stereo peak={peak:.5}, frozen_frame_mae={mae:.3}");
     Ok(())
 }
 

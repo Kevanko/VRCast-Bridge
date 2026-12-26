@@ -2,7 +2,9 @@
 //! GetMessage sleeps between events. Repainting touches only dirty rectangles.
 
 use super::{Drag, HIDE_DELAY, Input, Mode, Rect};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
+#[cfg(test)]
+use anyhow::ensure;
 use std::io;
 use std::ptr::{null, null_mut};
 use std::time::Instant;

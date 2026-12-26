@@ -830,6 +830,7 @@ impl Session {
         let progress = id.map(|_| json!({"elapsed":self.elapsed(),"duration":duration,"buffered":null}));
         let playback = json!({
             "paused":self.paused, "busy":busy, "buffering":self.quality.freeze.is_some(), "revision":self.revision,
+            "stillReady":self.paused && self.freeze.is_none() && self.still.is_some(),
             "speed":speed(settings), "loopMode":settings["loopMode"].as_str().unwrap_or("once"),
             "canSeek":kind == Some("queue") && duration.is_some(),
         });

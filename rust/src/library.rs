@@ -13,6 +13,7 @@ mod queue;
 mod recovery;
 mod sources;
 mod storage;
+mod thumbnails;
 mod workers;
 #[cfg(test)]
 mod tests;
@@ -145,6 +146,7 @@ struct Shared {
     snapshot: RwLock<Arc<Snapshot>>,
     events: broadcast::Sender<()>,
     client: Client,
+    thumbnails: thumbnails::Thumbnails,
     tools: Mutex<Value>,
     parsers: Mutex<Value>,
     pending: Mutex<Option<sources::Pending>>,
@@ -189,6 +191,7 @@ impl Library {
         let library = Self(Arc::new(Shared {
             layout, store: Mutex::new(store), snapshot: RwLock::new(snapshot),
             events: broadcast::channel(16).0, client, tools: Mutex::new(tools),
+            thumbnails: thumbnails::Thumbnails::default(),
             parsers: Mutex::new(json!({"message": "Проверка аниме-сайтов ещё не выполнялась."})),
             pending: Mutex::new(None), cache: Arc::new(Mutex::new(cache::State::default())),
             scan: Arc::new(AsyncMutex::new(())), upload: AsyncMutex::new(()),

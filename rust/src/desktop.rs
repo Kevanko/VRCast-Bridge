@@ -36,6 +36,7 @@ pub struct View {
     pub log:bool,
 }
 pub struct Desktop {
+    pub tray:crate::tray::Live,
     pub commands:Sender<Command>,
     pub preferences:watch::Sender<Preferences>,
     pub view:watch::Sender<View>,
@@ -56,6 +57,7 @@ impl Drop for Runtime{
 }
 
 struct Worker {
+    tray:crate::tray::Live,
     commands:Receiver<Command>,
     preferences:watch::Receiver<Preferences>,
     view:watch::Receiver<View>,
@@ -112,7 +114,9 @@ pub fn start()->Result<(Runtime,Desktop)>{
     let (out,replies)=async_channel::bounded(32);
     let (frame_tx,images)=async_channel::bounded(1);
     let stop=CancellationToken::new();
+    let tray=crate::tray::Live::default();
     let worker=Worker{
+        tray:tray.clone(),
         commands:rx,preferences:pr,view:vr,snapshots:snap_tx,
         replies:out.clone(),images:frame_tx,stop:stop.clone(),
     };
@@ -129,12 +133,13 @@ pub fn start()->Result<(Runtime,Desktop)>{
             let _=out.try_send(Reply{path:"/native/start".into(),revision:None,result:Err(error)});
         }
     })?;
-    Ok((Runtime{thread:Some(thread),stop},Desktop{commands,preferences:prefs,view,snapshots,replies,images}))
+    Ok((Runtime{thread:Some(thread),stop},Desktop{tray,commands,preferences:prefs,view,snapshots,replies,images}))
 }
 
 impl Worker {
     async fn run(self,data:PathBuf,tools:PathBuf,mut saved:Preferences)->Result<()>{
         let service=Service::open(data.clone(),tools).await?;
+        self.tray.connect(&service);
         let updater=Updater::new(data.clone());
         let mut tasks=JoinSet::new();
         tasks.spawn(snapshots(service.clone(),updater.clone(),self.view.clone(),self.snapshots));

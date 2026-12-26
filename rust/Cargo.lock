@@ -6047,6 +6047,7 @@ dependencies = [
  "percent-encoding",
  "qrcode",
  "rand 0.9.5",
+ "raw-window-handle",
  "regex",
  "reqwest",
  "semver",

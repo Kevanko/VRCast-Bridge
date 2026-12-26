@@ -84,8 +84,9 @@ impl Bridge{
 
     pub fn push_view(&mut self,w:&Window,cx:&mut Context<Self>){
         if let Some(desktop)=&self.desktop{
+            let hidden=self.tray.as_ref().is_some_and(crate::tray::Tray::hidden);
             let view=View{
-                visible:w.is_visible(),active:w.is_window_active(),
+                visible:!hidden && w.is_visible(),active:!hidden && w.is_window_active(),
                 preview:self.ui.prefs.preview,screen:self.ui.tab==Tab::Screen,
                 sound:!self.ui.prefs.muted,log:self.ui.panel==Panel::Logs,
             };

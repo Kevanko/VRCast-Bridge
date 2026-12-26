@@ -5,7 +5,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: native-${{ contains(github.event.head_commit.message, '(soak)') && github.sha || github.ref }}
+  group: native-${{ (contains(github.event.head_commit.message, '(soak)') || contains(github.event.head_commit.message, '(perf)')) && github.sha || github.ref }}
   cancel-in-progress: false
 env:
   CARGO_TERM_COLOR: never
@@ -46,6 +46,10 @@ jobs:
         run: cargo test --locked --manifest-path capture-helper/Cargo.toml -- --include-ignored
   endurance:
     if: contains(github.event.head_commit.message, '(soak)')
+    strategy:
+      fail-fast: false
+      matrix:
+        path: [rtsp, relay]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -71,14 +75,77 @@ jobs:
           key: gpui-${{ runner.os }}-v1-${{ hashFiles('rust/Cargo.toml', 'rust/Cargo.lock') }}
           restore-keys: gpui-${{ runner.os }}-v1-
       - name: Stall recovery
+        if: matrix.path == 'rtsp'
         working-directory: rust
         run: cargo test --locked --lib engine::tests::stalled_pipeline -- --ignored --nocapture
       - name: Two RTSP viewers and HLS across all profiles
         working-directory: rust
-        if: success() || failure()
+        if: (success() || failure()) && matrix.path == 'rtsp'
         env:
           VRCAST_SOAK_SECONDS: ${{ contains(github.event.head_commit.message, '(short)') && '35' || '180' }}
         run: cargo test --locked --lib engine::tests::long_pipeline -- --ignored --nocapture
+      - name: Two delayed HLS viewers on separate simulated links
+        if: matrix.path == 'relay'
+        working-directory: rust
+        env:
+          VRCAST_TUNNEL_SECONDS: ${{ contains(github.event.head_commit.message, '(short)') && '35' || '180' }}
+        run: cargo test --locked --lib engine::tests::tunnel_pipeline -- --ignored --nocapture
+  windows-release:
+    if: contains(github.event.head_commit.message, '(perf)')
+    needs: typefaces
+    runs-on: windows-2025
+    timeout-minutes: 75
+    defaults:
+      run:
+        working-directory: rust
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: typefaces
+          path: rust/target/fonts
+      - uses: actions/cache/restore@v6
+        id: optimized-cache
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            rust/target/release
+          key: optimized-v1-${{ runner.os }}-${{ hashFiles('rust/Cargo.toml', 'rust/Cargo.lock') }}
+          restore-keys: optimized-v1-${{ runner.os }}-
+      - name: Build Windows audio and capture tools from source
+        run: |
+          cargo build --locked --release --manifest-path audio/Cargo.toml
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo build --locked --release --manifest-path ../capture-helper/Cargo.toml
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $tools = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/package/tools" -Force
+          Copy-Item -LiteralPath 'audio/target/release/vrcast-audio-capture.exe' -Destination "$tools/VRCast.AudioCapture.exe"
+          Copy-Item -LiteralPath '../capture-helper/target/release/vrcast-window-capture.exe' -Destination "$tools/VRCast.WindowCapture.exe"
+      - name: Optimized native package without test features
+        run: |
+          $env:VRCAST_FONTS = (Resolve-Path -LiteralPath target/fonts).Path
+          $env:VRCAST_BUNDLE = "$env:RUNNER_TEMP/package"
+          cargo build --locked --release
+      - uses: actions/cache/save@v6
+        if: success() && steps.optimized-cache.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            rust/target/release
+          key: ${{ steps.optimized-cache.outputs.cache-primary-key }}
+      - name: Compare release 0.62.6 and native on the same hosted Windows desktop
+        timeout-minutes: 13
+        run: |
+          python -m pip install -q psutil==7.0.0 pillow pefile
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -X utf8 -u qa/windows_perf.py
   typefaces:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -217,6 +284,9 @@ jobs:
       - name: HLS and RTSP broadcast with synthetic video
         if: always() && steps.media.outcome == 'success'
         run: cargo test --locked --lib engine::tests::live_pipeline -- --ignored --nocapture
+      - name: Decode matching video and audio cues over RTSP and delayed HLS
+        if: always() && steps.media.outcome == 'success'
+        run: cargo test --locked --lib engine::tests::av_sync_pipeline -- --ignored --nocapture
       - name: Source stall and recovery
         if: always() && steps.media.outcome == 'success'
         run: cargo test --locked --lib engine::tests::stalled_pipeline -- --ignored --nocapture

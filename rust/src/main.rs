@@ -14,6 +14,7 @@ mod secondary;
 mod settings;
 mod setup;
 mod shell;
+mod tray;
 #[cfg(feature="qa")]
 mod probe;
 
@@ -36,6 +37,7 @@ struct Bridge {
     preview:Option<Arc<RenderImage>>,
     started:Instant,
     desktop:Option<desktop::Desktop>,
+    tray:Option<tray::Tray>,
     setup:Option<setup::Setup>,
     notice_timer:Option<Instant>,
     tooltip:Option<Instant>,
@@ -47,10 +49,11 @@ impl Bridge {
     fn new(window:&mut Window,cx:&mut Context<Self>,desktop:Option<desktop::Desktop>,install:Option<vrcast_bridge::update::Setup>)->Self{
         let handle=cx.focus_handle();
         window.focus(&handle,cx);
+        let tray=desktop.as_ref().and_then(|d|tray::Tray::attach(window,cx,d.tray.clone()));
         let mut bridge=Self{
             ui:Ui::default(),handle,hits:vec![],inputs:BTreeMap::new(),edit_line:None,
             scroll_limits:BTreeMap::new(),preview:None,started:Instant::now(),
-            desktop,setup:install.as_ref().map(setup::Setup::new),notice_timer:None,tooltip:None,
+            desktop,tray,setup:install.as_ref().map(setup::Setup::new),notice_timer:None,tooltip:None,
             #[cfg(feature="qa")]
             probe:None,
         };
@@ -119,6 +122,10 @@ fn main() -> anyhow::Result<()> {
     #[cfg(not(feature="qa"))]
     let probe=false;
     let install=if probe{None}else{vrcast_bridge::update::setup()?};
+    let _instance=if !probe && install.is_none(){
+        let Some(guard)=tray::instance()? else{return Ok(());};
+        Some(guard)
+    }else{None};
     let (_runtime,desktop)=if probe || install.is_some(){(None,None)}else{
         let (runtime,desktop)=desktop::start()?;
         (Some(runtime),Some(desktop))

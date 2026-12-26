@@ -298,17 +298,17 @@ pub(super) fn installed(root: &Path, number: &str) -> Result<Verified> {
 pub(super) mod tests {
     use super::*;
 
-    fn field(blob: &mut Vec<u8>, value: &str) {
+    fn write_field(blob: &mut Vec<u8>, value: &str) {
         blob.extend_from_slice(&(value.len() as u16).to_le_bytes());
         blob.extend_from_slice(value.as_bytes());
     }
 
     pub(in crate::update) fn pack(number: &str, names: &[&str]) -> Vec<u8> {
         let mut blob = b"VRCGPUI1".to_vec();
-        field(&mut blob, number);
+        write_field(&mut blob, number);
         blob.extend_from_slice(&(names.len() as u16).to_le_bytes());
         for name in names {
-            field(&mut blob, name);
+            write_field(&mut blob, name);
             blob.extend_from_slice(&6u64.to_le_bytes());
             blob.extend_from_slice(b"sample");
         }

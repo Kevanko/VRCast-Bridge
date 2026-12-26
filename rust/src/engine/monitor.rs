@@ -112,8 +112,8 @@ impl Monitor {
             "id":c.id, "paused":c.paused, "elapsed":c.elapsed(), "duration":c.duration,
             "ready":p.ready, "error":p.error, "hasVideo":c.video, "hasAudio":c.audio,
         }));
-        out["previewAudioError"] = json!(p.audio_error);
-        out["previewError"] = json!(p.error);
+        out["previewAudioError"] = json!((!p.audio_error.is_empty()).then_some(p.audio_error));
+        out["previewError"] = json!((!p.error.is_empty()).then_some(p.error));
         out["capturePreview"] = json!(p.capture && !p.live && p.visible);
     }
 

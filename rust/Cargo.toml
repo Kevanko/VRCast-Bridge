@@ -48,6 +48,7 @@ gpui_platform = { version = "=0.3.0", default-features = false, features = ["x11
 x11rb = { version = "0.13", features = ["randr", "shape"] }
 
 [target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell"] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi",

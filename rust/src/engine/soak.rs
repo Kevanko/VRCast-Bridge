@@ -23,6 +23,9 @@ use tokio_util::task::AbortOnDropHandle;
 
 use super::*;
 
+#[path = "tunnel_tests.rs"]
+pub(super) mod tunnel;
+
 struct Pressure {
     end: Arc<AtomicBool>,
     worker: Option<thread::JoinHandle<()>>,
