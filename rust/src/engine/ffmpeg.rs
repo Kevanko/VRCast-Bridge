@@ -339,7 +339,17 @@ pub(super) fn input(args: &mut Vec<String>, media: &Value, path: &str, position:
     Ok(())
 }
 
-pub(super) fn pts_expression(speed: f64) -> String {
+pub(super) fn pts_expression(speed: f64, fps:u32) -> String {
+    if speed==1. {
+        // A live tempo change leaves an arbitrary offset between the input
+        // and output clocks. At 60 -> 30 fps it can select 1,3,...,719
+        // forever, then cut to frame 0 instead of 718 -> 0. Keep the
+        // nearest whole output-frame offset that still advances the clock.
+        // The offset is constant after the first frame back at 1x.
+        let step=MEDIA_TICKS/i64::from(fps);
+        let half=step/2;
+        return format!("if(isnan(PREV_OUTPTS),PTS,PTS+ceil((PREV_OUTPTS-PREV_INPTS-min({half},max(0,PTS-PREV_INPTS-1)))/{step})*{step})");
+    }
     format!("if(isnan(PREV_OUTPTS),PTS/{speed},PREV_OUTPTS+(PTS-PREV_INPTS)/{speed})")
 }
 
@@ -382,7 +392,7 @@ pub(super) fn queue(
     // Quantise once in the filter graph rather than relying on the output
     // muxer's late-frame duplication heuristic.
     let mut tail = format!("settb=expr=1/{MEDIA_TICKS},setpts@media_pts='{}',fps=fps={}:round=near",
-        pts_expression(tempo),p.fps);
+        pts_expression(tempo,p.fps),p.fps);
     // Drop surplus input pictures before resizing. For slower inputs,
     // resize once before duplication. Captions need original file time.
     let source_fps=number(&media["fps"],0.);

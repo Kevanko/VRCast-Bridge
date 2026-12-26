@@ -166,11 +166,14 @@ impl Bridge {
             end=stop.x-if other{10.}else{0.};
         }
         if !running || other{
-            let label=if other {if screen{"Показать экран"}else{"Показать видео"}}else if !ui.ready(){"Готовлю ссылку…"}else{"Показать в VRChat"};
+            let waiting_link=ui.config()["outputMode"]!="local" && state["delivery"]["ready"]!=true;
+            let label=if other {if screen{"Показать экран"}else{"Показать видео"}}else if waiting_link{"Готовлю ссылку…"}else{"Показать в VRChat"};
             let width=if f.theme=="stage"{70.}else{74.}+
                 if label=="Показать в VRChat" && !f.english && f.scale==1. {144.} else {f.measure(label,15.,700.)};
             let go=rect(end-width,row.cy()-22.,width,44.);
-            let enabled=!ui.busy && (screen || !ui.queue().is_empty()) && (running || ui.ready());
+            let routing=["routeAuto","remoteBindAddress","tunnelProvider","outputMode","deliveryAuto"]
+                .iter().any(|key|ui.pending_config.get(*key).is_some());
+            let enabled=!ui.busy && !routing && (screen || !ui.queue().is_empty()) && (running || ui.ready());
             f.hit("goLive",go,Role::Button,enabled,if other{"Эфир не прервётся: зрители сразу увидят новый источник"}else{label});
             let b=go;
             let outer=f.press("goLive",b,0.96);

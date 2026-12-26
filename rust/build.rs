@@ -72,6 +72,11 @@ fn main() {
         assert!(id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
         let weight = if id == "chevron" { "2" } else { "1.8" };
         let svg = format!("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" fill=\"none\" stroke=\"black\" stroke-width=\"{weight}\" stroke-linecap=\"round\" stroke-linejoin=\"round\"{data}</svg>").replace("currentColor", "black");
+        if id=="chevron"{
+            let (header,body)=svg.split_once('>').unwrap();
+            let path=body.strip_suffix("</svg>").unwrap();
+            sprites.insert("chevron-up",format!("{header}><g transform=\"rotate(180 12 12)\">{path}</g></svg>"));
+        }
         assert!(sprites.insert(id, svg).is_none());
     }
     sprites.insert("brand", r#"<svg xmlns="http://www.w3.org/2000/svg" width="34" height="34" viewBox="0 0 512 512"><path d="M156 52H356A116 116 0 0 1 472 168V280A116 116 0 0 1 356 396H246L132 474L150 396A116 116 0 0 1 40 280V168A116 116 0 0 1 156 52Z"/></svg>"#.to_string());

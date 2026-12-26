@@ -86,17 +86,32 @@ async fn synthesize(tools: &Tools, path: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn clip_server(file:&Path) -> Result<(Value,tokio_util::task::AbortOnDropHandle<()>)> {
+#[derive(Clone,Default)]
+struct OriginBehavior {
+    delay_next_ms:std::sync::Arc<std::sync::atomic::AtomicU64>,
+    reject:std::sync::Arc<std::sync::atomic::AtomicBool>,
+    rejected:std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+async fn clip_server(file:&Path, behavior:OriginBehavior) -> Result<(Value,tokio_util::task::AbortOnDropHandle<()>)> {
     use axum::{http::{HeaderMap,StatusCode,header},response::IntoResponse,routing::get};
+    use std::sync::atomic::Ordering;
     let clip = Bytes::from(tokio::fs::read(file).await?);
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("http://{}/movie.mp4",listener.local_addr()?);
     let app = Router::new().route("/movie.mp4",get(move |headers:HeaderMap|{
         let data = clip.clone();
+        let behavior=behavior.clone();
         async move {
             if headers.get(header::USER_AGENT).and_then(|v|v.to_str().ok()) != Some("fixture-player") {
                 return StatusCode::FORBIDDEN.into_response();
             }
+            if behavior.reject.load(Ordering::Acquire) {
+                behavior.rejected.fetch_add(1,Ordering::Relaxed);
+                return StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+            }
+            let delay=behavior.delay_next_ms.swap(0,Ordering::AcqRel);
+            if delay>0 {sleep(Duration::from_millis(delay)).await;}
             let mut first = 0;
             let mut last = data.len()-1;
             let mut status = StatusCode::OK;
@@ -251,7 +266,7 @@ async fn preview_pipeline() -> Result<()> {
     engine.replace_tracks("live".into(),media.clone()).await?;
     let playing = wait_for(&engine,"live track switch",8,|v|v["playback"]["busy"] == false).await?;
     ensure!(playing["playback"]["paused"] == false && playing["progress"]["elapsed"].as_f64().is_some_and(|s|s>2.8));
-    let (network,server) = clip_server(&file).await?;
+    let (network,server) = clip_server(&file,OriginBehavior::default()).await?;
     engine.play("remote".into(),network,0.).await?;
     engine.pause().await?;
     let held = wait_for(&engine,"immediate HTTP pause",10,frozen).await?;

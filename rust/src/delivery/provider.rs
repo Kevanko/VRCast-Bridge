@@ -253,7 +253,8 @@ impl PendingName {
     }
 }
 
-pub(super) async fn verify(opts: &Options, session: &mut Session, mut waiting: impl FnMut()) -> Result<(), Error> {
+pub(super) async fn verify(opts: &Options, viewer: &reqwest::Client, session: &mut Session,
+                           mut waiting: impl FnMut()) -> Result<(), Error> {
     let standard = tokio::time::Instant::now() + Duration::from_secs(40);
     let mut name = PendingName::default();
     let mut notified = false;
@@ -281,7 +282,7 @@ pub(super) async fn verify(opts: &Options, session: &mut Session, mut waiting: i
             _ = session.child.wait() => return Err(Error {
                 message:"Процесс туннеля отключился во время проверки", retry:true, startup:false }),
             _ = tokio::time::sleep_until(until) => return Err(Error { message, retry:true, startup:false }),
-            result = media::check_ping(&opts.client, &session.base, session.metrics_port, true, |step, result| {
+            result = media::check_ping(&opts.client, viewer, &session.base, session.metrics_port, true, |step, result| {
                 match result {
                     Ok(status) => {
                         if step == "ready" { ready = status == 200; }
@@ -405,7 +406,7 @@ mod tests {
             child, base:format!("http://{addr}"), metrics_port:None, _streams:streams, _bridge:None,
         };
         let worker = Task(tokio::spawn(async move {
-            let _ = verify(&opts, &mut session, || {}).await;
+            let _ = verify(&opts, &opts.client, &mut session, || {}).await;
         }));
         let (mut socket, _) = timeout(Duration::from_secs(2),listener.accept()).await??;
         let mut request = vec![];

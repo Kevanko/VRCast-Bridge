@@ -47,6 +47,8 @@ struct Quality {
     freeze: Option<Instant>,
     corrections: u64,
     handoff_retries: u64,
+    handoff_applied: u64,
+    handoff_deferred: u64,
     slow: u64,
     worst_ratio: Option<f64>,
     max_lag: f64,
@@ -366,11 +368,16 @@ impl Session {
     fn restart(&mut self) {
         if self.paused { return; }
         if let Some(mut source) = self.wanted.clone() {
-            if self.file_handoff(Duration::from_millis(300),0).is_some() {return;}
+            // A second edit supersedes an uncommitted cut, including one
+            // whose target is now too close to the end of the video.
+            if self.playing.is_some() && self.pending.as_ref().is_some_and(|p|p.handoff.is_some()) {
+                self.pending=None;
+            }
+            if self.timed_handoff(Duration::from_millis(300),0).is_some() {return;}
             if self.pending.is_none() && self.started.is_some()
                 && let Some(active)=self.playing.as_ref()
                 && active.published && active.source.id()==source.id()
-                && source.file_duration().is_some_and(|d|d-self.elapsed()<0.5*active.tempo+0.15)
+                && source.duration().is_some_and(|d|d-self.elapsed()<0.5*active.tempo+0.15)
             {
                 // There is no complete replacement window left. Preserve
                 // the final pictures and pre-roll the successor with the
@@ -384,9 +391,11 @@ impl Session {
         }
     }
 
-    fn file_handoff(&mut self, lead:Duration, attempt:u8) -> Option<()> {
+    fn timed_handoff(&mut self, lead:Duration, attempt:u8) -> Option<()> {
         let mut source=self.wanted.clone()?;
-        let length=source.file_duration()?;
+        // A finite HTTP asset (including separate audio/video URLs) has
+        // the same timeline as a local copy. Live inputs have no duration.
+        let length=source.duration()?;
         let active=self.playing.as_ref()?;
         if !active.published || active.source.id()!=source.id()
             || self.quality.freeze.is_some() || self.pending.as_ref().is_some_and(|p|p.handoff.is_none())
@@ -402,7 +411,13 @@ impl Session {
         // Anchor to presentation instants. Measuring from encoder startup
         // instead can count an already scheduled standby frame as playback.
         let due=self.origin?.checked_add(Duration::from_secs_f64(target as f64/TICKS as f64))?;
-        let position=source.position()+due.checked_duration_since(self.started?)?.as_secs_f64()*active.tempo;
+        let mut position=source.position()+due.checked_duration_since(self.started?)?.as_secs_f64()*active.tempo;
+        if active.tempo!=1. && speed(&self.settings)==1. {
+            // Same phase alignment as the live setpts command on FFmpeg
+            // builds where speed changes need a new encoder.
+            let fps=f64::from(self.profile().fps);
+            position=(position*fps).round()/fps;
+        }
         if position+0.15>=length { return None; }
         source.seek(position);
         self.invalidate();
@@ -418,6 +433,22 @@ impl Session {
         Some(())
     }
 
+    fn defer_handoff(&mut self) {
+        self.pending=None;
+        self.quality.handoff_deferred+=1;
+        // A failed reopen must not reset the running producer's time base
+        // or strand the next item behind a dead HTTP request. Roll back only
+        // unapplied track settings, keeping the desired profile for the queue.
+        if let Some(active)=&self.playing && let Some(wanted)=&mut self.wanted
+            && let Source::Queue{media,id,..}=&active.source
+        {
+            wanted.replace_tracks(id,&ffmpeg::tracks(media));
+        }
+        self.quality.note("handoff","Не удалось подготовить замену. Текущий ролик продолжает играть.");
+        self.prefetch();
+        self.publish_status(true);
+    }
+
     fn replace_due(&mut self, time:i64) -> bool {
         let Some(pending)=self.pending.as_mut() else { return false; };
         let Some(plan)=pending.handoff else { return false; };
@@ -426,7 +457,10 @@ impl Session {
         if plan.release.is_some_and(|at|Instant::now()<at) { return false; }
         let message=match pending.receiver.try_recv() {
             Ok(message)=>message,
-            Err(mpsc::error::TryRecvError::Empty)=>return false,
+            Err(mpsc::error::TryRecvError::Empty)=>{
+                if time-plan.target>=3*TICKS {self.defer_handoff();}
+                return false;
+            }
             Err(mpsc::error::TryRecvError::Disconnected)=>Message::Error("Источник остановился.".into(),false),
         };
         if !matches!(message,Message::First(..)) {
@@ -437,17 +471,17 @@ impl Session {
             self.arrival(message);
             return true;
         }
-        // A slow file open or a cold subtitle/font cache made this IDR
+        // A slow origin or a cold subtitle/font cache made this IDR
         // obsolete. Publishing it would replay both tracks. Keep the old
         // producer on air and request a later frame with a measured lead.
-        let lead=(pending.opened.elapsed()+Duration::from_millis(130)).min(Duration::from_millis(900));
+        let lead=(pending.opened.elapsed()+Duration::from_millis(130)).min(Duration::from_secs(3));
         self.pending=None;
         self.quality.handoff_retries+=1;
-        if plan.attempt>=2 || self.file_handoff(lead,plan.attempt+1).is_none() {
-            self.quality.note("handoff","Сохраняю текущий поток до конца ролика.");
-            self.prefetch();
+        if plan.attempt>=2 || self.timed_handoff(lead,plan.attempt+1).is_none() {
+            self.defer_handoff();
+        } else {
+            self.publish_status(true);
         }
-        self.publish_status(true);
         false
     }
 
@@ -528,10 +562,6 @@ impl Session {
         let new_volume = level(&self.settings);
         let tempo = (new_speed != old_speed).then_some(new_speed);
         let volume = (new_volume != old_volume).then_some(new_volume);
-        if tempo.is_some() && selected.is_none() {
-            if let Some(ref mut source) = self.wanted { source.seek(old_position); }
-            if self.started.is_some() { self.started = Some(Instant::now()); }
-        }
         if old_profile != self.profile() || gain_restart {
             self.restart();
         } else if let Some(selected) = selected {
@@ -547,8 +577,9 @@ impl Session {
             {
                 let revision = self.revision;
                 let tx = self.signals.clone();
+                let fps=self.profile().fps;
                 self.controls = Some(abort_on_drop(tokio::spawn(async move {
-                    let ok = control.apply(tempo, volume).await.is_ok();
+                    let ok = control.apply(tempo, volume, fps).await.is_ok();
                     let _ = tx.send(Signal::Hot(revision, ok));
                 })));
             } else {
@@ -617,6 +648,7 @@ impl Session {
                     plan.target
                 } else { self.target(incoming.profile) };
                 if handoff.is_some() {
+                    self.quality.handoff_applied+=1;
                     self.wanted=Some(incoming.source.clone());
                 }
                 incoming.delta = target - frame.pts;
@@ -650,6 +682,10 @@ impl Session {
             self.quality.note("encoder", "Ошибка видеокарты. Продолжаю на процессоре.");
             self.restart();
             self.publish_status(true);
+            return;
+        }
+        if failed.handoff.is_some() && self.playing.is_some() {
+            self.defer_handoff();
             return;
         }
         // A failed screen selection must not stop a previously playing video.
@@ -811,11 +847,21 @@ impl Session {
                 }
             }
             Signal::Hot(revision, ok) if revision == self.revision => {
-                let elapsed = self.elapsed();
-                if let Some(active)=self.playing.as_mut() && active.tempo!=speed(&self.settings) {
-                    if ok { active.tempo=speed(&self.settings); }
+                let mut elapsed = self.elapsed();
+                let mut anchor=Instant::now();
+                let tempo=speed(&self.settings);
+                if ok && let Some(active)=self.playing.as_mut() && active.tempo!=tempo {
+                    if tempo==1. && let (Some(epoch),Some(last))=(self.origin,self.mux.video)
+                        && let Some(at)=epoch.checked_add(Duration::from_secs_f64(last as f64/TICKS as f64))
+                        && let Some(delay)=anchor.checked_duration_since(at)
+                    {
+                        let fps=f64::from(active.profile.fps);
+                        elapsed=((elapsed-delay.as_secs_f64()*active.tempo)*fps).round()/fps;
+                        anchor=at;
+                    }
+                    active.tempo=tempo;
                     if let Some(source)=self.wanted.as_mut() { source.seek(elapsed); }
-                    if self.started.is_some() { self.started=Some(Instant::now()); }
+                    if self.started.is_some() { self.started=Some(anchor); }
                 }
                 self.controls = None;
                 if !ok { self.restart(); }
@@ -904,6 +950,15 @@ impl Session {
             self.fallback();
         }
         self.guard_silence();
+        if self.next.is_some() && self.playing.is_some()
+            && let Some(plan)=self.pending.as_ref().and_then(|p|p.handoff)
+            && self.mux.video.is_some_and(|last|last>plan.target+TICKS/5)
+            && self.wanted.as_ref().and_then(Source::duration).is_some_and(|d|d-self.elapsed()<0.9*speed(&self.settings))
+        {
+            // A non-seekable server may leave the second GET waiting
+            // indefinitely. Prefer pre-rolling the next file at the tail.
+            self.defer_handoff();
+        }
         if let Some(pending) = &self.pending {
             let wait = pending.opened.elapsed().as_secs_f64();
             let stalled=self.last_emit.is_some_and(|t|t.elapsed()>=Duration::from_millis(650));
@@ -1066,7 +1121,8 @@ impl Session {
         let q = &self.quality;
         let quality = json!({
             "freezes":q.freezes, "freezeSeconds":q.freeze_seconds, "driftCorrections":q.corrections,
-            "handoffRetries":q.handoff_retries,
+            "handoffRetries":q.handoff_retries,"handoffApplied":q.handoff_applied,
+            "handoffDeferred":q.handoff_deferred,
             "slowSpells":q.slow, "worstRatio":q.worst_ratio.unwrap_or(1.0),
             "currentFreezeSec":q.freeze.map_or(0.,|t|t.elapsed().as_secs_f64()),
         });

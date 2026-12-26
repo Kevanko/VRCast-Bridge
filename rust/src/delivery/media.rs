@@ -41,26 +41,27 @@ impl Failure {
     }
 }
 
+#[cfg(test)]
 pub(super) async fn ping(client: &Client, base: &str, metrics_port: Option<u16>) -> Result<(), Failure> {
-    check_ping(client, base, metrics_port, false, |_, _| {}).await
+    check_ping(client, client, base, metrics_port, false, |_, _| {}).await
 }
 
 /// A quick tunnel can accept a real player while its local readiness
 /// endpoint is still catching up. Keep the 0.62.x fast 503 signal for a
 /// running watchdog, but always require the actual public response at boot.
 pub(super) async fn check_ping(
-    client: &Client, base: &str, metrics_port: Option<u16>, starting: bool,
+    local: &Client, viewer: &Client, base: &str, metrics_port: Option<u16>, starting: bool,
     mut observe: impl FnMut(&'static str, Result<u16, &reqwest::Error>),
 ) -> Result<(), Failure> {
     if let Some(port) = metrics_port {
-        let metrics = client.get(format!("http://127.0.0.1:{port}/ready"))
+        let metrics = local.get(format!("http://127.0.0.1:{port}/ready"))
             .timeout(Duration::from_secs(2)).send().await;
         observe("ready", metrics.as_ref().map(|r| r.status().as_u16()));
         if !starting && metrics.is_ok_and(|response| response.status() == 503) {
             return Err(Failure::status(503));
         }
     }
-    let response = client.get(format!("{base}/stream/ping"))
+    let response = viewer.get(format!("{base}/stream/ping"))
         .header("cache-control", "no-cache")
         .timeout(Duration::from_secs(6)).send().await;
     observe("public", response.as_ref().map(|r| r.status().as_u16()));
@@ -368,12 +369,12 @@ mod tests {
         let base = format!("http://{addr}");
         let mut steps = Vec::new();
         let port = Some(addr.port());
-        let reply = check_ping(&client, &base, port, true, |step, code| {
+        let reply = check_ping(&client, &client, &base, port, true, |step, code| {
             steps.push((step, code.unwrap()));
         }).await;
         assert!(reply.is_ok());
         assert_eq!(steps, [("ready", 503), ("public", 200)]);
-        assert!(check_ping(&client, &format!("{base}/bad"), port, true, |_, _| {}).await.is_err());
+        assert!(check_ping(&client, &client, &format!("{base}/bad"), port, true, |_, _| {}).await.is_err());
         assert!(ping(&client, &base, port).await.is_err());
         server.abort();
     }

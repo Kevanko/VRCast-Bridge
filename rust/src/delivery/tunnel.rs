@@ -165,6 +165,7 @@ struct Slot {
     serial: u64,
     stage: Stage,
     bind: Route,
+    viewer: Option<reqwest::Client>,
     base: String,
     started: Instant,
     metrics_port: Option<u16>,
@@ -185,7 +186,7 @@ struct Slot {
 impl Slot {
     fn new(serial: u64, bind: Route) -> Self {
         Self {
-            serial, stage: Stage::Starting, bind, base:String::new(), started:Instant::now(),
+            serial, stage: Stage::Starting, bind, viewer:None, base:String::new(), started:Instant::now(),
             metrics_port:None, error:String::new(), speed:Speed::default(),
             process:None, ping:None, ping_at:None, ping_fails:0, measurement:None, measured:false,
             retry:None, crashes:0, bad_protocol:0, quic:false,
@@ -263,8 +264,12 @@ impl Pool {
         let (serial, bind) = (slot.serial, slot.bind);
         let (opts, tx, quic) = (self.opts.clone(), self.tx.clone(), slot.quic);
         let sampled = self.air.clone();
+        let viewer = opts.viewer(bind);
+        slot.viewer = viewer.as_ref().ok().cloned();
         slot.process = Some(Task(tokio::spawn(async move {
             let open = async {
+                let viewer = viewer.map_err(|_| provider::Error {
+                    message:"Не удалось проверить ссылку с выбранной карты", retry:true, startup:true })?;
                 let mut session = provider::launch(&opts, p, bind, quic, fallback).await?;
                 let _ = tx.send(Event::Verifying(p, serial)).await;
                 let waiting = || { let _ = tx.try_send(Event::AwaitingDns(p, serial)); };
@@ -276,18 +281,18 @@ impl Pool {
                             assert!(session.reaped());
                             return Ok(());
                         }
-                        result = provider::verify(&opts, &mut session, waiting) => result
+                        result = provider::verify(&opts, &viewer, &mut session, waiting) => result
                     }
-                } else { provider::verify(&opts, &mut session, waiting).await };
+                } else { provider::verify(&opts, &viewer, &mut session, waiting).await };
                 #[cfg(not(all(test, target_os = "linux")))]
-                let verification = provider::verify(&opts, &mut session, waiting).await;
+                let verification = provider::verify(&opts, &viewer, &mut session, waiting).await;
                 if let Err(error) = verification {
                     session.stop().await;
                     return Err(error);
                 }
                 let ready = if trial {
                     let url = format!("{}/stream/live.m3u8", session.base);
-                    let Ok(sample) = media::video(&opts.client, &url, opts.latest_segment()).await else {
+                    let Ok(sample) = media::video(&viewer, &url, opts.latest_segment()).await else {
                         session.stop().await;
                         return Err(provider::Error {
                             message:"На новом маршруте видео не открылось", retry:false, startup:false });
@@ -549,6 +554,7 @@ impl Pool {
         slot.stage = Stage::Failed;
         slot.error = error.message.into();
         slot.process = None;
+        slot.viewer = None;
         slot.measurement = None;
         slot.ping = None;
         slot.ping_at = None;
@@ -763,6 +769,11 @@ impl Pool {
         self.video_at = Some(self.video_at.map_or(at, |old| old.min(at)));
     }
 
+    fn active_viewer(&self) -> reqwest::Client {
+        self.status.provider.and_then(|p| self.slots.get(&p))
+            .and_then(|s| s.viewer.clone()).unwrap_or_else(|| self.opts.client.clone())
+    }
+
     fn demand(&mut self, sample: Demand) {
         if self.status.serves != Some(true) || !self.air.running || self.air.paused || !self.air.ready
             || self.air.rate <= 600 || self.video_job.is_some() || self.demand_job.is_some() || self.video_fails != 0 {
@@ -775,7 +786,8 @@ impl Pool {
         if Instant::now() < self.next_demand || !media::behind(previous, sample) { return; }
         self.next_demand = Instant::now() + secs(10);
         let expiring = sample.latest.saturating_sub(sample.id) >= 6;
-        let (tx, opts, air, epoch) = (self.tx.clone(), self.opts.clone(), self.air.clone(), self.active_epoch);
+        let (tx, mut opts, air, epoch) = (self.tx.clone(), self.opts.clone(), self.air.clone(), self.active_epoch);
+        opts.client = self.active_viewer();
         let base = self.status.base.clone();
         self.demand_job = Some(Task(tokio::spawn(async move {
             let sample = speed::short(&opts, &base).await.ok();
@@ -822,17 +834,19 @@ impl Pool {
             if slot.stage != Stage::Ready { continue; }
             let serial = slot.serial;
             if slot.ping_at.is_some_and(|at| at <= now) && slot.ping.is_none() {
-                let (client, tx, base, port) = (self.opts.client.clone(), self.tx.clone(), slot.base.clone(), slot.metrics_port);
+                let (local, tx, base, port) = (self.opts.client.clone(), self.tx.clone(), slot.base.clone(), slot.metrics_port);
+                let viewer = slot.viewer.clone().unwrap_or_else(|| local.clone());
                 slot.ping_at = None;
                 slot.ping = Some(Task(tokio::spawn(async move {
-                    let result = media::ping(&client, &base, port).await;
+                    let result = media::check_ping(&local, &viewer, &base, port, false, |_,_| {}).await;
                     let _ = tx.send(Event::Ping(p, serial, result)).await;
                 })));
             }
             if self.air.running || self.settings.testing {
                 if slot.measurement.take().is_some() { slot.measured = false; }
             } else if !slot.measured {
-                let (opts, tx, base) = (self.opts.clone(), self.tx.clone(), slot.base.clone());
+                let (mut opts, tx, base) = (self.opts.clone(), self.tx.clone(), slot.base.clone());
+                if let Some(viewer) = &slot.viewer { opts.client = viewer.clone(); }
                 slot.measured = true;
                 slot.measurement = Some(Task(tokio::spawn(async move {
                     let speed = speed::measure(&opts, &base).await.ok();
@@ -843,7 +857,7 @@ impl Pool {
         if self.air.ready && self.status.provider.is_some() && self.video_at.is_some_and(|at| at <= now) {
             self.video_at = None;
             if self.video_job.is_none() {
-                let (client, tx, air, epoch) = (self.opts.client.clone(), self.tx.clone(), self.air.clone(), self.active_epoch);
+                let (client, tx, air, epoch) = (self.active_viewer(), self.tx.clone(), self.air.clone(), self.active_epoch);
                 let hls = format!("{}/stream/live.m3u8", self.status.base);
                 let origin = self.opts.latest_segment();
                 self.video_job = Some(Task(tokio::spawn(async move {
@@ -899,9 +913,12 @@ pub(super) async fn run(opts: Options, mut settings: watch::Receiver<Settings>, 
 async fn test_one(opts: Options, p: Provider, routes: Vec<Route>) -> (Provider, Option<Speed>) {
     let limit = if p == Provider::Cloudflare { 2 } else { 1 };
     for bind in routes.into_iter().take(limit) {
+        let Ok(viewer) = opts.viewer(bind) else { continue };
         let Ok(mut session) = provider::launch(&opts, p, bind, false, limit == 2).await else { continue };
-        if provider::verify(&opts, &mut session, || {}).await.is_err() { continue; }
-        if let Ok(speed) = speed::measure(&opts, &session.base).await && speed.kbps > 50 {
+        if provider::verify(&opts, &viewer, &mut session, || {}).await.is_err() { continue; }
+        let mut measured = opts.clone();
+        measured.client = viewer;
+        if let Ok(speed) = speed::measure(&measured, &session.base).await && speed.kbps > 50 {
             return (p, Some(speed));
         }
     }
@@ -1193,6 +1210,63 @@ mod tests {
         let event = tokio::time::timeout(secs(4), rx.recv()).await.unwrap().unwrap();
         assert!(matches!(event, Event::Video(..)));
         pool.handle(event);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn selected_adapter_carries_public_video_and_speed_but_not_local_readiness() -> anyhow::Result<()> {
+        use axum::{extract::{ConnectInfo, Request}, middleware::{self, Next}, response::IntoResponse};
+        use std::net::{Ipv4Addr, SocketAddr};
+        if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
+            || std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
+            || std::env::var("VRCAST_OFFLINE").as_deref() != Ok("1") { return Ok(()); }
+        let mut pool = pool();
+        let (tx, mut rx) = mpsc::channel(8);
+        pool.tx = tx;
+        pool.air.running = true;
+        // Both addresses belong to the guest's loopback /8. No TUN, OS
+        // route changes or real remote service are required.
+        let direct = Ipv4Addr::new(127,0,0,2);
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST,0)).await?;
+        let address = listener.local_addr()?;
+        let base = format!("http://{address}");
+        let app = Router::new()
+            .merge(pool.opts.samples.routes())
+            .route("/ready", get(|| async { "ok" }))
+            .route("/stream/ping", get(|| async { "vrcast" }))
+            .route("/stream/live.m3u8", get(|| async { "#EXTM3U\n#EXTINF:1,\nsegment-9.ts\n" }))
+            .route("/stream/segment-9.ts", get(|| async {
+                let mut bytes = vec![0u8;188*3];
+                for b in bytes.iter_mut().step_by(188) { *b = 0x47; }
+                bytes
+            }))
+            .layer(middleware::from_fn(move |ConnectInfo(peer): ConnectInfo<SocketAddr>,
+                request: Request, next: Next| async move {
+                let permitted = if request.uri().path() == "/ready" { Ipv4Addr::LOCALHOST } else { direct };
+                if peer.ip() != permitted { return StatusCode::SERVICE_UNAVAILABLE.into_response(); }
+                next.run(request).await
+            }));
+        let _server = Task(tokio::spawn(async move {
+            axum::serve(listener,app.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap();
+        }));
+        let viewer = pool.opts.viewer(Some(direct))?;
+        let local = &pool.opts.client;
+        let port = Some(address.port());
+        assert!(media::ping(local, &base, port).await.is_err());
+        assert!(media::check_ping(&viewer,&viewer,&base,port,false,|_,_|{}).await.is_err());
+        assert!(media::check_ping(local,&viewer,&base,port,false,|_,_|{}).await.is_ok());
+        pool.status.base = base.clone();
+        for slot in pool.slots.values_mut() { slot.ping_at = None; }
+        let active = pool.slots.get_mut(&pool.status.provider.unwrap()).unwrap();
+        active.viewer = Some(viewer);
+        active.bind = Some(direct);
+        pull(&mut pool,&mut rx).await;
+        assert_eq!(pool.status.serves, Some(true));
+        let mut measured = pool.opts.clone();
+        measured.client = pool.active_viewer();
+        assert!(speed::short(&measured,&base).await?.kbps > 0);
+        println!("ROUTE loopback_only=true system_blocked=true local_ready=true adapter_ping=true adapter_hls=true adapter_speed=true");
+        Ok(())
     }
 
     #[tokio::test]

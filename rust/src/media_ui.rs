@@ -18,9 +18,9 @@ impl Frame {
         let p=self.palette;
         self.fill(r.row(0.,1.),0.,p.edge);
         self.hit(id,r.row(1.,r.h-1.),Role::Button,true,text);
-        self.text(r.skip(3.),text,13.,600.,if self.hover==id{p.text}else{p.soft});
+        self.text(r.skip(4.),text,if r.h>=41.{14.}else{13.},600.,if self.hover==id{p.text}else{p.soft});
         let i=r.end(22.);
-        self.icon(i,if open{"minus"}else{"chevron"},14.,p.muted);
+        self.icon(i,if open{"chevron-up"}else{"chevron"},14.,p.muted);
     }
     pub fn slider(&mut self,id:&str,r:Rect,value:f32,buffered:f32,enabled:bool,tip:&str){
         self.hit(id,r,Role::Slider,enabled,tip);
@@ -208,7 +208,8 @@ impl Bridge{
             let row=area.row(15.,hint_h).inset(20.,0.);
             f.mark("applyHint",row);
             f.fill(row.left(8.).square(8.),4.,if dirty{p.cue}else{p.live});
-            f.mark("applyHintText",row.skip(16.));
+            let hint_text=row.skip(16.);
+            f.mark("applyHintText",hint_text.left(f.measure(hint,13.,400.).min(hint_text.w)));
             f.paragraph(row.skip(16.),hint,13.,400.,16.,if dirty{p.cue}else{p.live_text},false);
             f.button("applyCapture",area.row(25.+hint_h,36.).inset(20.,0.),"","Применить в показе",Button::Primary,
                 dirty && !self.ui.busy && self.ui.status["playback"]["busy"]!=true,"");

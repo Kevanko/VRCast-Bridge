@@ -34,10 +34,10 @@ impl Control {
         format!(r",azmq=bind_address=tcp\\\://127.0.0.1\\\:{}", self.audio)
     }
 
-    pub async fn apply(self, speed: Option<f64>, volume: Option<f64>) -> Result<()> {
+    pub async fn apply(self, speed: Option<f64>, volume: Option<f64>, fps:u32) -> Result<()> {
         if let Some(value) = speed {
             tokio::try_join!(
-                send(self.video, format!("setpts@media_pts expr {}", pts_expression(value))),
+                send(self.video, format!("setpts@media_pts expr {}", pts_expression(value,fps))),
                 send(self.audio, format!("atempo@media_tempo tempo {value:.3}"))
             )?;
         }

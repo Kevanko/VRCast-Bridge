@@ -1,6 +1,7 @@
 //! Select a source IP per connection. Never change OS routes or TUN state.
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Result, bail, ensure};
@@ -211,23 +212,58 @@ fn external_name(host: &str) -> bool {
         .iter().any(|suffix| host.ends_with(suffix))
 }
 
+/// One reusable viewer client per explicitly bound connector. The normal
+/// system client keeps the OS resolver, including its working TUN rules.
+/// A separate system client always checks the loopback /ready endpoint.
+pub(super) fn http_client(bind: Route) -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder().no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(9))
+        .pool_idle_timeout(Duration::from_secs(35))
+        .user_agent(super::PLAYER);
+    if let Some(ip) = bind {
+        builder = builder.local_address(IpAddr::V4(ip)).dns_resolver(Arc::new(ViewerResolver(ip)));
+    }
+    Ok(builder.build()?)
+}
+
+struct ViewerResolver(Ipv4Addr);
+
+impl reqwest::dns::Resolve for ViewerResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let bind = self.0;
+        Box::pin(async move {
+            let ips = addresses(name.as_str(), bind, true).await.unwrap_or_default();
+            let mut peers = ips.into_iter().filter(|ip| !ip.is_private() && !ip.is_loopback()
+                && !ip.is_unspecified() && !ip.is_link_local() && !ip.is_multicast() && !synthetic(*ip))
+                .map(|ip| SocketAddr::from((ip,0))).peekable();
+            if peers.peek().is_none() { return Err(std::io::Error::other("dns error").into()); }
+            Ok(Box::new(peers) as reqwest::dns::Addrs)
+        })
+    }
+}
+
 /// Resolve the peer independently only if the selected interface cannot use
 /// the system resolver's synthetic TUN answer. Never send local names to DoH.
-async fn addresses(host: &str, bind: Ipv4Addr) -> Result<Vec<Ipv4Addr>> {
+async fn addresses(host: &str, bind: Ipv4Addr, viewer: bool) -> Result<Vec<Ipv4Addr>> {
     if let Ok(ip) = host.parse::<Ipv4Addr>() {
         return Ok(vec![ip]);
     }
     ensure!(valid_host(host), "Недопустимый адрес сервера");
     let mut ips = Vec::new();
+    let mut fake = false;
     if let Ok(Ok(addrs)) = timeout(Duration::from_millis(1000), lookup_host((host, 0))).await {
         for a in addrs {
-            if let IpAddr::V4(ip) = a.ip()
-                && !synthetic(ip) && !ips.contains(&ip) {
-                ips.push(ip);
+            if let IpAddr::V4(ip) = a.ip() {
+                if synthetic(ip) { fake = true; }
+                else if !ips.contains(&ip) { ips.push(ip); }
             }
         }
     }
-    if ips.is_empty() && external_name(host) {
+    // NXDOMAIN for a newly allocated public hostname is expected during
+    // propagation. Use the existing direct resolver only for synthetic TUN
+    // answers on this path. No URL, headers or access tokens are forwarded.
+    if ips.is_empty() && (!viewer || fake) && external_name(host) {
         let client = reqwest::Client::builder().no_proxy()
             .local_address(IpAddr::V4(bind))
             .redirect(reqwest::redirect::Policy::none())
@@ -252,8 +288,8 @@ async fn addresses(host: &str, bind: Ipv4Addr) -> Result<Vec<Ipv4Addr>> {
 
 pub(super) async fn edge_ips(bind: Ipv4Addr) -> Vec<Ipv4Addr> {
     let (a, b) = tokio::join!(
-        addresses("region1.v2.argotunnel.com", bind),
-        addresses("region2.v2.argotunnel.com", bind)
+        addresses("region1.v2.argotunnel.com", bind, false),
+        addresses("region2.v2.argotunnel.com", bind, false)
     );
     [a, b].into_iter().filter_map(Result::ok)
         .flat_map(|group| group.into_iter().take(2))
@@ -265,7 +301,7 @@ pub(crate) async fn connect_peer(host: &str, port: u16, bind: Route) -> Result<T
     ensure!(valid_host(host) && port > 0, "Некорректный адрес сервера");
     match bind {
         Some(local) => {
-            for ip in addresses(host, local).await?.into_iter().take(4) {
+            for ip in addresses(host, local, false).await?.into_iter().take(4) {
                 if let Ok(stream) = bound_connect(local, SocketAddr::from((ip, port))).await {
                     return Ok(stream);
                 }

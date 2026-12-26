@@ -63,12 +63,6 @@ impl Source {
         }
     }
 
-    pub fn file_duration(&self) -> Option<f64> {
-        let Self::Queue {media,..}=self else { return None; };
-        let path=media["combinedUrl"].as_str()?;
-        if Path::new(path).is_absolute() { self.duration() } else { None }
-    }
-
     pub fn position(&self) -> f64 {
         match self { Self::Queue { position, .. } => *position, Self::Screen(_) => 0. }
     }

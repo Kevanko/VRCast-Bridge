@@ -113,11 +113,7 @@ struct Options {
 impl Options {
     fn new(data_dir: PathBuf, tools_dir: PathBuf, port: u16, offline: bool) -> Result<Self> {
         ensure!(port != 0, "Не выбран порт трансляции");
-        let client = reqwest::Client::builder().no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(9))
-            .pool_idle_timeout(Duration::from_secs(35))
-            .user_agent(PLAYER).build()?;
+        let client = network::http_client(None)?;
         Ok(Self {
             data_dir, port, client, offline,
             tools: if offline { Tools::default() } else { Tools::detect(&tools_dir) },
@@ -150,6 +146,10 @@ impl Options {
     }
 
     fn latest_segment(&self) -> u64 { self.latest.borrow().0 }
+
+    fn viewer(&self, bind: Route) -> Result<reqwest::Client> {
+        if bind.is_some() { network::http_client(bind) } else { Ok(self.client.clone()) }
+    }
 }
 
 /// Keep hot UI updates (clock, audio levels, queue and logs) out of the

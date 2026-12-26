@@ -210,6 +210,42 @@ async fn cadence_trial(tools:&Tools) -> Result<()> {
         println!("DECIMATE 60_to_30 clock={name} irregular={uneven}/{} first_steps={:?}",gaps.len(),&gaps[..12]);
         if name=="exact" {ensure!(uneven==0,"uneven sampling of a constant-rate input");}
     }
+    // At 1.25x, each 60 fps input advances the 30 fps output by 0.4
+    // frames. Varying the fast interval by one source frame sweeps all ten
+    // residual phases at the return to normal speed. Use the same filter
+    // expression as the live command, independent of OS support for ZMQ.
+    let fast=ffmpeg::pts_expression(1.25,30);
+    let normal=ffmpeg::pts_expression(1.,30);
+    let old="if(isnan(PREV_OUTPTS),PTS,PREV_OUTPTS+(PTS-PREV_INPTS))";
+    let source=numbered_source().replace("rate=60","rate=60:duration=10");
+    for (name,expression) in [("carry",old),("aligned",normal.as_str())] {
+        let switched=format!("if(lt(mod(N,60),floor(N/60)+1),{fast},{expression})");
+        let filter=graph.replace(&normal,&switched);
+        ensure!(filter!=*graph,"missing live speed filter");
+        let mut cmd=tools.ffmpeg();
+        cmd.args(ffmpeg::base()).args(["-f","lavfi","-i",&source,
+            "-vf",&format!("{filter},{COUNTER_FILTER}"),"-fps_mode","passthrough",
+            "-threads","1","-pix_fmt","gray","-f","rawvideo","pipe:1"]);
+        let output=ffmpeg::collect(cmd,None,15).await?;
+        ensure!(output.status.success() && output.stdout.len()%24==0,"phase filter failed");
+        let mut samples=[0_usize;10];
+        let mut odd=[0_usize;10];
+        for pixels in output.stdout.chunks_exact(24) {
+            let n=source_number(pixels).context("invalid phase counter")? as usize;
+            ensure!(n<600);
+            if (16..60).contains(&(n%60)) {
+                samples[n/60]+=1;
+                odd[n/60]+=n%2;
+            }
+        }
+        println!("DECIMATE 1.25_to_1 clock={name} samples={samples:?} odd_source_frames={odd:?}");
+        ensure!(samples.iter().all(|n|*n>=20),"missing phase window");
+        if name=="aligned" {
+            ensure!(odd==[0;10],"speed switch left a half-frame phase on the next cut");
+        } else {
+            ensure!(odd.iter().any(|n|*n>0),"phase regression was not reproduced in the control arm");
+        }
+    }
     Ok(())
 }
 

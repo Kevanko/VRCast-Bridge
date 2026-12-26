@@ -123,20 +123,37 @@ impl Case {
     }
 }
 
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum Origin { Local, SlowRange, RefuseRange, StalledRange }
+
 /// Monotonic PTS are insufficient here. An encoder that starts at the old
 /// playback position will repeat a portion of the picture and soundtrack.
-/// Decode markers from the complete outgoing TS through three replacements.
-async fn switches(tools:&Tools,file:&Path,delays:[u64;3]) -> Result<()> {
+/// Decode markers from the complete outgoing TS through the successor.
+async fn switches(tools:&Tools,file:&Path,delays:[u64;3],origin:Origin) -> Result<()> {
     let mut sandbox=Sandbox::start(tools,480,30).await?;
     let engine=&sandbox.engine;
-    let media=json!({"combinedUrl":file,"cached":true,"duration":6.,"hasAudio":true,"hasVideo":true});
+    let local=json!({"combinedUrl":file,"cached":true,"duration":6.,"hasAudio":true,"hasVideo":true});
+    let behavior=OriginBehavior::default();
+    let (media,_server)=if origin==Origin::Local {
+        (local.clone(),None)
+    } else {
+        let (mut media,server)=clip_server(file,behavior.clone()).await?;
+        // Make FFmpeg open independent video and audio connections against
+        // the same known source. Both require the fixture's HTTP headers.
+        let url=media["videoUrl"].as_str().context("missing HTTP video")?;
+        media["audioUrl"]=json!(format!("{url}?track=sound"));
+        (media,Some(server))
+    };
+    let deferred=matches!(origin,Origin::RefuseRange|Origin::StalledRange);
+    let expected=if deferred {1}else{3};
+    let rates=if origin==Origin::Local {[2100;3]} else {[2100,1800,2300]};
     let sidecar=file.with_extension("srt");
     fs::write(&sidecar,"1\n00:00:01,000 --> 00:00:05,000\nVRCast\n\n")?;
     let mut marked=media.clone();
     marked["subtitle"]=json!({"kind":"external","path":sidecar});
     let mut frames=engine.subscribe_transport();
     engine.play("clock".into(),media.clone(),0.).await?;
-    engine.queue_next("tail".into(),media.clone()).await?;
+    engine.queue_next("tail".into(),local).await?;
     let mut raw=Vec::new();
     let mut edits=0;
     let mut switches=0;
@@ -163,35 +180,58 @@ async fn switches(tools:&Tools,file:&Path,delays:[u64;3]) -> Result<()> {
         ensure!(start.elapsed()<Duration::from_secs(10) && raw.len()<10*1024*1024,"unbounded playback");
         if !ready { continue; }
         let t=status["progress"]["elapsed"].as_f64().context("missing clock")?;
+        let perf=&status["performance"];
+        let quality=&perf["quality"];
         if status["currentId"]=="tail" {
+            ensure!(perf["outputProfile"]["bitrateKbps"]==rates[expected-1],"successor lost requested profile");
             if t>=0.65 { break; }
             continue;
         }
         if edits>switches {
-            ensure!(status["performance"]["outputProfile"]["bitrateKbps"]==2100,"bitrate change was lost");
-            let retries=status["performance"]["quality"]["handoffRetries"].as_u64().unwrap_or_default();
+            if deferred {
+                ensure!(quality["handoffApplied"]==0 && quality["handoffDeferred"]==1
+                    && perf["outputProfile"]["bitrateKbps"]==1500 && perf["pendingProfile"]==true,
+                    "unavailable HTTP seek interrupted or replaced the original stream");
+            } else {
+                ensure!(quality["handoffApplied"]==edits && quality["handoffDeferred"]==0,
+                    "replacement was never published");
+                ensure!(perf["outputProfile"]["bitrateKbps"]==rates[edits-1],"bitrate change was lost");
+            }
+            let retries=quality["handoffRetries"].as_u64().unwrap_or_default();
             if retries>pending_attempts {delays_seen+=1;}
             pending_attempts=retries;
             applied.push((pictures,t));
             switches=edits;
         }
-        if edits>=3 || t<1.55+edits as f64 {continue;}
+        let start=if origin==Origin::StalledRange {3.55} else {1.55};
+        if edits>=expected || t<start+edits as f64 {continue;}
         requests.push((pictures,t));
         sandbox.config["fixtureHandoffDelayMs"]=json!(delays[edits]);
-        if edits==0 {sandbox.config["videoBitrate"]=json!(2100);}
+        if edits==0 {
+            match origin {
+                Origin::SlowRange=>behavior.delay_next_ms.store(470,Ordering::Release),
+                Origin::StalledRange=>behavior.delay_next_ms.store(5500,Ordering::Release),
+                Origin::RefuseRange=>behavior.reject.store(true,Ordering::Release),
+                Origin::Local=>{}
+            }
+        }
+        sandbox.config["videoBitrate"]=json!(rates[edits]);
         engine.configure(sandbox.config.clone()).await?;
-        match edits {
-            1 => engine.replace_tracks("clock".into(),marked.clone()).await?,
-            2 => engine.replace_tracks("clock".into(),media.clone()).await?,
+        match (origin,edits) {
+            (Origin::Local,1) => engine.replace_tracks("clock".into(),marked.clone()).await?,
+            (Origin::Local,2) => engine.replace_tracks("clock".into(),media.clone()).await?,
             _ => {},
         }
         ensure!(engine.status()["playback"]["busy"]==true,"replacement not scheduled");
         edits+=1;
     }
     sandbox.close().await?;
-    println!("HANDOFF injected_ms={delays:?} requests_frame_s={requests:.3?} applied_frame_s={applied:.3?} stale_rejected={pending_attempts}");
-    ensure!(switches==3,"only {switches} source replacements applied");
+    println!("HANDOFF origin={origin:?} injected_ms={delays:?} requests_frame_s={requests:.3?} settled_frame_s={applied:.3?} stale_rejected={pending_attempts} deferred={deferred}");
+    ensure!(switches==expected,"only {switches} changes processed");
     ensure!(delays_seen>=delays.iter().filter(|ms|**ms>0).count(),"delayed handoff not exercised");
+    ensure!(behavior.delay_next_ms.load(Ordering::Acquire)==0,"HTTP delay not exercised");
+    if origin==Origin::SlowRange {ensure!(pending_attempts>0,"slow HTTP IDR was not rejected");}
+    if origin==Origin::RefuseRange {ensure!(behavior.rejected.load(Ordering::Acquire)>0,"no rejected GET");}
     let mut cmd=tools.ffmpeg();
     cmd.args(ffmpeg::base()).args(["-loglevel","info","-nostats","-threads","1","-f","mpegts","-i","pipe:0"]);
     detectors(&mut cmd);
@@ -254,9 +294,12 @@ pub(crate) async fn check() -> Result<()> {
         }
     }
     // Collect handoff diagnostics even when an independent format failed.
-    for delays in [[0,0,0],[450,0,0],[0,800,0]] {
-        if let Err(error)=switches(&tools,&file,delays).await {
-            println!("HANDOFF {delays:?} failed {error:#}");
+    for (origin,delays) in [
+        (Origin::Local,[0,0,0]),(Origin::Local,[450,0,0]),(Origin::Local,[0,800,0]),
+        (Origin::SlowRange,[0;3]),(Origin::RefuseRange,[0;3]),(Origin::StalledRange,[0;3]),
+    ] {
+        if let Err(error)=switches(&tools,&file,delays,origin).await {
+            println!("HANDOFF {origin:?} {delays:?} failed {error:#}");
             failures.push("handoff");
         }
     }

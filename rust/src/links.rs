@@ -153,18 +153,20 @@ impl Bridge{
         }
         let max_h=(l.window.h-anchor.bottom()-24.).max(150.);
         let y=anchor.bottom()+8.;
-        let height=(total+91.).min(max_h);
+        let caption=10.+16.8*f.scale;
+        let required=total+72.+caption;
+        let height=required.min(max_h);
         let r=rect((anchor.right()-380.).max(8.),y,380.,height);
         f.popup("checkMenu",r,Panel::Check,self.ui.panel_elapsed(),false);
         let b=r.inset(15.,15.);
         f.hit("panelScroll",b,Role::Scroll,true,"");
-        let limit=(total+91.-height).max(0.);
+        let limit=(required-height).max(0.);
         self.scroll_limits.insert("panelScroll".into(),limit);
         let b=b.offset(0.,-self.ui.scroll.get("panelScroll").copied().unwrap_or_default().min(limit));
-        f.mark("checkTitle",b.row(0.,19.));
-        f.text(b.row(0.,19.).inset(4.,0.),"Проверка ссылки",13.,600.,p.muted);
-        f.mark("checkList",b.row(29.,total-10.));
-        let mut y=29.;
+        f.mark("checkTitle",b.row(0.,caption));
+        f.text(b.row(6.,caption-10.).inset(12.,0.),"Проверка ссылки",12.,600.,p.muted);
+        f.mark("checkList",b.row(caption+10.,total-10.));
+        let mut y=caption+10.;
         for (item,(msg,fix,h1,h2)) in items.iter().zip(lines){
             let row=b.row(y,h1+h2).inset(4.,0.);
             let ok=item["ok"]==true;

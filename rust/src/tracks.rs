@@ -152,7 +152,7 @@ impl<'a> Card<'a>{
         let p=f.palette;
         let old=f.clip;
         f.clip=r.intersect(f.clip);
-        let row=r.skip(8.).trim(9.);
+        let row=r.skip(8.).trim(13.);
         f.fill(row.row(0.,1.),0.,p.edge);
         let mut y=11.;
         let left=(f.measure("Субтитры",12.,400.)+12.).max(60.);
