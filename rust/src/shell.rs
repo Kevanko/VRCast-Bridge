@@ -7,6 +7,32 @@ use gpui::{TextAlign,Window,rgb,rgba};
 const HINT:&str="Без этого плеер в мире не откроет ссылку. Настройка своя у каждого аккаунта";
 
 impl Bridge {
+    pub fn startup_frame(&self,window:&Window,reduced:bool)->Frame{
+        let mut f=Frame::new(window,"midnight","",1.);
+        f.hover=self.ui.hover.clone();
+        f.focus=self.ui.focus.clone();
+        f.keyboard=self.ui.keyboard;
+        f.fill(f.window,0.,rgb(0x0e0c18));
+        let font=if cfg!(windows){"Segoe UI"}else{"Golos Text"};
+        if let Some(error)=self.ui.data["startupError"].as_str(){
+            let r=f.window.centered(560.,195.);
+            f.label(r.row(0.,21.),"Сервер не запустился",font,16.,700.,rgb(0xf4f1ff),TextAlign::Left);
+            f.fill(r.row(33.,100.),8.,rgb(0x16132a));
+            f.border(r.row(33.,100.),8.,1.,rgb(0x332d55));
+            f.paragraph(r.row(33.,100.).inset(10.,10.),error,13.,400.,18.,rgb(0xa8a0cc),false);
+            let retry=self.desktop.as_ref().is_some_and(|d|!d.commands.is_closed());
+            f.button("retryStartup",r.at(0.,150.,200.,40.),"refresh","Повторить запуск",Button::Primary,retry,"");
+            f.button("exitStartup",r.at(210.,150.,116.,40.),"","Закрыть",Button::Normal,true,"");
+        }else{
+            let r=f.window.centered(480.,86.);
+            f.spinner(r.row(0.,30.).square(30.),if reduced{0.}else{self.started.elapsed().as_secs_f32().fract()},
+                rgb(0x332d55),rgb(0x8f6bff));
+            f.label(r.row(40.,19.),"VRCast Bridge готовится к работе",font,15.,600.,rgb(0xf4f1ff),TextAlign::Center);
+            f.label(r.row(69.,17.),"Подготовка к запуску",font,14.,400.,rgb(0xa8a0cc),TextAlign::Center);
+        }
+        f
+    }
+
     pub fn compose(&mut self,window:&Window)->Frame{
         let ui=&self.ui;
         let mut f=Frame::new(window,&ui.prefs.theme,&ui.prefs.font,ui.prefs.scale);
@@ -47,6 +73,20 @@ impl Bridge {
         if f.hover=="showLogsBar" && !f.midnight(){f.fill(logs,8.,p.raise);}
         f.symbol_text(logs,"log",16.,"Журнал",12.,500.,p.muted,p.muted);
         self.overlay(&mut f,l);
+        if self.ui.notification.is_none() && self.ui.pressed.is_empty() && window.is_window_active()
+            && self.ui.hover_since.is_some_and(|start|start.elapsed().as_millis()>=550)
+            && let Some(hit)=f.hits.iter().rev().find(|h|h.id==f.hover && !h.tip.is_empty()){
+            let text=hit.tip.clone();
+            let anchor=hit.area;
+            let width=(f.measure(&text,12.,400.)+22.).min(440.).min(w-16.);
+            let height=(f.wrapped(&text,width-20.,12.,400.).len().min(4) as f32)*17.+12.;
+            let x=(anchor.cx()-width/2.).clamp(8.,(w-width-8.).max(8.));
+            let y=if anchor.bottom()+height+14.<h{anchor.bottom()+7.}else{(anchor.y-height-7.).max(6.)};
+            let r=rect(x,y,width,height);
+            f.shadow(r,6.,2.,9.,0.,rgba(0x00000080));
+            f.plate(r,6.,p.menu,1.,p.edge_strong);
+            f.paragraph(r.inset(10.,6.),&text,12.,400.,17.,p.text,false);
+        }
         if let Some((text,error,_))=&self.ui.notification{
             let r=rect(0.,h-74.,w,44.).centered((f.measure(text,13.,500.)+34.).min(w-100.),42.);
             f.shadow(r,12.,8.,30.,0.,rgba(0x00000088));

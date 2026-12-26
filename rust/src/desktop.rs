@@ -37,6 +37,8 @@ pub struct View {
 }
 pub struct Desktop {
     pub tray:crate::tray::Live,
+    pub art:watch::Sender<Vec<String>>,
+    pub pictures:Receiver<(String,Arc<RenderImage>)>,
     pub commands:Sender<Command>,
     pub preferences:watch::Sender<Preferences>,
     pub view:watch::Sender<View>,
@@ -58,6 +60,8 @@ impl Drop for Runtime{
 
 struct Worker {
     tray:crate::tray::Live,
+    art:watch::Receiver<Vec<String>>,
+    pictures:Sender<(String,Arc<RenderImage>)>,
     commands:Receiver<Command>,
     preferences:watch::Receiver<Preferences>,
     view:watch::Receiver<View>,
@@ -115,8 +119,11 @@ pub fn start()->Result<(Runtime,Desktop)>{
     let (frame_tx,images)=async_channel::bounded(1);
     let stop=CancellationToken::new();
     let tray=crate::tray::Live::default();
+    let (art,visible_art)=watch::channel(vec![]);
+    let (art_tx,pictures)=async_channel::bounded(4);
     let worker=Worker{
         tray:tray.clone(),
+        art:visible_art,pictures:art_tx,
         commands:rx,preferences:pr,view:vr,snapshots:snap_tx,
         replies:out.clone(),images:frame_tx,stop:stop.clone(),
     };
@@ -133,16 +140,36 @@ pub fn start()->Result<(Runtime,Desktop)>{
             let _=out.try_send(Reply{path:"/native/start".into(),revision:None,result:Err(error)});
         }
     })?;
-    Ok((Runtime{thread:Some(thread),stop},Desktop{tray,commands,preferences:prefs,view,snapshots,replies,images}))
+    Ok((Runtime{thread:Some(thread),stop},Desktop{tray,art,pictures,commands,preferences:prefs,view,snapshots,replies,images}))
 }
 
 impl Worker {
     async fn run(self,data:PathBuf,tools:PathBuf,mut saved:Preferences)->Result<()>{
-        let service=Service::open(data.clone(),tools).await?;
+        // A transient data lock or busy port should not leave a dead window.
+        // Wait for an explicit retry. The error screen consumes no timer.
+        let service=loop{
+            match Service::open(data.clone(),tools.clone()).await{
+                Ok(service)=>break service,
+                Err(error)=>{
+                    if self.replies.send(Reply{path:"/native/start".into(),revision:None,result:Err(error)}).await.is_err(){return Ok(());}
+                    loop{
+                        tokio::select!{
+                            _=self.stop.cancelled()=>return Ok(()),
+                            next=self.commands.recv()=>match next{
+                                Ok((_,path,_)) if path=="/native/retry"=>break,
+                                Ok(_)=>continue,
+                                Err(_)=>return Ok(()),
+                            }
+                        }
+                    }
+                }
+            }
+        };
         self.tray.connect(&service);
         let updater=Updater::new(data.clone());
         let mut tasks=JoinSet::new();
         tasks.spawn(snapshots(service.clone(),updater.clone(),self.view.clone(),self.snapshots));
+        tasks.spawn(thumbnails(service.clone(),self.art,self.pictures));
         tasks.spawn(images(service.clone(),self.view,self.images.clone()));
         let mut prefs=self.preferences;
         let mut pending_prefs=false;
@@ -275,9 +302,44 @@ async fn snapshots(service:Service,updater:Updater,mut view:watch::Receiver<View
 }
 
 fn decode(data:Vec<u8>)->Result<Arc<RenderImage>>{
-    let mut image=image::load_from_memory(&data)?.into_rgba8();
+    Ok(render_image(image::load_from_memory(&data)?.into_rgba8()))
+}
+
+fn render_image(mut image:image::RgbaImage)->Arc<RenderImage>{
     for pixel in image.pixels_mut(){pixel.0.swap(0,2);}
-    Ok(Arc::new(RenderImage::new(vec![image::Frame::new(image)])))
+    Arc::new(RenderImage::new(vec![image::Frame::new(image)]))
+}
+
+async fn thumbnails(service:Service,mut wanted:watch::Receiver<Vec<String>>,out:Sender<(String,Arc<RenderImage>)>){
+    use std::collections::{BTreeSet,VecDeque};
+    let mut visible=BTreeSet::<String>::new();
+    let mut queue=VecDeque::<String>::new();
+    let mut loading=JoinSet::new();
+    loop{
+        while loading.len()<2 && let Some(uri)=queue.pop_front(){
+            let library=service.library().clone();
+            loading.spawn(async move{
+                let picture=library.load_thumbnail(&uri).await.ok().map(render_image);
+                (uri,picture)
+            });
+        }
+        tokio::select!{
+            biased;
+            event=wanted.changed()=>{
+                if event.is_err(){break;}
+                let demand=wanted.borrow_and_update();
+                queue.retain(|uri|demand.contains(uri));
+                visible.retain(|uri|demand.contains(uri));
+                for uri in demand.iter(){
+                    if visible.insert(uri.clone()){queue.push_back(uri.clone());}
+                }
+            },
+            Some(finished)=loading.join_next(),if !loading.is_empty()=>{
+                if let Ok((uri,Some(image)))=finished && visible.contains(&uri)
+                    && out.send((uri,image)).await.is_err(){break;}
+            }
+        }
+    }
 }
 
 async fn images(service:Service,mut view:watch::Receiver<View>,out:Sender<Option<Arc<RenderImage>>>){
@@ -371,16 +433,15 @@ async fn run_command(service:&Service,images:&Sender<Option<Arc<RenderImage>>>,m
             let path=picked(&body)?;
             let raw=tokio::task::spawn_blocking(move||read(&path,32*1024*1024)).await??;
             let items=if raw.is_array(){raw}else{raw["items"].clone()};
-            service.request("POST","/api/queue/import",json!({"items":items})).await
+            service.request("POST","/api/queue/import",json!({
+                "items":items,"asCollection":body["asCollection"]==true,"name":body["name"]
+            })).await
         }
         "/native/export"=>{
             let mut path=picked(&body)?;
             if path.extension().is_none(){path.set_extension("json");}
             ensure!(path.extension().is_some_and(|s|s.eq_ignore_ascii_case("json")),"Сохраните список в файл JSON.");
-            ensure!(!path.starts_with(service.data_dir().join("collections")) && path!=service.data_dir().join("config.json"),
-                "Выберите папку вне базы программы.");
-            let data=service.request("GET","/api/queue/export",Value::Null).await?;
-            tokio::task::spawn_blocking(move||write(&path,&data)).await??;
+            service.library().export_queue(&path).await?;
             Ok(json!({"ok":true}))
         }
         "/api/logs/open"=>{

@@ -896,3 +896,117 @@ async fn first_action_deleting_active_list_preserves_removed_document_and_order(
     assert_eq!(fs::read(saved.join(&path)).unwrap(), raw);
     assert_eq!(fs::read(saved.join("collections/index.json")).unwrap(), index);
 }
+
+#[tokio::test]
+async fn export_v1_roundtrip_cannot_overwrite_profile_or_tools() {
+    let dir = fixture();
+    let data = dir.path().join("Data");
+    let tools = dir.path().join("Tools");
+    fs::create_dir(&tools).unwrap();
+    let app = Library::open(data.clone(), tools.clone()).unwrap();
+    call(&app, "POST", "/api/queue/import", json!({"items":[row(7),row(8)]})).await;
+    let original = app.queue();
+    let index = data.join("collections/index.json");
+    let bytes = fs::read(&index).unwrap();
+    for target in [
+        index.clone(), data.join("config.json"), data.join("recovery.json"),
+        data.join("run/hls/manifest.json"), tools.join("catalogue.json"),
+        dir.path().join("movie.mp4"), dir.path().join("stream:private.json"),
+    ] {
+        assert!(app.export_queue(&target).await.is_err(), "unexpected export to {target:?}");
+    }
+    #[cfg(windows)]
+    assert!(app.export_queue(&dir.path().join("data/COLLECTIONS/INDEX.json")).await.is_err());
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(data.join("collections"), dir.path().join("alias")).unwrap();
+        assert!(app.export_queue(&dir.path().join("alias/index.json")).await.is_err());
+        std::os::unix::fs::symlink(&index, dir.path().join("pointer.json")).unwrap();
+        assert!(app.export_queue(&dir.path().join("pointer.json")).await.is_err());
+    }
+    assert_eq!(fs::read(index).unwrap(), bytes);
+    let sibling = dir.path().join("Data-backup");
+    fs::create_dir(&sibling).unwrap();
+    let path = sibling.join("Мой список.JSON");
+    fs::write(&path, "old user export").unwrap();
+    app.export_queue(&path).await.unwrap();
+    let mut exported = disk_value(&path);
+    assert_eq!(exported["version"], 1);
+    assert_eq!(exported["items"].as_array().unwrap().len(), 2);
+    assert!(exported["items"][0].get("id").is_none());
+    exported["asCollection"] = json!(true);
+    exported["name"] = json!("Сохранённый список");
+    call(&app, "POST", "/api/queue/import", exported).await;
+    assert_eq!(app.queue().len(), 2);
+    assert_ne!(app.queue()[0]["id"], original[0]["id"]);
+    assert_eq!(app.queue()[1]["sourceUrl"], original[1]["sourceUrl"]);
+    assert_eq!(app.status_summary()["collections"]["collections"][1]["name"], "Сохранённый список");
+}
+
+#[cfg(unix)]
+#[test]
+fn redirected_managed_directories_never_receive_files() {
+    let root = fixture();
+    let other = fixture();
+    std::os::unix::fs::symlink(other.path(), root.path().join("run")).unwrap();
+    assert!(Library::open(root.path().to_owned(), root.path().join("tools")).is_err());
+    assert_eq!(fs::read_dir(other.path()).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn custom_subtitle_survives_restart_and_a_disconnected_drive() {
+    let dir = fixture();
+    let media = dir.path().join("Только субтитры");
+    fs::create_dir(&media).unwrap();
+    let sub = media.join("Другое название.SSA");
+    fs::write(&sub, "[Script Info]").unwrap();
+    profile(&dir, "queue.json", json!([row(0)]));
+    let path = "/api/queue/id-0/tracks";
+    {
+        let lib = open(&dir);
+        let selected = call(&lib, "POST", path,
+            json!({"subtitle":{"kind":"external","path":sub},"subStyle":"small"})).await;
+        assert_eq!(selected["subtitle"]["path"], json!(sub));
+        assert_eq!(selected["external"], json!([]));
+        assert!(lib.request("POST", path, json!({"subtitle":{
+            "kind":"external","path":dir.path().join("collections/index.json")
+        }})).await.is_err());
+        assert_eq!(lib.resolve("id-0").await.unwrap()["subtitle"]["path"], json!(sub));
+    }
+    let lib = open(&dir);
+    assert_eq!(lib.resolve("id-0").await.unwrap()["subtitle"]["path"], json!(sub));
+    fs::remove_file(&sub).unwrap();
+    assert!(lib.resolve("id-0").await.unwrap()["subtitle"].is_null());
+    assert_eq!(lib.queue()[0]["subtitle"]["path"], json!(sub));
+    fs::write(&sub, "[Script Info]").unwrap();
+    assert_eq!(lib.resolve("id-0").await.unwrap()["subtitle"]["path"], json!(sub));
+    call(&lib, "POST", path, json!({"subtitle":null})).await;
+    assert!(lib.resolve("id-0").await.unwrap()["subtitle"].is_null());
+}
+
+#[tokio::test]
+async fn legacy_episode_info_is_reused_on_load_import_and_switch_without_rewriting() {
+    let dir = fixture();
+    let source = "https://animelib.org/ru/anime/fixture?episode=4";
+    let episode = json!({"id":"episode-4", "sourceUrl":source,"anime":true,"title":"Серия 4"});
+    let info = json!({ (source): {"duration":"1444.5","thumbnail":"https://img.example.org/fixture.webp"} });
+    profile(&dir, "media-info.json", info);
+    profile(&dir, "queue.json", json!([episode]));
+    let saved = fs::read(dir.path().join("media-info.json")).unwrap();
+    let lib = open(&dir);
+    let first = lib.snapshot().active().to_owned();
+    assert_eq!(lib.queue()[0]["duration"], 1444.5);
+    assert_eq!(lib.queue()[0]["thumbnail"], "https://img.example.org/fixture.webp");
+    let mut custom = episode.clone();
+    custom["duration"] = json!(1700);
+    custom["thumbnail"] = json!("https://img.example.org/mine.png");
+    call(&lib, "POST", "/api/queue/import", json!({
+        "name":"Второй","asCollection":true,"items":[episode,custom]
+    })).await;
+    assert_eq!(lib.queue()[0]["duration"], 1444.5);
+    assert_eq!(lib.queue()[1]["duration"].as_f64(), Some(1700.));
+    assert_eq!(lib.queue()[1]["thumbnail"], "https://img.example.org/mine.png");
+    call(&lib, "POST", &format!("/api/collections/{first}/activate"), json!({})).await;
+    assert_eq!(lib.queue()[0]["duration"], 1444.5);
+    assert_eq!(fs::read(dir.path().join("media-info.json")).unwrap(), saved);
+}

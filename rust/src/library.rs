@@ -236,6 +236,18 @@ impl Library {
         self.snapshot().queue.clone()
     }
 
+    /// Native save dialog. Resolve directory aliases before guarding the
+    /// profile, then atomically replace only the chosen JSON file.
+    pub async fn export_queue(&self, destination: &Path) -> Result<()> {
+        let snap = self.snapshot();
+        let layout = self.0.layout.clone();
+        let destination = destination.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let path = layout.export_path(&destination, &snap.config)?;
+            storage::write_json(&path, &queue::export(&snap.queue))
+        }).await?
+    }
+
     /// Only application thumbnails. Encoded separators, alternate streams,
     /// links and arbitrary paths are never valid media URLs.
     pub fn thumbnail_path(&self, uri: &str) -> Option<PathBuf> {
@@ -450,6 +462,13 @@ impl Library {
             ext = media::sidecars(Path::new(&source)).await;
         }
         let Some(update) = update else { return Ok(media::tracks_view(&item, &ext)) };
+        // Only the desktop can call the tracks endpoint. The original picker
+        // also allowed a subtitle file from another folder or a dropped file.
+        let external = &update["subtitle"];
+        let custom = external["kind"] == "external"
+            && !ext.iter().any(|entry| entry["path"] == external["path"])
+            && media::valid_subtitle(external).await;
+        if custom { ext.push(json!({"path": external["path"]})); }
         let id = id.to_owned();
         self.change(move |store| {
             ensure!(store.lists.active == snap.active(), "Другая коллекция уже открыта.");
@@ -462,6 +481,7 @@ impl Library {
                 }
                 media::set_tracks(target, &ext, &update)
             })?;
+            if custom { ext.pop(); }
             Ok(media::tracks_view(&store.lists.queue[index], &ext))
         }).await
     }
@@ -573,6 +593,9 @@ impl Library {
             item = local.clone();
         }
         let source = item["sourceUrl"].as_str().context("Ролик не найден.")?.to_owned();
+        if item["subtitle"]["kind"] == "external" && !media::valid_subtitle(&item["subtitle"]).await {
+            item.as_object_mut().unwrap().remove("subtitle");
+        }
         if item["local"] == true {
             let path = Path::new(&source);
             ensure!(tokio::fs::metadata(path).await.is_ok_and(|m| m.is_file()),
@@ -582,11 +605,6 @@ impl Library {
                 media::update_info(&mut item, &info);
                 ensure!(item["unavailable"] != true, "В файле нет звука и видео.");
                 self.commit_repairs(snap.active().to_owned(), vec![item.clone()]).await?;
-            }
-            if item["subtitle"]["kind"] == "external"
-                && !media::sidecars(path).await.iter().any(|e| e["path"] == item["subtitle"]["path"])
-            {
-                item.as_object_mut().unwrap().remove("subtitle");
             }
             return Ok(media::combined(&item, &source, false));
         }
@@ -632,7 +650,7 @@ impl Library {
         let name = upload_name(name)?;
         let dir = self.0.layout.data.join("uploads");
         tokio::fs::create_dir_all(&dir).await?;
-        ensure!(dir.symlink_metadata()?.is_dir(), "Неверная папка загрузки.");
+        ensure!(storage::ordinary_dir(&dir), "Неверная папка загрузки.");
         let max = fs2::available_space(&dir)?.saturating_sub(2 * cache::GIB);
         ensure!(content_length.is_none_or(|n| n <= max), "На компьютере не хватает места для этого файла.");
         let target = dir.join(format!("{}-{name}", &storage::id()[..8]));

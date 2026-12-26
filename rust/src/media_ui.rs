@@ -184,8 +184,21 @@ impl Bridge{
         if self.ui.status["activeKind"]=="screen"{
             let area=r.row(r.h-64.,64.);
             f.fill(area,0.,p.side);
-            f.button("applyCapture",area.inset(20.,14.),"","Применить в показе",Button::Primary,!self.ui.busy,"");
+            let dirty=self.ui.status["captureDirty"]==true;
+            f.button("applyCapture",area.inset(20.,14.),"","Применить в показе",Button::Primary,
+                dirty && !self.ui.busy && self.ui.status["playback"]["busy"]!=true,"");
         }
+    }
+
+    pub fn thumbnail(&self,f:&mut Frame,uri:&Value,area:Rect,radius:f32)->bool{
+        let Some(url)=uri.as_str().filter(|s|!s.is_empty() && s.len()<=4096) else{return false};
+        if !area.intersect(f.clip).visible(){return false;}
+        if !f.pictures.iter().any(|key|key==url) && f.pictures.len()<64{
+            f.pictures.push(url.to_owned());
+        }
+        let Some(image)=self.pictures.get(url) else{return false};
+        f.image(area,radius,image.clone(),true);
+        true
     }
 
     pub fn queue_rows(&mut self,f:&mut Frame,r:Rect){
@@ -225,7 +238,22 @@ impl Bridge{
             }else{f.label(index,&(i+1).to_string(),"JetBrains Mono",12.,500.,p.faint,TextAlign::Center);}
             let art=row.at(36.,12.,64.,36.);
             f.fill(art,6.,gradient(p.raise,p.sel));
-            f.icon(art,if hot{"play"}else{"note"},16.,p.accent_strong);
+            if !self.thumbnail(f,&item["thumbnail"],art,6.){f.icon(art,"note",16.,p.accent_strong);}
+            if let Some(duration)=item["duration"].as_f64().filter(|v|*v>0.){
+                let time=elapsed(duration);
+                let width=(time.len() as f32 * 6. * f.scale+8.).min(art.w-6.);
+                let badge=art.at(3.,art.h-18.,width,15.);
+                f.fill(badge,4.,rgba(0x000000cc));
+                f.label(badge,&time,"JetBrains Mono",10.,600.,rgba(0xffffffff),TextAlign::Center);
+            }
+            if item["unavailable"]==true{f.fill(art,6.,p.side.opacity(0.55));}
+            if !playing && (hot || f.keyboard && f.focus==key){
+                f.fill(art,6.,rgba(0x00000080));
+                let circle=art.square(26.);
+                f.shadow(circle,13.,2.,8.,0.,rgba(0x00000073));
+                f.fill(circle,13.,rgba(0xfffffff0));
+                f.icon(circle.offset(1.,0.),"play",12.,rgba(0x14121aff));
+            }
             let title=row.skip(112.).trim(40.);
             f.text(title.row(11.,18.),name,14.,if playing{600.}else{500.},p.text);
             let caption=if playing{"В эфире".into()}else if selected{"Выбрано".into()}

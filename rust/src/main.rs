@@ -35,6 +35,7 @@ struct Bridge {
     edit_line:Option<(geometry::Rect,ShapedLine)>,
     scroll_limits:BTreeMap<String,f32>,
     preview:Option<Arc<RenderImage>>,
+    pictures:BTreeMap<String,Arc<RenderImage>>,
     started:Instant,
     desktop:Option<desktop::Desktop>,
     tray:Option<tray::Tray>,
@@ -52,7 +53,7 @@ impl Bridge {
         let tray=desktop.as_ref().and_then(|d|tray::Tray::attach(window,cx,d.tray.clone()));
         let mut bridge=Self{
             ui:Ui::default(),handle,hits:vec![],inputs:BTreeMap::new(),edit_line:None,
-            scroll_limits:BTreeMap::new(),preview:None,started:Instant::now(),
+            scroll_limits:BTreeMap::new(),preview:None,pictures:BTreeMap::new(),started:Instant::now(),
             desktop,tray,setup:install.as_ref().map(setup::Setup::new),notice_timer:None,tooltip:None,
             #[cfg(feature="qa")]
             probe:None,
@@ -80,11 +81,16 @@ impl Render for Bridge {
         let ms=self.ui.panel_elapsed();
         if self.ui.closing && (ms>=140. || cx.reduce_motion()){self.ui.open(Panel::None);}
         let animate=self.ui.panel!=Panel::None && ms<if self.ui.closing{140.}else if self.ui.panel.dialog(){180.}else{140.};
-        if window.is_visible() && self.ui.animation_ms.is_none() && !cx.reduce_motion() && animate {
+        let waiting=self.desktop.is_some() && self.ui.shared_queue.is_none();
+        let starting=waiting && self.ui.data["startupError"].is_null();
+        if window.is_visible() && self.ui.animation_ms.is_none() && !cx.reduce_motion() && (animate || starting) {
             window.request_animation_frame();
         }
         self.push_view(window,cx);
-        let mut frame=if self.setup.is_some(){self.setup_frame(window)}else{self.compose(window)};
+        let mut frame=if self.setup.is_some(){self.setup_frame(window)}
+            else if waiting{self.startup_frame(window,cx.reduce_motion())}
+            else{self.compose(window)};
+        self.visible_pictures(std::mem::take(&mut frame.pictures),cx);
         self.hits=std::mem::take(&mut frame.hits);
         self.edit_line=frame.edit_line.take();
         let cursor=self.hits.iter().rev().find(|h|h.id==self.ui.hover && h.enabled)

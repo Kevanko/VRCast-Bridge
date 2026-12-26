@@ -156,10 +156,13 @@ impl Drop for Tray {
 pub(super) fn attach(window: &Window, live: Live) -> Option<(Tray, Receiver<Event>)> {
     let RawWindowHandle::Win32(handle) = HasWindowHandle::window_handle(window).ok()?.as_raw()
         else { return None };
-    let hwnd = handle.hwnd.get() as HWND;
+    attach_hwnd(handle.hwnd.get() as HWND, live, Icon::load())
+}
+
+fn attach_hwnd(hwnd: HWND, live: Live, icon: Option<Icon>) -> Option<(Tray, Receiver<Event>)> {
     let (events, rx) = async_channel::bounded(12);
     let state = Rc::new(State {
-        hwnd, live, events, icon:Icon::load(),
+        hwnd, live, events, icon,
         show:message(SHOW), explorer:message("TaskbarCreated"),
         notify:message("VRCastBridge.Native.NotifyIcon"),
         attached:Cell::new(false), present:Cell::new(false), hidden:Cell::new(false),
@@ -362,5 +365,35 @@ mod tests {
         drop(first);
         assert!(acquire(&name)?.is_some());
         Ok(())
+    }
+
+    #[test]
+    fn disposable_guest_hwnd_receives_visibility_close_and_native_destruction_once() {
+        if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
+            || std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
+            || std::env::var("VRCAST_OFFLINE").as_deref() != Ok("1") { return; }
+        // SAFETY: this test creates one private off-screen HWND owned by its
+        // test thread, and never registers a tray icon, posts a broadcast,
+        // prompts the desktop, or opens a real application profile.
+        unsafe {
+            let hwnd = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, wide("STATIC").as_ptr(),
+                null(), WS_POPUP, -30000, -30000, 1, 1, null_mut(), null_mut(), null_mut(), null());
+            assert!(!hwnd.is_null());
+            let (tray, rx) = attach_hwnd(hwnd, Live::default(), None).unwrap();
+            tray.0.hide();
+            assert!(tray.hidden());
+            assert!(matches!(rx.try_recv(), Ok(Event::Visibility)));
+            SendMessageW(hwnd, tray.0.show, 0, 0);
+            assert!(!tray.hidden());
+            assert!(matches!(rx.try_recv(), Ok(Event::Show)));
+            SendMessageW(hwnd, WM_CLOSE, 0, 0);
+            SendMessageW(hwnd, WM_CLOSE, 0, 0);
+            assert!(matches!(rx.try_recv(), Ok(Event::Quit)));
+            assert!(rx.try_recv().is_err());
+            assert_ne!(DestroyWindow(hwnd), 0);
+            assert!(!tray.0.attached.get());
+            assert!(rx.is_closed());
+            REGISTRY.with(|map| assert!(!map.borrow().contains_key(&(hwnd as usize))));
+        }
     }
 }

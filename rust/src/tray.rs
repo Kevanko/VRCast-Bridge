@@ -4,6 +4,8 @@
 mod windows;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "linux")]
+mod notifier;
 
 use anyhow::Result;
 use gpui::{Context, Window};
@@ -18,7 +20,7 @@ impl Live {
         let _ = self.0.set(service.clone());
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     fn state(&self) -> Option<Playback> {
         let service = self.0.get()?;
         Some(Playback {
@@ -28,18 +30,18 @@ impl Live {
     }
 }
 
-#[cfg(any(test, windows))]
+#[cfg(any(test, windows, target_os = "linux"))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Playback {
     running: bool,
     close_to_tray: bool,
 }
 
-#[cfg(any(test, windows))]
+#[cfg(any(test, windows, target_os = "linux"))]
 #[derive(PartialEq, Eq, Debug)]
 enum Close { Hide, Confirm, Quit }
 
-#[cfg(any(test, windows))]
+#[cfg(any(test, windows, target_os = "linux"))]
 fn close(playback: Option<Playback>, icon: bool, exit_requested: bool, system: bool) -> Close {
     if system { return Close::Quit; }
     match playback {
@@ -80,16 +82,20 @@ pub fn instance() -> Result<Option<Instance>> {
 pub struct Tray {
     #[cfg(windows)]
     native: windows::Tray,
+    #[cfg(target_os = "linux")]
+    native: linux::Tray,
 }
 
 #[derive(Clone, Copy)]
 enum Event {
     Show,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     Visibility,
-    #[cfg(windows)]
+    #[cfg(target_os = "linux")]
+    Lost,
+    #[cfg(any(windows, target_os = "linux"))]
     Stop,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     Quit,
 }
 
@@ -98,10 +104,10 @@ impl Tray {
         if disabled() { return None; }
         #[cfg(windows)]
         let (native, rx) = windows::attach(w, live)?;
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         let _ = live;
         #[cfg(target_os = "linux")]
-        let rx = linux::receiver()?;
+        let (native, rx) = linux::attach(w, cx, live)?;
         #[cfg(not(any(windows, target_os = "linux")))]
         let rx: async_channel::Receiver<Event> = async_channel::bounded(1).1;
         cx.spawn_in(w, async move |weak, cx| {
@@ -110,16 +116,30 @@ impl Tray {
                     let _ = weak.update(cx, |view, cx| {
                         match event {
                             Event::Show => {
+                                #[cfg(target_os = "linux")]
+                                if let Some(tray) = &view.tray { tray.native.open(window); }
                                 window.activate_window();
                                 view.push_view(window, cx);
                                 cx.notify();
                             }
-                            #[cfg(windows)]
+                            #[cfg(any(windows, target_os = "linux"))]
                             Event::Visibility => view.push_view(window, cx),
-                            #[cfg(windows)]
+                            #[cfg(any(windows, target_os = "linux"))]
                             Event::Stop => view.request("POST", "/api/stop", serde_json::json!({})),
                             #[cfg(windows)]
                             Event::Quit => cx.quit(),
+                            #[cfg(target_os = "linux")]
+                            Event::Quit => {
+                                if let Some(tray) = &view.tray { tray.native.quit(window,cx); }
+                            }
+                            #[cfg(target_os = "linux")]
+                            Event::Lost => {
+                                if let Some(tray) = &view.tray && tray.native.hidden() {
+                                    tray.native.open(window);
+                                    view.push_view(window,cx);
+                                    cx.notify();
+                                }
+                            }
                         }
                     });
                 });
@@ -127,15 +147,15 @@ impl Tray {
             }
         }).detach();
         Some(Self {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             native,
         })
     }
 
     pub fn hidden(&self) -> bool {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         return self.native.hidden();
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         false
     }
 }

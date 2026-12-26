@@ -130,10 +130,11 @@ pub(super) fn normalize(raw: &Value, fresh: bool) -> Option<Value> {
         if sub["bitmap"] == true {
             entry["subtitle"]["bitmap"] = json!(true);
         }
-    } else if local && !fresh && sub["kind"] == "external"
+    } else if !fresh && sub["kind"] == "external"
         && let Some(path) = sub["path"].as_str().filter(|s| !s.is_empty())
     {
-        // A saved choice is checked against the source directory again at playback.
+        // A saved picker choice is checked again at playback. A fresh export
+        // does not contain local subtitle paths and cannot import arbitrary ones.
         entry["subtitle"] = json!({"kind": "external", "path": path});
     }
     Some(entry)

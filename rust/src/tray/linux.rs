@@ -1,24 +1,26 @@
 //! Linux uses one abstract Unix datagram socket per profile. No lock file or
 //! polling loop survives a crash. Its sole message can focus the existing UI.
-use super::Event;
+use super::{Close, Event, Live, close, notifier};
 use anyhow::{Context, Result};
-use async_channel::Receiver;
+use async_channel::{Receiver, Sender};
+use gpui::{App, PromptButton, PromptLevel, Window};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use sha2::{Digest, Sha256};
 use std::{
+    cell::{Cell, RefCell},
     io::ErrorKind,
     os::{linux::net::SocketAddrExt, unix::{ffi::OsStrExt, net::{SocketAddr, UnixDatagram}}},
+    rc::Rc,
     sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}},
     thread,
 };
+use x11rb::{connection::Connection, protocol::xproto::ConnectionExt, rust_connection::RustConnection};
 
-static EVENTS: Mutex<Option<Receiver<Event>>> = Mutex::new(None);
-
-pub(super) fn receiver() -> Option<Receiver<Event>> {
-    EVENTS.lock().unwrap().take()
-}
+static EVENTS: Mutex<Option<(Sender<Event>, Receiver<Event>)>> = Mutex::new(None);
 
 pub(super) struct Instance {
     address: SocketAddr,
+    commands: Sender<Event>,
     stopped: Arc<AtomicBool>,
     worker: Option<thread::JoinHandle<()>>,
 }
@@ -50,7 +52,8 @@ fn acquire(address: SocketAddr) -> Result<Option<(Instance, Receiver<Event>)>> {
         }
         Err(e) => return Err(e.into()),
     };
-    let (events, rx) = async_channel::bounded(1);
+    let (events, rx) = async_channel::bounded(12);
+    let commands = events.clone();
     let stopped = Arc::new(AtomicBool::new(false));
     let finished = stopped.clone();
     let worker = thread::Builder::new().name("vrcast-window".into()).spawn(move || {
@@ -64,7 +67,7 @@ fn acquire(address: SocketAddr) -> Result<Option<(Instance, Receiver<Event>)>> {
             }
         }
     })?;
-    Ok(Some((Instance { address, stopped, worker:Some(worker) }, rx)))
+    Ok(Some((Instance { address, commands, stopped, worker:Some(worker) }, rx)))
 }
 
 pub(super) fn claim() -> Result<Option<Instance>> {
@@ -73,8 +76,100 @@ pub(super) fn claim() -> Result<Option<Instance>> {
     let address = SocketAddr::from_abstract_name(format!("vrcast-bridge-{id:x}").as_bytes())?;
     let Some((owner, rx)) = acquire(address).context("Не удалось открыть канал окна.")?
         else { return Ok(None) };
-    *EVENTS.lock().unwrap() = Some(rx);
+    *EVENTS.lock().unwrap() = Some((owner.commands.clone(), rx));
     Ok(Some(owner))
+}
+
+struct State {
+    live: Live,
+    events: Sender<Event>,
+    ready: Arc<AtomicBool>,
+    modal: Cell<bool>,
+    xid: Option<u32>,
+    hidden: RefCell<Option<RustConnection>>,
+}
+
+pub(super) struct Tray {
+    state: Rc<State>,
+    _registration: gpui::Task<()>,
+}
+
+impl Tray {
+    pub fn hidden(&self) -> bool { self.state.hidden.borrow().is_some() }
+    pub fn open(&self, window: &Window) { self.state.open(window); }
+    pub fn quit(&self, window: &mut Window, cx: &mut App) {
+        if self.state.closing(window, cx, true) { cx.quit(); }
+    }
+}
+
+pub(super) fn attach(w: &Window, cx: &mut App, live: Live) -> Option<(Tray, Receiver<Event>)> {
+    let (events, rx) = EVENTS.lock().ok()?.take()?;
+    let xid = match HasWindowHandle::window_handle(w).ok().map(|h| h.as_raw()) {
+        Some(RawWindowHandle::Xcb(h)) => Some(h.window.get()),
+        Some(RawWindowHandle::Xlib(h)) => u32::try_from(h.window).ok(),
+        _ => None,
+    };
+    let ready = Arc::new(AtomicBool::new(false));
+    let state = Rc::new(State {
+        live:live.clone(), events:events.clone(), ready:ready.clone(),
+        modal:Cell::new(false), xid, hidden:RefCell::new(None),
+    });
+    let weak = Rc::downgrade(&state);
+    w.on_window_should_close(cx, move |window,cx| {
+        weak.upgrade().is_none_or(|s| s.closing(window,cx,false))
+    });
+    let worker = cx.background_executor().spawn(async move {
+        notifier::listen(live, events, ready, xid.unwrap_or_default()).await;
+    });
+    Some((Tray { state, _registration:worker }, rx))
+}
+
+impl State {
+    fn hide(&self, window: &Window) {
+        if self.hidden.borrow().is_some() { return; }
+        if let Some(id) = self.xid && let Ok((conn, _)) = x11rb::connect(None)
+            && conn.unmap_window(id).is_ok_and(|r| r.check().is_ok()) {
+            *self.hidden.borrow_mut() = Some(conn);
+            let _ = self.events.try_send(Event::Visibility);
+        } else {
+            // Wayland clients cannot map an arbitrary surface. Ask the
+            // compositor to minimize it and retain an ordinary task switcher.
+            window.minimize_window();
+        }
+    }
+
+    fn open(&self, window: &Window) {
+        if let Some(conn) = self.hidden.borrow_mut().take() && let Some(id) = self.xid {
+            if let Ok(cookie) = conn.map_window(id) { let _ = cookie.check(); }
+            let _ = conn.flush();
+        }
+        window.activate_window();
+    }
+
+    fn closing(self: &Rc<Self>, window: &mut Window, cx: &mut App, explicit: bool) -> bool {
+        if self.modal.get() { return false; }
+        match close(self.live.state(), self.ready.load(Ordering::Acquire), explicit, false) {
+            Close::Hide => { self.hide(window); false }
+            Close::Quit => true,
+            Close::Confirm => {
+                self.open(window);
+                self.modal.set(true);
+                let result = window.prompt(PromptLevel::Warning,
+                    "Сейчас идёт эфир — если закрыть программу, у зрителей он прервётся.",
+                    Some("Всё равно закрыть?"),
+                    &[PromptButton::cancel("Отмена"), PromptButton::new("Закрыть")], cx);
+                let weak = Rc::downgrade(self);
+                cx.spawn(async move |cx| {
+                    let quit = matches!(result.await, Ok(1));
+                    if let Some(state) = weak.upgrade() {
+                        state.modal.set(false);
+                        if quit { cx.update(|app| app.quit()); }
+                    }
+                }).detach();
+                false
+            }
+        }
+    }
 }
 
 #[cfg(test)]

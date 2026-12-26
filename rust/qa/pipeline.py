@@ -93,12 +93,27 @@ class Live(Desktop):
 def run():
     check_environment()
     port = prepare()
-    app = Live()
+    with socket.socket() as blocker:
+        blocker.bind(("127.0.0.1", port))
+        blocker.listen(1)
+        app = Live()
+        try:
+            app.wait("port conflict remains actionable", lambda f, s: "retryStartup" in f["rects"] and not s["startup"])
+            assert "goLive" not in app.frame()["rects"]
+        except Exception:
+            app.stop()
+            raise
     try:
+        app.click("retryStartup")
         app.ready()
         app.measure(6)
         app.click('screenTab')
         app.wait('screen navigation', lambda f, s: f['tab'] == 'Screen')
+        app.click('previewToggle')
+        app.wait('private screen preview', lambda f,s: s['preview'] and s['frame'] and not s['running'])
+        app.click('previewToggle')
+        app.wait('screen stopped before leaving picker', lambda f,s: not s['preview'] and not s['frame'])
+        app.measure(2)
         app.click('queueTab')
         app.click('openSettings')
         app.click('setLook')
@@ -150,8 +165,18 @@ def run():
         app.wait('real logs panel',lambda f,s:f['panel'] == 'Logs')
         app.click('closeLogs')
         app.wait('logs dismissed',lambda f,s:f['panel'] == 'None')
+        app.click('playerSettings')
+        frame = app.frame()
+        x, y, w, h = frame['rects']['max']
+        left, top, _, _ = app.bounds()
+        # Closing within the 250ms debounce used to lose this last edit.
+        xdo('mousemove',left+round(x+w/2),top+round(y+h/2),'mousedown',1,'mouseup',1)
+        app.wait('quick edit before exit',lambda f,s:s['kbps']==8000)
     finally:
         app.stop()
+    saved = json.loads((PROFILE / 'config.json').read_text(encoding='utf-8-sig'))
+    assert saved['videoBitrate'] == 8000 and saved['mediaQuality'] == '1080p'
+    print('passed pending edit survives window close')
 
 
 if __name__ == '__main__':

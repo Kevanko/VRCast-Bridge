@@ -1,6 +1,6 @@
 use crate::{
     Bridge, geometry::{Layout,Rect,ease,rect}, model::{Panel,decimal,string},
-    painting::{Button,Frame,Role,Transition},
+    painting::{Button,Frame,Role,Transition,gradient},
 };
 use gpui::{rgb,rgba};
 
@@ -257,30 +257,46 @@ impl Bridge {
         let anchor=f.marks["collectionButton"];
         let groups=&ui.status["collections"];
         let list=groups["collections"].as_array().map(Vec::as_slice).unwrap_or_default();
-        let items_h=(list.len().max(1) as f32*50.).min(270.);
+        let total=list.len().max(1) as f32*52.-2.;
+        let items_h=total.min((f.window.h-310.).clamp(150.,340.));
         let r=rect(anchor.x-6.,anchor.bottom()+8.,318.,157.19+items_h);
         f.popup("collectionMenu",r,ui.panel,ui.panel_elapsed(),false);
         let b=r.inset(9.,9.);
         let rows=b.row(0.,items_h);
         f.mark("collectionList",rows);
         f.hit("collectionsScroll",rows,Role::Scroll,true,"");
-        self.scroll_limits.insert("collectionsScroll".into(),(list.len() as f32*50.-items_h).max(0.));
+        self.scroll_limits.insert("collectionsScroll".into(),(total-items_h).max(0.));
         let clip=f.clip;
         f.clip=rows;
-        let scroll=ui.scroll.get("collectionsScroll").copied().unwrap_or(0.);
+        let scroll=ui.scroll.get("collectionsScroll").copied().unwrap_or(0.).min((total-items_h).max(0.));
         for (i,c) in list.iter().enumerate(){
-            let row=rows.row(i as f32*50.-scroll,50.);
+            let row=rows.row(i as f32*52.-scroll,50.);
             if !row.intersect(rows).visible(){continue;}
             let key=string(&c["id"],"");
             let id=format!("collection:{key}");
             let name=string(&c["name"],"Очередь");
             let on=c["id"]==groups["active"];
             f.hit(&id,row,Role::Row,true,name);
-            if on || f.hover==id{f.fill(row,9.,if on{p.accent_soft}else{p.raise});}
-            f.icon(row.left(34.),"folder",16.,if on{p.accent_strong}else{p.muted});
-            f.text(row.skip(34.).trim(124.),name,14.,600.,p.text);
-            for (i,(kind,icon,tip)) in [("rename","pencil","Переименовать"),("duplicate","copy","Создать копию"),("clear","clear","Очистить"),("delete","trash","Удалить")].iter().enumerate(){
-                f.button(&format!("{kind}:{key}"),row.col(176.+30.*i as f32,30.).square(30.),icon,"",Button::Plain,true,tip);
+            let is_row=|value:&str|value.split_once(':').is_some_and(|(_,v)|v==key);
+            let actions=is_row(&f.hover)||is_row(&f.focus);
+            if on || actions{f.fill(row,9.,if on{p.accent_soft}else{p.raise});}
+            let art=row.at(8.,8.,34.,34.);
+            f.fill(art,7.,gradient(p.raise,p.sel));
+            if !self.thumbnail(f,&c["cover"],art,7.){f.icon(art,"folder",16.,if on{p.accent_strong}else{p.muted});}
+            let text=row.skip(52.).trim(if actions{130.}else{36.});
+            f.text(text.row(7.5,18.),name,14.,if on{600.}else{500.},p.text);
+            let count=c["count"].as_u64().unwrap_or(0);
+            let sub=if count==0{"пусто".into()}else{
+                let word=match (count%100,count%10){(11..=14,_)=>"роликов",(_,1)=>"ролик",(_,2..=4)=>"ролика",_=>"роликов"};
+                format!("{count} {word}")
+            };
+            f.text(text.row(26.5,16.),&sub,12.,400.,p.muted.opacity(if count==0{0.75}else{1.}));
+            if actions{
+                for (i,(kind,icon,tip)) in [("rename","pencil","Переименовать"),("duplicate","copy","Копировать"),("clear","clear","Очистить"),("delete","trash","Удалить")].iter().enumerate(){
+                    f.button(&format!("{kind}:{key}"),row.col(176.+30.*i as f32,30.).square(30.),icon,"",Button::Plain,*kind!="clear"||count>0,tip);
+                }
+            }else if on{
+                f.icon(row.end(26.).left(16.),"check",15.,p.accent_strong);
             }
         }
         f.clip=clip;

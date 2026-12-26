@@ -59,6 +59,7 @@ enum Primitive {
     Shadow(Rect, f32, BoxShadow),
     Label(Rect, ShapedLine, TextAlign),
     Vector(Rect, &'static str, Rgba),
+    Arc(Rect, f32, Rgba),
     Image(Rect, Rect, f32, Arc<RenderImage>),
 }
 
@@ -77,6 +78,7 @@ pub struct Frame {
     pub keyboard:bool,
     pub edit_line:Option<(Rect,ShapedLine)>,
     pub marks:std::collections::BTreeMap<String,Rect>,
+    pub pictures:Vec<String>,
     system: Rc<WindowTextSystem>,
     commands:Vec<(Rect,Primitive)>,
 }
@@ -102,7 +104,7 @@ impl Frame {
             clip:bounds, hits:Vec::with_capacity(48), window:bounds,
             hover:String::new(),pressed:String::new(),focus:String::new(),keyboard:false,
             system:window.text_system().clone(),commands:Vec::with_capacity(200),
-            edit_line:None,marks:Default::default(),
+            edit_line:None,marks:Default::default(),pictures:Vec::new(),
         }
     }
 
@@ -124,6 +126,15 @@ impl Frame {
                     Primitive::Vector(r,name,color)=>{
                         let _ = w.paint_svg(r.bounds(),name.into(),None,TransformationMatrix::unit(),color.into(),cx);
                     },
+                    Primitive::Arc(r,phase,color)=>{
+                        let mut path=gpui::PathBuilder::stroke(px(2.));
+                        for i in 0..=20{
+                            let angle=phase*std::f32::consts::TAU+std::f32::consts::FRAC_PI_2*(i as f32/20.-1.5);
+                            let pos=point(px(r.cx()+(r.w*0.5-1.)*angle.cos()),px(r.cy()+(r.h*0.5-1.)*angle.sin()));
+                            if i==0{path.move_to(pos);}else{path.line_to(pos);}
+                        }
+                        if let Ok(arc)=path.build(){w.paint_path(arc,color);}
+                    }
                     Primitive::Image(r,img,radius,data)=>{
                         let _ = w.paint_image(r.bounds(),img.bounds(),px(radius).into(),data,0,false);
                     },
@@ -134,6 +145,10 @@ impl Frame {
 
     pub fn midnight(&self) -> bool { self.theme=="midnight" }
     pub fn mark(&mut self,id:&str,r:Rect) {
+        // The shipping desktop uses these anchors for popup placement.
+        // Only the hosted comparison harness needs every other rectangle.
+        #[cfg(not(feature="qa"))]
+        if !matches!(id,"speedSelect"|"loopSelect"|"collectionButton"|"linkbar"){return;}
         let mapped=self.transform.map(r);
         self.marks.insert(id.to_string(),mapped);
     }
@@ -229,6 +244,10 @@ impl Frame {
         let scale=if cover{(r.w/w).max(r.h/h)}else{(r.w/w).min(r.h/h)};
         let img=r.centered(w*scale,h*scale);
         self.push(Primitive::Image(self.transform.map(r),self.transform.map(img),radius,image));
+    }
+    pub fn spinner(&mut self,r:Rect,phase:f32,bg:Rgba,color:Rgba) {
+        self.border(r,r.w*0.5,2.,bg);
+        self.push(Primitive::Arc(self.transform.map(r),phase,color));
     }
     pub fn line(&self,text:&str,face:&'static str,size:f32,weight:f32,color:Rgba) -> ShapedLine {
         let text=if text.contains(['\n','\r']) {text.replace(['\n','\r']," ")} else {text.to_owned()};

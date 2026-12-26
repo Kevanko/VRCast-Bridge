@@ -74,16 +74,24 @@ impl Layout {
     }
 
     pub fn prepare(&self) -> Result<File> {
-        for name in ["run/hls", "tmp", "thumbs", "media-cache", "collections", "logs"] {
-            fs::create_dir_all(self.data.join(name))
-                .with_context(|| format!("Не удалось создать каталог {name}."))?;
+        fs::create_dir_all(&self.data).context("Не удалось создать папку профиля.")?;
+        // Check the parent first. In particular, never create hls inside a
+        // redirected run folder, or migrate lists through a directory link.
+        for name in ["run", "run/hls", "tmp", "thumbs", "media-cache", "collections", "logs"] {
+            let dir = self.data.join(name);
+            if let Err(error) = fs::create_dir(&dir) && error.kind() != ErrorKind::AlreadyExists {
+                return Err(error).with_context(|| format!("Не удалось создать каталог {name}."));
+            }
+            ensure!(ordinary_dir(&dir), "Проверьте папку профиля {name}.");
         }
+        let lock = self.data.join("run/library.lock");
+        check_file(&lock)?;
         let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(self.data.join("run/library.lock"))?;
+            .open(lock)?;
         FileExt::try_lock_exclusive(&file)
             .context("Этот профиль уже открыт. Закройте второй экземпляр VRCast Bridge.")?;
         Ok(file)
@@ -94,6 +102,36 @@ impl Layout {
             Some(path) if Path::new(path).is_absolute() => PathBuf::from(path).join("VRCastBridge-cache"),
             _ => self.data.join("media-cache"),
         }
+    }
+
+    pub fn export_path(&self, destination: &Path, config: &Value) -> Result<PathBuf> {
+        let name = destination.file_name().context("Укажите имя файла.")?;
+        ensure!(destination.is_absolute()
+            && destination.extension().is_some_and(|s| s.eq_ignore_ascii_case("json"))
+            && !name.to_string_lossy().contains(':'),
+            "Сохраните список в файл JSON.");
+        let dir = destination.parent().context("Укажите папку.")?.canonicalize()?;
+        let contains = |root: &Path| {
+            #[cfg(windows)]
+            {
+                // Use path components rather than string prefixes ("App"
+                // and "App-backup" are different directories).
+                Path::new(&dir.to_string_lossy().to_lowercase())
+                    .starts_with(root.to_string_lossy().to_lowercase())
+            }
+            #[cfg(not(windows))]
+            { dir.starts_with(root) }
+        };
+        let protected = "Выберите папку вне базы программы.";
+        ensure!(!contains(&self.data.canonicalize()?), "{protected}");
+        for root in [&self.tools, &self.cache(config)] {
+            if let Ok(path) = root.canonicalize() {
+                ensure!(!contains(&path), "{protected}");
+            }
+        }
+        let path = dir.join(name);
+        check_file(&path)?;
+        Ok(path)
     }
 
     pub fn tool(&self, name: &str) -> Result<PathBuf> {
@@ -118,6 +156,29 @@ impl Layout {
     pub fn command(&self, name: &str) -> Result<Command> {
         Ok(command(self.tool(name)?))
     }
+}
+
+fn redirected(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes() & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    { meta.is_symlink() }
+}
+
+pub(super) fn ordinary_dir(path: &Path) -> bool {
+    path.symlink_metadata().is_ok_and(|meta| meta.is_dir() && !redirected(&meta))
+}
+
+fn check_file(path: &Path) -> Result<()> {
+    match path.symlink_metadata() {
+        Ok(meta) => ensure!(meta.is_file() && !redirected(&meta), "Ожидался обычный файл."),
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
 }
 
 pub(super) fn command(path: PathBuf) -> Command {
@@ -167,6 +228,7 @@ pub(super) fn read_json(path: &Path) -> Result<Option<Value>> {
 }
 
 pub(super) fn read_checked(path: &Path, invalid: impl FnOnce(&Path) -> Result<()>) -> Result<Option<Value>> {
+    check_file(path)?;
     let file = match File::open(path) {
         Ok(file) => file,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),

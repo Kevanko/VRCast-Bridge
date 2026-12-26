@@ -110,13 +110,26 @@ pub(super) async fn start_at(layout: &Layout, path: &Path) -> f64 {
         .filter(|t| *t > 0.3 && *t < 8.).unwrap_or(0.0)
 }
 
+const SUB_EXTENSIONS: &[&str] = &[".srt", ".ass", ".ssa", ".vtt"];
+
+/// A file explicitly dropped on a queue row may have any name, unlike a
+/// sidecar discovered automatically. Recheck the file before every playback.
+pub(super) async fn valid_subtitle(subtitle: &Value) -> bool {
+    let Some(value) = subtitle["path"].as_str() else { return false };
+    let path = Path::new(value);
+    path.is_absolute()
+        && path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext|
+            SUB_EXTENSIONS.iter().any(|allowed| ext.eq_ignore_ascii_case(&allowed[1..])))
+        && path.file_name().is_some_and(|s| !s.to_string_lossy().contains(':'))
+        && tokio::fs::symlink_metadata(path).await.is_ok_and(|meta| meta.is_file())
+}
+
 fn sidecar_entry(base: &str, name: &str, path: &Path) -> Option<(usize, String, Value)> {
     static LANGUAGE: LazyLock<Regex> = LazyLock::new(||
         Regex::new(r"^(?:[a-zа-я]{2,3}(?:-[a-z]{2})?|russian|english)$").unwrap());
-    const EXT: &[&str] = &[".srt", ".ass", ".ssa", ".vtt"];
     let lower = name.to_lowercase();
-    let format = EXT.iter().position(|ext| lower.ends_with(*ext))?;
-    let rest = lower.strip_suffix(EXT[format])?.strip_prefix(base)?;
+    let format = SUB_EXTENSIONS.iter().position(|ext| lower.ends_with(*ext))?;
+    let rest = lower.strip_suffix(SUB_EXTENSIONS[format])?.strip_prefix(base)?;
     if !rest.is_empty() && !rest.starts_with('.') { return None; }
     let lang = rest.split('.').find(|s| LANGUAGE.is_match(s)).unwrap_or_default();
     let rank = match lang {
@@ -125,7 +138,7 @@ fn sidecar_entry(base: &str, name: &str, path: &Path) -> Option<(usize, String, 
         _ => 2,
     };
     Some((rank * 10 + format, name.to_lowercase(),
-        json!({"path": path, "name": name, "ext": EXT[format], "lang": lang})))
+        json!({"path": path, "name": name, "ext": SUB_EXTENSIONS[format], "lang": lang})))
 }
 
 pub(super) async fn sidecars(file: &Path) -> Vec<Value> {
@@ -210,7 +223,7 @@ pub(super) fn set_tracks(item: &mut Value, ext: &[Value], body: &Value) -> Resul
             item.as_object_mut().unwrap().remove("subtitle");
         } else if sub["kind"] == "external" {
             let path = &sub["path"];
-            ensure!(item["local"] == true && path.is_string() && ext.iter().any(|entry| &entry["path"] == path),
+            ensure!(path.is_string() && ext.iter().any(|entry| &entry["path"] == path),
                 "Файл субтитров не найден или имеет неподдерживаемый тип.");
             item["subtitle"] = json!({"kind": "external", "path": path});
         } else if sub["kind"] == "embedded" {

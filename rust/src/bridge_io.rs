@@ -35,6 +35,18 @@ impl Bridge{
         let updates=desktop.snapshots.clone();
         let replies=desktop.replies.clone();
         let images=desktop.images.clone();
+        let art=desktop.pictures.clone();
+        cx.spawn(async move|weak,cx|{
+            while let Ok((uri,image))=art.recv().await{
+                if weak.update(cx,|v,cx|{
+                    let Some(desktop)=&v.desktop else{return};
+                    if desktop.art.borrow().contains(&uri) && !v.pictures.contains_key(&uri){
+                        v.pictures.insert(uri,image);
+                        cx.notify();
+                    }
+                }).is_err(){break;}
+            }
+        }).detach();
         cx.spawn(async move|weak,cx|{
             while let Ok(next)=updates.recv().await{
                 if weak.update(cx,|v,cx|v.snapshot(next,cx)).is_err(){break;}
@@ -82,6 +94,17 @@ impl Bridge{
         }
     }
 
+    pub fn visible_pictures(&mut self,mut wanted:Vec<String>,cx:&mut Context<Self>){
+        let Some(desktop)=&self.desktop else{return};
+        if !desktop.view.borrow().visible{wanted.clear();}
+        if wanted==*desktop.art.borrow(){return;}
+        self.pictures.retain(|uri,image|{
+            if wanted.contains(uri){true}
+            else{cx.drop_image(image.clone(),None);false}
+        });
+        desktop.art.send_replace(wanted);
+    }
+
     pub fn push_view(&mut self,w:&Window,cx:&mut Context<Self>){
         if let Some(desktop)=&self.desktop{
             let hidden=self.tray.as_ref().is_some_and(crate::tray::Tray::hidden);
@@ -123,6 +146,7 @@ impl Bridge{
     fn snapshot(&mut self,update:Snapshot,cx:&mut Context<Self>){
         let old=self.ui.shared_queue.as_ref();
         let first=old.is_none();
+        if first{self.ui.data["startupError"]=Value::Null;}
         if old.is_some_and(|q|Arc::ptr_eq(q,&update.queue)) && update.state==self.ui.status{return;}
         let old_phone=self.ui.config()["lanAccess"]==true;
         let old_port=self.ui.status["port"].as_u64();
@@ -186,6 +210,7 @@ impl Bridge{
             Err(error)=>{
                 if path=="/native/start"{
                     self.ui.data["startupError"]=json!(error.to_string());
+                    return;
                 }
                 if path=="/api/queue/inspect" || path=="/api/queue"{self.ui.data["adding"]=false.into();}
                 if path=="/api/lan-info"{self.clear_phone();}

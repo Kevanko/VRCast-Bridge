@@ -12,8 +12,9 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use uuid::Uuid;
 
 const MAX_COLLECTIONS: usize = 200;
@@ -89,6 +90,37 @@ fn items(doc: &Value) -> &[Value] {
     doc["items"].as_array().map(Vec::as_slice).unwrap_or_default()
 }
 
+#[derive(Default)]
+struct Episode {
+    duration: Option<f64>,
+    thumbnail: Option<String>,
+}
+
+/// 0.62.x saved supplementary episode information separately from the
+/// lists. A stale or broken cache is disposable; never move, rewrite or
+/// quarantine it while opening an otherwise healthy profile.
+fn legacy_episodes(data: &Path) -> Option<HashMap<String, Episode>> {
+    const LIMIT: u64 = 16 * 1024 * 1024;
+    let path = data.join("media-info.json");
+    let meta = path.symlink_metadata().ok()?;
+    if !meta.is_file() || meta.len() > LIMIT { return None; }
+    let mut bytes = vec![];
+    fs::File::open(path).ok()?.take(LIMIT + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > LIMIT { return None; }
+    let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes);
+    let json: Value = serde_json::from_slice(bytes).ok()?;
+    let mut map = HashMap::new();
+    for (url, entry) in json.as_object()? {
+        let duration = number(&entry["duration"]).filter(|n| *n > 0.);
+        let thumbnail = entry["thumbnail"].as_str().filter(|s| !s.is_empty() && s.len() <= 2000)
+            .map(str::to_owned);
+        if duration.is_some() || thumbnail.is_some() {
+            map.insert(url.clone(), Episode { duration, thumbnail });
+        }
+    }
+    Some(map)
+}
+
 #[derive(Clone)]
 struct Entry {
     id: String,
@@ -128,6 +160,7 @@ pub(super) struct Collections {
     dir: PathBuf,
     index_fields: Value,
     entries: Vec<Entry>,
+    episodes: OnceLock<HashMap<String, Episode>>,
     pub active: String,
     pub queue: Arc<Vec<Value>>,
     pub revision: u64,
@@ -141,6 +174,7 @@ impl Collections {
             dir: data.join("collections"),
             index_fields: json!({}),
             entries: Vec::new(),
+            episodes: OnceLock::new(),
             active: String::new(),
             queue: Arc::new(Vec::new()),
             revision: 0,
@@ -220,8 +254,29 @@ impl Collections {
         }
         let doc = read_doc(&lists.path(&lists.active), &lists.active, &lists.recovery)?
             .context("Не удалось прочитать активную коллекцию.")?;
-        lists.queue = Arc::new(normalize_list(items(&doc), false));
+        lists.queue = Arc::new(lists.restored(items(&doc)));
         Ok(lists)
+    }
+
+    fn fill_episodes(&self, rows: &mut [Value]) {
+        for item in rows.iter_mut().filter(|row| row["anime"] == true) {
+            let missing_cover = item["thumbnail"].as_str().unwrap_or_default().is_empty();
+            if !missing_cover && !item["duration"].is_null() { continue; }
+            let episodes = self.episodes.get_or_init(|| legacy_episodes(&self.data).unwrap_or_default());
+            let Some(found) = item["sourceUrl"].as_str().and_then(|url| episodes.get(url)) else { continue };
+            if item["duration"].is_null() && let Some(duration) = found.duration {
+                item["duration"] = json!(duration);
+            }
+            if missing_cover && let Some(cover) = &found.thumbnail && valid_thumb(&self.data, cover) {
+                item["thumbnail"] = json!(cover);
+            }
+        }
+    }
+
+    fn restored(&self, raw: &[Value]) -> Vec<Value> {
+        let mut rows = normalize_list(raw, false);
+        self.fill_episodes(&mut rows);
+        rows
     }
 
     fn migrate(&mut self, default_loop: &Value) -> Result<()> {
@@ -388,9 +443,10 @@ impl Collections {
         self.replace(doc)
     }
 
-    pub fn append(&mut self, items: Vec<Value>, mode: &Value) -> Result<()> {
+    pub fn append(&mut self, mut items: Vec<Value>, mode: &Value) -> Result<()> {
         ensure!(self.queue.len() + items.len() <= MAX_ITEMS,
             "В коллекции помещается до {MAX_ITEMS} роликов. Создайте другую коллекцию.");
+        self.fill_episodes(&mut items);
         let mut next = self.queue.as_ref().clone();
         next.extend(items);
         self.save(next, mode)
@@ -415,8 +471,9 @@ impl Collections {
         Ok(())
     }
 
-    pub fn create(&mut self, name: &str, queue: Vec<Value>, mode: &Value) -> Result<()> {
+    pub fn create(&mut self, name: &str, mut queue: Vec<Value>, mode: &Value) -> Result<()> {
         ensure!(queue.len() <= MAX_ITEMS, "Лимит коллекции — {MAX_ITEMS} роликов.");
+        self.fill_episodes(&mut queue);
         let name = self.unique_name(&clean_name(name)?, |_| false);
         self.insert(build(name, queue, mode), self.entries.len(), true)
     }
@@ -439,7 +496,7 @@ impl Collections {
     pub fn activate(&mut self, id: &str) -> Result<()> {
         if id == self.active { return Ok(()); }
         let doc = self.load(id)?;
-        let queue = normalize_list(items(&doc), false);
+        let queue = self.restored(items(&doc));
         self.commit(self.entries.clone(), id)?;
         self.queue = Arc::new(queue);
         Ok(())
@@ -460,7 +517,8 @@ impl Collections {
         let was_active = self.active == id;
         let new_active = if was_active { next[at.min(next.len() - 1)].id.clone() } else { self.active.clone() };
         let next_queue = if was_active && seed.is_none() {
-            normalize_list(items(&self.load(&new_active)?), false)
+            let doc = self.load(&new_active)?;
+            self.restored(items(&doc))
         } else {
             Vec::new()
         };

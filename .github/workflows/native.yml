@@ -216,7 +216,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libfontconfig1-dev libxcb1-dev libxcb-xkb-dev libx11-xcb-dev libx11-dev libasound2-dev libvulkan1 mesa-vulkan-drivers xvfb xauth xdotool ffmpeg
+          sudo apt-get install -y -qq libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libfontconfig1-dev libxcb1-dev libxcb-xkb-dev libx11-xcb-dev libx11-dev libasound2-dev libvulkan1 mesa-vulkan-drivers xvfb xauth xdotool ffmpeg dbus-daemon
       - name: Toolchain
         run: |
           rustup default stable
@@ -358,7 +358,7 @@ jobs:
       - name: GPUI mouse and keyboard to real broadcast and back
         if: always() && steps.display.outcome == 'success' && steps.media.outcome == 'success'
         timeout-minutes: 4
-        run: xvfb-run -a -s '-screen 0 1600x1000x24' python -u qa/pipeline.py
+        run: VRCAST_NO_GPU=0 xvfb-run -a -s '-screen 0 1600x1000x24' python -u qa/pipeline.py
       - name: Compare native GPUI against v0.62.6 on isolated X11
         if: always() && steps.display.outcome == 'success'
         timeout-minutes: 12

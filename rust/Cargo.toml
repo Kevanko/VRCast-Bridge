@@ -26,6 +26,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 percent-encoding = "2"
 qrcode = { version = "0.14", default-features = false }
 rand = "0.9"
+raw-window-handle = "0.6"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
 semver = "1"
@@ -46,9 +47,9 @@ uuid = { version = "1", features = ["v4"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui_platform = { version = "=0.3.0", default-features = false, features = ["x11", "wayland"] }
 x11rb = { version = "0.13", features = ["randr", "shape"] }
+zbus = {version = "5.19", default-features=false, features=["async-io"]}
 
 [target.'cfg(windows)'.dependencies]
-raw-window-handle = "0.6"
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell"] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi",

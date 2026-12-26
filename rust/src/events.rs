@@ -317,6 +317,14 @@ impl Bridge{
         }
         let (prefix,key)=id.split_once(':').unwrap_or(("",id));
         match id{
+            "retryStartup"=>{
+                if self.desktop.as_ref().is_some_and(|d|!d.commands.is_closed()){
+                    self.ui.data["startupError"]=Value::Null;
+                    self.started=Instant::now();
+                    self.post("/native/retry",json!({}));
+                }
+            }
+            "exitStartup"=>cx.quit(),
             "addConfirm"|"addSingle"=>self.submit_add(id=="addSingle"),
             "animeEpisode"|"animeTeam"=>self.open_select(id),
             "serverDialogClose"|"serverPermanent"|"serverNewLink"|"serverForget"|"serverWipe"|"saveServer"|"revealServerKey"|"copyServerKey"=>self.server_action(id,cx),
