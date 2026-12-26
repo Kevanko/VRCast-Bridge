@@ -30,6 +30,13 @@ async fn stalled_pipeline() -> Result<()> {
     soak::stall().await
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "Two loopback MediaMTX instances and controlled backpressure on Linux CI only"]
+async fn remote_pipeline() -> Result<()> {
+    soak::remote().await
+}
+
 async fn wait_for(engine: &Engine, label: &str, seconds: u64, predicate: impl Fn(&Value) -> bool) -> Result<Value> {
     let start = Instant::now();
     loop {

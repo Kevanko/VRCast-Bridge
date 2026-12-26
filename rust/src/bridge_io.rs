@@ -142,6 +142,13 @@ impl Bridge{
             self.replace_image(None,cx);
             self.started=Instant::now();
         }
+        let version=string(&self.ui.status["update"]["version"],"");
+        if !self.ui.running() && self.ui.panel==Panel::None && self.ui.status["update"]["available"]==true
+            && !version.is_empty() && version!=self.ui.prefs.skip_version
+            && self.ui.prefs.snooze_until<=chrono::Utc::now().timestamp() && self.ui.data["prompted"]!=version{
+            self.ui.data["prompted"]=version.into();
+            self.ui.open(Panel::Update);
+        }
         if self.ui.config()["lanAccess"]!=true{
             self.clear_phone();
         }else if (!old_phone || old_port!=self.ui.status["port"].as_u64()) && self.ui.panel==Panel::Settings && self.ui.section=="setPhone"{
@@ -181,6 +188,12 @@ impl Bridge{
             }
         };
         match path{
+            "/api/update/apply" if result["restart"]==true=>cx.quit(),
+            "/api/update/check"=>{
+                self.ui.status["update"]=result["update"].clone();
+                if result["update"]["available"]==true{self.ui.open(Panel::Update);}
+                else{self.ui.notice("Установлена последняя версия",false);}
+            }
             "/api/capture-sources"=>self.ui.sources=result,
             "/api/windows"=>self.ui.sources["windows"]=result,
             "/api/logs"=>self.ui.data["logs"]=result["lines"].clone(),

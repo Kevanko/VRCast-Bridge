@@ -207,6 +207,25 @@ pub(super) fn http_port(settings: &Value) -> u16 {
         .unwrap_or_else(|| number(&settings["port"], 4717.0) as u16)
 }
 
+#[cfg(all(test, target_os = "linux"))]
+pub(super) async fn isolated_server(tools: &Tools) -> Result<(u16, String, tokio_util::task::AbortOnDropHandle<Result<()>>)> {
+    let port = tokio::net::TcpListener::bind("127.0.0.1:0").await?.local_addr()?.port();
+    let credentials = uuid::Uuid::new_v4().simple().to_string();
+    let password = credentials.clone();
+    let server = ServerConfig {
+        program: tools.path("mediamtx"),
+        directory: tools.data.join("isolated"),
+        port,
+        direct: false,
+    };
+    let (ready, mut gate) = watch::channel(false);
+    let task = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+        server.run(password, Arc::default(), ready).await
+    }));
+    tokio::time::timeout(Duration::from_secs(8), gate.wait_for(|b| *b)).await??;
+    Ok((port, credentials, task))
+}
+
 fn local_port(settings: &Value) -> u16 {
     std::env::var("VRCAST_RTSP_PORT").ok().and_then(|v| v.parse().ok())
         .unwrap_or_else(|| http_port(settings).saturating_add(1))

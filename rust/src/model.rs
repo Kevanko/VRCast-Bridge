@@ -38,6 +38,7 @@ pub struct Preferences {
     pub theme:String, pub font:String,pub scale:f32,pub lang:String,
     pub ambient:bool,pub preview:bool,pub muted:bool,pub hide_hint:bool,
     pub bounds:Option<[f32;4]>,pub maximized:bool,
+    pub skip_version:String,pub snooze_until:i64,
 }
 
 impl Default for Preferences {
@@ -45,6 +46,7 @@ impl Default for Preferences {
         Self{
             theme:"midnight".into(),font:String::new(),scale:1., lang:"auto".into(),
             ambient:false,preview:false,muted:true,hide_hint:false,bounds:None,maximized:false,
+            skip_version:String::new(),snooze_until:0,
         }
     }
 }

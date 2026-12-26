@@ -5,3 +5,4 @@ pub mod library;
 pub mod model;
 pub mod phone;
 pub mod service;
+pub mod update;

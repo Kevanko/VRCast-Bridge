@@ -68,6 +68,11 @@ pub(super) fn load(layout: &Layout, recovery: &Recovery) -> Result<(Value, bool)
             stored_loop = super::queue::valid_loop(&saved["loopMode"]);
             if !stored_loop { config["loopMode"] = json!("once"); }
             config["videoBitrate"] = closest_bitrate(number(&saved["videoBitrate"]).unwrap_or(0.0));
+            // Legacy renderer used Number(config.uiScale). Older imports can
+            // contain a decimal string, whereas GPUI consumes a JSON number.
+            if let Some(scale) = number(&saved["uiScale"]).filter(|n| [0.9, 1., 1.1, 1.2].contains(n)) {
+                config["uiScale"] = numeric(scale);
+            }
             for field in ["servers", "pairedPhones"] {
                 if !config[field].is_array() {
                     config[field] = json!([]);

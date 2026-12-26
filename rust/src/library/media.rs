@@ -43,10 +43,12 @@ pub(super) fn parse_info(data: &Value) -> Value {
     let mut audio = Vec::new();
     let mut subtitles = Vec::new();
     let mut video = None;
+    let mut picture = false;
     for stream in data["streams"].as_array().into_iter().flatten() {
         let kind = stream["codec_type"].as_str().unwrap_or_default();
-        if kind == "video" && !truth(&stream["disposition"]["attached_pic"]) {
-            video.get_or_insert(stream);
+        if kind == "video" {
+            if truth(&stream["disposition"]["attached_pic"]) { picture = true; }
+            else { video.get_or_insert(stream); }
             continue;
         }
         let tracks = match kind {
@@ -70,7 +72,7 @@ pub(super) fn parse_info(data: &Value) -> Value {
     let duration = number(&data["format"]["duration"]).filter(|n| *n > 0.);
     json!({
         "duration": duration,
-        "hasVideo": video.is_some(), "hasAudio": !audio.is_empty(),
+        "hasVideo": video.is_some(), "hasAudio": !audio.is_empty(), "hasPicture": picture,
         "videoCodec": video.and_then(|s| s["codec_name"].as_str()).unwrap_or_default(),
         "audioCodec": audio.first().and_then(|s| s["codec"].as_str()).unwrap_or_default(),
         "height": video.and_then(|s| s["height"].as_u64()).unwrap_or(0),
@@ -145,7 +147,7 @@ pub(super) async fn sidecars(file: &Path) -> Vec<Value> {
 }
 
 pub(super) fn update_info(item: &mut Value, info: &Value) {
-    for key in ["duration", "hasVideo", "hasAudio", "videoCodec", "audioCodec", "audioTracks", "subTracks"] {
+    for key in ["duration", "hasVideo", "hasAudio", "hasPicture", "videoCodec", "audioCodec", "audioTracks", "subTracks"] {
         if key == "duration" && info[key].is_null() { continue; }
         item[key] = info[key].clone();
     }

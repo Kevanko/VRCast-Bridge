@@ -13,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 use vrcast_bridge::{
     library::{default_data_dir,default_tools_dir},
     service::Service,
+    update::Updater,
 };
 
 pub type Command=(String,String,Value);
@@ -133,8 +134,9 @@ pub fn start()->Result<(Runtime,Desktop)>{
 impl Worker {
     async fn run(self,data:PathBuf,tools:PathBuf)->Result<()>{
         let service=Service::open(data.clone(),tools).await?;
+        let updater=Updater::new(data.clone());
         let mut tasks=JoinSet::new();
-        tasks.spawn(snapshots(service.clone(),self.view.clone(),self.snapshots));
+        tasks.spawn(snapshots(service.clone(),updater.clone(),self.view.clone(),self.snapshots));
         tasks.spawn(images(service.clone(),self.view,self.images.clone()));
         let mut prefs=self.preferences;
         let mut saved=prefs.borrow().clone();
@@ -142,11 +144,12 @@ impl Worker {
         let mut saving=Box::pin(sleep(Duration::ZERO));
         let (serial,rx)=async_channel::bounded(32);
         let ctrl=service.clone();
+        let serial_updates=updater.clone();
         let responses=self.replies.clone();
         let picture=self.images.clone();
         tasks.spawn(async move{
             while let Ok(command)=rx.recv().await{
-                execute(&ctrl,&responses,&picture,command).await;
+                execute(&ctrl,&serial_updates,&responses,&picture,command).await;
             }
         });
         let mut pending=JoinSet::new();
@@ -183,7 +186,8 @@ impl Worker {
                         || path.ends_with("/tracks") || path.starts_with("/api/servers/");
                     if free && (pending.len()<8 || path=="/api/stop"){
                         let (ctrl,replies,picture)=(service.clone(),self.replies.clone(),self.images.clone());
-                        pending.spawn(async move{execute(&ctrl,&replies,&picture,command).await;});
+                        let updates=updater.clone();
+                        pending.spawn(async move{execute(&ctrl,&updates,&replies,&picture,command).await;});
                     }else if let Err(err)=serial.try_send(command){
                         let (_,path,body)=err.into_inner();
                         let _=self.replies.try_send(Reply{path,revision:body["_revision"].as_u64(),
@@ -195,6 +199,7 @@ impl Worker {
         let latest=prefs.borrow().clone();
         let _=save(&data,&latest,&mut saved).await;
         drop(serial);
+        updater.shutdown();
         pending.shutdown().await;
         tasks.shutdown().await;
         service.shutdown().await;
@@ -211,8 +216,9 @@ async fn save(data:&Path,latest:&Preferences,saved:&mut Preferences)->Result<()>
     Ok(())
 }
 
-async fn snapshots(service:Service,mut view:watch::Receiver<View>,out:Sender<Snapshot>){
+async fn snapshots(service:Service,updater:Updater,mut view:watch::Receiver<View>,out:Sender<Snapshot>){
     let mut updates=service.subscribe();
+    let mut releases=updater.subscribe();
     let mut first=true;
     loop{
         let current=*view.borrow_and_update();
@@ -222,6 +228,7 @@ async fn snapshots(service:Service,mut view:watch::Receiver<View>,out:Sender<Sna
         }
         first=false;
         let mut state=service.summary();
+        state["update"]=updater.status();
         if state["localPreview"].is_object() && state["running"]!=true{
             state["progress"]=state["localPreview"].clone();
             state["playback"]["paused"]=state["localPreview"]["paused"].clone();
@@ -239,6 +246,7 @@ async fn snapshots(service:Service,mut view:watch::Receiver<View>,out:Sender<Sna
                 while updates.try_recv().is_ok(){}
             }
             _=sleep(Duration::from_millis(if current.active{250}else{1000})),if active=>{}
+            event=releases.recv()=>if matches!(event,Err(tokio::sync::broadcast::error::RecvError::Closed)){break;},
             changed=view.changed()=>if changed.is_err(){break;},
         }
     }
@@ -283,11 +291,17 @@ async fn images(service:Service,mut view:watch::Receiver<View>,out:Sender<Option
     }
 }
 
-async fn execute(service:&Service,tx:&Sender<Reply>,images:&Sender<Option<Arc<RenderImage>>>,command:Command){
+async fn execute(service:&Service,updater:&Updater,tx:&Sender<Reply>,images:&Sender<Option<Arc<RenderImage>>>,command:Command){
     let (method,path,mut body)=command;
     let revision=body.as_object_mut().and_then(|b|b.remove("_revision")).and_then(|v|v.as_u64());
     if let Some(fields)=body.as_object_mut(){fields.remove("applyLive");}
-    let mut result=run_command(service,images,&method,&path,body).await;
+    let mut result=if path.starts_with("/api/update/"){
+        if path.ends_with("/apply") && service.engine().status()["running"]==true{
+            Err(anyhow::anyhow!("Сначала остановите показ."))
+        }else{updater.request(&method,&path).await}
+    }else{
+        run_command(service,images,&method,&path,body).await
+    };
     if let Ok(value)=&mut result && let Some(map)=value.as_object_mut(){
         // A fresh snapshot is sent separately and carries the shared queue.
         if map.get("status").is_some_and(|s|s.is_object() && s.get("queue").is_some()){map.remove("status");}

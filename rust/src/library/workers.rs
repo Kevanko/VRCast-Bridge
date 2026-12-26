@@ -13,6 +13,13 @@ use std::time::{Duration, Instant};
 use tokio::time::sleep;
 
 impl Library {
+    pub(super) fn stop_prefetch(&self) {
+        self.0.warm_generation.fetch_add(1, Ordering::Relaxed);
+        let mut stop = self.0.warm_stop.lock().unwrap();
+        stop.cancel();
+        *stop = self.0.cancel.child_token();
+    }
+
     pub(super) fn refresh_storage(&self, clear: bool) -> impl Future<Output = Result<()>> + Send + 'static + use<> {
         let state = self.0.cache.clone();
         let events = self.0.events.clone();
@@ -49,15 +56,25 @@ impl Library {
         let snap = self.snapshot();
         let state = self.0.cache.clone();
         let playing = state.lock().unwrap().playing.as_ref().map(|p| p.0.clone());
-        let index = playing.as_deref().and_then(|id| queue::position(&snap.queue, id).ok()).unwrap_or_default();
-        let candidates = snap.queue.iter().skip(index).take(4).filter(|v| cache::eligible(v)).cloned().collect::<Vec<_>>();
+        let broadcasting = self.0.broadcasting.load(Ordering::Acquire);
+        let candidates = prefetch(&snap.queue, playing.as_deref(), broadcasting, &snap.config["loopMode"]);
+        let stale = state.lock().unwrap().downloading.keys().any(|key| !candidates.iter().any(|row| {
+            cache::key(row["sourceUrl"].as_str().unwrap_or_default()) == *key
+        }));
+        let stop = {
+            let mut stop = self.0.warm_stop.lock().unwrap();
+            if stale {
+                stop.cancel();
+                *stop = self.0.cancel.child_token();
+            }
+            stop.clone()
+        };
         if candidates.is_empty() { return; }
         let weak = Arc::downgrade(&self.0);
         let layout = self.0.layout.clone();
         let client = self.0.client.clone();
         let events = self.0.events.clone();
         let download = self.0.download.clone();
-        let stop = self.0.cancel.clone();
         tokio::spawn(async move {
             tokio::select! {
                 _ = stop.cancelled() => return,
@@ -66,7 +83,10 @@ impl Library {
             for item in candidates {
                 if generation.load(Ordering::Relaxed) != user_action || stop.is_cancelled() { break; }
                 let key = cache::key(item["sourceUrl"].as_str().unwrap_or_default());
-                let _slot = download.lock().await;
+                let _slot = tokio::select! {
+                    _ = stop.cancelled() => return,
+                    permit = download.lock() => permit
+                };
                 if generation.load(Ordering::Relaxed) != user_action || stop.is_cancelled() { break; }
                 let playing = {
                     let mut cache = state.lock().unwrap();
@@ -107,7 +127,7 @@ impl Library {
                 for item in items {
                     let Some(fresh) = item["id"].as_str().and_then(|id| rows.get(id)) else { continue };
                     if item["sourceUrl"] != fresh["sourceUrl"] { continue; }
-                    for key in ["hasVideo", "hasAudio", "missing", "unavailable", "probed", "duration",
+                    for key in ["hasVideo", "hasAudio", "hasPicture", "missing", "unavailable", "probed", "duration",
                         "videoCodec", "audioCodec", "audioTracks", "subTracks"]
                     {
                         if let Some(value) = fresh.get(key) { item[key] = value.clone(); }
@@ -124,33 +144,52 @@ impl Library {
     }
 
     pub(super) fn schedule_repair(&self) {
-        let generation = self.0.repair_generation.clone();
-        let revision = generation.fetch_add(1, Ordering::Relaxed) + 1;
-        if tokio::runtime::Handle::try_current().is_err() { return; }
+        let stop = {
+            let mut current = self.0.repair_stop.lock().unwrap();
+            current.cancel();
+            if self.0.broadcasting.load(Ordering::Acquire) || tokio::runtime::Handle::try_current().is_err() {
+                return;
+            }
+            *current = self.0.cancel.child_token();
+            current.clone()
+        };
         let snap = self.snapshot();
         if !snap.queue.iter().any(|row| row["local"] == true || row["search"].is_string()) { return; }
         let weak = Arc::downgrade(&self.0);
         let slot = self.0.probe.clone();
         let layout = self.0.layout.clone();
         let client = self.0.client.clone();
-        let stop = self.0.cancel.clone();
+        let state = self.0.cache.clone();
         let can_probe = self.0.tools.lock().unwrap()["ffprobe"] == true;
         let can_preview = self.0.tools.lock().unwrap()["ffmpeg"] == true;
         tokio::spawn(async move {
             let mut changed = Vec::new();
+            let thumbs = existing_thumbs(&layout.data, &snap.queue).await;
             for row in snap.queue.iter() {
-                if generation.load(Ordering::Relaxed) != revision || stop.is_cancelled() { break; }
+                if stop.is_cancelled() { return; }
                 let Some(source) = row["sourceUrl"].as_str() else { continue };
-                let mut item = row.clone();
-                let thumb = item["thumbnail"].as_str().unwrap_or_default();
-                if item["local"] == true {
+                let thumb = row["thumbnail"].as_str().unwrap_or_default();
+                let id = row["id"].as_str().unwrap_or_default();
+                let mut item;
+                if row["local"] == true {
                     let valid_thumb = if let Some(file) = queue::thumb_file(&layout.data, thumb) {
-                        tokio::fs::symlink_metadata(file).await.is_ok_and(|m| m.is_file())
+                        match &thumbs {
+                            Some(existing) => existing.contains(&file),
+                            None => tokio::fs::symlink_metadata(file).await.is_ok_and(|m| m.is_file()),
+                        }
                     } else { queue::web_url(thumb).is_some() };
+                    let probe = can_probe && (row["unavailable"] == true || row["duration"].is_null() || row["probed"] != true);
+                    let preview = !valid_thumb && can_preview && possible_picture(row);
+                    if !probe && !preview && (valid_thumb || thumb.is_empty()) { continue; }
+                    if state.lock().unwrap().preview_retry.get(id).is_some_and(|until| *until > Instant::now()) { continue; }
+                    item = row.clone();
                     if !valid_thumb { item["thumbnail"] = json!(""); }
-                    if item["missing"] != true {
-                        let _permit = slot.lock().await;
-                        if can_probe && (item["unavailable"] == true || item["duration"].is_null() || item["probed"] != true) {
+                    if item["missing"] != true && (probe || preview) {
+                        let _permit = tokio::select! {
+                            _ = stop.cancelled() => return,
+                            permit = slot.lock() => permit
+                        };
+                        if probe {
                             let info = tokio::select! {
                                 _ = stop.cancelled() => return,
                                 info = media::probe(&layout, source, false) => info
@@ -158,35 +197,45 @@ impl Library {
                             match info {
                                 Ok(info) => media::update_info(&mut item, &info),
                                 Err(_) => {
+                                    state.lock().unwrap().preview_failed(id);
                                     item["unavailable"] = json!(true);
                                     item["probed"] = json!(true);
                                 }
                             }
                         }
-                        if !valid_thumb && can_preview && item["unavailable"] != true {
+                        if !valid_thumb && can_preview && possible_picture(&item) && item["unavailable"] != true {
                             let result = tokio::select! {
                                 _ = stop.cancelled() => return,
                                 thumb = media::thumbnail(&layout, &item, Path::new(source)) => thumb
                             };
-                            if let Ok(thumb) = result { item["thumbnail"] = json!(thumb); }
+                            match result {
+                                Ok(thumb) => item["thumbnail"] = json!(thumb),
+                                Err(_) => state.lock().unwrap().preview_failed(id),
+                            }
                         }
                     }
-                } else if item["search"].is_string() && thumb.is_empty()
+                } else if row["search"].is_string() && thumb.is_empty()
                     && std::env::var_os("VRCAST_NO_PREFETCH").is_none()
                 {
+                    if state.lock().unwrap().preview_retry.get(id).is_some_and(|until| *until > Instant::now()) { continue; }
                     let cover = tokio::select! {
                         _ = stop.cancelled() => return,
                         cover = sources::spotify_cover(&client, source) => cover
                     };
-                    if let Some(cover) = cover { item["thumbnail"] = json!(cover); }
-                }
+                    let Some(cover) = cover else {
+                        state.lock().unwrap().preview_failed(id);
+                        continue;
+                    };
+                    item = row.clone();
+                    item["thumbnail"] = json!(cover);
+                } else { continue; }
                 if &item != row { changed.push(item); }
                 if changed.len() >= 12 {
                     let Some(shared) = weak.upgrade() else { return };
                     let _ = Library(shared).commit_repairs(snap.active().to_owned(), std::mem::take(&mut changed)).await;
                 }
             }
-            if !changed.is_empty() && let Some(shared) = weak.upgrade() {
+            if !changed.is_empty() && !stop.is_cancelled() && let Some(shared) = weak.upgrade() {
                 let _ = Library(shared).commit_repairs(snap.active().to_owned(), changed).await;
             }
         });
@@ -235,4 +284,82 @@ fn is_upload(dir: &Path, file: &Path) -> bool {
     if file.parent() != Some(dir) || !queue::media_file(file) { return false; }
     file.file_name().and_then(|n| n.to_str()).and_then(|s| s.split_once('-'))
         .is_some_and(|(prefix, rest)| prefix.len() == 8 && prefix.bytes().all(|n| n.is_ascii_hexdigit()) && !rest.is_empty())
+}
+
+fn possible_picture(item: &Value) -> bool {
+    item["hasVideo"] != false || item["hasPicture"] != false
+}
+
+fn prefetch(queue: &[Value], playing: Option<&str>, broadcasting: bool, mode: &Value) -> Vec<Value> {
+    if broadcasting && playing.is_none() { return vec![]; }
+    let Some(id) = playing else {
+        return queue.iter().take(4).filter(|item| cache::eligible(item)).cloned().collect();
+    };
+    if mode == "one" { return vec![]; }
+    let current = queue::position(queue, id).ok();
+    let index = current.map_or(0, |i| i + 1);
+    let next = queue.get(index).or_else(|| if mode == "all" { queue.first() } else { None });
+    let current = current.map(|i| &queue[i]["sourceUrl"]);
+    next.filter(|item| cache::eligible(item) && Some(&item["sourceUrl"]) != current)
+        .cloned().into_iter().collect()
+}
+
+/// One directory pass instead of thousands of Tokio filesystem tasks. Keep
+/// the small-list path cheap even when the thumbnail store is very large.
+async fn existing_thumbs(data: &Path, queue: &[Value]) -> Option<HashSet<PathBuf>> {
+    let wanted = queue.iter().filter(|row| row["local"] == true)
+        .filter_map(|row| queue::thumb_file(data, row["thumbnail"].as_str()?))
+        .collect::<HashSet<_>>();
+    if wanted.len() < 32 { return None; }
+    let dir = data.join("thumbs");
+    tokio::task::spawn_blocking(move || {
+        let mut existing = HashSet::new();
+        for entry in std::fs::read_dir(dir).ok()? {
+            let entry = entry.ok()?;
+            let path = entry.path();
+            if wanted.contains(&path) && entry.file_type().ok()?.is_file() {
+                existing.insert(path);
+                if existing.len() == wanted.len() { break; }
+            }
+        }
+        Some(existing)
+    }).await.ok().flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefetch_never_duplicates_the_active_stream_and_wraps_only_in_repeat_all() {
+        let queue = (0..5).map(|id| json!({"id":id.to_string(),
+            "sourceUrl":format!("https://example.invalid/{id}"),"duration":30}))
+            .collect::<Vec<_>>();
+        let once = json!("once");
+        assert_eq!(prefetch(&queue,None,false,&once), queue[..4]);
+        assert!(prefetch(&queue,None,true,&once).is_empty());
+        assert_eq!(prefetch(&queue,Some("1"),true,&once), queue[2..3]);
+        assert!(prefetch(&queue,Some("1"),true,&json!("one")).is_empty());
+        assert!(prefetch(&queue,Some("4"),true,&once).is_empty());
+        assert_eq!(prefetch(&queue,Some("4"),true,&json!("all")), queue[..1]);
+        assert!(prefetch(&queue[..1],Some("0"),true,&json!("all")).is_empty());
+        assert_eq!(prefetch(&queue,Some("old"),true,&once), queue[..1]);
+    }
+
+    #[tokio::test]
+    async fn preview_index_excludes_missing_files_and_directories() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("thumbs");
+        std::fs::create_dir(&dir).unwrap();
+        let rows = (0..64).map(|i| json!({"local":true,"thumbnail":format!("/thumbs/{i}.jpg?v=12")}))
+            .collect::<Vec<_>>();
+        std::fs::write(dir.join("1.jpg"), b"fixture").unwrap();
+        std::fs::write(dir.join("unrelated.jpg"), b"fixture").unwrap();
+        std::fs::create_dir(dir.join("2.jpg")).unwrap();
+        assert!(existing_thumbs(root.path(), &rows[..2]).await.is_none());
+        assert_eq!(existing_thumbs(root.path(), &rows).await, Some(HashSet::from([dir.join("1.jpg")])));
+        assert!(possible_picture(&json!({"hasVideo":false, "hasPicture":true})));
+        let audio = media::parse_info(&json!({"streams":[{"codec_type":"audio","codec_name":"flac"}]}));
+        assert!(!possible_picture(&audio));
+    }
 }

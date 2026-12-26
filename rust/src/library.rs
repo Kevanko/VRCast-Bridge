@@ -26,7 +26,7 @@ use reqwest::Client;
 use serde_json::{Value, json};
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock, atomic::AtomicU64};
+use std::sync::{Arc, Mutex, RwLock, atomic::{AtomicBool, AtomicU64, Ordering}};
 use std::time::Duration;
 use storage::Layout;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -153,7 +153,9 @@ struct Shared {
     upload: AsyncMutex<()>,
     probe: Arc<AsyncMutex<()>>,
     download: Arc<AsyncMutex<()>>,
-    repair_generation: Arc<AtomicU64>,
+    broadcasting: AtomicBool,
+    repair_stop: Mutex<CancellationToken>,
+    warm_stop: Mutex<CancellationToken>,
     warm_generation: Arc<AtomicU64>,
     cancel: CancellationToken,
 }
@@ -183,6 +185,7 @@ impl Library {
             .pool_idle_timeout(Duration::from_secs(30))
             .build()?;
         let tools = tools_status(&layout.data, &layout.tools);
+        let cancel = CancellationToken::new();
         let library = Self(Arc::new(Shared {
             layout, store: Mutex::new(store), snapshot: RwLock::new(snapshot),
             events: broadcast::channel(16).0, client, tools: Mutex::new(tools),
@@ -190,8 +193,11 @@ impl Library {
             pending: Mutex::new(None), cache: Arc::new(Mutex::new(cache::State::default())),
             scan: Arc::new(AsyncMutex::new(())), upload: AsyncMutex::new(()),
             probe: Arc::new(AsyncMutex::new(())), download: Arc::new(AsyncMutex::new(())),
-            repair_generation: Arc::new(AtomicU64::new(0)), warm_generation: Arc::new(AtomicU64::new(0)),
-            cancel: CancellationToken::new(),
+            broadcasting: AtomicBool::new(false),
+            repair_stop: Mutex::new(cancel.child_token()),
+            warm_stop: Mutex::new(cancel.child_token()),
+            warm_generation: Arc::new(AtomicU64::new(0)),
+            cancel,
         }));
         if tokio::runtime::Handle::try_current().is_ok() {
             library.scan_storage(false);
@@ -293,6 +299,7 @@ impl Library {
     pub fn refresh_tools(&self) {
         let tools = tools_status(&self.0.layout.data, &self.0.layout.tools);
         *self.0.tools.lock().unwrap() = tools;
+        self.0.cache.lock().unwrap().preview_retry.clear();
         self.notify();
         self.schedule_repair();
     }
@@ -320,12 +327,29 @@ impl Library {
         self.change(move |store| store.set_config(&patch)).await?;
         let new = self.config();
         if old["cacheRoot"] != new["cacheRoot"] || old["cacheLimitGb"] != new["cacheLimitGb"] {
+            self.stop_prefetch();
             self.scan_storage(false);
         }
         if old["mediaQuality"] != new["mediaQuality"] || old["mediaFps"] != new["mediaFps"] {
             self.0.cache.lock().unwrap().resolved.clear();
         }
         Ok(())
+    }
+
+    /// Called on engine status transitions. An unchanged state is a single
+    /// atomic read, even while a large collection is being indexed.
+    pub fn set_broadcast_active(&self, active: bool) {
+        let busy = &self.0.broadcasting;
+        if busy.load(Ordering::Acquire) == active || busy.swap(active, Ordering::AcqRel) == active {
+            return;
+        }
+        self.schedule_repair();
+        if active {
+            self.stop_prefetch();
+            if self.0.cache.lock().unwrap().playing.is_some() { self.warm_queue(); }
+        } else {
+            self.scan_storage(false);
+        }
     }
 
     pub fn set_playing(&self, id: Option<String>) {
@@ -349,7 +373,7 @@ impl Library {
             let library = self.clone();
             tokio::spawn(async move { library.drop_uploads(&[item]).await; });
         }
-        if active { self.warm_queue(); } else { self.scan_storage(false); }
+        if active { self.warm_queue(); } else { self.stop_prefetch(); }
     }
 
     async fn add(&self, active: String, items: Vec<Value>) -> Result<Value> {
@@ -512,10 +536,13 @@ impl Library {
                     Ok(removed)
                 }).await?;
                 self.drop_uploads(&removed).await;
+                self.schedule_repair();
                 self.warm_queue();
                 Ok(self.status())
             }
             ("POST", "/api/cache/clear") => {
+                self.stop_prefetch();
+                let _download = self.0.download.lock().await;
                 self.refresh_storage(true).await?;
                 Ok(self.status())
             }

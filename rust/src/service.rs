@@ -236,6 +236,7 @@ impl Service{
                         let state=app.engine().status();
                         app.0.delivery.on_engine_status(state.clone());
                         let active=state["currentId"].as_str().filter(|s|!s.is_empty());
+                        app.library().set_broadcast_active(state["running"]==true);
                         app.library().set_playing(active.map(str::to_owned));
                         match msg{
                             Ok(Event::Advanced(id))=>{

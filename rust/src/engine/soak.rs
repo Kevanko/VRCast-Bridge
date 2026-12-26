@@ -551,3 +551,109 @@ pub(super) async fn stall() -> Result<()> {
     server.abort();
     Ok(())
 }
+
+/// Delay reads on a known loopback connection only. RTSP viewer sockets go
+/// directly to the second server, independent of the publishing connection.
+async fn delayed_loopback(
+    port: u16, blocked: Arc<AtomicBool>,
+) -> Result<(u16, AbortOnDropHandle<()>)> {
+    let proxy = tokio::net::TcpSocket::new_v4()?;
+    proxy.set_recv_buffer_size(16_384)?;
+    proxy.bind(([127,0,0,1],0).into())?;
+    let listener = proxy.listen(8)?;
+    let local = listener.local_addr()?.port();
+    let task = tokio::spawn(async move {
+        while let Ok((mut from, _)) = listener.accept().await {
+            let blocked = blocked.clone();
+            tokio::spawn(async move {
+                let Ok(mut to) = tokio::net::TcpStream::connect(("127.0.0.1", port)).await else { return; };
+                let (mut client,mut replies) = from.split();
+                let (mut responses,mut send) = to.split();
+                let upstream = async {
+                    let mut data = [0;16_384];
+                    loop {
+                        while blocked.load(Ordering::Relaxed) { sleep(Duration::from_millis(10)).await; }
+                        let n = client.read(&mut data).await?;
+                        if n == 0 { break; }
+                        send.write_all(&data[..n]).await?;
+                    }
+                    Ok::<_,std::io::Error>(())
+                };
+                tokio::select! {
+                    _ = upstream => {},
+                    _ = tokio::io::copy(&mut responses, &mut replies) => {},
+                };
+            });
+        }
+    });
+    Ok((local,AbortOnDropHandle::new(task)))
+}
+
+pub(super) async fn remote() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let tools = Tools { data:dir.path().to_path_buf(),directory:dir.path().join("tools") };
+    let file = dir.path().join("original.mp4");
+    synthesize(&tools,&file).await?;
+    let long = dir.path().join("loop.mp4");
+    let mut cmd = tools.ffmpeg();
+    cmd.args(["-hide_banner","-loglevel","error","-stream_loop","7","-i"]).arg(&file)
+        .args(["-map","0:v","-map","0:a","-c","copy","-y"]).arg(&long);
+    ensure!(ffmpeg::collect(cmd,None,15).await?.status.success(), "source generation failed");
+    let media = json!({"combinedUrl":long,"cached":true,"hasVideo":true,"hasAudio":true,"duration":48.});
+    let mut sandbox = Sandbox::start(&tools,720,60).await?;
+    let engine = &sandbox.engine;
+    let (port, password, _remote) = output::isolated_server(&tools).await?;
+    let blocked = Arc::new(AtomicBool::new(false));
+    let (route, _proxy) = delayed_loopback(port, blocked.clone()).await?;
+    let playback = format!("rtspt://127.0.0.1:{port}/live");
+    sandbox.config["outputMode"] = json!("remote");
+    sandbox.config["remoteBindAddress"] = json!("127.0.0.1");
+    sandbox.config["remoteBudgetKbps"] = json!(7500);
+    sandbox.config["remotePushUrl"] = json!(format!("rtsp://vrcast:{password}@127.0.0.1:{route}/live"));
+    sandbox.config["remotePlaybackUrl"] = json!(&playback);
+    engine.configure(sandbox.config.clone()).await?;
+    engine.play("loop".into(),media,0.).await?;
+    let started = wait_for(engine, "own server publishing",10, |v|
+        v["rtsp"]["remote"]["live"] == true && v["performance"]["outputProfile"]["bitrateKbps"] == 4800
+    ).await?;
+    ensure!(started["rtsp"]["remote"]["url"] == playback && !started.to_string().contains(&password));
+    let hls = AbortOnDropHandle::new(tokio::spawn(Observer::watch(sandbox.base.clone(),14)));
+    let viewer = AbortOnDropHandle::new(tokio::spawn(Viewer::read(
+        tools.clone(),sandbox.rtsp.clone(),"tcp",12,Instant::now(),
+    )));
+    // Give the original receiver enough time to consume a complete GOP.
+    sleep(Duration::from_secs(2)).await;
+    let at = Instant::now();
+    blocked.store(true,Ordering::Relaxed);
+    let reduced = wait_for(engine, "server rate reduction",14, |v|
+        v["performance"]["outputProfile"]["bitrateKbps"].as_u64().is_some_and(|r| r < 4800)
+    ).await;
+    blocked.store(false,Ordering::Relaxed);
+    let seconds = at.elapsed().as_secs_f64();
+    let reduced = reduced?;
+    let rate = &reduced["performance"]["outputProfile"]["bitrateKbps"];
+    ensure!(*rate == 3360 && reduced["rtsp"]["live"] == true && reduced["stream"]["ready"] == true);
+    let healthy = wait_for(engine,"server recovery",10,|v|
+        v["rtsp"]["remote"]["live"] == true && v["performance"]["remoteBacklogSec"].as_f64().is_some_and(|s|s < 0.1)
+    ).await?;
+    let peer = Viewer::read(tools.clone(),format!("rtsp://127.0.0.1:{port}/live"),"tcp",4,Instant::now()).await?;
+    peer.describe("remote_recovered");
+    peer.check(4)?;
+    let local = viewer.await??;
+    local.describe("local_during_pressure");
+    local.check(12)?;
+    let hls = hls.await??;
+    hls.detail("remote_pressure");
+    hls.cadence("remote_pressure",60)?;
+    ensure!(healthy["performance"]["quality"]["freezes"] == 0);
+    // Selecting another delivery method must immediately forget this
+    // publisher's temporary rate cap without mutating user quality settings.
+    sandbox.config["outputMode"] = json!("local");
+    engine.configure(sandbox.config.clone()).await?;
+    wait_for(engine,"switch to local",8,|v|
+        v["rtsp"]["remote"].is_null() && v["performance"]["outputProfile"]["bitrateKbps"] == 4800
+    ).await?;
+    println!("UPLINK 4800 -> {rate} -> 4800 blocked_s={seconds:.2} local + remote viewers verified");
+    sandbox.close().await?;
+    Ok(())
+}

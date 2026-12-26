@@ -101,6 +101,7 @@ impl Render for Bridge {
 }
 
 fn main() -> anyhow::Result<()> {
+    if vrcast_bridge::update::startup()?{return Ok(());}
     #[cfg(feature="qa")]
     if std::env::args().any(|arg|arg=="--pipeline-probe"){probe::require_disposable_profile()?;}
     #[cfg(feature="qa")]
@@ -135,7 +136,10 @@ fn main() -> anyhow::Result<()> {
                 move |window, cx| cx.new(|cx| Bridge::new(window,cx,desktop)),
             );
             cx.spawn(async move |cx| match opening.await {
-                Ok(_) => cx.update(|cx| cx.activate(true)),
+                Ok(_) => cx.update(|cx|{
+                    vrcast_bridge::update::window_ready();
+                    cx.activate(true);
+                }),
                 Err(error) => {
                     *result.borrow_mut() = Err(error.into());
                     cx.update(|cx| cx.quit());

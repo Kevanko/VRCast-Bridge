@@ -1,0 +1,233 @@
+//! Windows updates. Desktop control is exclusive to the local GPUI service.
+//! Checking downloads only metadata. Binary transfer and handoff need a click.
+mod activation;
+mod bundle;
+mod download;
+mod release;
+mod trust;
+
+use anyhow::{Result, bail, ensure};
+use release::Candidate;
+use serde_json::{Value, json};
+use std::{
+    path::PathBuf, sync::{Arc, Mutex}, time::Duration,
+};
+use tokio::sync::broadcast;
+use tokio_util::sync::CancellationToken;
+
+// Keep this as a byte array rather than a pointer: WinTrust must cover the
+// actual bundle, and the loader parses the same span before starting the EXE.
+#[cfg(windows)]
+#[used]
+#[unsafe(link_section = ".vrcast")]
+static NATIVE_BUNDLE: [u8; include_bytes!(concat!(env!("OUT_DIR"), "/native-bundle.bin")).len()] =
+    *include_bytes!(concat!(env!("OUT_DIR"), "/native-bundle.bin"));
+
+/// Call before initializing the UI. True means this invocation was a launcher.
+pub fn startup() -> Result<bool> {
+    #[cfg(windows)]
+    std::hint::black_box(&NATIVE_BUNDLE);
+    activation::startup()
+}
+
+/// Called from the successful GPUI window-open callback.
+pub fn window_ready() { activation::window_ready(); }
+
+struct State {
+    status: Value,
+    available: Option<Candidate>,
+}
+
+fn empty() -> Value {
+    json!({"checked":false, "checking":false, "available":false, "version":"", "ready":false,
+        "notes":"", "error":"", "percent":0,"doneMb":0,"totalMb":0,"assetSize":0,
+        "installing":false,"swapReady":false})
+}
+
+struct Inner {
+    data: PathBuf,
+    source: Option<activation::Install>,
+    state: Mutex<State>,
+    operation: tokio::sync::Mutex<()>,
+    changed: broadcast::Sender<()>,
+    stop: CancellationToken,
+}
+
+impl Drop for Inner { fn drop(&mut self) { self.stop.cancel(); } }
+
+#[derive(Clone)]
+pub struct Updater(Arc<Inner>);
+
+fn mb(n: u64) -> u64 { (n + 524288) / 1048576 }
+
+impl Updater {
+    pub fn new(data: PathBuf) -> Self {
+        activation::service_ready();
+        let update = Self(Arc::new(Inner {
+            data, source: activation::active(),
+            state:Mutex::new(State { status:empty(), available:None }),
+            operation:tokio::sync::Mutex::new(()),
+            changed:broadcast::channel(8).0,
+            stop:CancellationToken::new(),
+        }));
+        if update.0.source.is_some() {
+            let weak = Arc::downgrade(&update.0);
+            let stop = update.0.stop.clone();
+            tokio::spawn(async move {
+                let mut delay = 8;
+                loop {
+                    tokio::select! {
+                        _ = stop.cancelled() => return,
+                        _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
+                    }
+                    let Some(inner) = weak.upgrade() else { return };
+                    let update = Self(inner);
+                    let status = update.status();
+                    if status["available"] == true { return; }
+                    if delay == 8 && status["checked"] == true {
+                        delay = if status["error"] == "" { 21600 } else { 600 };
+                        continue;
+                    }
+                    let result = update.request("POST", "/api/update/check").await;
+                    delay = if result.is_ok() { 21600 } else { 600 };
+                }
+            });
+        }
+        update
+    }
+
+    pub fn status(&self) -> Value { self.0.state.lock().unwrap().status.clone() }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<()> { self.0.changed.subscribe() }
+
+    pub fn shutdown(&self) { self.0.stop.cancel(); }
+
+    fn set(&self, edit: impl FnOnce(&mut State)) {
+        let mut state = self.0.state.lock().unwrap();
+        edit(&mut state);
+        drop(state);
+        let _ = self.0.changed.send(());
+    }
+
+    async fn discover(&self, client: &reqwest::Client) -> Result<()> {
+        self.set(|s| {
+            s.status["checking"] = true.into();
+            s.status["error"] = "".into();
+        });
+        let result = tokio::select! {
+            _ = self.0.stop.cancelled() => bail!("Приложение закрывается."),
+            result = release::latest(client) => result?,
+        };
+        self.set(move |s| {
+            s.status = empty();
+            s.status["checked"] = true.into();
+            if let Some(item) = &result {
+                s.status["available"] = true.into();
+                s.status["version"] = item.version.clone().into();
+                s.status["notes"] = item.notes.clone().into();
+                s.status["assetSize"] = item.length.into();
+                s.status["totalMb"] = mb(item.length).into();
+            }
+            s.available = result;
+        });
+        Ok(())
+    }
+
+    fn progress(&self, bytes: u64, total: u64) {
+        let percent = (bytes * 100 / total).min(99);
+        let done = mb(bytes);
+        let mut state = self.0.state.lock().unwrap();
+        if state.status["percent"] == percent && state.status["doneMb"] == done { return; }
+        state.status["percent"] = percent.into();
+        state.status["doneMb"] = done.into();
+        drop(state);
+        let _ = self.0.changed.send(());
+    }
+
+    async fn apply(&self, client: &reqwest::Client, installed: activation::Install) -> Result<()> {
+        if self.0.state.lock().unwrap().available.is_none() {
+            self.discover(client).await?;
+        }
+        let item = self.0.state.lock().unwrap().available.clone()
+            .ok_or_else(|| anyhow::anyhow!("Обновлений нет."))?;
+        self.set(|s| {
+            s.status["installing"] = true.into();
+            s.status["error"] = "".into();
+        });
+        let path = tokio::select! {
+            _ = self.0.stop.cancelled() => bail!("Приложение закрывается."),
+            path = download::receive(client, &self.0.data, &item, |n| self.progress(n, item.length)) => path?,
+        };
+        let stop = self.0.stop.clone();
+        tokio::task::spawn_blocking(move || {
+            ensure!(!stop.is_cancelled(), "Приложение закрывается.");
+            installed.prepare(&path, &item)?;
+            // This is the digest-specific staging copy, never the older
+            // launcher's update file or any other content in this directory.
+            let _ = std::fs::remove_file(path);
+            anyhow::Ok(())
+        }).await??;
+        self.set(|s| {
+            s.status["percent"] = 100.into();
+            s.status["ready"] = true.into();
+            s.status["swapReady"] = true.into();
+        });
+        Ok(())
+    }
+
+    async fn action(&self, apply: bool) -> Result<Value> {
+        let Some(installed) = self.0.source.clone() else {
+            bail!("Автообновление доступно в установленной версии Windows.");
+        };
+        let client = release::client()?;
+        if apply {
+            self.apply(&client, installed).await?;
+        } else {
+            self.discover(&client).await?;
+        }
+        Ok(json!({"update":self.status(),"restart":apply}))
+    }
+
+    pub async fn request(&self, method: &str, path: &str) -> Result<Value> {
+        ensure!(method == "POST" && matches!(path, "/api/update/check" | "/api/update/apply"),
+            "Неизвестная команда обновления.");
+        ensure!(!self.0.stop.is_cancelled(), "Приложение закрывается.");
+        let Ok(_guard) = self.0.operation.try_lock() else {
+            bail!("Дождитесь окончания текущей проверки обновления.");
+        };
+        ensure!(self.status()["swapReady"] != true, "Обновление уже подготовлено.");
+        let result = self.action(path == "/api/update/apply").await;
+        if let Err(error) = &result {
+            self.set(|s| {
+                s.status["checked"] = true.into();
+                for key in ["installing", "ready", "checking", "swapReady"] {
+                    s.status[key] = false.into();
+                }
+                s.status["error"] = error.to_string().into();
+            });
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn checks_are_disabled_in_development_and_offline_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = Updater::new(dir.path().to_path_buf());
+        let mut events = app.subscribe();
+        assert_eq!(app.status(), empty());
+        assert!(app.request("POST", "/api/update/check").await.is_err());
+        assert!(events.try_recv().is_ok());
+        assert!(app.request("POST", "/api/update/apply").await.is_err());
+        assert!(app.request("GET", "/api/update/check").await.is_err());
+        assert!(app.request("POST", "/api/update/apply-script").await.is_err());
+        assert_eq!(app.status()["installing"], false);
+        assert_eq!(app.status()["swapReady"], false);
+        assert!(!dir.path().join("update").exists());
+        app.shutdown();
+    }
+}

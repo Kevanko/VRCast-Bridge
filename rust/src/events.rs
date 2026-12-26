@@ -303,7 +303,9 @@ impl Bridge{
         }
         let (prefix,key)=id.split_once(':').unwrap_or(("",id));
         match id{
-            "outside"|"closeSettings"|"closeLogs"|"confirmCancel"|"addDialogClose"|"updateLater"=>self.dismiss(),
+            "outside"|"closeSettings"|"closeLogs"|"confirmCancel"|"addDialogClose"=>self.dismiss(),
+            "updateLater"=>{self.ui.prefs.snooze_until=chrono::Utc::now().timestamp()+86400;self.dismiss();}
+            "updateSkip"=>{self.ui.prefs.skip_version=string(&self.ui.status["update"]["version"],"").to_owned();self.dismiss();}
             "openSettings"|"manageServers"|"untrustedHelp"|"openMuteSettings"=>{
                 if id=="untrustedHelp"{self.ui.section="setHelp".into();}
                 if id=="manageServers"{self.ui.section="setNet".into();}
@@ -319,7 +321,7 @@ impl Bridge{
             "saveReport"=>self.post("/api/report",json!({"lang":self.ui.prefs.lang})),
             "checkUpdate"=>self.post("/api/update/check",json!({})),
             "updateButton"=>self.ui.open(Panel::Update),
-            "applyUpdate"=>self.post("/api/update/apply",json!({})),
+            "applyUpdate"|"updateNow" if !self.ui.running()=>self.post("/api/update/apply",json!({})),
             "queueTab"=>{
                 if self.ui.tab==Tab::Screen && !self.ui.running(){self.replace_image(None,cx);}
                 self.ui.tab=Tab::Queue;

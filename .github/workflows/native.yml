@@ -226,6 +226,9 @@ jobs:
       - name: Native private and on-air preview
         if: always() && steps.media.outcome == 'success'
         run: cargo test --locked --lib engine::tests::preview_pipeline -- --ignored --nocapture
+      - name: Own server publishing under link pressure
+        if: always() && steps.media.outcome == 'success'
+        run: cargo test --locked --lib engine::tests::remote_pipeline -- --ignored --nocapture
       - name: Local synthetic X11 surface
         if: always() && steps.media.outcome == 'success'
         run: VRCAST_NO_GPU=0 xvfb-run -a -s '-screen 0 1280x720x24' cargo test --locked --lib engine::tests::desktop::x11_capture_pipeline -- --ignored --nocapture

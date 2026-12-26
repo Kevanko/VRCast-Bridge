@@ -56,6 +56,27 @@ fn old_profile_keeps_its_route_and_bitrate_level() {
 }
 
 #[tokio::test]
+async fn repeated_broadcast_events_do_not_restart_background_jobs() {
+    let dir = fixture();
+    let app = open(&dir);
+    let existing = app.0.repair_stop.lock().unwrap().clone();
+    let old_download = app.0.warm_stop.lock().unwrap().clone();
+    app.set_broadcast_active(true);
+    assert!(existing.is_cancelled() && old_download.is_cancelled());
+    let next = app.0.warm_stop.lock().unwrap().clone();
+    let generation = app.0.warm_generation.load(Ordering::Acquire);
+    for _ in 0..10_000 { app.set_broadcast_active(true); }
+    assert!(!next.is_cancelled());
+    assert_eq!(app.0.warm_generation.load(Ordering::Acquire), generation);
+    app.set_broadcast_active(false);
+    let repairs = app.0.repair_stop.lock().unwrap().clone();
+    for _ in 0..10_000 { app.set_broadcast_active(false); }
+    assert!(!repairs.is_cancelled());
+    drop(app);
+    assert!(repairs.is_cancelled() && next.is_cancelled());
+}
+
+#[tokio::test]
 async fn partial_settings_do_not_reset_capture_or_accept_bad_values() {
     let dir = fixture();
     let app = open(&dir);
@@ -705,4 +726,171 @@ async fn profile_0626_interop() {
     }
     assert_eq!(app.queue()[2]["id"], "local-film");
     assert!(!app.status().to_string().contains("editor-only"));
+}
+
+fn previous_profile(mode: &str, language: &str, scale: &str, font: &str, theme: &str) -> TempDir {
+    let dir = fixture();
+    for folder in ["collections", "WebView2", "logs", "uploads", "tools", "runtime/0.61.6/tools", "thumbs"] {
+        fs::create_dir_all(dir.path().join(folder)).unwrap();
+    }
+    let ids = [storage::id(), storage::id(), storage::id()];
+    profile(&dir, "config.json", json!({
+        "outputMode": mode, "deliveryAuto": false, "activeServerId": "studio",
+        "uiLang":language, "uiScale":scale, "uiFont":font, "theme":theme,
+        "routeAuto":true, "remoteBindAddress":"192.0.2.14", "remoteBindName":"Adapter",
+        "loopMode":"all", "videoBitrate":8000, "captureMode":"region", "regionX":-1920,
+        "regionY":35, "regionWidth":1920, "regionHeight":1080, "audioMode":"process",
+        "audioProcessId":"5678", "tunnelProvider":"cloudflare", "port":4817, "deviceName":"Студия",
+        "accessPin":"0014", "pairedPhones":[{"hash":"sync-fixture","kind":"phone","name":"Пульт","id":"p"}],
+        "servers":[{"id":"studio","host":"staging.invalid","publishKey":"sync-fixture"}],
+        "extension": {"layout":1}
+    }));
+    profile(&dir, "collections/index.json", json!({"order":ids,"active":ids[1],"schemaExtension":{"field":9}}));
+    for (i, id) in ids.iter().enumerate() {
+        let mut item = row(i);
+        item["extraField"] = json!("private-extension");
+        let doc = json!({"id":id,"name":["Основная","Экран и видео","Плейлист №2 🎥"][i],
+            "createdAt":"2026-01-02T03:04:05.000Z","updatedAt":"2026-10-25T02:11:35.000Z",
+            "loopMode":["one","all","once"][i],"items":[item, row(5+i)],"customField":"retained"});
+        profile(&dir, &format!("collections/{id}.json"), doc);
+    }
+    for file in ["WebView2/preferences", "logs/launcher.log", "uploads/0123abcd-movie.mp4",
+        "tools/stub", "runtime/0.61.6/tools/stub", "thumbs/fixture.jpg", "media-info.json",
+        "queue.json.migrated", "templates.json.migrated", "collections/notes.json"]
+    {
+        fs::write(dir.path().join(file), b"unchanged").unwrap();
+    }
+    dir
+}
+
+#[tokio::test]
+async fn upgrade_0626_all_delivery_profiles_keeps_ui_queues_routes_and_original_bytes() {
+    for (mode, lang, scale, font, theme) in [
+        ("local","auto","1","","midnight"), ("tunnel","ru","1.2","comfortaa","matrix"),
+        ("remote","en","0.9","serif","minimal-light"),
+    ] {
+        let dir = previous_profile(mode, lang, scale, font, theme);
+        let root = dir.path();
+        let recovery = root.join("recovery/0.62.x");
+        let index = disk_value(root.join("collections/index.json"));
+        let ids = index["order"].as_array().unwrap().iter().map(|id| id.as_str().unwrap()).collect::<Vec<_>>();
+        let mut paths = vec!["config.json".to_owned(), "collections/index.json".to_owned()];
+        paths.extend(ids.iter().map(|id| format!("collections/{id}.json")));
+        let original = paths.iter().map(|name| fs::read(root.join(name)).unwrap()).collect::<Vec<_>>();
+        for _ in 0..2 {
+            let app = open(&dir);
+            assert_eq!(app.queue().len(), 2);
+            let config = app.status()["config"].clone();
+            assert_eq!(config["outputMode"], mode);
+            assert_eq!(config["uiLang"], lang);
+            assert_eq!(config["theme"], theme);
+            assert_eq!(config["uiFont"], font);
+            assert_eq!(config["uiScale"].as_f64(), scale.parse::<f64>().ok());
+            assert_eq!(config["remoteBindAddress"], "192.0.2.14");
+            assert_eq!(config["regionX"], -1920);
+            assert_eq!(config["audioProcessId"], "5678");
+            assert_eq!(app.snapshot().active(), ids[1]);
+            assert!(!app.status().to_string().contains("sync-fixture"));
+            assert!(!app.status().to_string().contains("private-extension"));
+            app.configure(json!({"uiLang":lang,"uiScale":scale,"uiFont":font,"theme":theme})).await.unwrap();
+            assert!(!root.join("recovery").exists());
+            for (file, bytes) in paths.iter().zip(&original) {
+                assert_eq!(&fs::read(root.join(file)).unwrap(), bytes);
+            }
+        }
+        let app = open(&dir);
+        call(&app, "POST", "/api/queue/move", json!({"id":"id-1","to":1})).await;
+        let changed = disk_value(root.join(&paths[3]));
+        assert_eq!(changed["items"][1]["extraField"], "private-extension");
+        assert_eq!(changed["customField"], "retained");
+        assert!(!app.status().to_string().contains("private-extension"));
+        app.configure(json!({"mediaVolume":0.5})).await.unwrap();
+        for (i, loop_mode) in [(0,"one"), (2,"once"), (1,"all")] {
+            call(&app, "POST", &format!("/api/collections/{}/activate", ids[i]), Value::Null).await;
+            assert_eq!(app.config()["loopMode"], loop_mode);
+            assert_eq!(app.queue().len(), 2);
+        }
+        drop(app);
+        let reopened = open(&dir);
+        assert_eq!(reopened.queue()[1]["id"], "id-1");
+        assert_eq!(reopened.config()["extension"]["layout"], 1);
+        assert_eq!(reopened.config()["servers"][0]["publishKey"], "sync-fixture");
+        assert_eq!(reopened.config()["pairedPhones"][0]["hash"], "sync-fixture");
+        assert_eq!(disk_value(root.join("collections/index.json")), index);
+        reopened.configure(json!({"uiLang":"auto", "videoBitrate":2500})).await.unwrap();
+        for (file, bytes) in paths.iter().zip(&original) {
+            assert_eq!(&fs::read(recovery.join(file)).unwrap(), bytes);
+        }
+        assert_eq!(fs::read_dir(root.join("recovery")).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(&recovery).unwrap().count(), 3);
+        assert_eq!(fs::read_dir(recovery.join("collections")).unwrap().count(), 4);
+        for file in ["WebView2/preferences", "logs/launcher.log", "uploads/0123abcd-movie.mp4",
+            "tools/stub", "runtime/0.61.6/tools/stub", "thumbs/fixture.jpg", "media-info.json",
+            "queue.json.migrated", "templates.json.migrated", "collections/notes.json"]
+        {
+            assert_eq!(fs::read(root.join(file)).unwrap(), b"unchanged");
+            assert!(!recovery.join(file).exists());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(recovery.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+            assert_eq!(recovery.join("config.json").metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        #[cfg(windows)]
+        {
+            private_windows::verify(&root.join("recovery")).unwrap();
+            private_windows::verify(&recovery).unwrap();
+            private_windows::verify(&recovery.join("collections")).unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn newly_created_profile_is_not_its_own_legacy_backup() {
+    let dir = fixture();
+    for i in 0..3 {
+        let app = open(&dir);
+        app.configure(json!({"mediaVolume":0.3 + i as f64})).await.unwrap();
+        call(&app, "POST", "/api/queue/import", json!([row(i)])).await;
+    }
+    assert_eq!(open(&dir).queue().len(), 3);
+    assert!(!dir.path().join("recovery").exists());
+}
+
+#[tokio::test]
+async fn failed_private_snapshot_does_not_modify_the_source_profile() {
+    let dir = previous_profile("remote", "en", "1.1", "mono", "night");
+    let file = dir.path().join("config.json");
+    let raw = fs::read(&file).unwrap();
+    let app = open(&dir);
+    let config = app.config();
+    let queue = app.queue();
+    let obstacle = dir.path().join("recovery");
+    fs::write(&obstacle, b"unrelated").unwrap();
+    assert!(app.configure(json!({"uiScale":1.2})).await.is_err());
+    assert!(app.request("DELETE", "/api/queue", Value::Null).await.is_err());
+    assert_eq!(app.config(), config);
+    assert!(Arc::ptr_eq(&app.queue(), &queue));
+    assert_eq!(fs::read(&file).unwrap(), raw);
+    assert_eq!(fs::read(&obstacle).unwrap(), b"unrelated");
+    fs::remove_file(obstacle).unwrap();
+    app.configure(json!({"uiScale":1.2})).await.unwrap();
+    assert_eq!(fs::read(dir.path().join("recovery/0.62.x/config.json")).unwrap(), raw);
+}
+
+#[tokio::test]
+async fn first_action_deleting_active_list_preserves_removed_document_and_order() {
+    let dir = previous_profile("local", "ru", "1", "", "night");
+    let app = open(&dir);
+    let id = app.snapshot().active().to_owned();
+    let path = format!("collections/{id}.json");
+    let file = dir.path().join(&path);
+    let raw = fs::read(&file).unwrap();
+    let index = fs::read(dir.path().join("collections/index.json")).unwrap();
+    call(&app, "DELETE", &format!("/api/collections/{id}"), Value::Null).await;
+    assert!(!file.exists());
+    let saved = dir.path().join("recovery/0.62.x");
+    assert_eq!(fs::read(saved.join(&path)).unwrap(), raw);
+    assert_eq!(fs::read(saved.join("collections/index.json")).unwrap(), index);
 }

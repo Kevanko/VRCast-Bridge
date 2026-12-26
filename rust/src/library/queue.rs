@@ -104,6 +104,9 @@ pub(super) fn normalize(raw: &Value, fresh: bool) -> Option<Value> {
         "unavailable": missing || (raw["unavailable"] == true && raw["missing"] != true),
         "probed": raw["probed"] == true, "missing": missing
     });
+    if !fresh && local && raw["hasPicture"].is_boolean() {
+        entry["hasPicture"] = raw["hasPicture"].clone();
+    }
     if let Some(q) = raw["search"].as_str().filter(|s| !s.is_empty()) {
         entry["search"] = json!(truncate(q, 300));
     }
@@ -157,7 +160,7 @@ pub(super) fn with_extensions(mut prior: Value, doc: &Value) -> Option<Value> {
         let Some(id) = fields.remove("id").and_then(|v| v.as_str().map(str::to_owned)) else { continue };
         let source = fields.remove("sourceUrl")?;
         fields.retain(|name, _| !matches!(name.as_str(),
-            "title" | "thumbnail" | "duration" | "local" | "hasVideo" | "hasAudio" |
+            "title" | "thumbnail" | "duration" | "local" | "hasVideo" | "hasAudio" | "hasPicture" |
             "videoCodec" | "audioCodec" | "unavailable" | "probed" | "missing" |
             "direct" | "live" | "anime" | "search" | "foundUrl" | "audioTrack" |
             "subtitle" | "subStyle" | "audioTracks" | "subTracks"));

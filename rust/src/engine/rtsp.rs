@@ -373,7 +373,21 @@ async fn publish(endpoint: &Endpoint, input: &mut Receiver<Bytes>, state: &State
         // permanent AV skew in the viewer.
         let relative = Duration::from_secs_f64((last_pts - origin).max(0) as f64 / TICKS as f64);
         track.sender_report(&mut out, time, wall + relative);
-        timeout(Duration::from_secs(4), writer.write_all(&out)).await??;
+        // A fully blocked socket cannot reach the periodic backlog sample.
+        // Record the stall while the original write is still pending. Pin
+        // that future so a partially written RTP packet is never duplicated.
+        let write = writer.write_all(&out);
+        tokio::pin!(write);
+        match timeout(Duration::from_millis(650), &mut write).await {
+            Ok(result) => result?,
+            Err(_) => {
+                update(state, |s| {
+                    s.backlog = input.len() as f64 / units_per_second;
+                    s.congestion += 1;
+                });
+                timeout(Duration::from_millis(3350), &mut write).await??;
+            }
+        }
         if measured.elapsed() >= Duration::from_millis(500) {
             measured = Instant::now();
             let span = (last_pts - sampled_pts) as f64 / TICKS as f64;

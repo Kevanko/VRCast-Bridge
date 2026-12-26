@@ -74,6 +74,7 @@ pub(super) struct State {
     pub downloading: HashMap<String, String>,
     pub backoff: HashMap<String, (u8, Instant)>,
     pub resolved: HashMap<String, (Instant, Value)>,
+    pub preview_retry: HashMap<String, Instant>,
 }
 
 impl State {
@@ -102,9 +103,25 @@ impl State {
     }
 
     pub fn failed(&mut self, key: &str) {
+        if self.backoff.len() >= 512 {
+            self.backoff.retain(|_, (_, retry)| *retry > Instant::now());
+            if self.backoff.len() >= 512
+                && let Some(oldest) = self.backoff.iter().min_by_key(|(_, (_, at))| *at).map(|(key, _)| key.clone())
+            {
+                self.backoff.remove(&oldest);
+            }
+        }
         let tries = self.backoff.get(key).map(|p| p.0).unwrap_or_default().saturating_add(1);
         let minutes = match tries { 1 => 5, 2 => 30, _ => 120 };
         self.backoff.insert(key.to_owned(), (tries, Instant::now() + Duration::from_secs(60 * minutes)));
+    }
+
+    pub fn preview_failed(&mut self, id: &str) {
+        let now = Instant::now();
+        if self.preview_retry.len() >= 4096 { self.preview_retry.retain(|_, until| *until > now); }
+        if self.preview_retry.len() < 4096 {
+            self.preview_retry.insert(id.to_owned(), now + Duration::from_secs(600));
+        }
     }
 
     pub fn remember(&mut self, key: String, value: Value) {
