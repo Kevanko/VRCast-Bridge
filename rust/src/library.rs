@@ -194,6 +194,7 @@ struct Shared {
     next_generation: AtomicU64,
     cache: Arc<Mutex<cache::State>>,
     scan: Arc<AsyncMutex<()>>,
+    scan_stop: Mutex<CancellationToken>,
     upload: AsyncMutex<()>,
     probe: Arc<AsyncMutex<()>>,
     download: Arc<AsyncMutex<()>>,
@@ -212,6 +213,30 @@ impl Drop for Shared {
 
 #[derive(Clone)]
 pub struct Library(Arc<Shared>);
+
+#[derive(Clone, Copy)]
+enum Reply {
+    Complete,
+    Service,
+}
+
+impl Reply {
+    fn status(self, lib: &Library) -> Value {
+        match self {
+            Self::Complete => lib.status(),
+            // Service::library_request replaces a top-level status after
+            // applying player changes, so do not allocate its queue twice.
+            Self::Service => json!({"queue":null, "config":null}),
+        }
+    }
+
+    fn nested(self, lib: &Library, snap: &Snapshot) -> Value {
+        match self {
+            Self::Complete => lib.status_for(snap),
+            Self::Service => Value::Null,
+        }
+    }
+}
 
 impl Library {
     pub fn open(data_dir: PathBuf, tools_dir: PathBuf) -> Result<Self> {
@@ -239,7 +264,8 @@ impl Library {
             inspecting: Semaphore::new(2),
             resolving: std::array::from_fn(|_| AsyncMutex::new(())),
             next_watch: Mutex::new(None), next_generation: AtomicU64::new(0),
-            scan: Arc::new(AsyncMutex::new(())), upload: AsyncMutex::new(()),
+            scan: Arc::new(AsyncMutex::new(())), scan_stop: Mutex::new(cancel.child_token()),
+            upload: AsyncMutex::new(()),
             probe: Arc::new(AsyncMutex::new(())), download: Arc::new(AsyncMutex::new(())),
             broadcasting: AtomicBool::new(false),
             repair_stop: Mutex::new(cancel.child_token()),
@@ -386,10 +412,10 @@ impl Library {
         status
     }
 
-    fn added(&self, value: Value) -> Value {
+    fn added(&self, value: Value, reply: Reply) -> Value {
         let mut response = json!({});
         response["added"] = value;
-        response["status"] = self.status();
+        response["status"] = reply.nested(self, &self.snapshot());
         response
     }
 
@@ -452,6 +478,9 @@ impl Library {
         let new = self.config();
         if old["cacheRoot"] != new["cacheRoot"] || old["cacheLimitGb"] != new["cacheLimitGb"] {
             self.stop_prefetch();
+            if old["cacheRoot"] != new["cacheRoot"] {
+                self.0.cache.lock().unwrap().set_disk(cache::Disk::default());
+            }
             self.scan_storage(false);
         }
         let quality = old["mediaQuality"] != new["mediaQuality"] || old["mediaFps"] != new["mediaFps"];
@@ -507,7 +536,7 @@ impl Library {
         if active { self.warm_queue(); } else { self.stop_prefetch(); }
     }
 
-    async fn add(&self, active: String, items: Vec<Value>) -> Result<Value> {
+    async fn add(&self, active: String, items: Vec<Value>, reply: Reply) -> Result<Value> {
         let items = self.change(move |store| {
             let first = store.lists.queue.len();
             store.append(items, &active)?;
@@ -515,10 +544,10 @@ impl Library {
         }).await?;
         self.schedule_repair();
         self.warm_queue();
-        Ok(self.added(Value::Array(items)))
+        Ok(self.added(Value::Array(items), reply))
     }
 
-    async fn collections(&self, method: &str, path: &str, body: Value) -> Result<Value> {
+    async fn collections(&self, method: &str, path: &str, body: Value, reply: Reply) -> Result<Value> {
         if method == "GET" && path.is_empty() {
             return Ok(self.collections_view().as_ref().clone());
         }
@@ -567,7 +596,7 @@ impl Library {
         if let Some(queue) = removed { self.drop_uploads(&queue).await; }
         let snap = self.snapshot();
         let mut view = snap.catalog.as_ref().clone();
-        if with_status { view["status"] = self.status_for(&snap); }
+        if with_status { view["status"] = reply.nested(self, &snap); }
         Ok(view)
     }
 
@@ -622,16 +651,22 @@ impl Library {
     }
 
     pub async fn request(&self, method: &str, path: &str, body: Value) -> Result<Value> {
-        self.while_open(self.request_inner(method, path, body)).await
+        self.while_open(self.request_inner(method, path, body, Reply::Complete)).await
     }
 
-    async fn request_inner(&self, method: &str, path: &str, body: Value) -> Result<Value> {
+    /// Internal transport only. The service must fill the status marker
+    /// after adjusting playback, before sending the final public response.
+    pub(crate) async fn request_for_service(&self, method: &str, path: &str, body: Value) -> Result<Value> {
+        self.while_open(self.request_inner(method, path, body, Reply::Service)).await
+    }
+
+    async fn request_inner(&self, method: &str, path: &str, body: Value, reply: Reply) -> Result<Value> {
         let path = path.split('?').next().unwrap_or_default().trim_end_matches('/');
         let active = self.snapshot().active().to_owned();
         match (method, path) {
-            (_, "/api/collections") => self.collections(method, "", body).await,
+            (_, "/api/collections") => self.collections(method, "", body, reply).await,
             (_, path) if path.starts_with("/api/collections/") => {
-                self.collections(method, &path["/api/collections/".len()..], body).await
+                self.collections(method, &path["/api/collections/".len()..], body, reply).await
             }
             ("GET", "/api/queue/export") => Ok(queue::export(&self.snapshot().queue)),
             ("POST", "/api/queue/inspect") => {
@@ -647,13 +682,13 @@ impl Library {
                 ).await.context("Не удалось получить список вовремя.")??;
                 match addition {
                     sources::Addition::Ask(ask) => Ok(json!({"ask": ask})),
-                    sources::Addition::Items(items) => self.add(active, items).await,
+                    sources::Addition::Items(items) => self.add(active, items, reply).await,
                 }
             }
             ("POST", "/api/queue/local") => {
                 let paths = body["paths"].as_array().context("Выберите файлы.")?;
                 let added = media::local_files(&self.0, paths).await?;
-                self.add(active, added).await
+                self.add(active, added, reply).await
             }
             ("POST", "/api/queue/import") => {
                 let count = self.change(move |store| {
@@ -669,7 +704,7 @@ impl Library {
                     Ok(count)
                 }).await?;
                 self.schedule_repair();
-                Ok(self.added(json!(count)))
+                Ok(self.added(json!(count), reply))
             }
             ("POST", "/api/queue/move") => {
                 self.change(move |store| store.edit_queue(|items| {
@@ -679,7 +714,7 @@ impl Library {
                     Ok(())
                 })).await?;
                 self.warm_queue();
-                Ok(self.status())
+                Ok(reply.status(self))
             }
             ("GET" | "POST", path) if path.starts_with("/api/queue/") && path.ends_with("/tracks") => {
                 let id = path.strip_prefix("/api/queue/").and_then(|tail| tail.strip_suffix("/tracks"))
@@ -704,13 +739,13 @@ impl Library {
                 self.drop_uploads(&removed).await;
                 self.schedule_repair();
                 self.warm_queue();
-                Ok(self.status())
+                Ok(reply.status(self))
             }
             ("POST", "/api/cache/clear") => {
                 self.stop_prefetch();
                 let _download = self.0.download.lock().await;
                 self.refresh_storage(true).await?;
-                Ok(self.status())
+                Ok(reply.status(self))
             }
             ("POST", "/api/parsers/check") => {
                 let data = anime::check(&self.0.client).await;
@@ -858,11 +893,18 @@ impl Library {
     pub async fn upload(
         &self, name: &str, content_length: Option<u64>, reader: impl AsyncRead + Unpin,
     ) -> Result<Value> {
-        self.while_open(self.receive_upload(name, content_length, reader)).await
+        self.while_open(self.receive_upload(name, content_length, reader, Reply::Complete)).await
+    }
+
+    /// Phone responses already build a filtered status from the service.
+    pub(crate) async fn upload_for_service(
+        &self, name: &str, content_length: Option<u64>, reader: impl AsyncRead + Unpin,
+    ) -> Result<Value> {
+        self.while_open(self.receive_upload(name, content_length, reader, Reply::Service)).await
     }
 
     async fn receive_upload(
-        &self, name: &str, content_length: Option<u64>, mut reader: impl AsyncRead + Unpin,
+        &self, name: &str, content_length: Option<u64>, mut reader: impl AsyncRead + Unpin, reply: Reply,
     ) -> Result<Value> {
         let _slot = self.0.upload.try_lock().context("Дождитесь окончания загрузки предыдущего файла.")?;
         let active = self.snapshot().active().to_owned();
@@ -906,7 +948,7 @@ impl Library {
             Ok(())
         }).await?;
         self.schedule_repair();
-        Ok(self.added(Value::Array(added)))
+        Ok(self.added(Value::Array(added), reply))
     }
 }
 

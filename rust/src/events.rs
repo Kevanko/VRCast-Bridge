@@ -332,7 +332,6 @@ impl Bridge{
         if SECTIONS.iter().any(|s|s.0==id){
             self.ui.section=id.into();
             self.ui.scroll.remove("panelScroll");
-            if id=="setPhone"{self.request("GET","/api/lan-info",json!({}));}
             return;
         }
         let (prefix,key)=id.split_once(':').unwrap_or(("",id));

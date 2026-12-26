@@ -102,7 +102,9 @@ pub(super) async fn upload<S: Control>(phone: &Phone, device: Device, request: R
     if !valid() { return phone.unauthenticated(); }
     let input = request.into_body().into_data_stream().map_err(io::Error::other);
     let reader = StreamReader::new(input);
-    let write = phone.0.library.upload(&name, length, reader);
+    // The response uses the service's complete status below. Avoid building
+    // a second library snapshot for every upload, especially on long queues.
+    let write = phone.0.library.upload_for_service(&name, length, reader);
     tokio::pin!(write);
     loop {
         tokio::select! {
@@ -115,7 +117,7 @@ pub(super) async fn upload<S: Control>(phone: &Phone, device: Device, request: R
                 if !valid() { return phone.unauthenticated(); }
                 return match result {
                     Ok(value) => (StatusCode::CREATED,
-                        Json(view::response("/api/queue/upload", &value, &service.status()))).into_response(),
+                        Json(view::response("/api/queue/upload", &value, || service.snapshot()))).into_response(),
                     Err(_) => error(StatusCode::BAD_REQUEST, "Не удалось загрузить файл. Проверьте формат и свободное место."),
                 };
             }

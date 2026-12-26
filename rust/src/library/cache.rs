@@ -126,10 +126,8 @@ fn lifetime(media: &Value, now: u64) -> Duration {
 }
 
 impl State {
-    pub fn protected(&self) -> HashSet<String> {
-        let mut keys = self.downloading.keys().cloned().collect::<HashSet<_>>();
-        if let Some((_, key)) = &self.playing { keys.insert(key.clone()); }
-        keys
+    pub fn protected(&self, key: &str) -> bool {
+        self.downloading.contains_key(key) || self.playing.as_ref().is_some_and(|(_, active)| active == key)
     }
 
     pub fn set_disk(&mut self, disk: Disk) {
@@ -236,11 +234,12 @@ pub(super) fn limit(config: &Value, size: u64, free: Option<u64>) -> u64 {
     }
 }
 
-fn cache_keys(root: &Path, queue: &[Value]) -> HashSet<String> {
+fn cache_keys(root: &Path, queue: &[Value], cancelled: &impl Fn() -> bool) -> HashSet<String> {
     let mut keys = HashSet::new();
     let mut legacy = HashSet::new();
     let Ok(dirs) = fs::read_dir(root) else { return keys };
     for entry in dirs.flatten() {
+        if cancelled() { return keys; }
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else { continue };
         if valid_key(&name) {
             keys.insert(name);
@@ -252,6 +251,7 @@ fn cache_keys(root: &Path, queue: &[Value]) -> HashSet<String> {
     // every online row on every download and every idle transition.
     if legacy.is_empty() { return keys; }
     for item in queue.iter().filter(|v| v["local"] != true) {
+        if cancelled() { return keys; }
         let Some(id) = item["id"].as_str().filter(|s| legacy.remove(*s)) else { continue };
         let Some(source) = item["sourceUrl"].as_str() else { continue };
         let name = key(source);
@@ -281,7 +281,15 @@ fn cache_keys(root: &Path, queue: &[Value]) -> HashSet<String> {
     keys
 }
 
+#[cfg(test)]
 pub(super) fn scan(root: PathBuf, config: &Value, queue: &[Value], protected: &HashSet<String>, clear: bool) -> Disk {
+    scan_active(root, config, queue, |key| protected.contains(key), clear, || false)
+}
+
+pub(super) fn scan_active(
+    root: PathBuf, config: &Value, queue: &[Value], protected: impl Fn(&str) -> bool, clear: bool,
+    cancelled: impl Fn() -> bool,
+) -> Disk {
     #[cfg(windows)]
     let drives = {
         // Opening every root may wake sleeping disks or block on an offline
@@ -292,13 +300,13 @@ pub(super) fn scan(root: PathBuf, config: &Value, queue: &[Value], protected: &H
     };
     #[cfg(not(windows))]
     let drives = vec![];
-    let mut disk = Disk {
-        free: fs2::available_space(&root).ok(), total: fs2::total_space(&root).ok(),
-        root, drives, ..Default::default()
-    };
-    if !ordinary_dir(&disk.root) { return disk; }
+    let mut disk = Disk { root, drives, ..Default::default() };
+    if cancelled() || !ordinary_dir(&disk.root) { return disk; }
+    disk.free = fs2::available_space(&disk.root).ok();
+    disk.total = fs2::total_space(&disk.root).ok();
     let mut files = Vec::new();
-    for key in cache_keys(&disk.root, queue) {
+    for key in cache_keys(&disk.root, queue, &cancelled) {
+        if cancelled() { return disk; }
         let Some(path) = checked_media_path(&disk.root, &key) else { continue };
         let Ok(meta) = path.symlink_metadata() else { continue };
         disk.size = disk.size.saturating_add(meta.len());
@@ -307,11 +315,13 @@ pub(super) fn scan(root: PathBuf, config: &Value, queue: &[Value], protected: &H
     }
     let capacity = limit(config, disk.size, disk.free);
     if clear || disk.size > capacity {
-        files.sort_by_key(|row| row.0);
+        if !clear { files.sort_unstable_by_key(|row| row.0); }
         for (_, key, path, bytes) in files {
+            if cancelled() { return disk; }
             if !clear && disk.size <= capacity { break; }
-            if protected.contains(&key) { continue; }
-            if ordinary_dir(&disk.root) && ordinary_dir(&disk.root.join(&key)) && fs::remove_file(path).is_ok() {
+            if ordinary_dir(&disk.root) && ordinary_dir(&disk.root.join(&key))
+                && !protected(&key) && fs::remove_file(path).is_ok()
+            {
                 let _ = fs::remove_dir(disk.root.join(&key));
                 disk.size = disk.size.saturating_sub(bytes);
                 disk.ready.remove(&key);

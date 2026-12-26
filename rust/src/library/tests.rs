@@ -57,6 +57,37 @@ async fn catalog_is_shared_for_settings_but_refreshes_after_a_real_collection_ed
 }
 
 #[tokio::test]
+async fn service_transport_defers_status_only_and_public_requests_keep_the_original_schema() {
+    let dir = fixture();
+    let lib = open(&dir);
+    let catalog = lib.request_for_service("GET", "/api/collections", Value::Null).await.unwrap();
+    assert_eq!(catalog, lib.request("GET", "/api/collections", Value::Null).await.unwrap());
+    let added = lib.request_for_service("POST", "/api/queue/import", json!([row(1),row(2)])).await.unwrap();
+    assert_eq!(added, json!({"added":2,"status":null}));
+    let moving = lib.queue()[1]["id"].clone();
+    let moved = lib.request_for_service("POST", "/api/queue/move", json!({"id":moving,"to":0})).await.unwrap();
+    assert_eq!(moved, json!({"queue":null,"config":null}));
+    assert_eq!(lib.queue()[0]["id"], moving);
+    let full = lib.request("POST", "/api/queue/move", json!({"id":moving,"to":1})).await.unwrap();
+    assert_eq!(full["queue"][1]["id"], moving);
+    assert!(full["config"].is_object());
+    let create = lib.request_for_service("POST", "/api/collections", json!({"name":"Fixture"})).await.unwrap();
+    assert_eq!(create.get("status"), Some(&Value::Null));
+    assert_eq!(create["collections"].as_array().unwrap().len(), 2);
+    let path = format!("/api/collections/{}/activate", catalog["active"].as_str().unwrap());
+    let activated = lib.request("POST", &path, Value::Null).await.unwrap();
+    assert_eq!(activated["status"]["queue"].as_array().unwrap().len(), 2);
+    let public = lib.request("POST", "/api/queue/import", json!([row(3)])).await.unwrap();
+    assert_eq!(public["added"], 1);
+    assert_eq!(public["status"]["queue"].as_array().unwrap().len(), 3);
+    assert_eq!(lib.added(json!([row(3)]), Reply::Service), json!({"added":[row(3)],"status":null}));
+    assert!(lib.upload_for_service("ignored.txt", None, tokio::io::empty()).await.is_err());
+    let deleted = lib.request_for_service("DELETE", "/api/queue", Value::Null).await.unwrap();
+    assert_eq!(deleted, json!({"queue":null,"config":null}));
+    assert!(lib.queue().is_empty());
+}
+
+#[tokio::test]
 async fn shutdown_cancels_waiting_upload_and_releases_the_partial_file_with_multiple_owners() {
     struct Waiting(Option<tokio::sync::oneshot::Sender<()>>);
     impl AsyncRead for Waiting {
@@ -1495,7 +1526,7 @@ async fn repeated_episode_additions_preserve_exact_stills_and_ignore_foreign_or_
     let lib = std::thread::spawn(move || Library::open(data.clone(), data.join("tools")).unwrap()).join().unwrap();
     lib.0.cancel.cancel();
     let active = lib.snapshot().active().to_owned();
-    let response = lib.add(active, vec![add(source, "second"), add(other, "third")]).await.unwrap();
+    let response = lib.add(active, vec![add(source, "second"), add(other, "third")], Reply::Complete).await.unwrap();
     assert_eq!(response["added"][0]["thumbnail"], "/thumbs/episode.png");
     assert_eq!(response["added"][0]["duration"].as_f64(), Some(87.));
     assert_eq!(response["added"][1]["thumbnail"], cover);

@@ -152,11 +152,20 @@ pub(super) fn status(value: &Value) -> Value {
     view
 }
 
-pub(super) fn response(path: &str, value: &Value, snapshot: &Value) -> Value {
+pub(super) fn response(path: &str, value: &Value, mobile_snapshot: impl FnOnce() -> Value) -> Value {
+    // A command may already include the service snapshot. Filter that exact
+    // revision instead of cloning the whole queue again on every volume
+    // event. Inspection and playlist questions need no snapshot at all.
+    let snapshot = || {
+        let current = value.get("status").unwrap_or(value);
+        if current["queue"].is_array() && current["config"].is_object() && current["stream"].is_object() {
+            status(current)
+        } else { mobile_snapshot() }
+    };
     if path == "/api/collections/folder" { return json!({"ok":true}); }
     if path.starts_with("/api/collections") {
         let mut result = collections(value);
-        if value.get("status").is_some() { result["status"] = status(snapshot); }
+        if value.get("status").is_some() { result["status"] = snapshot(); }
         return result;
     }
     if path == "/api/queue/inspect" {
@@ -176,13 +185,17 @@ pub(super) fn response(path: &str, value: &Value, snapshot: &Value) -> Value {
         return metadata;
     }
     if let Some(ask) = value.get("ask") {
-        return json!({"ask":fields(ask, &["kind","count","title","name","total","max"])});
+        let mut safe = fields(ask, &["kind","count","title","name","total","max"]);
+        if let Some(single) = ask["single"].as_bool() { safe["single"] = single.into(); }
+        return json!({"ask":safe});
     }
     if let Some(added) = value.get("added") {
-        let added = if added.is_number() { added.clone() } else { rows(added) };
-        return json!({"added":added,"status":status(snapshot)});
+        let mut reply = json!({});
+        reply["added"] = if added.is_number() { added.clone() } else { rows(added) };
+        reply["status"] = snapshot();
+        return reply;
     }
-    status(snapshot)
+    snapshot()
 }
 
 impl Phone {
@@ -236,7 +249,7 @@ mod tests {
             "episodes":[{"id":"7","number":"1","name":"Pilot","sourceUrl":"private-stream"}],
             "teams":[{"id":"4","name":"Guest","translation":"5","kind":"Voice","key":"private"}]
         });
-        let page = response("/api/queue/inspect", &source, &Value::Null);
+        let page = response("/api/queue/inspect", &source, || panic!("unexpected status read"));
         assert_eq!(page["site"],"AnimeLib");
         assert_eq!(page["cover"],"/thumbs/show.jpg?v=2");
         assert_eq!(page["teams"][0]["kind"],"Voice");
@@ -249,7 +262,7 @@ mod tests {
         })).unwrap();
         assert_eq!(request["anime"],json!({"episode":"7","team":"4","scope":"from","translation":"5","quality":720}));
         source["cover"] = "https://guest.invalid/logo.jpg?token=private".into();
-        assert_eq!(response("/api/queue/inspect",&source,&Value::Null)["cover"],"");
+        assert_eq!(response("/api/queue/inspect",&source,|| panic!("unexpected status read"))["cover"],"");
     }
 
     #[test]
@@ -272,6 +285,18 @@ mod tests {
             raw["playbackUrl"] = link.into();
             assert_eq!(status(&raw)["playbackUrl"], link);
         }
+    }
+
+    #[test]
+    fn playlist_prompt_allows_a_single_item_without_copying_private_source_details() {
+        let question = json!({"ask":{"title":"List", "count":6, "single":true,
+            "url":"private", "entries":[{"token":"private"}]}});
+        let public = response("/api/queue", &question, || panic!("unexpected status read"));
+        assert_eq!(public, json!({"ask":{"title":"List","count":6,"single":true}}));
+        let answer = policy::body("/api/queue", &json!({"url":"https://example.invalid/watch",
+            "confirm":"single", "accessPin":"private"})).unwrap();
+        assert_eq!(answer["confirm"], "single");
+        assert!(!answer.to_string().contains("private"));
     }
 
     #[test]
@@ -317,7 +342,13 @@ mod tests {
         assert_eq!(safe["playbackUrl"], "");
         assert_eq!(safe["queue"][0]["thumbnail"], "/thumbs/a.jpg?v=5");
         assert_eq!(safe["performance"]["outputProfile"]["fps"],60);
-        let upload = response("/api/queue/upload",&json!({"added":raw["queue"]}),&raw);
+        let upload = response("/api/queue/upload",&json!({"added":raw["queue"]}),|| status(&raw));
         assert!(!upload.to_string().contains("private"));
+        let mut full = raw;
+        full["stream"] = json!({"ready":true, "secret":"private"});
+        let returned = response("/api/playback",&full,|| panic!("duplicate status read"));
+        assert_eq!(returned["stream"]["ready"], true);
+        assert_eq!(returned["queue"], safe["queue"]);
+        assert!(!returned.to_string().contains("private"));
     }
 }

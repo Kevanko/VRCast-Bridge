@@ -15,6 +15,7 @@ mod media_ui;
 mod menus;
 mod motion;
 mod painting;
+mod phone_panel;
 mod secondary;
 mod settings;
 mod setup;
@@ -51,6 +52,7 @@ struct Bridge {
     ambient:ambient::Ambient,
     controls:motion::Controls,
     checks:links::Checks,
+    phone:phone_panel::PhonePanel,
     handle:FocusHandle,
     hits:Vec<Hit>,
     inputs:BTreeMap<String,edit::Edit>,
@@ -78,6 +80,7 @@ impl Bridge {
             ambient:Default::default(),
             controls:Default::default(),
             checks:Default::default(),
+            phone:Default::default(),
             ui:Ui::default(),handle,hits:vec![],inputs:BTreeMap::new(),edit_line:None,
             scroll_limits:BTreeMap::new(),preview:None,pictures:BTreeMap::new(),started:Instant::now(),
             desktop,tray,setup:install.as_ref().map(setup::Setup::new),notice_timer:None,tooltip:None,

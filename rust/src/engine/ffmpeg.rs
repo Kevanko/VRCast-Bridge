@@ -399,6 +399,11 @@ pub(super) fn queue(
     }
     af.push_str(&format!(",volume@media_volume={volume:.3},alimiter=limit=0.97:level=disabled:latency=1,asetpts=N/SR/TB"));
     if media["live"] != true {
+        // The picture sets the boundary of a finite video. WSOLA can end a
+        // packet early, and a file may simply have trailing silent video.
+        // Let -shortest stop the padding when video ends. Never pad an
+        // audio-only source whose replacement picture is itself infinite.
+        if real_video && real_audio { af.push_str(",apad=packet_size=1024"); }
         // Pace both tracks before encoding. A full OS pipe is still a
         // hard bound, but should not be the normal way to throttle workers.
         // The limit is the stall recovery window, not additional buffering.
@@ -482,6 +487,20 @@ mod tests {
         assert!(!early(60,0.5,Value::Null));
         assert!(!early(24,1.,Value::Null));
         assert!(!early(60,1.,json!({"kind":"external","path":"captions.srt"})));
+    }
+
+    #[test]
+    fn only_a_real_finite_video_can_drive_audio_padding() {
+        let p=Profile::from_settings(&Value::Null, Encoder::Cpu, Limits::default());
+        for (video,audio,live,pad) in [
+            (true,true,false,true), (false,true,false,false), (true,false,false,false),
+            (true,true,true,false), (false,true,true,false)
+        ] {
+            let args=make(json!({"combinedUrl":"https://example.test/clip.mp4",
+                "hasAudio":audio,"hasVideo":video,"live":live}),p);
+            assert!(args.iter().any(|a|a=="-shortest"));
+            assert_eq!(option(&args,"-af").contains(",apad=packet_size=1024,arealtime"),pad);
+        }
     }
 
     #[test]

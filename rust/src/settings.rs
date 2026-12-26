@@ -256,8 +256,7 @@ impl Bridge{
                     let card=b.row(y,194.);
                     f.plate(card,16.,p.surface,1.,p.edge);
                     let url=string(&ui.data["phoneUrl"],"");
-                    let qr=string(&ui.data["phoneQr"],"");
-                    if !qr.is_empty() && let Ok(code)=qrcode::QrCode::new(qr.as_bytes()){
+                    if let Some(code)=&self.phone.code{
                         let area=card.at(19.,19.,156.,156.);
                         f.fill(area,12.,rgb(0xffffff));
                         let module=136./code.width() as f32;
@@ -270,7 +269,8 @@ impl Bridge{
                     let right=card.skip(197.).trim(18.);
                     f.text(right.row(18.,22.),"Наведите камеру телефона на код",16.,700.,p.text);
                     f.paragraph(right.row(46.,40.),"Пульт откроется в браузере, ставить ничего не нужно. Телефон и компьютер — в одной сети Wi-Fi.",13.,400.,20.,p.muted,false);
-                    f.button("phoneLinkCopy",right.row(89.,32.),"copy",url,Button::Plain,!url.is_empty(),"Скопировать адрес");
+                    let label=if url.is_empty(){string(&ui.data["phoneNote"],"Проверяю адрес…")}else{url};
+                    f.button("phoneLinkCopy",right.row(89.,32.),"copy",label,Button::Plain,!url.is_empty(),"Скопировать адрес");
                     f.text(right.row(132.,36.),&format!("и введите код {}",string(&ui.data["pin"],"--- ---")),14.,600.,p.text);
                     f.button("phonePinNew",right.row(132.,36.).end(125.),"refresh","Новый код",Button::Normal,true,"");
                     y+=216.;

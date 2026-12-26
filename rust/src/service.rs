@@ -657,7 +657,7 @@ impl Service{
         let current=string(&state["currentId"],"").to_owned();
         let original=self.library().queue();
         let before=original.iter().position(|row|row["id"]==current);
-        let mut reply=self.library().request(method,path,body).await?;
+        let mut reply=self.library().request_for_service(method,path,body).await?;
         if method=="POST" && path.starts_with("/api/queue/") && path.ends_with("/tracks"){
             // Probing can take seconds. The media actor knows the position,
             // selected source and pause state at the instant of application.

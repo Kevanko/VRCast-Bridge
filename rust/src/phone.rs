@@ -66,7 +66,8 @@ trait Control: Clone + Send + Sync + 'static {
 }
 
 impl Control for crate::service::Service {
-    fn status(&self) -> Value { self.status() }
+    // LAN discovery needs playback addresses only, never the media library.
+    fn status(&self) -> Value { self.summary() }
     fn snapshot(&self) -> Value {
         let mut compact = view::status(&self.summary());
         compact["queue"] = view::queue(&self.library().queue());
@@ -284,7 +285,7 @@ async fn remote<S: Control>(State((phone, service)): State<(Phone, S)>, req: Req
             let Ok(lists) = phone.0.library.request("GET", &path, json!({})).await
                 else { return operation_failed(&path) };
             if !phone.valid(&device) { return phone.unauthenticated(); }
-            return Json(view::response(&path, &lists, &Value::Null)).into_response();
+            return Json(view::response(&path, &lists, || service.snapshot())).into_response();
         }
         _ => {}
     }
@@ -297,7 +298,7 @@ async fn remote<S: Control>(State((phone, service)): State<(Phone, S)>, req: Req
     if !phone.valid(&device) { return phone.unauthenticated(); }
     let Ok(result) = service.execute(&method, &path, body).await else { return operation_failed(&path) };
     if !phone.valid(&device) { return phone.unauthenticated(); }
-    let data = view::response(&path, &result, &service.status());
+    let data = view::response(&path, &result, || service.snapshot());
     let code = if method == "POST" && (path == "/api/collections"
         || path == "/api/queue" && result.get("added").is_some()) {
         StatusCode::CREATED

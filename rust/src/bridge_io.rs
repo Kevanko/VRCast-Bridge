@@ -54,7 +54,10 @@ impl Bridge{
         }).detach();
         cx.spawn(async move|weak,cx|{
             while let Ok(reply)=replies.recv().await{
-                if weak.update(cx,|v,cx|{v.reply(reply,cx);cx.notify();}).is_err(){break;}
+                if weak.update(cx,|v,cx|{
+                    if reply.path=="/api/lan-info"{v.receive_phone(reply,cx);}
+                    else{v.reply(reply,cx);cx.notify();}
+                }).is_err(){break;}
             }
         }).detach();
         cx.spawn(async move|weak,cx|{
@@ -120,6 +123,7 @@ impl Bridge{
             desktop.view.send_if_modified(|old|if *old==view{false}else{*old=view;true});
             desktop.preferences.send_if_modified(|old|if *old==self.ui.prefs{false}else{old.clone_from(&self.ui.prefs);true});
         }
+        self.watch_phone(cx);
         let notice=self.ui.notification.as_ref().map(|n|n.2);
         if self.notice_timer!=notice{
             self.notice_timer=notice;
@@ -154,8 +158,6 @@ impl Bridge{
         if old.is_some_and(|q|Arc::ptr_eq(q,&update.queue)) && update.state==self.ui.status{return;}
         #[cfg(feature="qa")]
         if let Some(probe)=self.probe.as_mut(){probe.updates+=1;}
-        let old_phone=self.ui.config()["lanAccess"]==true;
-        let old_port=self.ui.status["port"].as_u64();
         let running=self.ui.running();
         self.ui.on_snapshot(update.state,update.queue);
         self.ui.local_preview=string(&self.ui.status["localPreview"]["id"],"").to_owned();
@@ -191,11 +193,6 @@ impl Bridge{
             self.ui.data["prompted"]=version.into();
             self.ui.open(Panel::Update);
         }
-        if self.ui.config()["lanAccess"]!=true{
-            self.clear_phone();
-        }else if (!old_phone || old_port!=self.ui.status["port"].as_u64()) && self.ui.panel==Panel::Settings && self.ui.section=="setPhone"{
-            self.request("GET","/api/lan-info",json!({}));
-        }
         for (field,key) in [("portInput","port"),("regionX","regionX"),("regionY","regionY"),("regionWidth","regionWidth"),("regionHeight","regionHeight"),("whiteIp","whiteIp")]{
             if field!=self.ui.focus && let Some(edit)=self.inputs.get(field){
                 let value=&self.ui.status["config"][key];
@@ -205,12 +202,6 @@ impl Bridge{
             }
         }
         cx.notify();
-    }
-
-    pub fn clear_phone(&mut self){
-        if let Some(fields)=self.ui.data.as_object_mut(){
-            for name in ["phoneUrl","pin","phoneQr"]{fields.remove(name);}
-        }
     }
 
     fn reply(&mut self,reply:Reply,cx:&mut Context<Self>){
@@ -239,7 +230,6 @@ impl Bridge{
                     return;
                 }
                 if path=="/api/queue/inspect" || path=="/api/queue"{self.ui.data["adding"]=false.into();}
-                if path=="/api/lan-info"{self.clear_phone();}
                 self.ui.notice(error.to_string(),true);
                 return;
             }
@@ -263,19 +253,8 @@ impl Bridge{
                     self.ui.notice("Отчёт скопирован — вставьте его в чат (копия сохранена в папке журналов)",false);
                 }
             }
-            "/api/lan-info"=>{
-                if self.ui.panel!=Panel::Settings || self.ui.section!="setPhone" || self.ui.config()["lanAccess"]!=true{return;}
-                self.clear_phone();
-                if let (Some(base),Some(pin))=(result["addresses"][0].as_str(),result["pin"].as_str())
-                    && pin.len()==6 && pin.as_bytes().iter().all(u8::is_ascii_digit){
-                    self.ui.data["phoneUrl"]=format!("{base}/m").into();
-                    self.ui.data["phoneQr"]=format!("{base}/m#{pin}").into();
-                    self.ui.data["pin"]=format!("{} {}",&pin[..3],&pin[3..]).into();
-                }
-            }
             "/api/pair/pin/rotate"=>{
                 self.clear_phone();
-                self.request("GET","/api/lan-info",json!({}));
                 self.ui.notice("Код сменился",false);
             }
             "/api/pair/clear"=>self.ui.notice("Все устройства забыты",false),
@@ -310,11 +289,6 @@ impl Bridge{
                 self.ui.expand.remove("addServerToggle");
                 for key in ["serverName","serverHost","serverKey","serverPassword"]{self.inputs.remove(key);}
                 self.ui.notice("Сервер подключён",false);
-            }
-            "/api/config"=>{
-                if self.ui.panel==Panel::Settings && self.ui.section=="setPhone"{
-                    self.request("GET","/api/lan-info",json!({}));
-                }
             }
             _ if path.ends_with("/tracks") && result["id"]==crate::tracks::focus(&self.ui)=>{
                 if path=="/native/tracks" || self.ui.data["tracks"]["id"]!=result["id"]{

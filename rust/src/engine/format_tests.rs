@@ -253,13 +253,13 @@ pub(crate) async fn check() -> Result<()> {
             }
         }
     }
-    ensure!(failures.is_empty(),"format matrix failures: {failures:?}");
+    // Collect handoff diagnostics even when an independent format failed.
     for delays in [[0,0,0],[450,0,0],[0,800,0]] {
         if let Err(error)=switches(&tools,&file,delays).await {
             println!("HANDOFF {delays:?} failed {error:#}");
             failures.push("handoff");
         }
     }
-    ensure!(failures.is_empty(),"handoff failures: {failures:?}");
+    ensure!(failures.is_empty(),"format or handoff failures: {failures:?}");
     Ok(())
 }

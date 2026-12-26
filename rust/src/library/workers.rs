@@ -207,21 +207,42 @@ impl Library {
     }
 
     pub(super) fn refresh_storage(&self, clear: bool) -> impl Future<Output = Result<()>> + Send + 'static + use<> {
-        let state = self.0.cache.clone();
-        let events = self.0.events.clone();
-        let snap = self.snapshot();
-        let root = self.0.layout.cache(&snap.config);
+        // Keep only the newest automatic scan, not one retained full queue
+        // per pending event. An explicit clear always targets its own root.
+        let cancelled = {
+            let mut active = self.0.scan_stop.lock().unwrap();
+            active.cancel();
+            *active = self.0.cancel.child_token();
+            if clear { self.0.cancel.clone() } else { active.clone() }
+        };
+        let expected = clear.then(|| self.0.layout.cache(&self.snapshot().config));
+        let weak = Arc::downgrade(&self.0);
         let scan = self.0.scan.clone();
-        let cancelled = self.0.cancel.clone();
         async move {
-            let _slot = scan.lock().await;
+            let slot = tokio::select! {
+                biased;
+                _ = cancelled.cancelled() => return Ok(()),
+                permit = scan.lock_owned() => permit,
+            };
+            let Some(shared) = weak.upgrade() else { return Ok(()); };
+            let snap = shared.snapshot.read().unwrap().clone();
+            let root = shared.layout.cache(&snap.config);
+            anyhow::ensure!(expected.is_none_or(|path| path == root), "Папка кеша изменилась. Повторите очистку.");
+            let state = shared.cache.clone();
+            drop(shared);
+            let stop = cancelled.clone();
+            let (_slot, disk) = tokio::task::spawn_blocking(move || {
+                let disk = cache::scan_active(root, &snap.config, &snap.queue,
+                    |key| state.lock().unwrap().protected(key), clear, || stop.is_cancelled());
+                (slot, disk)
+            }).await?;
             if cancelled.is_cancelled() { return Ok(()); }
-            let protected = state.lock().unwrap().protected();
-            let disk = tokio::task::spawn_blocking(move ||
-                cache::scan(root, &snap.config, &snap.queue, &protected, clear)).await?;
-            if cancelled.is_cancelled() { return Ok(()); }
-            state.lock().unwrap().set_disk(disk);
-            let _ = events.send(());
+            let Some(shared) = weak.upgrade() else { return Ok(()); };
+            let snapshot = shared.snapshot.read().unwrap().clone();
+            if shared.layout.cache(&snapshot.config) == disk.root {
+                shared.cache.lock().unwrap().set_disk(disk);
+                let _ = shared.events.send(());
+            }
             Ok(())
         }
     }

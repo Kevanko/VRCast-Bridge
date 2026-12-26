@@ -57,13 +57,18 @@ pub(super) struct Session {
 
 impl Session {
     pub async fn wait(&mut self) { let _ = self.child.wait().await; }
-    pub async fn stop(&mut self) {
-        let _ = self.child.kill().await;
-        if self.child.id().is_some() { let _ = timeout(Duration::from_secs(2), self.child.wait()).await; }
-    }
+    pub async fn stop(&mut self) { stop_child(&mut self.child).await; }
 
     #[cfg(all(test, target_os = "linux"))]
     pub fn reaped(&mut self) -> bool { self.child.try_wait().is_ok_and(|s| s.is_some()) }
+}
+
+async fn stop_child(child: &mut Child) {
+    if child.id().is_none() { return; }
+    // Child::kill().await waits for process exit itself. Arm the deadline
+    // before waiting, including when registration never finished.
+    let _ = child.start_kill();
+    let _ = timeout(Duration::from_secs(2), child.wait()).await;
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -199,7 +204,7 @@ pub(super) async fn launch(opts: &Options, provider: Provider, bind: Route, quic
     let base = match result {
         Ok(url) => url,
         Err(error) => {
-            let _ = child.kill().await;
+            stop_child(&mut child).await;
             return Err(error);
         }
     };
