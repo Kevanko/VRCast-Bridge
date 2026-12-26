@@ -7,7 +7,10 @@ mod collections;
 mod config;
 mod download;
 mod media;
+#[cfg(windows)]
+mod private_windows;
 mod queue;
+mod recovery;
 mod sources;
 mod storage;
 mod workers;
@@ -25,7 +28,7 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock, atomic::AtomicU64};
 use std::time::Duration;
-use storage::{Layout, write_json};
+use storage::Layout;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Mutex as AsyncMutex, broadcast};
 use tokio_util::sync::CancellationToken;
@@ -63,11 +66,11 @@ impl Store {
             storage::check_writable(&self.layout.cache(&next))?;
         }
         let path = self.layout.data.join("config.json");
-        write_json(&path, &next)?;
+        self.lists.recovery.save(&path, &next)?;
         if next["loopMode"] != self.config["loopMode"]
             && let Err(error) = self.lists.save(self.lists.queue.as_ref().clone(), &next["loopMode"])
         {
-            write_json(&path, &self.config)?;
+            self.lists.recovery.save(&path, &self.config)?;
             return Err(error);
         }
         self.config = next;
@@ -93,10 +96,10 @@ impl Store {
             cfg["loopMode"] = mode;
             cfg
         });
-        if let Some(cfg) = &next { write_json(&config_path, cfg)?; }
+        if let Some(cfg) = &next { self.lists.recovery.save(&config_path, cfg)?; }
         let result = if remove { self.lists.remove(id) } else { self.lists.activate(id) };
         if let Err(error) = result {
-            if next.is_some() { write_json(&config_path, &self.config)?; }
+            if next.is_some() { self.lists.recovery.save(&config_path, &self.config)?; }
             return Err(error);
         }
         if let Some(cfg) = next { self.config = cfg; }
@@ -168,8 +171,9 @@ impl Library {
     pub fn open(data_dir: PathBuf, tools_dir: PathBuf) -> Result<Self> {
         let layout = Layout::new(data_dir, tools_dir)?;
         let profile = layout.prepare()?;
-        let (mut config, stored_loop) = config::load(&layout)?;
-        let lists = Collections::open(&layout.data, &config["loopMode"])?;
+        let recovery = recovery::Recovery::open(&layout.data)?;
+        let (mut config, stored_loop) = config::load(&layout, &recovery)?;
+        let lists = Collections::open(&layout.data, &config["loopMode"], recovery)?;
         if !stored_loop && let Some(mode) = lists.mode() { config["loopMode"] = mode.clone(); }
         let store = Store { layout: layout.clone(), config, lists, _profile: profile };
         let snapshot = Arc::new(store.snapshot(None));

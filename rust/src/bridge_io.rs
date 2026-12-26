@@ -1,0 +1,259 @@
+//! Present native service events on GPUI's foreground executor.
+use crate::{
+    Bridge,desktop::{Desktop,Reply,Snapshot,View}, model::{Panel,Tab,string},
+};
+use gpui::{App,Bounds,ClipboardItem,Context,RenderImage,Window,WindowBounds,point,px,size};
+use serde_json::{Value,json};
+use std::{sync::Arc,time::{Duration,Instant}};
+
+pub fn initial_bounds(desktop:Option<&Desktop>,cx:&App)->WindowBounds{
+    let default=Bounds::centered(None,size(px(1180.),px(760.)),cx);
+    let Some(desktop)=desktop else{return WindowBounds::Windowed(default)};
+    let prefs=desktop.preferences.borrow();
+    let mut bounds=default;
+    if let Some([x,y,w,h])=prefs.bounds{
+        // If a monitor has disappeared don't restore an invisible title bar.
+        for display in cx.displays(){
+            let display=display.bounds();
+            let top=f32::from(display.origin.y);
+            let left=f32::from(display.origin.x);
+            let right=left+f32::from(display.size.width);
+            let bottom=top+f32::from(display.size.height);
+            if y>=top && y+44.<=bottom && x+w>=left+120. && x<=right-120.{
+                bounds=Bounds::new(point(px(x),px(y)),size(px(w),px(h)));
+                break;
+            }
+        }
+    }
+    if prefs.maximized{WindowBounds::Maximized(bounds)}else{WindowBounds::Windowed(bounds)}
+}
+
+impl Bridge{
+    pub fn listen(&mut self,w:&mut Window,cx:&mut Context<Self>){
+        let Some(desktop)=&self.desktop else{return};
+        self.ui.prefs=desktop.preferences.borrow().clone();
+        let updates=desktop.snapshots.clone();
+        let replies=desktop.replies.clone();
+        let images=desktop.images.clone();
+        cx.spawn(async move|weak,cx|{
+            while let Ok(next)=updates.recv().await{
+                if weak.update(cx,|v,cx|v.snapshot(next,cx)).is_err(){break;}
+            }
+        }).detach();
+        cx.spawn(async move|weak,cx|{
+            while let Ok(reply)=replies.recv().await{
+                if weak.update(cx,|v,cx|{v.reply(reply,cx);cx.notify();}).is_err(){break;}
+            }
+        }).detach();
+        cx.spawn(async move|weak,cx|{
+            while let Ok(frame)=images.recv().await{
+                if weak.update(cx,|v,cx|{
+                    if frame.is_none() || v.ui.prefs.preview || v.ui.tab==Tab::Screen{
+                        v.replace_image(frame,cx);
+                        cx.notify();
+                    }
+                }).is_err(){break;}
+            }
+        }).detach();
+        cx.observe_window_visibility(w,|v,_,w,cx|{v.push_view(w,cx);if w.is_visible(){cx.notify();}}).detach();
+        cx.observe_window_activation(w,|v,w,cx|{v.push_view(w,cx);cx.notify();}).detach();
+        cx.observe_window_bounds(w,|v,w,cx|{
+            let bounds=w.window_bounds();
+            let r=bounds.get_bounds();
+            if r.size.width>=px(980.) && r.size.height>=px(640.){
+                v.ui.prefs.bounds=Some([r.origin.x.into(),r.origin.y.into(),r.size.width.into(),r.size.height.into()]);
+                v.ui.prefs.maximized=matches!(bounds,WindowBounds::Maximized(_));
+                v.push_view(w,cx);
+            }
+        }).detach();
+        cx.on_release(|v,_|{
+            v.flush();
+            if let Some(desktop)=&v.desktop{
+                desktop.preferences.send_replace(v.ui.prefs.clone());
+            }
+        }).detach();
+    }
+
+    pub fn replace_image(&mut self,frame:Option<Arc<RenderImage>>,cx:&mut Context<Self>){
+        if let Some(image)=std::mem::replace(&mut self.preview,frame){
+            // Image data and its GPU atlas allocation have distinct lifetimes.
+            cx.drop_image(image,None);
+        }
+    }
+
+    pub fn push_view(&mut self,w:&Window,cx:&mut Context<Self>){
+        if let Some(desktop)=&self.desktop{
+            let view=View{
+                visible:w.is_visible(),active:w.is_window_active(),
+                preview:self.ui.prefs.preview,screen:self.ui.tab==Tab::Screen,
+                sound:!self.ui.prefs.muted,log:self.ui.panel==Panel::Logs,
+            };
+            desktop.view.send_if_modified(|old|if *old==view{false}else{*old=view;true});
+            desktop.preferences.send_if_modified(|old|if *old==self.ui.prefs{false}else{old.clone_from(&self.ui.prefs);true});
+        }
+        let notice=self.ui.notification.as_ref().map(|n|n.2);
+        if self.notice_timer!=notice{
+            self.notice_timer=notice;
+            if let Some(when)=notice{
+                let duration=if self.ui.notification.as_ref().is_some_and(|n|n.1){6}else{3};
+                cx.spawn(async move|weak,cx|{
+                    cx.background_executor().timer(Duration::from_secs(duration)).await;
+                    let _=weak.update(cx,|v,cx|{
+                        if v.ui.notification.as_ref().is_some_and(|n|n.2==when){
+                            v.ui.notification=None;
+                            cx.notify();
+                        }
+                    });
+                }).detach();
+            }
+        }
+        if self.ui.hover_since!=self.tooltip{
+            self.tooltip=self.ui.hover_since;
+            if !self.ui.hover.is_empty() && let Some(since)=self.tooltip{
+                cx.spawn(async move|weak,cx|{
+                    cx.background_executor().timer(Duration::from_millis(560)).await;
+                    let _=weak.update(cx,|v,cx|{if v.ui.hover_since==Some(since){cx.notify();}});
+                }).detach();
+            }
+        }
+    }
+
+    fn snapshot(&mut self,update:Snapshot,cx:&mut Context<Self>){
+        let old=self.ui.shared_queue.as_ref();
+        let first=old.is_none();
+        if old.is_some_and(|q|Arc::ptr_eq(q,&update.queue)) && update.state==self.ui.status{return;}
+        let old_phone=self.ui.config()["lanAccess"]==true;
+        let old_port=self.ui.status["port"].as_u64();
+        let running=self.ui.running();
+        self.ui.on_snapshot(update.state,update.queue);
+        self.ui.local_preview=string(&self.ui.status["localPreview"]["id"],"").to_owned();
+        if !self.ui.local_preview.is_empty() && self.ui.selected!=self.ui.local_preview
+            && !self.ui.queue().iter().any(|q|q["id"]==self.ui.local_preview){
+            self.request("POST","/native/control-local",json!({"action":"stop"}));
+        }
+        if first || self.ui.pending_config.is_null(){
+            let c=&self.ui.status["config"];
+            if let Some(theme)=c["theme"].as_str().filter(|s|!s.is_empty()){self.ui.prefs.theme=theme.to_owned();}
+            if let Some(lang)=c["uiLang"].as_str(){self.ui.prefs.lang=lang.to_owned();}
+            if let Some(face)=c["uiFont"].as_str(){self.ui.prefs.font=face.to_owned();}
+            if let Some(scale)=c["uiScale"].as_f64(){self.ui.prefs.scale=(scale as f32).clamp(0.75,1.5);}
+        }
+        if running!=self.ui.running(){
+            self.replace_image(None,cx);
+            self.started=Instant::now();
+        }
+        if self.ui.config()["lanAccess"]!=true{
+            self.clear_phone();
+        }else if (!old_phone || old_port!=self.ui.status["port"].as_u64()) && self.ui.panel==Panel::Settings && self.ui.section=="setPhone"{
+            self.request("GET","/api/lan-info",json!({}));
+        }
+        for (field,key) in [("portInput","port"),("regionX","regionX"),("regionY","regionY"),("regionWidth","regionWidth"),("regionHeight","regionHeight"),("whiteIp","whiteIp")]{
+            if field!=self.ui.focus && let Some(edit)=self.inputs.get(field){
+                let value=&self.ui.status["config"][key];
+                if edit.value!=value.as_str().map(str::to_owned).unwrap_or_else(||value.to_string()){
+                    self.inputs.remove(field);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn clear_phone(&mut self){
+        if let Some(fields)=self.ui.data.as_object_mut(){
+            for name in ["phoneUrl","pin","phoneQr"]{fields.remove(name);}
+        }
+    }
+
+    fn reply(&mut self,reply:Reply,cx:&mut Context<Self>){
+        let path=reply.path.as_str();
+        if path.starts_with("/api/start/"){self.ui.busy=false;}
+        if let Some(rev)=reply.revision{self.ui.acknowledge(rev);}
+        let result=match reply.result{
+            Ok(data)=>data,
+            Err(error)=>{
+                if path=="/native/start"{
+                    self.ui.data["startupError"]=json!(error.to_string());
+                }
+                if path=="/api/queue/inspect" || path=="/api/queue"{self.ui.data["adding"]=false.into();}
+                if path=="/api/lan-info"{self.clear_phone();}
+                self.ui.notice(error.to_string(),true);
+                return;
+            }
+        };
+        match path{
+            "/api/capture-sources"=>self.ui.sources=result,
+            "/api/windows"=>self.ui.sources["windows"]=result,
+            "/api/logs"=>self.ui.data["logs"]=result["lines"].clone(),
+            "/api/report"=>{
+                let text=string(&result["text"],"");
+                if !text.is_empty(){
+                    cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
+                    self.ui.notice("Отчёт скопирован — вставьте его в чат (копия сохранена в папке журналов)",false);
+                }
+            }
+            "/api/lan-info"=>{
+                if self.ui.panel!=Panel::Settings || self.ui.section!="setPhone" || self.ui.config()["lanAccess"]!=true{return;}
+                self.clear_phone();
+                if let (Some(base),Some(pin))=(result["addresses"][0].as_str(),result["pin"].as_str())
+                    && pin.len()==6 && pin.as_bytes().iter().all(u8::is_ascii_digit){
+                    self.ui.data["phoneUrl"]=format!("{base}/m").into();
+                    self.ui.data["phoneQr"]=format!("{base}/m#{pin}").into();
+                    self.ui.data["pin"]=format!("{} {}",&pin[..3],&pin[3..]).into();
+                }
+            }
+            "/api/pair/pin/rotate"=>{
+                self.clear_phone();
+                self.request("GET","/api/lan-info",json!({}));
+                self.ui.notice("Код сменился",false);
+            }
+            "/api/pair/clear"=>self.ui.notice("Все устройства забыты",false),
+            "/api/queue/inspect"=>{
+                if result["kind"]=="anime"{
+                    self.ui.data["inspect"]=result;
+                    self.ui.open(Panel::Add);
+                }else{
+                    self.request("POST","/api/queue",json!({"url":self.ui.data["addUrl"]}));
+                }
+            }
+            "/api/queue" if result["ask"].is_object()=>{
+                self.ui.data["inspect"]=result["ask"].clone();
+                self.ui.open(Panel::Add);
+            }
+            "/api/queue"|"/api/queue/local"|"/native/import" if !result["added"].is_null()=>{
+                self.ui.data["adding"]=false.into();
+                if path=="/api/queue"{
+                    let field=string(&self.ui.data["addField"],"");
+                    if self.value(field)==self.ui.data["addUrl"]{
+                        self.inputs.remove(field);
+                    }
+                    self.ui.data["addUrl"]=Value::Null;
+                }
+                self.ui.tab=Tab::Queue;
+                let count=result["added"].as_array().map(Vec::len).unwrap_or_else(||result["added"].as_u64().unwrap_or(0) as usize);
+                self.ui.notice(format!("Добавлено в очередь: {count}"),false);
+            }
+            "/native/export"=>self.ui.notice("Очередь сохранена",false),
+            "/api/collections"=>{self.inputs.remove("collectionNewName");}
+            "/api/cache/clear"=>self.ui.notice("Кеш очищен",false),
+            "/api/servers"|"/api/servers/attach"=>{
+                self.ui.expand.remove("addServerToggle");
+                for key in ["serverName","serverHost","serverKey","serverPassword"]{self.inputs.remove(key);}
+                self.ui.notice("Сервер подключён",false);
+            }
+            "/api/link/check"=>{
+                self.ui.data["message"]=result["message"].clone();
+                self.ui.data["check"]=result;
+                self.ui.open(Panel::Check);
+            }
+            "/api/config"=>{
+                if self.ui.panel==Panel::Settings && self.ui.section=="setPhone"{
+                    self.request("GET","/api/lan-info",json!({}));
+                }
+            }
+            _ if path.ends_with("/tracks")=>{
+                self.ui.data["tracks"]=result;
+            }
+            _=>{}
+        }
+    }
+}

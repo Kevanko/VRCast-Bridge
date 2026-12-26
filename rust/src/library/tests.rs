@@ -630,3 +630,79 @@ fn metadata_only_matches_owned_recordings_by_exact_title_and_duration() {
     assert!(sources::matching_file(&queue, &json!({"search":"Мой тест", "duration":195})).is_none());
     assert!(sources::matching_file(&queue, &json!({"search":"Мой тест 2"})).is_none());
 }
+
+#[tokio::test]
+#[ignore = "CI-only interoperability fixture created by rust/qa/profile.mjs using the original 0.62.6 reader"]
+async fn profile_0626_interop() {
+    assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
+    let root = PathBuf::from(std::env::var_os("VRCAST_QA_PROFILE").unwrap());
+    assert_eq!(root, default_data_dir());
+    let fixture_id = std::env::var("VRCAST_QA_FIXTURE").unwrap();
+    assert!(uuid::Uuid::parse_str(&fixture_id).is_ok());
+    assert_eq!(fs::read_to_string(root.join("WebView2/synthetic-only")).unwrap(), fixture_id);
+    assert_eq!(root.file_name().unwrap(), "VRCastBridge");
+    assert_eq!(std::env::var("VRCAST_NO_PREFETCH").as_deref(), Ok("1"));
+    let app = Library::open(root.clone(), default_tools_dir(&root)).unwrap();
+    let payload = app.status();
+    let lists = payload["collections"]["collections"].as_array().unwrap();
+    let ids = lists.iter().map(|list| list["id"].as_str().unwrap()).collect::<Vec<_>>();
+    assert_eq!(lists.len(), 3);
+    assert_eq!(lists[0]["count"], 1);
+    assert_eq!(lists[1]["count"], 3);
+    assert_eq!(lists[2]["count"], 0);
+    let config = app.config();
+    for field in ["uiLang", "uiScale", "uiFont", "theme", "muteLocalApp", "audioMode",
+        "captureWindowHandle", "activeServerId", "routeAuto", "deliveryAuto"]
+    {
+        assert_eq!(payload["config"][field], config[field]);
+    }
+    assert_eq!(config["theme"], "minimal-light");
+    assert_eq!(config["uiFont"], "rubik");
+    assert_eq!(config["activeServerId"], "staging");
+    assert_eq!(config["servers"][0]["publishKey"], "fixture-only");
+    assert_eq!(config["pairedPhones"][0]["hash"], "fixture-only");
+    assert!(!payload.to_string().contains("fixture-only"));
+    assert!(!payload.to_string().contains("editor-only"));
+    assert!(payload["config"].get("accessPin").is_none());
+    let recovery = root.join("recovery/0.62.x");
+    let phase = std::env::var("VRCAST_QA_PHASE").unwrap();
+    if phase == "return" {
+        assert_eq!(config["uiLang"], "ru");
+        assert_eq!(config["uiScale"], 0.9);
+        assert_eq!(config["mediaVolume"], 0.75);
+        assert_eq!(lists[2]["name"], "Переименовано в 0.62.6");
+        assert_eq!(payload["collections"]["active"], ids[0]);
+        assert_eq!(app.queue()[0]["id"], "network");
+        app.configure(json!({"mediaVolume":1.25})).await.unwrap();
+        assert_eq!(disk_value(recovery.join("config.json"))["uiLang"], "en");
+        return;
+    }
+    assert_eq!(config["uiLang"], "en");
+    assert_eq!(config["uiScale"], 1.1);
+    assert_eq!(config["loopMode"], "one");
+    assert_eq!(payload["collections"]["active"], ids[1]);
+    let queue = app.queue();
+    assert_eq!(queue[0]["title"], "Тестовый фильм");
+    assert_eq!(queue[0]["audioTrack"], 1);
+    assert_eq!(queue[0]["audioTracks"][1]["language"], "rus");
+    assert_eq!(queue[0]["subtitle"]["kind"], "external");
+    assert_eq!(queue[0]["subStyle"], "large");
+    assert_eq!(queue[1]["missing"], true);
+    assert_eq!(queue[1]["unavailable"], true);
+    assert_eq!(queue[2]["search"], "Локальная запись");
+    assert_eq!(app.thumbnail_path("/thumbs/local-film.jpg?v=2"), Some(root.join("thumbs/local-film.jpg")));
+    app.configure(json!({"theme":"minimal-light","uiScale":1.1})).await.unwrap();
+    assert!(!recovery.exists());
+    if phase == "read" { return; }
+    assert_eq!(phase, "write");
+    call(&app, "POST", "/api/queue/move", json!({"id":"local-film", "to":2})).await;
+    assert_eq!(app.queue()[2]["id"], "local-film");
+    assert!(recovery.join(".complete").is_file());
+    app.configure(json!({"mediaVolume":0.75})).await.unwrap();
+    for (index, mode) in [(0,"once"), (2,"all"), (1,"one")] {
+        call(&app, "POST", &format!("/api/collections/{}/activate", ids[index]), Value::Null).await;
+        assert_eq!(app.config()["loopMode"], mode);
+    }
+    assert_eq!(app.queue()[2]["id"], "local-film");
+    assert!(!app.status().to_string().contains("editor-only"));
+}

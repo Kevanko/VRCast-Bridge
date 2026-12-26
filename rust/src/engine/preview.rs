@@ -1,5 +1,5 @@
-//! One demand-driven JPEG decoder per engine. No decoder exists when the
-//! preview is hidden. Native GPUI consumes the most recent complete frame.
+//! One demand-driven JPEG decoder shared by phone clients. It has no access
+//! to the private GPUI monitor or any source absent from the live TS stream.
 
 use std::{process::Stdio, sync::Mutex, time::{Duration, Instant}};
 

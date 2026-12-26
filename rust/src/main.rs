@@ -1,6 +1,8 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod artwork;
+mod desktop;
+mod bridge_io;
 mod edit;
 mod events;
 mod geometry;
@@ -14,11 +16,11 @@ mod shell;
 mod probe;
 
 use gpui::{
-    App, Bounds, Context, ElementInputHandler, FocusHandle, MouseButton, QuitMode, RenderImage,
-    ShapedLine, TitlebarOptions, Window, WindowBounds, WindowOptions, canvas, div, prelude::*, px, size,
+    App, Context, ElementInputHandler, FocusHandle, MouseButton, QuitMode, RenderImage,
+    ShapedLine, TitlebarOptions, Window, WindowOptions, canvas, div, prelude::*, px, size,
 };
 use std::{collections::BTreeMap, sync::Arc, time::Instant};
-use serde_json::{Value,json};
+use serde_json::json;
 use vrcast_bridge::model::{self,Panel,Ui};
 use painting::{Hit,Role};
 
@@ -31,23 +33,26 @@ struct Bridge {
     scroll_limits:BTreeMap<String,f32>,
     preview:Option<Arc<RenderImage>>,
     started:Instant,
-    commands:Option<async_channel::Sender<(String,String,Value)>>,
+    desktop:Option<desktop::Desktop>,
+    notice_timer:Option<Instant>,
+    tooltip:Option<Instant>,
     #[cfg(feature="qa")]
     probe:Option<probe::Probe>,
 }
 
 impl Bridge {
-    fn new(window:&mut Window,cx:&mut Context<Self>)->Self{
+    fn new(window:&mut Window,cx:&mut Context<Self>,desktop:Option<desktop::Desktop>)->Self{
         let handle=cx.focus_handle();
         window.focus(&handle,cx);
         let mut bridge=Self{
             ui:Ui::default(),handle,hits:vec![],inputs:BTreeMap::new(),edit_line:None,
             scroll_limits:BTreeMap::new(),preview:None,started:Instant::now(),
-            commands:None,
+            desktop,notice_timer:None,tooltip:None,
             #[cfg(feature="qa")]
             probe:None,
         };
         bridge.ui.on_status(json!({"config":{},"queue":[],"running":false}));
+        bridge.listen(window,cx);
         #[cfg(feature="qa")]
         if std::env::args().any(|arg|arg=="--visual-probe"){
             bridge.probe=Some(probe::Probe::new());
@@ -62,10 +67,10 @@ impl Render for Bridge {
         let ms=self.ui.panel_elapsed();
         if self.ui.closing && (ms>=140. || cx.reduce_motion()){self.ui.open(Panel::None);}
         let animate=self.ui.panel!=Panel::None && ms<if self.ui.closing{140.}else if self.ui.panel.dialog(){180.}else{140.};
-        if window.is_visible() && self.ui.animation_ms.is_none() && !cx.reduce_motion()
-            && (animate || self.ui.running() && window.is_window_active()){
+        if window.is_visible() && self.ui.animation_ms.is_none() && !cx.reduce_motion() && animate {
             window.request_animation_frame();
         }
+        self.push_view(window,cx);
         let mut frame=self.compose(window);
         self.hits=std::mem::take(&mut frame.hits);
         self.edit_line=frame.edit_line.take();
@@ -83,7 +88,7 @@ impl Render for Bridge {
             .on_mouse_down(MouseButton::Left,cx.listener(Self::mouse_down))
             .on_mouse_up(MouseButton::Left,cx.listener(Self::mouse_up))
             .on_mouse_up_out(MouseButton::Left,cx.listener(Self::mouse_up))
-            .on_scroll_wheel(cx.listener(Self::scroll))
+            .on_scroll(cx.listener(Self::scroll))
             .on_key_down(cx.listener(Self::key_down))
             .on_drop(cx.listener(Self::files_dropped))
             .child(canvas(|_,_,_|(),move |_,_,window,cx|{
@@ -96,6 +101,14 @@ impl Render for Bridge {
 }
 
 fn main() -> anyhow::Result<()> {
+    #[cfg(feature="qa")]
+    let probe=std::env::args().any(|arg|arg=="--visual-probe");
+    #[cfg(not(feature="qa"))]
+    let probe=false;
+    let (_runtime,desktop)=if probe{(None,None)}else{
+        let (runtime,desktop)=desktop::start()?;
+        (Some(runtime),Some(desktop))
+    };
     let outcome = std::rc::Rc::new(std::cell::RefCell::new(Ok(())));
     let result = outcome.clone();
     gpui_platform::application()
@@ -106,10 +119,10 @@ fn main() -> anyhow::Result<()> {
             if let Err(error) = cx.text_system().add_fonts(fonts) {
                 eprintln!("Font registration: {error}");
             }
-            let bounds = Bounds::centered(None, size(px(1180.), px(760.)), cx);
+            let bounds = bridge_io::initial_bounds(desktop.as_ref(),cx);
             let opening = cx.open_window(
                 WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_bounds: Some(bounds),
                     window_min_size: Some(size(px(980.), px(640.))),
                     titlebar: Some(TitlebarOptions {
                         title: Some("VRCast Bridge".into()),
@@ -117,7 +130,7 @@ fn main() -> anyhow::Result<()> {
                     }),
                     ..Default::default()
                 },
-                |window, cx| cx.new(|cx| Bridge::new(window,cx)),
+                move |window, cx| cx.new(|cx| Bridge::new(window,cx,desktop)),
             );
             cx.spawn(async move |cx| match opening.await {
                 Ok(_) => cx.update(|cx| cx.activate(true)),

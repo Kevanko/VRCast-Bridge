@@ -150,6 +150,31 @@ pub(super) fn normalize_list(items: &[Value], fresh: bool) -> Vec<Value> {
     }).take(limit).collect()
 }
 
+pub(super) fn with_extensions(mut prior: Value, doc: &Value) -> Option<Value> {
+    let mut extra = std::collections::HashMap::new();
+    for row in prior["items"].as_array_mut()? {
+        let Some(fields) = row.as_object_mut() else { continue };
+        let Some(id) = fields.remove("id").and_then(|v| v.as_str().map(str::to_owned)) else { continue };
+        let source = fields.remove("sourceUrl")?;
+        fields.retain(|name, _| !matches!(name.as_str(),
+            "title" | "thumbnail" | "duration" | "local" | "hasVideo" | "hasAudio" |
+            "videoCodec" | "audioCodec" | "unavailable" | "probed" | "missing" |
+            "direct" | "live" | "anime" | "search" | "foundUrl" | "audioTrack" |
+            "subtitle" | "subStyle" | "audioTracks" | "subTracks"));
+        if !fields.is_empty() { extra.insert(id, (source, std::mem::take(fields))); }
+    }
+    if extra.is_empty() { return None; }
+    let mut saved = doc.clone();
+    for row in saved["items"].as_array_mut()? {
+        if let Some((source, fields)) = row["id"].as_str().and_then(|id| extra.remove(id))
+            && source == row["sourceUrl"]
+        {
+            row.as_object_mut()?.extend(fields);
+        }
+    }
+    Some(saved)
+}
+
 pub(super) fn imported(body: &Value) -> Result<Vec<Value>> {
     let raw = body.as_array().or_else(|| body["items"].as_array())
         .ok_or_else(|| anyhow::anyhow!("В файле нет списка роликов. Нужен файл, сохранённый кнопкой «Экспорт»."))?;

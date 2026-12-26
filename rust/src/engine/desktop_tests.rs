@@ -25,7 +25,7 @@ mod win {
         Graphics::Gdi::{CreateSolidBrush, DeleteObject, FillRect, GetDC, ReleaseDC},
         UI::WindowsAndMessaging::{
             CreateWindowExW, DestroyWindow, DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
-            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
+            WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
         },
     };
 
@@ -55,8 +55,10 @@ mod win {
                 // SAFETY: all window and brush handles are owned by this
                 // thread. They are destroyed before the thread exits.
                 unsafe {
-                    let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-                        class.as_ptr(), title.as_ptr(), WS_VISIBLE | WS_POPUP, 10, 10, 640, 360,
+                    // WGC rejects tool windows. Exercise the same kind of
+                    // visible top-level window offered in the application UI.
+                    let hwnd = CreateWindowExW(WS_EX_APPWINDOW,
+                        class.as_ptr(), title.as_ptr(), WS_VISIBLE | WS_OVERLAPPEDWINDOW, 10, 10, 640, 360,
                         ptr::null_mut(),ptr::null_mut(),ptr::null_mut(),ptr::null());
                     if hwnd.is_null() { return; }
                     if send.send((hwnd as usize).to_string()).is_err() {
@@ -142,6 +144,11 @@ async fn windows_capture_pipeline() -> Result<()> {
         "Window helper opened a console");
     println!("WINDOW console_visible=false");
     sleep(Duration::from_millis(300)).await;
+    let mut cmd = ffmpeg::command(&path);
+    cmd.args(["--hwnd",&pattern.hwnd,"--state"]);
+    let state: Value = serde_json::from_slice(&ffmpeg::collect(cmd,None,5).await?.stdout)?;
+    ensure!(state["exists"] == true && state["minimized"] == false);
+    println!("WINDOW visible test rectangle={}x{}", state["width"], state["height"]);
     win::read(&path,&pattern.hwnd,true).await?;
     win::read(&path,&pattern.hwnd,false).await?;
     Ok(())

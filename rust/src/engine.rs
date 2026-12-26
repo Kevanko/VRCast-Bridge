@@ -5,6 +5,7 @@
 mod control;
 mod ffmpeg;
 mod hls;
+mod monitor;
 mod output;
 mod preview;
 mod producer;
@@ -52,6 +53,7 @@ struct Shared {
     transport: broadcast::Sender<Bytes>,
     hls: Hls,
     preview: Preview,
+    monitor: monitor::Monitor,
 }
 
 enum Action {
@@ -76,8 +78,12 @@ impl Engine {
     pub fn new(data_dir: PathBuf, tools_dir: PathBuf, config: Value) -> Result<Self> {
         let handle = tokio::runtime::Handle::try_current().context("Нет рабочего потока эфира.")?;
         let (commands, rx) = mpsc::channel(32);
+        let tools = Tools { data: data_dir, directory: tools_dir };
+        let events = broadcast::channel(64).0;
+        let transport = broadcast::channel(128).0;
         let state = Arc::new(Shared {
-            tools: Tools { data: data_dir, directory: tools_dir },
+            monitor: monitor::Monitor::new(handle.clone(), tools.clone(), transport.clone(), events.clone()),
+            tools, events, transport,
             settings: RwLock::new(config.clone()),
             status: RwLock::new(json!({
                 "activeKind":null,"running":false,"currentId":null,"progress":null,
@@ -86,8 +92,6 @@ impl Engine {
                 "rtsp":{"available":false,"live":false,"url":""},
                 "performance":{"hardware":false,"encoder":"Процессор"}
             })),
-            events: broadcast::channel(64).0,
-            transport: broadcast::channel(128).0,
             hls: Hls::default(),
             preview: Preview::default(),
         });
@@ -105,7 +109,9 @@ impl Engine {
     }
 
     pub fn status(&self) -> Value {
-        self.state.status.read().unwrap_or_else(|e| e.into_inner()).clone()
+        let mut status = self.state.status.read().unwrap_or_else(|e| e.into_inner()).clone();
+        self.state.monitor.status(&mut status);
+        status
     }
 
     pub fn routes(&self) -> Router { self.state.hls.routes() }
@@ -159,6 +165,27 @@ impl Engine {
         ensure!(!self.commands.is_closed(), "Эфир завершён.");
         let config = self.state.settings.read().unwrap_or_else(|e| e.into_inner()).clone();
         screen::preview(&self.state.tools, &config).await
+    }
+
+    /// Local inspection is independent of every output, including the phone.
+    pub async fn local_open(&self, id: String, media: Value) -> Result<()> {
+        ensure!(!self.commands.is_closed(), "Эфир завершён.");
+        self.state.monitor.open(id, media).await
+    }
+
+    pub async fn local_control(&self, action: &str, position: f64) -> Result<()> {
+        ensure!(!self.commands.is_closed(), "Эфир завершён.");
+        self.state.monitor.control(action, position)
+    }
+
+    pub fn preview_options(&self, visible: bool, sound: bool) {
+        if !self.commands.is_closed() { self.state.monitor.options(visible, sound); }
+    }
+
+    /// Latest packed BGRA frame. Cloning Bytes keeps this call independent
+    /// of the GPU upload time and never holds a lock during rendering.
+    pub fn preview_frame(&self) -> Option<(u32, u32, Bytes)> {
+        self.state.monitor.frame()
     }
 
     /// The broadcast preview uses the same TS as the viewer. Idle requests

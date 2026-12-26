@@ -65,7 +65,7 @@ impl Bridge {
             Panel::Collections=>self.collection_menu(f),
             Panel::Settings=>self.settings(f),
             Panel::Logs=>{
-                let logs=ui.data["logs"].as_array().or_else(||ui.status["logs"].as_array());
+                let logs=ui.status["logs"].as_array().or_else(||ui.data["logs"].as_array());
                 let count=logs.map_or(0,Vec::len).max(1);
                 let r=l.window.centered(820f32.min(l.window.w*0.86), (114.+count as f32*18.).min(l.window.h*0.8));
                 f.popup("logDialog",r,ui.panel,ms,ui.closing);

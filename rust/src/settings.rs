@@ -179,7 +179,8 @@ impl Bridge{
                     let card=b.row(y,194.);
                     f.plate(card,16.,p.surface,1.,p.edge);
                     let url=string(&ui.data["phoneUrl"],"");
-                    if !url.is_empty() && let Ok(code)=qrcode::QrCode::new(url.as_bytes()){
+                    let qr=string(&ui.data["phoneQr"],"");
+                    if !qr.is_empty() && let Ok(code)=qrcode::QrCode::new(qr.as_bytes()){
                         let area=card.at(19.,19.,156.,156.);
                         f.fill(area,12.,rgb(0xffffff));
                         let module=136./code.width() as f32;

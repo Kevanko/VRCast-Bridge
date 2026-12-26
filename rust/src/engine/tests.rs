@@ -58,6 +58,62 @@ async fn synthesize(tools: &Tools, path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "CI VM with FFmpeg + libx264, simulated PCM sink"]
+async fn preview_pipeline() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let tools = Tools { data:dir.path().to_path_buf(),directory:dir.path().join("tools") };
+    let file = dir.path().join("личный просмотр.mp4");
+    synthesize(&tools, &file).await?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let config = settings(listener.local_addr()?.port());
+    let engine = Engine::new(tools.data, tools.directory, config)?;
+    let media = json!({"combinedUrl":file,"cached":true,"hasVideo":true,"hasAudio":true,"duration":6.0});
+    let ready = |v:&Value| v["localPreview"]["ready"] == true;
+    ensure!(engine.local_open("web".into(),json!({"combinedUrl":"https://example.test/clip.mp4"})).await.is_err());
+    engine.local_open("file".into(),media.clone()).await?;
+    ensure!(engine.preview_frame().is_none());
+    engine.preview_options(true, false);
+    let start = wait_for(&engine, "first private frame", 10, ready).await?;
+    ensure!(start["localPreview"]["paused"] == true && start["running"] == false);
+    ensure!(engine.preview().await?.starts_with(b"\x89PNG"), "Private media reached phone preview");
+    let (width, height, first) = engine.preview_frame().context("missing GPUI frame")?;
+    ensure!((width, height) == (800, 450) && first.len() == 800*450*4);
+    ensure!(first.chunks_exact(4).all(|p| p[3] == 255));
+    let peak = engine.state.monitor.test_audio().await?;
+    ensure!(peak > 0.02 && peak < 0.25, "Invalid decoded PCM peak {peak}");
+    ensure!(engine.status()["localPreview"]["elapsed"] == 0.);
+    engine.local_control("play",0.).await?;
+    wait_for(&engine, "local play", 8, |v| v["localPreview"]["elapsed"].as_f64().unwrap_or_default() > 0.45).await?;
+    ensure!(first != engine.preview_frame().context("local play frame")?.2);
+    engine.preview_options(false, false);
+    let hidden = engine.status()["localPreview"]["elapsed"].clone();
+    sleep(Duration::from_millis(300)).await;
+    ensure!(engine.preview_frame().is_none() && engine.status()["localPreview"]["elapsed"] == hidden);
+    engine.local_control("pause",0.).await?;
+    engine.local_control("seek",2.5).await?;
+    engine.preview_options(true,false);
+    let seek = wait_for(&engine,"paused seek",8,ready).await?;
+    ensure!(seek["localPreview"]["elapsed"] == 2.5 && seek["localPreview"]["paused"] == true);
+    ensure!(first != engine.preview_frame().context("local seek frame")?.2);
+    engine.play("live".into(), media.clone(),0.).await?;
+    ensure!(engine.status()["localPreview"].is_null());
+    ensure!(engine.local_open("file".into(), media.clone()).await.is_err());
+    wait_for(&engine,"broadcast",10,|v| v["running"] == true && engine.preview_frame().is_some()).await?;
+    engine.pause().await?;
+    sleep(Duration::from_millis(600)).await;
+    wait_for(&engine,"air paused",8,|v| v["playback"]["paused"] == true && engine.preview_frame().is_some()).await?;
+    engine.preview_options(false,false);
+    ensure!(engine.preview_frame().is_none());
+    engine.stop().await?;
+    engine.local_open("file".into(),media).await?;
+    engine.local_control("stop",0.).await?;
+    ensure!(engine.status()["localPreview"].is_null());
+    engine.shutdown().await?;
+    println!("PREVIEW 800x450 BGRA, pause, hidden, play, seek, private/public isolation, stereo peak={peak:.5}");
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "CI VM with FFmpeg + libx264"]
 async fn encoded_bitrate() -> Result<()> {

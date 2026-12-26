@@ -3,7 +3,7 @@ use crate::{
 };
 use gpui::{
     ClipboardItem,Context,ExternalPaths,KeyDownEvent,MouseButton,MouseDownEvent,MouseMoveEvent,
-    MouseUpEvent,PathPromptOptions,Pixels,Point,ScrollWheelEvent,Window,px,
+    MouseUpEvent,PathPromptOptions,Pixels,Point,ScrollEvent,Window,px,
 };
 use serde_json::{Value,json};
 use std::time::{Duration,Instant};
@@ -71,7 +71,10 @@ impl Bridge{
             "seekBar"=>{
                 let at=fraction*self.ui.status["progress"]["duration"].as_f64().unwrap_or(0.);
                 self.ui.status["progress"]["elapsed"]=json!(at);
-                if commit{self.post("/api/playback",json!({"action":"seek","position":at}));}
+                if commit{
+                    let path=if self.ui.running(){"/api/playback"}else{"/native/control-local"};
+                    self.post(path,json!({"action":"seek","position":at}));
+                }
             },
             "mediaVolume"|"captureVolume"=>{
                 let max=if h.id=="captureVolume"{6.}else{4.};
@@ -83,7 +86,7 @@ impl Bridge{
         }
         cx.notify();
     }
-    pub fn scroll(&mut self,ev:&ScrollWheelEvent,_:&mut Window,cx:&mut Context<Self>){
+    pub fn scroll(&mut self,ev:&ScrollEvent,_:&mut Window,cx:&mut Context<Self>){
         let Some(hit)=self.hits.iter().rev().find(|h|h.role==Role::Scroll && h.area.contains(ev.position))else{return};
         let id=hit.id.clone();
         let limit=self.scroll_limits.get(&id).copied().unwrap_or(0.);
@@ -204,9 +207,13 @@ impl Bridge{
     }
 
     pub fn request(&mut self,method:&str,path:&str,body:Value){
-        if let Some(tx)=&self.commands{
-            if tx.try_send((method.into(),path.into(),body)).is_err(){
+        if let Some(desktop)=&self.desktop{
+            let revision=body["_revision"].as_u64();
+            if desktop.commands.try_send((method.into(),path.into(),body)).is_err(){
+                if let Some(rev)=revision{self.ui.acknowledge(rev);}
                 self.ui.notice("Пожалуйста, дождитесь завершения предыдущей команды.",true);
+            }else if matches!(path,"/api/start/queue"|"/api/start/screen"){
+                self.ui.busy=true;
             }
         }
     }
@@ -219,7 +226,7 @@ impl Bridge{
             let _=weak.update(cx,|v,_|{if v.ui.config_revision==rev{v.flush();}});
         }).detach();
     }
-    fn flush(&mut self){
+    pub fn flush(&mut self){
         if self.ui.config_at.take().is_none(){return;}
         let mut patch=self.ui.pending_config.clone();
         patch["applyLive"]=json!(true);
@@ -244,12 +251,16 @@ impl Bridge{
     fn add_url(&mut self,id:&str){
         let url=self.value(id);
         if url.is_empty(){self.ui.focus=id.into();return;}
+        if self.ui.data["adding"]==true{return;}
+        self.ui.data["adding"]=true.into();
         self.ui.data["addField"]=json!(id);
         self.ui.data["addUrl"]=json!(url);
         self.post("/api/queue/inspect",json!({"url":url}));
     }
     fn dismiss(&mut self){
         if self.ui.panel==Panel::Select{self.close_select();return;}
+        if self.ui.panel==Panel::Add{self.ui.data["adding"]=false.into();}
+        self.clear_phone();
         for id in ["serverKey","serverPassword","renameField"]{self.inputs.remove(id);}
         self.ui.close();
     }
@@ -309,8 +320,16 @@ impl Bridge{
             "checkUpdate"=>self.post("/api/update/check",json!({})),
             "updateButton"=>self.ui.open(Panel::Update),
             "applyUpdate"=>self.post("/api/update/apply",json!({})),
-            "queueTab"=>self.ui.tab=Tab::Queue,
-            "screenTab"|"tileScreen"=>{self.ui.tab=Tab::Screen;self.request("GET","/api/capture-sources",json!({}));}
+            "queueTab"=>{
+                if self.ui.tab==Tab::Screen && !self.ui.running(){self.replace_image(None,cx);}
+                self.ui.tab=Tab::Queue;
+            }
+            "screenTab"|"tileScreen"=>{
+                self.ui.tab=Tab::Screen;
+                if !self.ui.local_preview.is_empty(){self.post("/native/control-local",json!({"action":"stop"}));}
+                self.request("GET","/api/capture-sources",json!({}));
+                if !self.ui.running() && self.ui.prefs.preview{self.post("/api/capture-preview",json!({}));}
+            }
             "tileFile"|"pickLocal"=>self.pick_files(false,cx),
             "heroAdd"=>self.add_url("heroUrl"),
             "addButton"=>self.add_url("mediaUrl"),
@@ -326,7 +345,13 @@ impl Bridge{
             "untrustedClose"=>self.ui.prefs.hide_hint=true,
             "previewToggle"|"monitorPlaceholderAction"=>{
                 self.ui.prefs.preview=if id=="monitorPlaceholderAction"{true}else{!self.ui.prefs.preview};
-                self.preview=None;
+                self.replace_image(None,cx);
+                if !self.ui.prefs.preview{
+                    if !self.ui.local_preview.is_empty(){self.post("/native/control-local",json!({"action":"stop"}));}
+                }else if !self.ui.running(){
+                    if self.ui.tab==Tab::Screen{self.post("/api/capture-preview",json!({}));}
+                    else if !self.ui.selected.is_empty(){self.open_local();}
+                }
             }
             "previewMute"=>self.ui.prefs.muted=!self.ui.prefs.muted,
             "refreshSources"|"refreshOutputs"=>self.request("GET","/api/capture-sources",json!({})),
@@ -338,7 +363,16 @@ impl Bridge{
                 else{self.post("/api/start/queue",json!({"id":self.ui.selected}));}
             },
             "stopLive"=>self.post("/api/stop",json!({})),
+            "togglePause" if !self.ui.running()=>self.post("/native/control-local",json!({"action":"toggle"})),
             "togglePause"=>self.post("/api/playback",json!({"action":if self.ui.status["playback"]["paused"]==true{"resume"}else{"pause"}})),
+            "previousTrack"|"nextTrack" if !self.ui.running()=>{
+                let i=self.ui.queue().iter().position(|q|q["id"]==self.ui.selected).unwrap_or(0);
+                let direction=if id=="previousTrack"{-1}else{1};
+                if let Some(item)=self.ui.queue().get(i.saturating_add_signed(direction)){
+                    self.ui.selected=string(&item["id"],"").to_owned();
+                    self.open_local();
+                }
+            }
             "previousTrack"|"nextTrack"=>self.post("/api/playback",json!({"action":if id=="previousTrack"{"previous"}else{"next"}})),
             "local"|"tunnel"|"remote"=>{
                 if id=="remote"&& self.ui.config()["servers"].as_array().is_none_or(Vec::is_empty){
@@ -377,13 +411,13 @@ impl Bridge{
             },
             _=>match prefix{
                 "theme"=>{self.ui.prefs.theme=key.into();self.configure(json!({"theme":key}),cx);}
-                "lang"=>self.ui.prefs.lang=key.into(),
-                "font"=>self.ui.prefs.font=key.into(),
-                "scale"=>self.ui.prefs.scale=key.parse().unwrap_or(1.),
+                "lang"=>{self.ui.prefs.lang=key.into();self.configure(json!({"uiLang":key}),cx);}
+                "font"=>{self.ui.prefs.font=key.into();self.configure(json!({"uiFont":key}),cx);}
+                "scale"=>{self.ui.prefs.scale=key.parse().unwrap_or(1.);self.configure(json!({"uiScale":self.ui.prefs.scale}),cx);}
                 "item"=>{
                     self.ui.selected=key.into();
                     if self.ui.running(){self.post("/api/playback",json!({"action":"jump","id":key}));}
-                    else{self.request("GET",&format!("/api/queue/{key}/tracks"),json!({}));}
+                    else{self.open_local();}
                 }
                 "remove"=>self.request("DELETE",&format!("/api/queue/{key}"),json!({})),
                 "collection"=>{self.post(&format!("/api/collections/{key}/activate"),json!({}));self.ui.close();}
@@ -414,6 +448,16 @@ impl Bridge{
         }
         cx.notify();
     }
+    fn open_local(&mut self){
+        let id=self.ui.selected.clone();
+        let local=self.ui.queue().iter().any(|q|q["id"]==id && q["local"]==true && q["unavailable"]!=true);
+        if self.ui.prefs.preview && local{
+            self.post("/native/select-local",json!({"id":id}));
+        }else if !self.ui.local_preview.is_empty(){
+            self.post("/native/control-local",json!({"action":"stop"}));
+        }
+    }
+
     fn export(&mut self,cx:&mut Context<Self>){
         let home=std::env::var_os("USERPROFILE").or_else(||std::env::var_os("HOME")).unwrap_or_default();
         let picker=cx.prompt_for_new_path(std::path::Path::new(&home),Some("VRCast Bridge.json"));

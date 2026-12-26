@@ -163,6 +163,10 @@ pub(super) fn write_json(path: &Path, value: &Value) -> Result<()> {
 }
 
 pub(super) fn read_json(path: &Path) -> Result<Option<Value>> {
+    read_checked(path, quarantine)
+}
+
+pub(super) fn read_checked(path: &Path, invalid: impl FnOnce(&Path) -> Result<()>) -> Result<Option<Value>> {
     let file = match File::open(path) {
         Ok(file) => file,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
@@ -177,7 +181,7 @@ pub(super) fn read_json(path: &Path) -> Result<Option<Value>> {
     match serde_json::from_slice(bytes) {
         Ok(data) => Ok(Some(data)),
         Err(err) if err.is_syntax() || err.is_eof() || err.is_data() => {
-            quarantine(path)?;
+            invalid(path)?;
             Ok(None)
         }
         Err(err) => Err(err.into()),

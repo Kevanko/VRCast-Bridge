@@ -30,6 +30,9 @@ impl Tools {
         if let Ok(exe) = env::current_exe()
             && let Some(base) = exe.parent()
         {
+            if matches!(name, "VRCast.AudioCapture" | "VRCast.WindowCapture") && base.join(".payload").is_file() {
+                return base.join("tools").join(file);
+            }
             dirs.push(base.to_path_buf());
             dirs.push(base.join("tools"));
         }

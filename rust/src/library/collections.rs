@@ -4,7 +4,8 @@
 
 use super::config::{number, truncate};
 use super::queue::{MAX_ITEMS, normalize_list, valid_loop, valid_thumb};
-use super::storage::{id, now, quarantine, read_json, suffixed, write_json};
+use super::recovery::Recovery;
+use super::storage::{id, now, suffixed};
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, SecondsFormat};
 use serde_json::{Value, json};
@@ -27,7 +28,7 @@ pub(super) fn clean_name(raw: &str) -> Result<String> {
     Ok(name)
 }
 
-fn valid_id(raw: &str) -> bool {
+pub(super) fn valid_id(raw: &str) -> bool {
     raw.len() == 36 && Uuid::parse_str(raw).is_ok_and(|value| value.to_string() == raw)
 }
 
@@ -70,10 +71,10 @@ fn build(name: String, items: Vec<Value>, mode: &Value) -> Value {
     doc
 }
 
-fn read_doc(path: &Path, id: &str) -> Result<Option<Value>> {
-    let Some(mut doc) = read_json(path)? else { return Ok(None) };
+fn read_doc(path: &Path, id: &str, recovery: &Recovery) -> Result<Option<Value>> {
+    let Some(mut doc) = recovery.read(path)? else { return Ok(None) };
     if doc["id"] != id || !doc["name"].is_string() {
-        quarantine(path)?;
+        recovery.quarantine(path)?;
         return Ok(None);
     }
     if let Some(items) = doc["items"].as_array_mut() {
@@ -122,8 +123,10 @@ impl Entry {
 }
 
 pub(super) struct Collections {
+    pub recovery: Recovery,
     data: PathBuf,
     dir: PathBuf,
+    index_fields: Value,
     entries: Vec<Entry>,
     pub active: String,
     pub queue: Arc<Vec<Value>>,
@@ -131,23 +134,28 @@ pub(super) struct Collections {
 }
 
 impl Collections {
-    pub fn open(data: &Path, default_loop: &Value) -> Result<Self> {
+    pub fn open(data: &Path, default_loop: &Value, recovery: Recovery) -> Result<Self> {
         let mut lists = Self {
+            recovery,
             data: data.to_owned(),
             dir: data.join("collections"),
+            index_fields: json!({}),
             entries: Vec::new(),
             active: String::new(),
             queue: Arc::new(Vec::new()),
             revision: 0,
         };
         let index_file = lists.dir.join("index.json");
-        let mut index = read_json(&index_file)?;
+        let mut index = lists.recovery.read(&index_file)?;
         if index.as_ref().is_some_and(|v| !v["order"].is_array()) {
-            quarantine(&index_file)?;
+            lists.recovery.quarantine(&index_file)?;
             index = None;
         }
         let mut seen = HashSet::new();
         if let Some(index) = &index {
+            lists.index_fields = index.clone();
+            lists.index_fields.as_object_mut().unwrap().remove("active");
+            lists.index_fields.as_object_mut().unwrap().remove("order");
             for id in index["order"].as_array().unwrap().iter().filter_map(Value::as_str) {
                 if !valid_id(id) || !seen.insert(id.to_owned()) {
                     continue;
@@ -157,7 +165,7 @@ impl Collections {
                 if !path.try_exists()? && tombstone.try_exists()? {
                     fs::rename(&tombstone, &path)?;
                 }
-                if let Some(doc) = read_doc(&path, id)? {
+                if let Some(doc) = read_doc(&path, id, &lists.recovery)? {
                     lists.entries.push(Entry::new(data, &doc));
                 }
             }
@@ -169,7 +177,7 @@ impl Collections {
             let name = file.file_name();
             let Some(id) = name.to_str().and_then(|s| s.strip_suffix(".json")) else { continue };
             if valid_id(id) && seen.insert(id.to_owned())
-                && let Some(doc) = read_doc(&file.path(), id)?
+                && let Some(doc) = read_doc(&file.path(), id, &lists.recovery)?
             {
                 lists.entries.push(Entry::new(data, &doc));
             }
@@ -191,15 +199,15 @@ impl Collections {
         if lists.entries.is_empty() {
             let doc = build(DEFAULT_NAME.to_owned(), vec![], default_loop);
             let entry = Entry::new(data, &doc);
-            write_json(&lists.path(&entry.id), &doc)?;
+            lists.recovery.save(&lists.path(&entry.id), &doc)?;
             lists.entries.push(entry);
         }
         let saved = index.as_ref().and_then(|v| v["active"].as_str());
         lists.active = saved.filter(|id| lists.entries.iter().any(|e| e.id == *id))
             .unwrap_or(&lists.entries[0].id).to_owned();
-        let new_index = lists.index();
+        let new_index = lists.index(&lists.entries, &lists.active);
         if Some(&new_index) != index.as_ref() {
-            write_json(&index_file, &new_index)?;
+            lists.recovery.save(&index_file, &new_index)?;
         }
         if to_migrate {
             for name in legacy {
@@ -210,15 +218,15 @@ impl Collections {
                 }
             }
         }
-        let doc = read_doc(&lists.path(&lists.active), &lists.active)?
+        let doc = read_doc(&lists.path(&lists.active), &lists.active, &lists.recovery)?
             .context("Не удалось прочитать активную коллекцию.")?;
         lists.queue = Arc::new(normalize_list(items(&doc), false));
         Ok(lists)
     }
 
     fn migrate(&mut self, default_loop: &Value) -> Result<()> {
-        let queue = read_json(&self.data.join("queue.json"))?.unwrap_or(Value::Null);
-        let templates = read_json(&self.data.join("templates.json"))?.unwrap_or(Value::Null);
+        let queue = self.recovery.read(&self.data.join("queue.json"))?.unwrap_or(Value::Null);
+        let templates = self.recovery.read(&self.data.join("templates.json"))?.unwrap_or(Value::Null);
         let old_order = self.entries.iter().map(|e| e.id.clone()).collect::<Vec<_>>();
         let mut remaining = self.entries.iter().map(|e| (e.id.clone(), e.signature)).collect::<HashMap<_, _>>();
         let mut order = Vec::new();
@@ -257,7 +265,7 @@ impl Collections {
                 if let Some(timestamp) = iso(&row[field]) { doc[field] = json!(timestamp); }
             }
             let entry = Entry::new(&self.data, &doc);
-            write_json(&self.path(&entry.id), &doc)?;
+            self.recovery.save(&self.path(&entry.id), &doc)?;
             order.push(entry.id.clone());
             self.entries.push(entry);
         }
@@ -276,13 +284,15 @@ impl Collections {
         self.entries.iter().position(|e| e.id == id).context("Коллекция не найдена.")
     }
 
-    fn index(&self) -> Value {
-        json!({"active": self.active, "order": self.entries.iter().map(|e| &e.id).collect::<Vec<_>>()})
+    fn index(&self, entries: &[Entry], active: &str) -> Value {
+        let mut index = self.index_fields.clone();
+        index["active"] = json!(active);
+        index["order"] = json!(entries.iter().map(|e| &e.id).collect::<Vec<_>>());
+        index
     }
 
     fn commit(&mut self, entries: Vec<Entry>, active: &str) -> Result<()> {
-        let order = entries.iter().map(|e| &e.id).collect::<Vec<_>>();
-        write_json(&self.dir.join("index.json"), &json!({"active": active, "order": order}))?;
+        self.recovery.save(&self.dir.join("index.json"), &self.index(&entries, active))?;
         self.entries = entries;
         self.active = active.to_owned();
         self.revision += 1;
@@ -339,7 +349,7 @@ impl Collections {
             doc["items"] = Value::Array(self.queue.as_ref().clone());
             return Ok(doc);
         }
-        if let Some(doc) = read_doc(&self.path(id), id)? {
+        if let Some(doc) = read_doc(&self.path(id), id, &self.recovery)? {
             return Ok(doc);
         }
         let mut next = self.entries.clone();
@@ -354,12 +364,13 @@ impl Collections {
         let path = self.path(&id);
         // Missing or malformed active data is recoverable from the live queue.
         // Transient read failures (locked drive, permissions) are not corruption.
-        if id == self.active {
-            let _ = read_doc(&path, &id)?;
-        }
+        let prior = if id == self.active { read_doc(&path, &id, &self.recovery)? } else { None };
         doc["updatedAt"] = json!(now());
         let next = Entry::new(&self.data, &doc);
-        write_json(&path, &doc)?;
+        // Extensions belong in the persisted document, never in status,
+        // exports or the phone API. Avoid a clone on ordinary 0.62.x lists.
+        let saved = prior.and_then(|prior| super::queue::with_extensions(prior, &doc));
+        self.recovery.save(&path, saved.as_ref().unwrap_or(&doc))?;
         if id == self.active {
             let Value::Array(list) = doc["items"].take() else { unreachable!() };
             self.queue = Arc::new(list);
@@ -392,7 +403,7 @@ impl Collections {
         let active = if activate { entry.id.clone() } else { self.active.clone() };
         let mut next = self.entries.clone();
         next.insert(at, entry);
-        write_json(&path, &doc)?;
+        self.recovery.save(&path, &doc)?;
         if let Err(error) = self.commit(next, &active) {
             fs::remove_file(path)?;
             return Err(error);
@@ -457,12 +468,13 @@ impl Collections {
         let pending = suffixed(&path, ".removed");
         let exists = path.try_exists()?;
         if exists {
+            self.recovery.before_change()?;
             ensure!(path.symlink_metadata()?.is_file(), "Не удалось удалить файл коллекции.");
             ensure!(!pending.try_exists()?, "Предыдущее удаление коллекции не завершено.");
             fs::rename(&path, &pending)?;
         }
         let result = (|| -> Result<()> {
-            if let Some(doc) = &seed { write_json(&self.path(&new_active), doc)?; }
+            if let Some(doc) = &seed { self.recovery.save(&self.path(&new_active), doc)?; }
             self.commit(next, &new_active)
         })();
         if let Err(error) = result {

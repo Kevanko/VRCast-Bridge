@@ -147,6 +147,7 @@ pub(super) async fn run(state: Arc<Shared>, settings: Value, mut commands: mpsc:
                     let state = session.state.clone();
                     drop(session);
                     state.preview.close();
+                    state.monitor.close();
                     let _ = command.done.send(Ok(()));
                     return;
                 }
@@ -162,6 +163,7 @@ pub(super) async fn run(state: Arc<Shared>, settings: Value, mut commands: mpsc:
         }
     }
     session.state.preview.close();
+    session.state.monitor.close();
 }
 
 impl Session {
@@ -294,12 +296,14 @@ impl Session {
         self.limits = Limits::default();
         self.gpu_failed = false;
         self.state.preview.close();
+        self.state.monitor.broadcast(false, false);
         self.prepare();
         self.fallback();
     }
 
     fn open(&mut self, source: Source, advanced: bool, preroll: Option<Producer>) {
         self.invalidate();
+        self.state.monitor.broadcast(true, false);
         // Never continue showing a desktop after a switch away from screen.
         if self.quality.freeze.is_some() || (self.playing.as_ref().is_some_and(|p| matches!(p.source, Source::Screen))
             && !matches!(source, Source::Screen))
@@ -583,6 +587,7 @@ impl Session {
             Signal::Paused(revision, result) if self.paused && revision == self.revision => {
                 self.freeze = None;
                 self.pause_started = None;
+                self.state.monitor.broadcast(true, true);
                 match result {
                     Ok(still) => {
                         self.origin.get_or_insert_with(Instant::now);

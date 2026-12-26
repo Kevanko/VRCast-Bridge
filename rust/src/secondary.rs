@@ -44,7 +44,7 @@ impl Bridge{
                 }
             },
             "audioOutput"|"muteDevice"=>{
-                let key=if id=="audioOutput"{"audioOutputId"}else{"muteDeviceId"};
+                let key=if id=="audioOutput"{"audioOutputId"}else{"muteDevice"};
                 add("Авто",json!({(key):""}));
                 for row in list("audioOutputs"){add(string(&row["name"],"Выход"),json!({(key):row["id"]}));}
             },

@@ -118,10 +118,22 @@ impl Options {
 
     fn refresh_tools(&mut self) -> bool {
         if self.offline { return false; }
-        let next = Tools::detect(&self.tools_dir);
-        if next == self.tools { return false; }
-        self.tools = next;
-        true
+        let mut changed = false;
+        // The installer writes these exact names. Do not rescan PATH (which
+        // can contain slow network shares) for every quality/volume edit.
+        for (name, slot) in [
+            ("cloudflared", &mut self.tools.cloudflared),
+            ("ffmpeg", &mut self.tools.ffmpeg),
+            ("ffprobe", &mut self.tools.ffprobe),
+            ("plink", &mut self.tools.plink),
+        ] {
+            let file = self.tools_dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+            if slot.as_ref() != Some(&file) && file.is_file() {
+                *slot = Some(file);
+                changed = true;
+            }
+        }
+        changed
     }
 }
 
@@ -137,12 +149,16 @@ struct Air {
     local_url: String,
     local_available: bool,
     local_live: bool,
+    local_error: String,
+    local_reconnects: u64,
     remote_live: bool,
     remote_url: String,
+    remote_error: String,
+    remote_reconnects: u64,
     pushing: bool,
     rejected: bool,
     rate: u32,
-    congestion: u8,
+    remote_budget: u32,
 }
 
 impl Air {
@@ -150,7 +166,6 @@ impl Air {
         let rtsp = &value["rtsp"];
         let remote = &rtsp["remote"];
         let perf = &value["performance"];
-        let backlog = perf["remoteBacklogSec"].as_f64().unwrap_or_default();
         let rate = number(&perf["outputProfile"]["bitrateKbps"]);
         Self {
             running: value["running"] == true || !string(&value["activeKind"]).is_empty(),
@@ -160,11 +175,15 @@ impl Air {
             ready: value["stream"]["ready"] == true,
             local_url: string(&rtsp["url"]).to_owned(),
             local_available: rtsp["available"] == true, local_live: rtsp["live"] == true,
+            local_error: string(&rtsp["error"]).to_owned(),
+            local_reconnects: rtsp["reconnects"].as_u64().unwrap_or(0),
             remote_live: remote["live"] == true, pushing: remote["pushing"] == true,
             remote_url: string(&remote["url"]).to_owned(),
+            remote_error: string(&remote["error"]).to_owned(),
+            remote_reconnects: remote["reconnects"].as_u64().unwrap_or(0),
             rejected: remote["channelRejected"] == true,
             rate: if rate != 0 { rate } else { number(&perf["targetBitrateKbps"]) },
-            congestion: if backlog > 1.0 { 2 } else if backlog > 0.2 { 1 } else { 0 },
+            remote_budget: number(&perf["remoteBudgetKbps"]),
         }
     }
 }
@@ -453,12 +472,14 @@ impl Runner {
         let public_port = number(&self.config["port"]);
         let port = u16::try_from(public_port).ok().filter(|n| *n > 0).unwrap_or(self.opts.port);
         let local = format!("http://127.0.0.1:{port}/stream/live.m3u8");
-        let local_url = if air.local_url.is_empty() || !air.local_available { &local } else { &air.local_url };
+        let local_url = if air.local_url.is_empty() { &local } else { &air.local_url };
         let rtsp_port = url::Url::parse(&air.local_url).ok().and_then(|v| v.port()).unwrap_or(port.saturating_add(1));
         let mut rtsp = network::lan_links(&self.config, &self.adapters, rtsp_port);
         rtsp["available"] = air.local_available.into();
         rtsp["live"] = air.local_live.into();
         rtsp["url"] = air.local_url.clone().into();
+        rtsp["error"] = air.local_error.clone().into();
+        rtsp["reconnects"] = air.local_reconnects.into();
         let target = self.target();
         let reachable = self.reach.get(id).map(|s| s.reachable);
         let remote_url = target.map(servers::play_url).unwrap_or_default();
@@ -467,12 +488,14 @@ impl Runner {
         rtsp["remote"] = if *mode == Mode::Remote {
             json!({"configured":target.is_some(), "live":remote_live,
                 "pushing":air.pushing && current_remote, "reachable":reachable, "channelRejected":air.rejected && current_remote,
+                "error":if current_remote { air.remote_error.as_str() } else { "" },
+                "reconnects":if current_remote { air.remote_reconnects } else { 0 },
                 "channel":target.map(servers::channel).unwrap_or_default(), "url":remote_url})
         } else { Value::Null };
         let tun = self.tunnel.public(&self.test, &self.config);
         let hls = string(&tun["url"]);
         let ready = match mode {
-            Mode::Local => air.local_live || (air.ready && !air.local_available),
+            Mode::Local => air.local_live || (air.ready && air.local_url.is_empty()),
             Mode::Remote => target.is_some() && reachable == Some(true) && remote_live && !air.rejected,
             Mode::Tunnel => tun["ready"] == true && air.ready,
         };
@@ -502,12 +525,16 @@ impl Runner {
             _ => local_url.as_str(),
         };
         let bound = self.bind();
+        let mut remote_performance = self.capacity.public(target, self.via_vpn());
+        if target.is_some() && current_remote && air.running && air.remote_budget > 0 {
+            remote_performance["remoteBudgetKbps"] = air.remote_budget.into();
+        }
         let status = json!({
             "network":network::network_status(&self.config, &self.adapters, bound),
             "delivery":delivery, "linkReady":ready, "rtsp":rtsp, "tunnel":tun,
             "playbackUrl":playback, "localPlaybackUrl":local,
             "servers":servers::public_list(&self.config, &self.reach),
-            "remotePerformance":self.capacity.public(target, self.via_vpn()),
+            "remotePerformance":remote_performance,
         });
         let waiting_for_nic = self.last_refresh.is_none()
             && (!string(&self.config["remoteBindName"]).is_empty()
@@ -519,6 +546,7 @@ impl Runner {
             "outputMode":mode.name(), "activeServerId":id, "remotePushUrl":push, "remotePlaybackUrl":remote_url,
             "remoteBindAddress":network::route_string(bound),
             "remoteBudgetKbps":self.capacity.budget(target, self.via_vpn()),
+            "remoteCapacityKbps":remote_performance["remoteCapacityKbps"],
             "tunnelBudgetKbps":self.tunnel.budget, "tunnelStartOffset":self.tunnel.offset(),
         });
         Snapshot { revision: self.revision, public: status, engine, config: self.config.clone(),
@@ -636,7 +664,7 @@ impl Runner {
     }
 
     fn apply_config(&mut self, config: Value) {
-        if !self.air.borrow().running && self.opts.refresh_tools() && self.tunnel.failed() {
+        if self.opts.refresh_tools() && !self.air.borrow().running && self.tunnel.failed() {
             self.reset_pool();
         }
         if *self.config == config { return; }
@@ -744,10 +772,6 @@ impl Runner {
                         self.refresh();
                     } else { self.probe(); }
                 }
-            }
-            if self.active.0 == Mode::Remote {
-                let air = self.air.borrow().clone();
-                self.capacity.observe(&air, number(&self.config["videoBitrate"]));
             }
             self.reconcile();
             self.publish(&output, &signal);

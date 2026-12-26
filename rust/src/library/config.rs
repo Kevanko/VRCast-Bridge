@@ -1,6 +1,6 @@
 //! Settings shared with 0.62.x. Unknown saved fields survive partial updates.
 
-use super::storage::{Layout, quarantine, read_json};
+use super::{recovery::Recovery, storage::Layout};
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 use std::net::IpAddr;
@@ -57,11 +57,11 @@ fn closest_bitrate(n: f64) -> Value {
     json!(nearest.unwrap_or(0))
 }
 
-pub(super) fn load(layout: &Layout) -> Result<(Value, bool)> {
+pub(super) fn load(layout: &Layout, recovery: &Recovery) -> Result<(Value, bool)> {
     let path = layout.data.join("config.json");
     let mut config = defaults();
     let mut stored_loop = false;
-    if let Some(saved) = read_json(&path)? {
+    if let Some(saved) = recovery.read(&path)? {
         if let Some(values) = saved.as_object() {
             config["routeAuto"] = json!(false);
             config.as_object_mut().unwrap().extend(values.clone());
@@ -74,7 +74,7 @@ pub(super) fn load(layout: &Layout) -> Result<(Value, bool)> {
                 }
             }
         } else {
-            quarantine(&path)?;
+            recovery.quarantine(&path)?;
         }
     }
     if !config["deliveryAuto"].is_boolean() {

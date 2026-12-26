@@ -196,6 +196,9 @@ jobs:
       - name: Native tests
         id: unit
         run: cargo test --locked --all-targets --features qa -- --show-output
+      - name: Round trip between 0.62.6 and native profiles
+        if: always() && steps.desktop.outcome == 'success'
+        run: node qa/profile.mjs
       - name: Synthetic media import and probing
         if: runner.os == 'Linux'
         run: cargo test --locked --lib library::tests::synthetic_media_pipeline -- --ignored --nocapture
@@ -218,6 +221,9 @@ jobs:
       - name: Measure H264 bitrate and keyframes
         if: always() && steps.media.outcome == 'success'
         run: cargo test --locked --lib engine::tests::encoded_bitrate -- --ignored --nocapture
+      - name: Native private and on-air preview
+        if: always() && steps.media.outcome == 'success'
+        run: cargo test --locked --lib engine::tests::preview_pipeline -- --ignored --nocapture
       - name: Local synthetic X11 surface
         if: always() && steps.media.outcome == 'success'
         run: VRCAST_NO_GPU=0 xvfb-run -a -s '-screen 0 1280x720x24' cargo test --locked --lib engine::tests::desktop::x11_capture_pipeline -- --ignored --nocapture

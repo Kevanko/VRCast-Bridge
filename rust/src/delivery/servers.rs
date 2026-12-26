@@ -1,13 +1,11 @@
 //! Server profiles remain compatible with the 0.62.x profile. Keep the
 //! secret-bearing records internal; the UI receives explicit public fields.
-use super::{Air, Options, Snapshot, network::{self, Probe, Reach, Route},
+use super::{Options, Snapshot, network::{self, Probe, Reach, Route},
     now_ms, number, ssh, string};
 use anyhow::{Result, anyhow, bail, ensure};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::{Value, json};
-use std::time::Duration;
 use tokio::task::JoinSet;
-use tokio::time::Instant;
 use uuid::Uuid;
 
 const DEFAULT_PORT: u16 = 8554;
@@ -235,9 +233,6 @@ pub(super) async fn request(opts: &Options, view: &Snapshot, method: &str, path:
 #[derive(Default)]
 pub(super) struct Capacity {
     current: u32,
-    adaptive: Option<u32>,
-    last_change: Option<Instant>,
-    live: Option<Instant>,
     at: i64,
     error: String,
     running: bool,
@@ -254,7 +249,6 @@ impl Capacity {
         match result {
             Ok(kbps) => {
                 self.current = kbps;
-                self.adaptive = None;
                 self.error.clear();
             }
             Err(err) => self.error = err.to_string(),
@@ -268,28 +262,10 @@ impl Capacity {
 
     pub fn budget(&self, server: Option<&Value>, vpn: bool) -> u32 {
         let Some(server) = server else { return 0 };
-        if let Some(kbps) = self.adaptive { return kbps; }
+        // The engine alone responds to live RTSP queue pressure. A second
+        // controller here would lower the bitrate twice on the same event.
         let line = self.capacity(server, vpn);
         if line == 0 { 0 } else { (line as f64 * 0.78 - 160.0).round().max(800.0) as u32 }
-    }
-
-    pub fn observe(&mut self, air: &Air, manual: u32) {
-        if !air.running || !air.remote_live || air.paused || manual > 0 {
-            self.live = None;
-            if manual > 0 { self.adaptive = None; }
-            return;
-        }
-        let live = *self.live.get_or_insert_with(Instant::now);
-        let elapsed = self.last_change.unwrap_or(live).max(live).elapsed();
-        if air.congestion == 2 && elapsed >= Duration::from_secs(10) && air.rate > 800 {
-            self.adaptive = Some((air.rate as f64 * 0.7).round().max(800.0) as u32);
-            self.last_change = Some(Instant::now());
-        } else if air.congestion == 0 && elapsed >= Duration::from_secs(60)
-            && let Some(previous) = self.adaptive.filter(|n| *n > 0) {
-            let gain = (previous as f64 * 1.25).round() as u32;
-            self.adaptive = Some(if previous > air.rate.saturating_add(100) { 0 } else { gain });
-            self.last_change = Some(Instant::now());
-        }
     }
 
     pub fn public(&self, server: Option<&Value>, vpn: bool) -> Value {
