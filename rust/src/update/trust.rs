@@ -8,6 +8,22 @@ use std::path::Path;
 #[cfg(any(test, windows))]
 const PUBLISHER: &[u8] = include_bytes!("../../../launcher/assets/vrcast-code-signing.cer");
 
+// A test can observe which certificate WinTrust actually verified when the
+// production pin rejects it. This never changes the verification result.
+#[cfg(all(windows, test))]
+thread_local! {
+    static OBSERVED_SIGNER: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(windows, test))]
+pub(super) fn assert_refused_fixture(path: &Path, file: &File, expected: &str) {
+    OBSERVED_SIGNER.with(|slot| slot.take());
+    let result = verify(path, file);
+    let observed = OBSERVED_SIGNER.with(|slot| slot.take());
+    assert!(result.is_err(), "test signer unexpectedly trusted by installed updater");
+    assert_eq!(observed.as_deref(), Some(expected), "fixture lacks the expected verified signature");
+}
+
 #[cfg(not(windows))]
 pub(super) fn verify(_path: &Path, _file: &File) -> Result<()> {
     bail!("Проверка подписи обновления доступна только в Windows.")
@@ -52,6 +68,13 @@ pub(super) fn verify(path: &Path, file: &File) -> Result<()> {
             if signer.is_null() { return false; }
             let Some(cert) = WTHelperGetProvCertFromChain(signer, 0).as_ref() else { return false };
             let Some(ctx) = cert.pCert.as_ref() else { return false };
+            #[cfg(test)]
+            if (code == 0 || code as u32 == 0x800b0109) && !ctx.pbCertEncoded.is_null()
+                && (1..=65536).contains(&ctx.cbCertEncoded) {
+                use sha2::{Digest, Sha256};
+                let der = std::slice::from_raw_parts(ctx.pbCertEncoded, ctx.cbCertEncoded as usize);
+                OBSERVED_SIGNER.with(|slot| slot.replace(Some(format!("{:x}", Sha256::digest(der)))));
+            }
             if ctx.pbCertEncoded.is_null() || ctx.cbCertEncoded as usize != PUBLISHER.len() {
                 return false;
             }

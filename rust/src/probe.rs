@@ -53,9 +53,16 @@ impl Bridge{
                         }
                     }else if cmd["keep"]!=true{
                         v.ui=Ui::default();
-                        v.ui.prefs.lang="ru".into();
                         v.inputs.clear();
-                        let status=serde_json::from_str(include_str!("../qa/idle.json")).unwrap();
+                        let fixture=&cmd["fixture"];
+                        let status=if fixture["status"].is_object(){fixture["status"].clone()}
+                            else{serde_json::from_str(include_str!("../qa/idle.json")).unwrap()};
+                        v.ui.prefs.lang=fixture["lang"].as_str().unwrap_or("ru").into();
+                        v.ui.prefs.theme=status["config"]["theme"].as_str().unwrap_or("midnight").into();
+                        v.ui.prefs.font=status["config"]["uiFont"].as_str().unwrap_or_default().into();
+                        v.ui.prefs.scale=status["config"]["uiScale"].as_f64().unwrap_or(1.) as f32;
+                        v.ui.prefs.ambient=fixture["ambient"]==true;
+                        v.ui.data["tracks"]=fixture["tracks"].clone();
                         v.ui.on_status(status);
                         v.ui.animation_ms=Some(cmd["ms"].as_f64().unwrap_or(250.) as f32);
                         for action in cmd["actions"].as_array().into_iter().flatten().filter_map(Value::as_str){

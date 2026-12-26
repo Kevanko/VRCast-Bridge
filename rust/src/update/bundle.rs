@@ -79,6 +79,10 @@ pub(super) fn ensure_dir(path: &Path) -> Result<()> {
 }
 
 pub(super) fn open_file(path: &Path) -> Result<File> {
+    open_regular(path, false)
+}
+
+fn open_regular(path: &Path, _replaceable: bool) -> Result<File> {
     let meta = fs::symlink_metadata(path)?;
     ensure!(meta.is_file() && ordinary(&meta), "Ожидается обычный файл обновления.");
     let mut options = OpenOptions::new();
@@ -86,8 +90,11 @@ pub(super) fn open_file(path: &Path) -> Result<File> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ};
-        options.share_mode(FILE_SHARE_READ).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        };
+        let share = FILE_SHARE_READ | if _replaceable { FILE_SHARE_DELETE } else { 0 };
+        options.share_mode(share).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
     let file = options.open(path)?;
     let meta = file.metadata()?;
@@ -97,7 +104,11 @@ pub(super) fn open_file(path: &Path) -> Result<File> {
 
 pub(super) fn small(path: &Path) -> Result<Vec<u8>> {
     let mut bytes = vec![];
-    open_file(path)?.take(1025).read_to_end(&mut bytes)?;
+    // A bootstrap may be reading current.txt just as the child commits.
+    // Permit atomic replacement of pointers only, never executable images.
+    let pointer = path.file_name().and_then(|v| v.to_str())
+        .is_some_and(|s| matches!(s, "current.txt" | "previous.txt" | "install.txt"));
+    open_regular(path, pointer)?.take(1025).read_to_end(&mut bytes)?;
     ensure!(bytes.len() <= 1024, "Метка обновления слишком велика.");
     Ok(bytes)
 }
@@ -337,6 +348,21 @@ pub(super) mod tests {
         Ok(Image { file, id, parts })
     }
 
+    // The test image has an inert entry point and is never executed. The
+    // caller pins both its whole-file digest and its single-use signer. Both
+    // production trust entry points must explicitly reject the same file.
+    #[cfg(windows)]
+    pub(in crate::update) fn rejected_fixture(path: &Path, sha: &str, signer: &str) -> Result<Image> {
+        ensure!(digest(sha) && digest(signer), "missing VM fixture identity");
+        let mut file = open_file(path)?;
+        super::super::trust::assert_refused_fixture(path, &file, signer);
+        ensure!(Image::open(path).is_err(), "fixture accepted by production Image::open");
+        let len = file.metadata()?.len();
+        let (id, parts) = Image::inspect(&mut file, len)?;
+        ensure!(id.sha256 == sha && id.version == "0.63.0", "unexpected VM test fixture");
+        Ok(Image { file, id, parts })
+    }
+
     #[cfg(windows)]
     #[test]
     fn compiler_keeps_the_exact_versioned_resource_in_the_native_pe() -> Result<()> {
@@ -414,6 +440,28 @@ pub(super) mod tests {
         assert!(synthetic(&pack("0.64.1", &HELPERS))?.stage(dir.path()).is_err());
         assert_eq!(fs::read(existing.join("notes.txt"))?, b"keep");
         assert!(!existing.join(EXE).exists());
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pending_pointer_read_cannot_block_commit_or_loosen_program_locks() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let current = dir.path().join("current.txt");
+        write(&current, b"0.63.5")?;
+        let mut reader = open_regular(&current, true)?;
+        write(&current, b"0.64.0")?;
+        let mut snapshot = String::new();
+        reader.read_to_string(&mut snapshot)?;
+        assert_eq!(snapshot, "0.63.5");
+        assert_eq!(small(&current)?, b"0.64.0");
+        let image = dir.path().join(EXE);
+        fs::write(&image, b"synthetic")?;
+        let pinned = open_file(&image)?;
+        assert!(fs::remove_file(&image).is_err());
+        assert!(File::create(&image).is_err());
+        drop(pinned);
+        assert_eq!(fs::read(&image)?, b"synthetic");
         Ok(())
     }
 

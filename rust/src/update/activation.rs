@@ -446,4 +446,59 @@ mod tests {
         assert_eq!(fs::read(root.join("app/0.62.6/src/server.js"))?, b"untouched");
         Ok(())
     }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "qa/upgrade.py on an isolated GitHub Windows VM"]
+    fn upgrade_prepared_windows_layout() -> Result<()> {
+        use sha2::{Digest, Sha256};
+        for (name, value) in [("GITHUB_ACTIONS","true"), ("RUNNER_ENVIRONMENT","github-hosted"),
+            ("VRCAST_OFFLINE","1"), ("VRCAST_NO_TOOL_DOWNLOAD","1")] {
+            assert_eq!(env::var(name).as_deref(), Ok(value));
+        }
+        let scratch = PathBuf::from(env::var_os("RUNNER_TEMP").context("missing VM root")?);
+        let work = scratch.join("vrcast-upgrade");
+        let root = work.join("Program Files").join("VRCast Bridge");
+        for dir in [&work, root.parent().unwrap(), &root] { bundle::check_dir(dir)?; }
+        assert_eq!(bundle::small(&root.join("vrcast.installed"))?, b"isolated VM");
+        let original = root.join(EXE);
+        let old_pe = bundle::open_file(&original)?;
+        super::super::trust::verify(&original, &old_pe)?;
+        assert_eq!(format!("{:x}", Sha256::digest(fs::read(&original)?)),
+            "a3da48cb074afe935a1bc16e9a08099b5d89f3fe0f7d4dc9bdfcd5e2afab123c");
+        let old_dir = root.join("app/0.62.6");
+        assert!(old_dir.join("src/server.js").is_file() && old_dir.join(bundle::MARKER).is_file());
+        let old = fs::read(root.join("current.txt"))?;
+        assert_eq!(std::str::from_utf8(&old)?.trim_start_matches('\u{feff}').trim(), "0.62.6");
+        let file = work.join("fixture.exe");
+        let sha = env::var("VRCAST_FIXTURE_SHA256")?;
+        let signer = env::var("VRCAST_FIXTURE_ISSUER")?;
+        let open = |path:&Path| bundle::tests::rejected_fixture(path, &sha, &signer);
+        let id = open(&file)?.stage(&root)?;
+        let dir = root.join("app").join(&id.version);
+        let staged = dir.join(EXE);
+        let image = open(&staged)?.verify_payload(&dir, &id.version)?;
+        assert_eq!(image.id, id);
+        assert!(bundle::installed(&root, &id.version).is_err(), "test signer trusted by native boot");
+        for name in ["VRCast.AudioCapture.exe", "VRCast.WindowCapture.exe", "plink.exe"] {
+            assert_eq!(Sha256::digest(fs::read(dir.join("tools").join(name))?),
+                Sha256::digest(fs::read(scratch.join("package/tools").join(name))?));
+        }
+        // Simulate an interrupted launch, then restart staging. No program
+        // from the fixture is launched, no shortcut or machine state changes.
+        let new_gate = || Gate { install:Install { root:root.clone(), id:id.clone() },
+            ready:AtomicU8::new(0) };
+        new_gate().signal(SERVICE)?;
+        assert_eq!(fs::read(root.join("current.txt"))?, old);
+        assert_eq!(open(&file)?.stage(&root)?, id);
+        let state = new_gate();
+        state.signal(WINDOW)?;
+        assert_eq!(fs::read(root.join("current.txt"))?, old);
+        state.signal(SERVICE)?;
+        assert_eq!(current(&root).as_deref(), Some("0.63.0"));
+        assert!(!root.join("previous.txt").exists());
+        assert!(bundle::installed(&root, &id.version).is_err());
+        println!("UPGRADE real_publisher=accepted fixture_publisher=rejected helpers=3 interrupted=preserved synthetic_commit=ok");
+        Ok(())
+    }
 }

@@ -5,6 +5,7 @@ The frames remain in the temporary workspace and never enter an artifact.
 """
 from pathlib import Path
 from urllib.parse import urlparse
+import copy
 import json
 import mimetypes
 import os
@@ -26,12 +27,53 @@ CASES = {
     'collections': ['#collectionButton'],
     'screen': ['#screenTab'],
     'logs': ['#showLogsBar'],
+    'populated': [], 'current': [], 'paused': [], 'screenLive': ['#screenTab'],
+    'english': [], 'larger': [], 'ambient': [], 'lostTools': [], 'tunnel': [],
+    **{f'palette-{key}': [] for key in ('minimal','minimal-light','night','broadcast','projector','stage','terminal','matrix')},
     **{section: ['#openSettings', f'[data-section="{section}"]']
        for section in ('setNet', 'setLook', 'setPhone', 'setDisk', 'setApp', 'setHelp')},
 }
 ORIGINS = ('http://127.0.0.1:4717',)
 SIZES = [(1180, 760), (980, 640), (1440, 900)]
 IDLE = json.loads((HERE / 'idle.json').read_text('utf-8'))
+ACTIVE = IDLE
+TRACKS = {'id':'clip1', 'audio':[{'index':0,'lang':'rus','codec':'aac'},{'index':1,'lang':'eng','codec':'aac'}],
+          'audioTrack':0,'subtitles':[], 'external':[{'path':'sample.ru.srt','name':'sample.ru.srt','lang':'ru'}],
+          'subtitle':None,'subStyle':'normal'}
+
+
+def scenario(name):
+    state = copy.deepcopy(IDLE)
+    if name.startswith('palette-'):
+        state['config']['theme'] = name[len('palette-'):]
+    if name == 'larger':
+        state['config']['uiScale'] = 1.2
+        state['config']['uiFont'] = 'rubik'
+    if name == 'lostTools':
+        state['tools']['ffmpeg'] = False
+        state['linkReady'] = False
+        state['delivery']['ready'] = False
+    if name == 'tunnel':
+        link = 'https://sample.invalid/stream/live.m3u8'
+        state.update(playbackUrl=link, tunnel={'state':'ready','url':link,'ready':True,'serves':True,'options':[],'speeds':{}})
+        state['config']['outputMode'] = 'tunnel'
+        state['delivery'].update(mode='tunnel', friendsCanSee=True, friendsReason='')
+    if name in ('populated','current','paused'):
+        state['queue'] = [
+            {'id':'clip1', 'title':'Первый ролик', 'duration':126, 'local':True,'sourceUrl':'sample.mp4','hasVideo':True,'hasAudio':True},
+            {'id':'clip2', 'title':'Следующий ролик', 'duration':658, 'local':True,'sourceUrl':'second.mp4','hasVideo':True,'hasAudio':True},
+            {'id':'clip3', 'title':'Видео на отключённом диске', 'duration':315, 'local':True,'sourceUrl':'missing.mp4','unavailable':True},
+        ]
+        state['collections']['collections'][0].update(count=3,duration=1099)
+    if name in ('current','paused','screenLive'):
+        screen = name == 'screenLive'
+        state.update(running=True, activeKind='screen' if screen else 'queue',currentId='' if screen else 'clip1',
+                     progress={'elapsed':43, 'duration':0 if screen else 126, 'buffered':0, 'startedAt':0, 'speed':1})
+        state['playback'].update(paused=name=='paused', revision=1)
+        state['performance'].update(outputProfile=state['performance']['desiredProfile'])
+    return {'status':state,'lang':'en' if name=='english' else 'ru','ambient':name=='ambient',
+            'tracks':TRACKS if name in ('current','paused') else None}
+
 FONTS = {paths(f)[0]: (f, Path(os.environ['VRCAST_FONTS']).joinpath(*paths(f))) for f in FAMILIES}
 CSS = '\n'.join(f'@font-face{{font-family:"{name}";src:url("{ORIGINS[0]}/qa-font/{key}") format("truetype");font-weight:100 900;font-style:normal}}'
                 for key, (name, _) in FONTS.items())
@@ -51,11 +93,13 @@ def respond(route):
             '/api/capture-sources': {'monitors': [], 'windows': [], 'audioOutputs': [], 'audioDevices': []},
             '/api/capture-preview': {'unavailable': True},
             '/api/windows': [],
-            '/api/collections': IDLE['collections'],
+            '/api/collections': ACTIVE['collections'],
+            '/api/queue/clip1/tracks': TRACKS,
+            '/api/queue/clip2/tracks': dict(TRACKS,id='clip2',audio=[],external=[]),
             '/api/lan-info': {'addresses': []},
             '/api/pair/pin': {'pin': '000000', 'phones': 0},
             '/api/logs': {'lines': []},
-        }.get(path, IDLE)
+        }.get(path, ACTIVE)
         return route.fulfill(json=data)
     local = (PUBLIC / (path.lstrip('/') or 'index.html')).resolve()
     if PUBLIC not in local.parents or not local.is_file():
@@ -77,13 +121,15 @@ FREEZE = """ms => {
 MEASURE = """() => {
  const result = {};
  for (const element of document.querySelectorAll(
-   '.app,.brand,.brand-mark,.linkbar,.topbar,.toolbar,.side,.stage,.tabs,.hero-form,.hero-tiles,.queue-empty,.statusbar,.settings-nav,.settings-body,.deck-copy,.drop-hero h1,.hero-form button,[id],[data-section],[data-preset],[data-output],button[data-value],.adv summary')) {
+   '.app,.brand,.brand-mark,.linkbar,.topbar,.toolbar,.side,.stage,.tabs,.hero-form,.hero-tiles,.queue-empty,.statusbar,.settings-nav,.settings-body,.deck-copy,.drop-hero h1,.hero-form button,[id],[data-section],[data-preset],[data-output],button[data-value],.adv summary,.queue-item,.track-card,[data-trk]')) {
    const r = element.getBoundingClientRect();
    const style = getComputedStyle(element);
    if (!r.width || !r.height || style.visibility === 'hidden' || r.bottom <= 0 ||
        r.top >= innerHeight || r.left >= innerWidth || r.right <= 0 || element.classList.contains('sr')) continue;
    const section = element.id && element.id.startsWith('set') && element.matches('section');
-   const name = (section ? 'content-' + element.id : element.id) || element.dataset.section || element.dataset.preset ||
+   const row = element.matches('.queue-item') ? 'item:' + element.dataset.id : '';
+   const track = element.matches('[data-trk]') ? (element.dataset.trk==='audio'?'trackAudio':'trackSubtitle') : '';
+   const name = row || track || (section ? 'content-' + element.id : element.id) || element.dataset.section || element.dataset.preset ||
      element.dataset.output || (element.closest('[data-for]')?.dataset.for || '') + (element.dataset.value || '') ||
      (element.matches('.adv summary') ? element.parentNode.id + 'Summary' :
      element.matches('.hero-form button') ? 'heroAdd' : element.classList[0] || element.tagName);
@@ -107,6 +153,7 @@ def frame_times(name):
 
 
 def capture(folder, full):
+    global ACTIVE
     with sync_playwright() as pw:
         browser = pw.chromium.launch(args=['--disable-background-networking'])
         for w, h in SIZES:
@@ -118,8 +165,21 @@ def capture(folder, full):
             for name, actions in CASES.items():
                 if not full and w != 1180 and name != 'idle':
                     continue
+                config = scenario(name)
+                ACTIVE = config['status']
+                if page.url == 'about:blank':
+                    page.goto(ORIGINS[0], wait_until='load')
+                page.evaluate("""cfg => {
+                    localStorage.clear();
+                    localStorage.setItem('ui-lang',cfg.lang==='en'?'en':'auto');
+                    localStorage.setItem('theme',cfg.status.config.theme);
+                    localStorage.setItem('ambient',cfg.ambient?'1':'0');
+                }""", config)
                 page.goto(ORIGINS[0], wait_until='load')
-                page.locator('#firstRun').wait_for(state='visible', timeout=7000)
+                view = '.queue-item' if ACTIVE['queue'] else '#stopLive' if ACTIVE['running'] else '#firstRun'
+                page.locator(view).first.wait_for(state='visible', timeout=7000)
+                if config['tracks']:
+                    page.locator('[data-trk="audio"]').first.wait_for(state='visible',timeout=7000)
                 page.evaluate('() => document.fonts.ready')
                 page.evaluate(FREEZE, 500)
                 for sel in actions:

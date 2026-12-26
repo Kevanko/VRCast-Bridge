@@ -629,12 +629,17 @@ impl Library {
     /// Automatic progression is cancellable by dropping this future. No probe
     /// is detached, and a manual selection can still retry a failed source.
     pub async fn resolve_next(&self, current: &str) -> Result<Option<(String, Value)>> {
-        let generation = self.0.next_generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-        self.0.next_watch.lock().unwrap().take();
+        let generation = {
+            let mut slot = self.0.next_watch.lock().unwrap();
+            slot.take();
+            self.0.next_generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
+        };
         let snap = self.snapshot();
         let mut attempted = std::collections::HashSet::new();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-        for item in queue::successors(&snap.queue, current, &snap.config["loopMode"]) {
+        for (index, item) in queue::successors(&snap.queue, current, &snap.config["loopMode"]).enumerate() {
+            if index % 32 == 31 { tokio::task::yield_now().await; }
+            if generation != self.0.next_generation.load(Ordering::Acquire) { return Ok(None); }
             let Some(id) = item["id"].as_str() else { continue };
             let Some(source) = item["sourceUrl"].as_str() else { continue };
             if item["unavailable"] == true && item["missing"] != true { continue; }
@@ -643,6 +648,7 @@ impl Library {
             let result = tokio::time::timeout_at(deadline, self.resolve_item(&snap, item.clone()))
                 .await.context("Истекло время поиска доступного ролика.")?;
             if let Ok(media) = result {
+                if generation != self.0.next_generation.load(Ordering::Acquire) { return Ok(None); }
                 ensure!(snap.same_play_order(&self.snapshot()), "Очередь уже изменилась.");
                 self.arm_next(generation, item, &media, false);
                 return Ok(Some((id.to_owned(), media)));
@@ -698,6 +704,7 @@ impl Library {
             if let Ok((info, start)) = self.inspect_file(&path, true).await
                 && (info["hasAudio"] == true || info["hasVideo"] == true)
             {
+                self.save_metadata(snap.active(), &item, &info);
                 media::update_info(&mut item, &info);
                 let mut media = media::combined(&item, file, true);
                 media["startAt"] = json!(start);
@@ -710,6 +717,7 @@ impl Library {
         {
             let mut media = previous.clone();
             media::controls(&item, &mut media);
+            self.save_metadata(snap.active(), &item, &media);
             return Ok(media);
         }
         let media = tokio::time::timeout(Duration::from_secs(25),
@@ -721,6 +729,7 @@ impl Library {
         {
             self.0.cache.lock().unwrap().remember(key, media.clone());
         }
+        self.save_metadata(snap.active(), &item, &media);
         Ok(media)
     }
 

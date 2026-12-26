@@ -36,8 +36,13 @@ fn managed(path: &Path) -> bool {
 }
 
 pub(super) fn media_path(root: &Path, key: &str) -> Option<PathBuf> {
+    if !valid_key(key) || !ordinary_dir(root) { return None; }
+    checked_media_path(root, key)
+}
+
+fn checked_media_path(root: &Path, key: &str) -> Option<PathBuf> {
     let dir = root.join(key);
-    if !valid_key(key) || !ordinary_dir(root) || !ordinary_dir(&dir) { return None; }
+    if !ordinary_dir(&dir) { return None; }
     let file = dir.join("source.mp4");
     if file.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() > 1024) { return Some(file); }
     fs::read_dir(dir).ok()?.flatten().map(|e| e.path())
@@ -229,16 +234,33 @@ pub(super) fn limit(config: &Value, size: u64, free: Option<u64>) -> u64 {
     }
 }
 
-fn migrate_uuid_dirs(root: &Path, queue: &[Value]) {
-    for item in queue.iter().filter(|v| v["local"] != true) {
-        let Some(id) = item["id"].as_str().filter(|s| uuid::Uuid::parse_str(s).is_ok()) else { continue };
-        let Some(source) = item["sourceUrl"].as_str() else { continue };
-        let from = root.join(id);
-        let to = root.join(key(source));
-        if ordinary_dir(&from) && !to.exists() {
-            let _ = fs::rename(from, to);
+fn cache_keys(root: &Path, queue: &[Value]) -> HashSet<String> {
+    let mut keys = HashSet::new();
+    let mut legacy = HashSet::new();
+    let Ok(dirs) = fs::read_dir(root) else { return keys };
+    for entry in dirs.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else { continue };
+        if valid_key(&name) {
+            keys.insert(name);
+        } else if name.len() == 36 && uuid::Uuid::parse_str(&name).is_ok() {
+            legacy.insert(name);
         }
     }
+    // Modern profiles never have UUID cache directories. Avoid a stat for
+    // every online row on every download and every idle transition.
+    if legacy.is_empty() { return keys; }
+    for item in queue.iter().filter(|v| v["local"] != true) {
+        let Some(id) = item["id"].as_str().filter(|s| legacy.remove(*s)) else { continue };
+        let Some(source) = item["sourceUrl"].as_str() else { continue };
+        let from = root.join(id);
+        let name = key(source);
+        let to = root.join(&name);
+        if !keys.contains(&name) && ordinary_dir(&from) && !to.exists() && fs::rename(from, to).is_ok() {
+            keys.insert(name);
+        }
+        if legacy.is_empty() { break; }
+    }
+    keys
 }
 
 pub(super) fn scan(root: PathBuf, config: &Value, queue: &[Value], protected: &HashSet<String>, clear: bool) -> Disk {
@@ -257,12 +279,9 @@ pub(super) fn scan(root: PathBuf, config: &Value, queue: &[Value], protected: &H
         root, drives, ..Default::default()
     };
     if !ordinary_dir(&disk.root) { return disk; }
-    migrate_uuid_dirs(&disk.root, queue);
-    let Ok(dirs) = fs::read_dir(&disk.root) else { return disk };
     let mut files = Vec::new();
-    for dir in dirs.flatten() {
-        let Some(key) = dir.file_name().to_str().map(str::to_owned) else { continue };
-        let Some(path) = media_path(&disk.root, &key) else { continue };
+    for key in cache_keys(&disk.root, queue) {
+        let Some(path) = checked_media_path(&disk.root, &key) else { continue };
         let Ok(meta) = path.symlink_metadata() else { continue };
         disk.size = disk.size.saturating_add(meta.len());
         disk.ready.insert(key.clone());
@@ -274,7 +293,7 @@ pub(super) fn scan(root: PathBuf, config: &Value, queue: &[Value], protected: &H
         for (_, key, path, bytes) in files {
             if !clear && disk.size <= capacity { break; }
             if protected.contains(&key) { continue; }
-            if ordinary_dir(&disk.root.join(&key)) && fs::remove_file(path).is_ok() {
+            if ordinary_dir(&disk.root) && ordinary_dir(&disk.root.join(&key)) && fs::remove_file(path).is_ok() {
                 let _ = fs::remove_dir(disk.root.join(&key));
                 disk.size = disk.size.saturating_sub(bytes);
                 disk.ready.remove(&key);
@@ -427,5 +446,30 @@ mod tests {
         for file in ["source.holiday.mp4", "source.mp4.part", "source.json", "other.mp4"] {
             assert!(!managed(Path::new(file)));
         }
+    }
+
+    #[test]
+    fn ready_status_is_reused_and_invalidated_by_disk_queue_download_or_config() {
+        let layout = Layout::new("data".into(), "tools".into()).unwrap();
+        let config = json!({"cacheLimitGb":1,"cacheRoot":""});
+        let mut state = State::default();
+        let key = key("https://example.invalid/a");
+        let first = Arc::new(vec![("a".to_owned(), Some(key.clone())), ("local".to_owned(), None)]);
+        let initial = state.status(&layout, &config, &first);
+        assert_eq!(initial["ready"], 1);
+        assert_eq!(state.status(&layout, &config, &first), initial);
+        let disk = Disk { ready: HashSet::from([key.clone()]), ..Disk::default() };
+        state.set_disk(disk);
+        assert_eq!(state.status(&layout, &config, &first)["readyIds"], json!(["a"]));
+        state.begin(&key, "a".into());
+        let pending = state.status(&layout, &config, &first);
+        assert_eq!(pending["ready"], 1);
+        assert_eq!(pending["downloading"], json!(["a"]));
+        state.set_downloading(&key, None);
+        let second = Arc::new(vec![("b".to_owned(), Some(key))]);
+        assert_eq!(state.status(&layout, &config, &second)["readyIds"], json!(["b"]));
+        assert_eq!(state.status(&layout, &json!({"cacheLimitGb":5}), &second)["limitGb"], 5);
+        drop(second);
+        assert!(state.view.as_ref().unwrap().keys.upgrade().is_none());
     }
 }

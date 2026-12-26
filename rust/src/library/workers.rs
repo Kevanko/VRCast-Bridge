@@ -21,6 +21,30 @@ pub(super) struct NextWatch {
 }
 
 impl Library {
+    /// Completing metadata must never delay opening the stream. Re-evaluate
+    /// after acquiring the writer, so a newer title/cover wins a race.
+    pub(super) fn save_metadata(&self, active: &str, item: &Value, media: &Value) {
+        let fields = sources::supplement(item, media);
+        if fields.is_empty() { return; }
+        let partial = Value::Object(fields);
+        let source = item["sourceUrl"].clone();
+        let active = active.to_owned();
+        let weak = Arc::downgrade(&self.0);
+        tokio::spawn(async move {
+            let Some(shared) = weak.upgrade() else { return };
+            let _ = Library(shared).change(move |store| {
+                if store.lists.active != active { return Ok(()); }
+                store.edit_queue(|items| {
+                    for target in items.iter_mut().filter(|row| row["sourceUrl"] == source) {
+                        let patch = sources::supplement(target, &partial);
+                        target.as_object_mut().unwrap().extend(patch);
+                    }
+                    Ok(())
+                })
+            }).await;
+        });
+    }
+
     pub(super) fn arm_next(&self, generation: u64, item: &Value, media: &Value, ignore_ready: bool) {
         if item["local"] == true || item["direct"] == true || item["live"] == true
             || media["cached"] == true || media["live"] == true
@@ -418,6 +442,67 @@ async fn existing_thumbs(data: &Path, queue: &[Value]) -> Option<HashSet<PathBuf
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn online_queue() -> (tempfile::TempDir, Library, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let source = "https://example.invalid/fixture";
+        let rows = json!([{"id":"online","sourceUrl":source,"duration":600}]);
+        std::fs::write(dir.path().join("queue.json"), rows.to_string()).unwrap();
+        let lib = Library::open(dir.path().to_owned(), dir.path().join("tools")).unwrap();
+        let key = cache::key(source);
+        lib.0.cache.lock().unwrap().remember(key.clone(), json!({
+            "combinedUrl":"https://example.invalid/fixture.mp4",
+            "cached":false, "live":false, "duration":600
+        }));
+        (dir, lib, key)
+    }
+
+    #[tokio::test]
+    async fn pending_online_successor_is_replaced_once_when_the_cache_arrives() {
+        let (dir, lib, key) = online_queue();
+        let (id, media) = lib.resolve_next("previous").await.unwrap().unwrap();
+        assert_eq!(media["cached"], false);
+        let watch = lib.watch_next(&id);
+        tokio::pin!(watch);
+        tokio::select! {
+            biased;
+            _ = &mut watch => panic!("a cache miss must sleep"),
+            _ = tokio::task::yield_now() => {}
+        }
+        // A second listener cannot busy-loop or steal an in-flight handoff.
+        assert!(lib.watch_next(&id).await.unwrap().is_none());
+        let cache_dir = dir.path().join("media-cache").join(&key);
+        std::fs::create_dir(&cache_dir).unwrap();
+        let path = cache_dir.join("source.mp4");
+        std::fs::write(&path, [42u8; 2048]).unwrap();
+        let stamp = cache::FileStamp::from(&path.metadata().unwrap()).unwrap();
+        lib.0.cache.lock().unwrap().store_inspection(
+            path.clone(), stamp, json!({"duration":600, "hasVideo":true,"hasAudio":true}), Some(2.2));
+        lib.refresh_storage(false).await.unwrap();
+        let updated = tokio::time::timeout(Duration::from_secs(5), watch).await.unwrap().unwrap().unwrap();
+        assert_eq!(updated["combinedUrl"], json!(path));
+        assert_eq!(updated["cached"], true);
+        assert_eq!(updated["startAt"], 2.2);
+        assert!(lib.watch_next(&id).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn successor_renewal_arms_a_future_deadline_and_a_reorder_cancels_the_wait() {
+        let (_dir, lib, _) = online_queue();
+        let (id, _) = lib.resolve_next("previous").await.unwrap().unwrap();
+        lib.0.next_watch.lock().unwrap().as_mut().unwrap().after = Instant::now();
+        assert_eq!(lib.watch_next(&id).await.unwrap().unwrap()["cached"], false);
+        assert!(lib.0.next_watch.lock().unwrap().as_ref().unwrap().after > Instant::now() + Duration::from_secs(25));
+        let watch = lib.watch_next(&id);
+        tokio::pin!(watch);
+        tokio::select! {
+            biased;
+            _ = &mut watch => panic!("renewal must not loop"),
+            _ = tokio::task::yield_now() => {}
+        }
+        lib.request("DELETE", "/api/queue", Value::Null).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_secs(5), watch).await.unwrap().unwrap().is_none());
+    }
 
     #[test]
     fn prefetch_never_duplicates_the_active_stream_and_wraps_only_in_repeat_all() {

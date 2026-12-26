@@ -16,6 +16,9 @@ use tokio::time::sleep_until;
 
 use super::*;
 
+#[path = "rtcp_tests.rs"]
+mod timing;
+
 const START: f64 = 2.5;
 const PIECE: usize = 32768;
 
@@ -280,7 +283,8 @@ pub(in super::super) async fn sync_check() -> Result<()> {
     engine.configure(sandbox.config.clone()).await?;
     let edge = Edge::new(&sandbox.base,2900,60).await?;
     let hls = AbortOnDropHandle::new(tokio::spawn(edge.receive(14,true)));
-    let rtsp = AbortOnDropHandle::new(tokio::spawn(rtsp_capture(tools.clone(),sandbox.rtsp.clone())));
+    let (observed,receiver) = timing::start(&sandbox.rtsp,engine.subscribe_transport()).await?;
+    let rtsp = AbortOnDropHandle::new(tokio::spawn(rtsp_capture(tools.clone(),observed)));
     sleep(Duration::from_millis(650)).await;
     engine.play("mark-1".into(),media.clone(),0.).await?;
     engine.queue_next("mark-2".into(),media.clone()).await?;
@@ -290,6 +294,8 @@ pub(in super::super) async fn sync_check() -> Result<()> {
     engine.configure(sandbox.config.clone()).await?;
     let (hls,rtsp) = tokio::try_join!(hls,rtsp)?;
     let (hls,(rtsp,live)) = (hls?,rtsp?);
+    let timing = timeout(Duration::from_secs(3),receiver).await.context("RTCP observer timeout")?
+        .context("RTCP observer task")?.and_then(|observation|observation.check());
     sandbox.close().await?;
     hls.verify("sync_hls",30,14)?;
     let session = inspect("rtsp_live",&live,false);
@@ -299,6 +305,7 @@ pub(in super::super) async fn sync_check() -> Result<()> {
     session?;
     hls_pts?;
     remux_pts?;
+    timing?;
     a?;
     b?;
     Ok(())

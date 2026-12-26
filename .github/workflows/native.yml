@@ -126,7 +126,12 @@ jobs:
           $tools = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/package/tools" -Force
           Copy-Item -LiteralPath 'audio/target/release/vrcast-audio-capture.exe' -Destination "$tools/VRCast.AudioCapture.exe"
           Copy-Item -LiteralPath '../capture-helper/target/release/vrcast-window-capture.exe' -Destination "$tools/VRCast.WindowCapture.exe"
+      - name: Prepare the verified 0.62.6 layout on an isolated guest
+        id: previous
+        run: python -X utf8 -u qa/upgrade.py prepare
       - name: Optimized native package without test features
+        if: always() && steps.previous.outcome != 'skipped'
+        id: optimized
         run: |
           $env:VRCAST_FONTS = (Resolve-Path -LiteralPath target/fonts).Path
           $env:VRCAST_BUNDLE = "$env:RUNNER_TEMP/package"
@@ -141,11 +146,19 @@ jobs:
             rust/target/release
           key: ${{ steps.optimized-cache.outputs.cache-primary-key }}
       - name: Compare release 0.62.6 and native on the same hosted Windows desktop
+        if: always() && steps.optimized.outcome == 'success'
         timeout-minutes: 13
         run: |
           python -m pip install -q psutil==7.0.0 pillow pefile
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python -X utf8 -u qa/windows_perf.py
+      - name: Validate publisher rejection and recovery from interrupted staging
+        if: always() && steps.previous.outcome == 'success' && steps.optimized.outcome == 'success'
+        timeout-minutes: 15
+        run: |
+          $env:VRCAST_FONTS = (Resolve-Path -LiteralPath target/fonts).Path
+          $env:VRCAST_BUNDLE = "$env:RUNNER_TEMP/package"
+          python -X utf8 -u qa/upgrade.py test
   typefaces:
     runs-on: ubuntu-24.04
     timeout-minutes: 10

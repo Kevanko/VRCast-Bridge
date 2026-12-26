@@ -27,8 +27,11 @@ ACTIONS = {
     'advanced': ['playerSettings', 'qualityAdvancedSummary'],
     'delivery': ['deliveryButton'], 'routes': ['deliveryButton', 'deliveryAdvancedSummary'],
     'collections': ['collectionButton'], 'screen': ['screenTab'], 'logs': ['showLogsBar'],
+    'screenLive': ['screenTab'],
     **{s: ['openSettings', s] for s in reference.CASES if s.startswith('set')},
 }
+for _case in reference.CASES:
+    ACTIONS.setdefault(_case, [])
 REQUIRED = {
     'idle': ['brand-mark', 'linkbar', 'copyUrl', 'openSettings', 'screenTab', 'queueTab',
              'playerSettings', 'monitor', 'heroUrl', 'heroAdd', 'tileFile', 'tileScreen',
@@ -39,6 +42,10 @@ REQUIRED = {
     'delivery': ['deliveryMenu', 'deliveryFix'], 'routes': ['local', 'tunnel', 'remote'],
     'collections': ['collectionMenu', 'collectionNewName'],
     'logs': ['logDialog', 'closeLogs'],
+    'populated': ['mediaUrl','queueList','item:clip1','item:clip2','item:clip3'],
+    'current': ['stopLive','togglePause','trackAudio','trackSubtitle','seekBar'],
+    'paused': ['stopLive','togglePause','trackAudio','trackSubtitle','seekBar'],
+    'screenLive': ['stopLive','screenPanel','applyCapture'],
 }
 
 
@@ -169,12 +176,13 @@ def run():
             for name in ACTIONS:
                 for ms in reference.frame_times(name):
                     key = f'{w}-{h}-{name}-{ms}'
-                    frame = driver.send(name, w, h, ms)
+                    frame = driver.send(name, w, h, ms, fixture=reference.scenario(name))
                     original = np.asarray(Image.open(folder/f'{key}.png').convert('RGB'))
                     metrics = json.loads((folder/f'{key}.json').read_text('utf-8'))
                     native = driver.grab(w,h)
                     assert frame['rects']['app'] == [0,0,w,h], frame['rects']['app']
-                    required = REQUIRED.get(name, ['settingsDialog','settingsBody','closeSettings'])
+                    required = REQUIRED.get(name, ['settingsDialog','settingsBody','closeSettings']
+                                            if name.startswith('set') else REQUIRED['idle'])
                     results[key] = compare(original, native, metrics, frame['rects'], required, ms == 250)
                     result = results[key]
                     if ms == 250:

@@ -364,6 +364,34 @@ pub(super) fn format_media(data: &Value, item: &Value) -> Result<Value> {
     Ok(media)
 }
 
+/// Only public descriptive fields may travel back from an extractor into
+/// the queue. A user's title, cover or known duration always takes priority.
+pub(super) fn supplement(item: &Value, media: &Value) -> serde_json::Map<String, Value> {
+    let mut fields = serde_json::Map::new();
+    if number(&item["duration"]).is_none_or(|n| n <= 0.)
+        && let Some(duration) = number(&media["duration"]).filter(|n| *n > 0.)
+    {
+        fields.insert("duration".into(), json!(duration));
+    }
+    if item["thumbnail"].as_str().is_none_or(|uri| uri.is_empty())
+        && let Some(cover) = artwork(media)
+    {
+        fields.insert("thumbnail".into(), json!(cover));
+    }
+    if (item["title"] == item["sourceUrl"] || item["title"].as_str().is_none_or(|s| s.trim().is_empty()))
+        && let Some(title) = media["title"].as_str().map(str::trim).filter(|s| !s.is_empty())
+        && item["title"] != title && web_url(title).is_none()
+    {
+        fields.insert("title".into(), json!(truncate(title, 500)));
+    }
+    for field in ["hasVideo", "hasAudio"] {
+        if media[field].is_boolean() && item[field] != media[field] {
+            fields.insert(field.into(), media[field].clone());
+        }
+    }
+    fields
+}
+
 pub(super) async fn resolve(layout: &Layout, client: &Client, item: &Value, config: &Value) -> Result<Value> {
     let source = address(client, item).await?;
     if item["direct"] == true || item["anime"] == true {
