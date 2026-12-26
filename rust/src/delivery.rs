@@ -104,6 +104,8 @@ struct Options {
     client: reqwest::Client,
     samples: speed::Samples,
     offline: bool,
+    #[cfg(all(test, target_os = "linux"))]
+    marker_stop: Option<tokio_util::sync::CancellationToken>,
 }
 
 impl Options {
@@ -119,6 +121,8 @@ impl Options {
             tools: if offline { Tools::default() } else { Tools::detect(&tools_dir) },
             tools_dir,
             samples: speed::Samples::default(),
+            #[cfg(all(test, target_os = "linux"))]
+            marker_stop: None,
         })
     }
 

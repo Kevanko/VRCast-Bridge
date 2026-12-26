@@ -298,8 +298,9 @@ impl Bridge{
         }
         f.text(b.row(y,18.),"В вашей сети",13.,600.,p.muted);
         let row=f.setting(b.row(y+36.,91.),260.,"Доступ по RTSP","Все устройства в сети смогут смотреть без PIN. Для интернета нужен белый IP.",false);
-        f.hit("directAccess",row,Role::Button,true,"Доступ по RTSP");
-        let control=row.left(14.).square(14.);
+        let checkbox=row.centered(row.w,13.);
+        f.hit("directAccess",checkbox,Role::Button,true,"Доступ по RTSP");
+        let control=checkbox.square(13.);
         f.plate(control,2.,p.surface,1.,p.muted);
         if c["directAccess"]==true{f.icon(control,"check",14.,p.accent);}
         y+=148.56;

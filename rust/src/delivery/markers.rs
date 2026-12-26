@@ -1,0 +1,223 @@
+//! Optional hosted-VM connector smoke test. Never runs as a normal test.
+//! Only individual short opaque markers and the standard probe are served.
+//! No application, player, media pipeline, profile or control router exists.
+use super::{Air, Event, Options, Pool, Provider, Reach, Settings, Task, ms, secs};
+use crate::delivery::{Tools, limited_body, speed};
+use anyhow::{Context, Result, anyhow, ensure};
+use axum::{
+    Router, body::Body, extract::State, http::{HeaderMap, HeaderValue, Method, Request, StatusCode},
+    response::{IntoResponse, Response},
+};
+use reqwest::{Client, Url};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::{
+    env, fs, io::Read, path::PathBuf,
+    sync::{Arc, atomic::{AtomicU16, AtomicUsize, Ordering}},
+};
+use tokio::{net::TcpListener, sync::mpsc, time::{Instant, sleep, timeout}};
+use tokio_util::sync::CancellationToken;
+
+const ROUNDS: usize = 6;
+const MAX_REQUESTS: usize = 48;
+const HEADER: &str = "x-vrcast-guest";
+
+fn random() -> String { uuid::Uuid::new_v4().simple().to_string() }
+
+struct Markers {
+    key: String,
+    values: [String; ROUNDS],
+    seen: AtomicU16,
+    requests: AtomicUsize,
+    stop: CancellationToken,
+}
+
+impl Markers {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            key: random(), values: std::array::from_fn(|_| random()),
+            seen: AtomicU16::new(0), requests: AtomicUsize::new(0),
+            stop: CancellationToken::new(),
+        })
+    }
+
+    fn client(&self) -> Result<Client> {
+        let mut headers = HeaderMap::new();
+        let mut key = HeaderValue::from_str(&self.key)?;
+        key.set_sensitive(true);
+        headers.insert(HEADER, key);
+        Ok(Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
+            .default_headers(headers).timeout(secs(5)).user_agent("VRCast-Bridge/CI").build()?)
+    }
+
+    fn marker(&self, path: &str) -> Option<String> {
+        if path == "/stream/ping" { return Some("vrcast".into()); }
+        let (client, n) = path.strip_prefix("/marker/")?.split_once('/')?;
+        if !matches!(client, "0" | "1") || n.len() != 1 { return None; }
+        let index = n.parse::<usize>().ok()?;
+        let value = self.values.get(index)?;
+        let bit = 1u16 << (index * 2 + usize::from(client == "1"));
+        (self.seen.fetch_or(bit, Ordering::AcqRel) & bit == 0).then(|| value.clone())
+    }
+}
+
+async fn serve(State(state): State<Arc<Markers>>, request: Request<Body>) -> Response {
+    if state.requests.fetch_add(1, Ordering::Relaxed) >= MAX_REQUESTS {
+        state.stop.cancel();
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    }
+    if request.method() == Method::GET && request.uri().query().is_none()
+        && request.headers().get(HEADER).is_some_and(|v| v.as_bytes() == state.key.as_bytes())
+        && let Some(message) = state.marker(request.uri().path()) {
+        return ([("cache-control", "no-store")], message).into_response();
+    }
+    StatusCode::NOT_FOUND.into_response()
+}
+
+fn connector() -> Result<PathBuf> {
+    // All opt-ins must hold before file access, socket creation or a child.
+    for (name, value) in [
+        ("GITHUB_ACTIONS", "true"), ("RUNNER_ENVIRONMENT", "github-hosted"),
+        ("RUNNER_OS", "Linux"), ("GITHUB_REPOSITORY", "Kevanko/VRCast-Bridge"),
+        ("GITHUB_REF", "refs/heads/codex/rust-gpui"),
+        ("VRCAST_QA_ALLOW_PUBLIC_MARKERS", "1"), ("VRCAST_OFFLINE", "0"),
+        ("VRCAST_NO_TOOL_DOWNLOAD", "1"),
+    ] {
+        ensure!(env::var(name).as_deref() == Ok(value), "missing isolated marker-test permission: {name}");
+    }
+    ensure!(matches!(env::var("GITHUB_EVENT_NAME").as_deref(), Ok("push" | "workflow_dispatch")),
+        "unsupported VM event");
+    let expected = env::var("VRCAST_QA_CLOUDFLARED_SHA256")?;
+    ensure!(expected.len() == 64 && expected.bytes().all(|b| b.is_ascii_hexdigit()), "missing connector pin");
+    let temp = PathBuf::from(env::var_os("RUNNER_TEMP").context("missing VM root")?).canonicalize()?;
+    let path = temp.join("vrcast-marker-bin/cloudflared");
+    ensure!(path.canonicalize()? == path && path.symlink_metadata()?.is_file(), "ambiguous connector path");
+    let mut image = fs::File::open(&path)?;
+    ensure!((1..=128 << 20).contains(&image.metadata()?.len()), "invalid connector size");
+    let mut digest = Sha256::new();
+    let mut block = [0u8; 65536];
+    loop {
+        let n = image.read(&mut block)?;
+        if n == 0 { break; }
+        digest.update(&block[..n]);
+    }
+    ensure!(format!("{:x}", digest.finalize()).eq_ignore_ascii_case(&expected), "wrong connector digest");
+    Ok(path)
+}
+
+fn allowed(base: &str) -> bool {
+    let Ok(url) = Url::parse(base) else { return false };
+    let Some(name) = url.host_str().and_then(|host| host.strip_suffix(".trycloudflare.com"))
+        else { return false };
+    !name.is_empty() && !name.contains('.') && base == format!("https://{name}.trycloudflare.com")
+}
+
+async fn receive(client: &Client, url: &str, viewer: usize, n: usize, expected: &[u8]) -> Result<u128> {
+    let start = Instant::now();
+    let response = client.get(format!("{url}/marker/{viewer}/{n}")).send().await
+        .map_err(|_| anyhow!("marker transport error"))?;
+    ensure!(response.status() == 200, "marker HTTP {}", response.status().as_u16());
+    let body = limited_body(response, 64).await.map_err(|_| anyhow!("truncated marker"))?;
+    ensure!(body == expected, "marker does not match guest origin");
+    Ok(start.elapsed().as_millis())
+}
+
+async fn exchange(pool: &mut Pool, rx: &mut mpsc::Receiver<Event>, state: &Markers) -> Result<()> {
+    let started = Instant::now();
+    pool.boot();
+    ensure!(pool.slots.len() == 1 && pool.slots.contains_key(&Provider::Cloudflare), "wrong provider");
+    while pool.status.provider.is_none() {
+        let event = rx.recv().await.context("connector closed")?;
+        if let Event::Failed(_, _, failure) = &event {
+            return Err(anyhow!("connector not ready: {}", failure.message));
+        }
+        pool.handle(event);
+        pool.tick();
+    }
+    let open = started.elapsed().as_millis();
+    ensure!(pool.status.provider == Some(Provider::Cloudflare) && pool.status.bind.is_none()
+        && allowed(&pool.status.base), "unexpected connector address");
+    let url = &pool.status.base;
+    let (a, b) = (state.client()?, state.client()?);
+    let mut slowest = 0;
+    let mut skew = 0;
+    let mut first = None;
+    for (n, marker) in state.values.iter().enumerate() {
+        let (left, right) = tokio::try_join!(
+            receive(&a, url, 0, n, marker.as_bytes()),
+            receive(&b, url, 1, n, marker.as_bytes()),
+        )?;
+        slowest = slowest.max(left.max(right));
+        skew = skew.max(left.abs_diff(right));
+        first.get_or_insert(left.max(right));
+        if n + 1 < ROUNDS { sleep(ms(350)).await; }
+    }
+    ensure!(state.seen.load(Ordering::Acquire) == (1 << (ROUNDS * 2)) - 1
+        && !state.stop.is_cancelled(), "marker budget or sequence mismatch");
+    println!("CF-MARKERS viewers=2 pairs={ROUNDS} ready_ms={open} first_pair_ms={} max_ms={slowest} max_pair_delta_ms={skew} total_requests={}",
+        first.unwrap_or_default(), state.requests.load(Ordering::Relaxed));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires an explicitly authorized hosted VM and pinned cloudflared"]
+async fn cloudflare_two_viewers() -> Result<()> {
+    let binary = connector()?;
+    let home = tempfile::tempdir()?;
+    let state = Markers::new();
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let opts = Options {
+        data_dir: home.path().to_owned(), tools_dir: home.path().to_owned(),
+        port: listener.local_addr()?.port(), offline: false,
+        tools: Tools { cloudflared: Some(binary), ..Tools::default() },
+        client: state.client()?, samples: speed::Samples::default(), marker_stop: Some(state.stop.clone()),
+    };
+    let router = Router::new().fallback(serve).with_state(state.clone());
+    let _origin = Task(tokio::spawn(async move { let _ = axum::serve(listener, router).await; }));
+    // The production pool sees exactly one eligible connector. The normal
+    // "testing" flag suppresses automatic speed samples. No playback exists.
+    let settings = Settings::new(&json!({"tunnelProvider":"cloudflare"}), vec![None],
+        &Reach::default(), true);
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut pool = Pool::new(opts, settings, Air::default(), tx);
+    let result = timeout(secs(105), exchange(&mut pool, &mut rx, &state)).await;
+    state.stop.cancel();
+    if let Some(mut task) = pool.slots.get_mut(&Provider::Cloudflare).and_then(|s| s.process.take()) {
+        timeout(secs(5), &mut task.0).await.context("connector cleanup timeout")??;
+    }
+    result.context("marker test exceeded its deadline")?
+}
+
+#[tokio::test]
+async fn one_time_origin_has_no_media_controls_or_other_data() {
+    let guest = Markers::new();
+    for (path, method, auth, expected) in [
+        ("/stream/ping", "GET", false, 404),
+        ("/stream/ping", "GET", true, 200),
+        ("/stream/live.m3u8", "GET", true, 404),
+        ("/stream/speedtest.bin", "GET", true, 404),
+        ("/api/status", "GET", true, 404),
+        ("/watch", "GET", true, 404),
+        ("/marker/0/0", "GET", false, 404),
+        ("/marker/0/0", "POST", true, 404),
+        ("/marker/0/0?query", "GET", true, 404),
+        ("/marker/0/0", "GET", true, 200),
+        ("/marker/0/0", "GET", true, 404),
+        ("/marker/1/0", "GET", true, 200),
+        ("/marker/1/6", "GET", true, 404),
+    ] {
+        let request = Request::builder().method(method).uri(path);
+        let request = if auth { request.header(HEADER, guest.key.as_str()) } else { request };
+        let response = serve(State(guest.clone()), request.body(Body::empty()).unwrap()).await;
+        assert_eq!(response.status().as_u16(), expected);
+    }
+    guest.requests.store(MAX_REQUESTS, Ordering::Relaxed);
+    let request = Request::builder().uri("/stream/ping").header(HEADER, guest.key.as_str());
+    let response = serve(State(guest.clone()), request.body(Body::empty()).unwrap()).await;
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(guest.stop.is_cancelled());
+    assert!(allowed("https://test-host.trycloudflare.com"));
+    assert!(!allowed("http://test-host.trycloudflare.com"));
+    assert!(!allowed("https://test-host.trycloudflare.com.other"));
+    assert!(!allowed("https://wrong@test-host.trycloudflare.com"));
+}

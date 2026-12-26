@@ -76,10 +76,16 @@ pub(super) fn normalize(raw: &Value, fresh: bool) -> Option<Value> {
     let local = raw["local"] == true;
     let (source, filename, missing, anime) = if local {
         let path = std::path::absolute(source).ok()?;
-        let missing = match path.metadata() {
-            Ok(meta) if !meta.is_file() => return None,
-            Ok(_) => false,
-            Err(_) => true,
+        // A sleeping network share can block stat() for tens of seconds
+        // per row. Only reconnect on an explicit playback request.
+        let missing = if super::storage::network_path(&path) {
+            raw["missing"] == true
+        } else {
+            match path.metadata() {
+                Ok(meta) if !meta.is_file() => return None,
+                Ok(_) => false,
+                Err(_) => true,
+            }
         };
         let filename = path.file_name()?.to_string_lossy().to_string();
         (path.to_str()?.to_owned(), filename, missing, false)

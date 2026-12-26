@@ -303,6 +303,9 @@ jobs:
       - name: Decode matching video and audio cues over RTSP and delayed HLS
         if: always() && steps.media.outcome == 'success'
         run: cargo test --locked --lib engine::tests::av_sync_pipeline -- --ignored --nocapture
+      - name: Check media timestamps across audio formats and speeds
+        if: always() && steps.media.outcome == 'success'
+        run: cargo test --locked --lib engine::tests::format_pipeline -- --ignored --nocapture
       - name: Source stall and recovery
         if: always() && steps.media.outcome == 'success'
         run: cargo test --locked --lib engine::tests::stalled_pipeline -- --ignored --nocapture
@@ -385,3 +388,17 @@ jobs:
           name: native-layout-differences
           path: ${{ runner.temp }}/comparison.json
           retention-days: 1
+      - name: Verify two independent clients on an ephemeral public marker origin
+        if: always() && runner.os == 'Linux' && steps.desktop.outcome == 'success' && contains(github.event.head_commit.message, '(markers)')
+        timeout-minutes: 5
+        env:
+          VRCAST_OFFLINE: '0'
+          VRCAST_QA_ALLOW_PUBLIC_MARKERS: '1'
+          VRCAST_QA_CLOUDFLARED_SHA256: '758796d8fdea3c095a6899865e50a7a80b99d12d63a6e0e881ac14dcb1da51c2'
+        run: |
+          mkdir -m 700 "$RUNNER_TEMP/vrcast-marker-bin"
+          connector="$RUNNER_TEMP/vrcast-marker-bin/cloudflared"
+          curl --proto '=https' -fsSL --retry 2 --max-time 60 https://github.com/cloudflare/cloudflared/releases/download/2026.12.2/cloudflared-linux-amd64 -o "$connector"
+          echo "$VRCAST_QA_CLOUDFLARED_SHA256  $connector" | sha256sum -c
+          chmod 700 "$connector"
+          cargo test --locked --lib delivery::tunnel::markers::cloudflare_two_viewers -- --exact --ignored --nocapture

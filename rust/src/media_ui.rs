@@ -77,9 +77,15 @@ impl Bridge{
         let cfg=self.ui.config();
         let mode=string(&cfg["captureMode"],"monitor");
         let audio=string(&cfg["audioMode"],"system");
+        let live=self.ui.running() && self.ui.status["activeKind"]=="screen";
+        let dirty=self.ui.status["captureDirty"]==true;
+        let hint=if dirty{"Изменения ещё не в показе"}else{"Экран в показе — изменения применятся по кнопке"};
+        let hint_h=if live{16.*f.wrapped(hint,r.w-56.,13.,400.).len() as f32}else{0.};
+        let footer=if live{77.+hint_h}else{0.};
+        let scroll_area=r.row(0.,(r.h-footer).max(0.));
         let old=f.clip;
-        f.clip=old.intersect(r);
-        f.hit("screenScroll",r,Role::Scroll,true,"");
+        f.clip=old.intersect(scroll_area);
+        f.hit("screenScroll",scroll_area,Role::Scroll,true,"");
         let scroll=self.ui.scroll.get("screenScroll").copied().unwrap_or(0.);
         let b=r.inset(20.,0.).offset(0.,-scroll);
         let mut y=0.;
@@ -179,13 +185,21 @@ impl Bridge{
             f.switch("muteLocalApp",b.row(y+66.,90.),cfg["muteLocalApp"]==true,true,"Не слышать приложение у себя","Звук приложения уходит в программу и не идёт в наушники");
             y+=164.;
         }
-        self.scroll_limits.insert("screenScroll".into(),(y-r.h+24.).max(0.));
+        let limit=(y-scroll_area.h+24.).max(0.);
+        self.scroll_limits.insert("screenScroll".into(),limit);
+        if scroll>limit{self.ui.scroll.insert("screenScroll".into(),limit);}
         f.clip=old;
-        if self.ui.status["activeKind"]=="screen"{
-            let area=r.row(r.h-64.,64.);
-            f.fill(area,0.,p.side);
-            let dirty=self.ui.status["captureDirty"]==true;
-            f.button("applyCapture",area.inset(20.,14.),"","Применить в показе",Button::Primary,
+        if live{
+            let area=r.row(r.h-footer,footer);
+            f.mark("panelApply",area);
+            f.fill(area,0.,p.surface);
+            f.fill(area.row(0.,1.),0.,p.edge);
+            let row=area.row(15.,hint_h).inset(20.,0.);
+            f.mark("applyHint",row);
+            f.fill(row.left(8.).square(8.),4.,if dirty{p.cue}else{p.live});
+            f.mark("applyHintText",row.skip(16.));
+            f.paragraph(row.skip(16.),hint,13.,400.,16.,if dirty{p.cue}else{p.live_text},false);
+            f.button("applyCapture",area.row(25.+hint_h,36.).inset(20.,0.),"","Применить в показе",Button::Primary,
                 dirty && !self.ui.busy && self.ui.status["playback"]["busy"]!=true,"");
         }
     }
@@ -294,10 +308,13 @@ impl Bridge{
 
     pub fn transport(&self,f:&mut Frame,r:Rect,l:Layout){
         let p=f.palette;
+        f.mark("playerUi",l.deck);
         let s=&self.ui.status;
         let pos=s["progress"]["elapsed"].as_f64().unwrap_or(0.);
         let duration=s["progress"]["duration"].as_f64().unwrap_or(0.);
         let seek=r.row(0.,16.);
+        f.mark("elapsedTime",seek.left(52.).centered(52.,17.*f.scale));
+        f.mark("totalTime",seek.end(52.).centered(52.,17.*f.scale));
         f.label(seek.left(52.),&elapsed(pos),"JetBrains Mono",13.,500.,p.text,TextAlign::Left);
         f.label(seek.end(52.),&elapsed(duration),"JetBrains Mono",13.,500.,p.soft,TextAlign::Right);
         f.slider("seekBar",seek.inset(64.,1.),(pos/duration.max(1.)) as f32,s["progress"]["buffered"].as_f64().unwrap_or(0.) as f32,
@@ -310,18 +327,35 @@ impl Bridge{
         f.hit("togglePause",play,Role::Button,!self.ui.busy,if paused{"Продолжить"}else{"Пауза"});
         f.icon(play,if paused{"play"}else{"pause"},20.,p.accent_strong);
         f.button("nextTrack",row.col(92.,40.).square(40.),"next","",Button::Plain,true,"Следующее");
-        let width=if l.narrow{0.}else if l.window.w<=1320.{164.}else{200.};
-        let chips=row.trim(width).end(110.).inset(0.,4.);
-        f.button("speedSelect",chips.left(58.),"",&format!("{}×",s["config"]["playbackSpeed"].as_f64().unwrap_or(1.)),Button::Normal,true,"Скорость");
-        f.button("loopSelect",chips.end(44.),"repeat","",Button::Normal,true,"Повтор");
-        if let Some(i)=self.ui.queue().iter().position(|q|q["id"]==s["currentId"])
+        let compact=l.window.w<=1320.;
+        let gap=if compact{14.}else{20.};
+        let width=if l.narrow{0.}else if compact{150.+gap}else{180.+gap};
+        let label=format!("{}×",s["config"]["playbackSpeed"].as_f64().unwrap_or(1.));
+        let speed_width=(label.chars().count() as f32*7.8*f.scale+22.).max(44.);
+        let chips=row.trim(width).end(speed_width+44.).inset(0.,4.);
+        let speed=chips.left(speed_width);
+        let repeat=chips.end(36.);
+        let loop_on=s["config"]["loopMode"].as_str().is_some_and(|mode|mode!="once");
+        f.hit("speedSelect",speed,Role::Button,true,"Скорость");
+        f.border(speed,8.,1.,if f.hover=="speedSelect"{p.edge_strong}else{p.edge});
+        f.label(speed,&label,"JetBrains Mono",13.,500.,p.soft,TextAlign::Center);
+        f.hit("loopSelect",repeat,Role::Button,true,"Повтор");
+        if loop_on{f.plate(repeat,8.,p.accent_soft,1.,p.accent_line);}
+        else{f.border(repeat,8.,1.,if f.hover=="loopSelect"{p.edge_strong}else{p.edge});}
+        f.icon(repeat,"repeat",18.,if loop_on{p.accent_strong}else{p.soft});
+        let active=if self.ui.running(){string(&s["currentId"],"")}else{&self.ui.local_preview};
+        if let Some(i)=self.ui.queue().iter().position(|q|q["id"]==active)
             && let Some(next)=self.ui.queue().get(i+1){
-            let title=row.skip(150.).trim(width+124.);
-            f.text(title.row(1.,17.),"Дальше",13.,400.,p.soft);
-            f.text(title.row(20.,20.),string(&next["title"],"Видео"),14.,500.,p.text);
+            let title=row.skip(132.+gap).trim(width+chips.w+gap);
+            let title=title.centered(title.w,39.);
+            f.mark("nowNext",title);
+            f.text(title.row(0.,17.),"Дальше",13.,400.,p.soft.opacity(0.8));
+            f.verbatim(title.row(19.,20.),string(&next["title"],"Видео"),f.font,14.,500.,p.text,TextAlign::Left);
         }
         if !l.narrow{
-            let volume=row.end(width).skip(if width>170.{40.}else{28.});
+            let area=row.end(width-gap);
+            f.fill(area.left(1.).inset(0.,13.),0.,p.edge);
+            let volume=area.skip(if compact{15.}else{21.});
             f.icon(volume.left(18.),"sound",18.,p.accent_strong);
             f.slider("mediaVolume",volume.skip(30.).inset(0.,15.),s["config"]["mediaVolume"].as_f64().unwrap_or(1.) as f32/4.,0.,true,"Громкость в эфире");
         }

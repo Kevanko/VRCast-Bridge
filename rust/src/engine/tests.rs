@@ -46,6 +46,13 @@ async fn av_sync_pipeline() -> Result<()> {
 
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "Synthetic media with varied clocks and missing tracks, Linux CI only"]
+async fn format_pipeline() -> Result<()> {
+    soak::tunnel::formats::check().await
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 #[ignore = "Two paced HTTP viewers under CPU load, all profiles, Linux CI only"]
 async fn tunnel_pipeline() -> Result<()> {
     soak::tunnel::all().await
@@ -188,7 +195,7 @@ async fn preview_pipeline() -> Result<()> {
     let paused = wait_for(&engine,"air paused",8,frozen).await?;
     ensure!(paused["performance"]["events"].as_array().is_some_and(|events|
         events.iter().all(|e| e["kind"] != "pause")), "Current GOP freeze failed");
-    engine.seek(2.5).await?;
+    for position in [1.1,4.2,0.3,2.5] { engine.seek(position).await?; }
     wait_for(&engine,"air paused seek",8,frozen).await?;
     let picture = engine.preview_frame().context("missing frozen picture")?.2;
     ensure!(reference.len() == picture.len());
@@ -212,7 +219,7 @@ async fn preview_pipeline() -> Result<()> {
     engine.replace_tracks("live".into(),media.clone()).await?;
     let playing = wait_for(&engine,"live track switch",8,|v|v["playback"]["busy"] == false).await?;
     ensure!(playing["playback"]["paused"] == false && playing["progress"]["elapsed"].as_f64().is_some_and(|s|s>2.8));
-    let (network,_server) = clip_server(&file).await?;
+    let (network,server) = clip_server(&file).await?;
     engine.play("remote".into(),network,0.).await?;
     engine.pause().await?;
     let held = wait_for(&engine,"immediate HTTP pause",10,frozen).await?;
@@ -225,6 +232,13 @@ async fn preview_pipeline() -> Result<()> {
     let moved = engine.preview_frame().context("missing remote seek frame")?.2;
     ensure!(changed(&reference,&moved) < changed(&first,&moved),"remote paused seek kept a previous video frame");
     ensure!(held["performance"]["events"].as_array().is_some_and(|ev| ev.iter().all(|e|e["kind"]!="pause")));
+    server.abort();
+    let _ = server.await;
+    engine.seek(4.0).await?;
+    let rollback = wait_for(&engine,"paused seek rollback",12,|s|frozen(s)
+        && s["performance"]["events"].as_array().is_some_and(|ev|ev.iter().any(|e|e["kind"]=="pause"))).await?;
+    ensure!(rollback["progress"]["elapsed"]==2.5 && rollback["playback"]["paused"]==true);
+    ensure!(engine.preview_frame().is_some_and(|(_,_,p)|p.as_ptr()==moved.as_ptr()));
     engine.preview_options(false,false);
     ensure!(engine.preview_frame().is_none());
     engine.stop().await?;
@@ -249,6 +263,25 @@ async fn encoded_bitrate() -> Result<()> {
     let tools = Tools { data:dir.path().to_path_buf(),directory:dir.path().join("tools") };
     let capabilities = ffmpeg::Features::detect(&tools).await;
     ffmpeg::probe_encoder(&tools,profile::Encoder::Cpu).await?;
+    for (height,fps,bitrate) in [(480,30,600),(720,30,1500),(1080,60,8000)] {
+        let p=profile::Profile{height,fps,bitrate,encoder:profile::Encoder::Cpu,remote:true,light:false};
+        let cached=producer::Still::build(&tools,p,capabilities,ffmpeg::STANDBY).await?;
+        let mut cycle=cached.start(0);
+        let mut bytes=0;
+        let mut keys=0;
+        let mut packets=0;
+        while cycle.time()<producer::LOOP_TICKS {
+            let frame=cycle.take();
+            bytes+=frame.as_ref().len();
+            keys+=usize::from(frame.key);
+            packets+=usize::from(!frame.video);
+        }
+        let wire=(bytes*8).div_ceil(1600) as u32;
+        let limited=profile::Profile{bitrate:600,..p};
+        println!("STANDBY {height}p{fps} target_kbps={bitrate} transport_kbps={wire} keys={keys} aac={packets}");
+        ensure!(packets==75 && keys==4 && wire<=bitrate+128);
+        ensure!(cached.compatible(limited)==(bitrate<=600 || wire<=600));
+    }
     let mut previous = 0.;
     for rate in [1500,2500,4500,8000] {
         let config = json!({"outputMode":"local","quality":"720p","fps":60,"encoderMode":"cpu","videoBitrate":rate});

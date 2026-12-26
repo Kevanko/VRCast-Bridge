@@ -47,7 +47,7 @@ impl Bridge {
         }else if ui.tab==Tab::Screen{
             if l.short{70.}else{78.}
         }else if ui.transport(){
-            if l.short{100.}else{114.}
+            if l.short{96.}else{108.}
         }else{0.};
         l=Layout::new(w,h,deck_height);
         let p=f.palette;
@@ -56,7 +56,8 @@ impl Bridge {
                        ("monitor",l.player),("side",l.side),("statusbar",l.footer)]{
             f.mark(id,r);
         }
-        let (bar,side,edge)=if f.midnight(){(rgba(0x0608128c),rgba(0x080a166b),rgba(0xbecdff12))}
+        let (bar,side,edge)=if f.theme=="stage"{(rgba(0),rgba(0),rgba(0))}
+            else if f.midnight(){(rgba(0x0608128c),rgba(0x080a166b),rgba(0xbecdff12))}
             else{(p.bar,p.side,p.edge)};
         f.fill(l.top,0.,bar);
         f.fill(l.top.row(l.top.h-1.,1.),0.,edge);
@@ -69,7 +70,8 @@ impl Bridge {
         self.monitor(&mut f,l);
         self.deck(&mut f,l);
         self.sidebar(&mut f,l);
-        let logs=rect(l.footer.right()-101.,l.footer.cy()-12.5,89.,26.);
+        let logs_width=if f.english || f.scale!=1.{46.+f.measure("Журнал",12.,500.)}else{89.};
+        let logs=rect(l.footer.right()-logs_width-12.,l.footer.cy()-12.5,logs_width,26.);
         f.hit("showLogsBar",logs,Role::Button,true,"Журнал");
         if f.hover=="showLogsBar" && !f.midnight(){f.fill(logs,8.,p.raise);}
         f.symbol_text(logs,"log",16.,"Журнал",12.,500.,p.muted,p.muted);
@@ -103,7 +105,9 @@ impl Bridge {
         let state=&ui.status;
         let (pad,gap)=if l.narrow{(14.,12.)}else{(20.,16.)};
         let row=l.top.inset(pad,0.).offset(0.,-0.5);
-        let brand=row.left(if l.narrow{34.}else{44.+111.34*f.scale}).centered(if l.narrow{34.}else{44.+111.34*f.scale},34.);
+        let brand_size=if l.narrow{34.}else{44.+if f.font=="Golos Text"{111.34*f.scale}
+            else{f.measure("VRCast Bridge",16.,if f.theme=="terminal"{400.}else{700.})}};
+        let brand=row.left(brand_size).centered(brand_size,34.);
         f.mark("brand",brand);
         let logo=brand.left(34.);
         f.mark("brand-mark",logo);
@@ -118,25 +122,27 @@ impl Bridge {
             let height=height*(keys[j]+(keys[j+1]-keys[j])*ease_in_out(phase.fract()));
             f.fill(logo.at(8.+i as f32*7.,22.-height,4.,height),2.,p.on_accent.opacity(alpha));
         }
-        if !l.narrow{f.text(brand.skip(44.).inset(-1.5,0.),"VRCast Bridge",16.,700.,p.text);}
+        if !l.narrow{f.text(brand.skip(44.).inset(-1.5,0.),"VRCast Bridge",16.,if f.theme=="terminal"{400.}else{700.},p.text);}
         let settings=row.end(36.).square(36.);
         f.button("openSettings",settings,"gear","",Button::Normal,true,"Настройки");
         let mut end=settings.x-10.;
         let screen=ui.tab==Tab::Screen;
         let other=running && state["activeKind"]!=if screen{"screen"}else{"queue"};
         if running{
-            let width=if other {44.} else {46.+18.+152.*f.scale};
+            let width=if other {44.} else {63.+if !f.english && f.font=="Golos Text" && f.scale==1.{138.}else{f.measure("Остановить показ",15.,700.)}};
             let stop=rect(end-width,row.cy()-22.,width,44.);
             f.hit("stopLive",stop,Role::Button,true,"Остановить показ");
-            f.plate(stop,12.,p.live.opacity(if f.hover=="stopLive"{0.18}else{0.1}),1.,p.live.opacity(0.5));
-            let x=if other{stop.cx()-5.}else{stop.x+23.};
-            f.fill(rect(x,stop.cy()-5.,10.,10.),5.,p.live);
-            if !other{f.text(stop.skip(41.),"Остановить показ",15.,700.,p.live_text);}
-            end=stop.x-10.;
+            if f.midnight(){f.button_bg(stop,12.,f.hover=="stopLive");}
+            else{f.plate(stop,12.,p.live.opacity(if f.hover=="stopLive"{0.18}else{0.1}),1.,p.live.opacity(0.5));}
+            let x=if other{stop.cx()-4.5}else{stop.x+23.};
+            f.fill(rect(x,stop.cy()-4.5,9.,9.),4.5,p.live);
+            if !other{f.text(stop.skip(40.),"Остановить показ",15.,700.,p.live_text);}
+            end=stop.x-if other{10.}else{0.};
         }
         if !running || other{
             let label=if other {if screen{"Показать экран"}else{"Показать видео"}}else if !ui.ready(){"Готовлю ссылку…"}else{"Показать в VRChat"};
-            let width=74.+if label=="Показать в VRChat" {144.*f.scale} else {f.measure(label,15.,700.)};
+            let width=if f.theme=="stage"{70.}else{74.}+
+                if label=="Показать в VRChat" && !f.english && f.scale==1. {144.} else {f.measure(label,15.,700.)};
             let go=rect(end-width,row.cy()-22.,width,44.);
             let enabled=!ui.busy && (screen || !ui.queue().is_empty()) && (running || ui.ready());
             f.hit("goLive",go,Role::Button,enabled,if other{"Эфир не прервётся: зрители сразу увидят новый источник"}else{label});
@@ -175,7 +181,8 @@ impl Bridge {
             else if ready{("Друзья видят",p.ok_text,p.ok,p.ok.opacity(0.11),90.)}
             else if waiting{("Готовлю ссылку…",p.soft,p.faint,rgba(0x9eacff0a),117.)}
             else{("Только вы — исправить",p.cue,p.cue,p.cue.opacity(0.12),147.)};
-        let pill=bar.inset(4.,4.).end((width*f.scale+60.).min((bar.w-84.).max(32.)));
+        let width=if f.english || f.scale!=1. || f.font!="Golos Text"{f.measure(label,13.,600.)}else{width};
+        let pill=bar.inset(4.,4.).end((width+60.).min((bar.w-84.).max(32.)));
         f.hit("deliveryButton",pill,Role::Button,true,"Кто видит ссылку");
         f.plate(pill,8.,bg,1.,if f.midnight(){rgba(0)}else{p.edge});
         if f.midnight(){f.hair(pill,8.,f.hover=="deliveryButton");}
@@ -213,8 +220,8 @@ impl Bridge {
         let active=if self.ui.running(){&perf["outputProfile"]}else{&perf["desiredProfile"]};
         let q=self.ui.quality();
         let label=format!("{} · {}",string(&active["quality"],&format!("{}p",q.height)),active["fps"].as_u64().unwrap_or(q.fps));
-        let extra=if l.narrow{0.}else{60.*f.scale+8.};
-        let width=(if label=="720p · 60"{57.*f.scale}else{f.measure(&label,13.,600.)})+extra+52.;
+        let extra=if l.narrow{0.}else if f.english || f.scale!=1.{f.measure("Качество",13.,500.)+8.}else{68.};
+        let width=(if label=="720p · 60" && f.scale==1.{57.}else{f.measure(&label,13.,600.)})+extra+52.;
         let b=l.toolbar.end(width).centered(width,40.);
         f.hit("playerSettings",b,Role::Button,true,"Что уходит в эфир");
         f.button_bg(b,10.,f.hover=="playerSettings");
@@ -237,18 +244,23 @@ impl Bridge {
         });
         if ui.first(){
             f.mark("firstRun",r);
-            f.dashed(r,16.,mix(rgb(0),p.bg,0.70),p.edge_strong);
+            let light=f.theme=="minimal-light";
+            f.dashed(r,16.,if light{p.bg}else{mix(rgb(0),p.bg,0.70)},if light{p.edge}else{p.edge_strong});
             let width=(r.w-50.).clamp(0.,620.);
-            let title_height=30.*f.scale;
+            let font_size=if l.narrow{22.}else{24.};
+            let weight=if f.theme=="terminal"{400.}else{700.};
+            let line_height=font_size*1.25*f.scale;
+            let title_text="Вставьте ссылку или перетащите файл";
+            let title_height=line_height*f.wrapped(title_text,width,font_size,weight).len().max(1) as f32;
             let tile_height=74.+37.8*f.scale;
             let hero=r.centered(width,title_height+18.+48.+18.+tile_height);
             f.mark("dropHero",hero);
             let title=hero.row(0.,title_height);
             f.mark("H1",title);
-            f.center(title,"Вставьте ссылку или перетащите файл",24.,700.,p.text);
+            f.paragraph(title,title_text,font_size,weight,line_height,p.text,true);
             let form=hero.row(title_height+18.,48.);
             f.mark("heroForm",form);
-            let submit=form.end(46.+72.*f.scale);
+            let submit=form.end(46.+if f.english || f.scale!=1.{f.measure("Добавить",15.,500.)}else{72.});
             self.inputs.entry("heroUrl".into()).or_default().paint(f,"heroUrl",form.trim(submit.w+8.),"Ссылка на видео, плейлист или аниме",15.);
             f.hit("heroAdd",submit,Role::Button,true,"Добавить");
             let b=f.focus_zoom("heroAdd",submit);
@@ -272,7 +284,8 @@ impl Bridge {
         }else if let Some(image)=&self.preview{
             f.image(r,16.,image.clone(),false);
         }else{
-            self.placeholder(f,r);
+            let background=self.desktop.as_ref().is_some_and(|d|!d.view.borrow().active);
+            self.placeholder(f,r,background);
         }
         if idle && !ui.first(){f.border(r,16.,1.,p.edge);}
         if f.midnight(){f.border(r,16.,1.,rgba(0xc4d4ff1a));}
@@ -288,32 +301,67 @@ impl Bridge {
             f.fill(sound,7.,p.shade);
             f.icon(sound,if ui.prefs.muted{"mute"}else{"sound"},16.,p.soft);
         }
+        if let Some((text,severe,action))=health(&ui.status){
+            let right=eye.x-if preview && ui.running(){42.}else{8.};
+            let width=(if !f.english && f.font=="Golos Text" && f.scale==1. && text=="Видеокарта не кодирует — поставьте 720p и 30 кадров"{323.}else{f.measure(&text,12.,600.)})+32.;
+            let width=width.min((right-r.x-16.).max(0.));
+            let chip=rect(right-width,eye.y,width,26.);
+            let color=if severe{p.live_text}else{p.cue};
+            let details=&ui.status["performance"]["quality"];
+            let tip=format!("{text}\nФризов {} на {} с всего",details["freezes"].as_u64().unwrap_or(0),details["freezeSeconds"].as_f64().unwrap_or(0.));
+            f.hit("healthChip",chip,Role::Button,action,&tip);
+            f.fill(chip,7.,p.shade);
+            f.fill(chip.col(10.,6.).square(6.),3.,color);
+            let label=chip.skip(22.).trim(10.);
+            f.mark("healthChipText",label.centered(label.w,12.*f.scale));
+            f.text(label.inset(-1.,0.),&text,12.,600.,color);
+        }
     }
 
-    fn placeholder(&self,f:&mut Frame,r:Rect){
+    fn placeholder(&self,f:&mut Frame,r:Rect,background:bool){
         let p=f.palette;
         let screen=self.ui.tab==Tab::Screen;
-        let (icon,title,sub,action)=if !self.ui.prefs.preview{
-            ("eye-off","Предпросмотр выключен","Так окно не тратит процессор","Включить")
-        }else if screen && !self.ui.running(){
-            ("display","Подготовка кадра…","Выберите, что показывать, справа","Обновить кадр")
+        let (icon,title,sub,action)=if self.ui.prefs.preview && background{
+            ("eye-off","Предпросмотр на паузе",if self.ui.running(){"Показ идёт — картинка вернётся, когда откроете окно"}else{"Окно не в фокусе — так не тратится процессор"},"")
+        }else if self.ui.running() && !self.ui.prefs.preview{
+            ("eye-off","Показ идёт","Картинка в окне выключена — так не тратится процессор","Включить")
         }else if self.ui.running(){
-            ("broadcast","Подключаюсь к эфиру…","","")
-        }else{("play","Выберите видео","Нажмите на ролик в очереди","")};
-        let title_width=if title=="Предпросмотр выключен" && f.font=="Golos Text"{202.66*f.scale}else{f.measure(title,16.,600.)};
-        let width=(r.w-48.).min(title_width.max(f.measure(sub,13.,400.)));
-        let row=r.centered(width,if action.is_empty(){116.}else{159.89});
+            ("broadcast","Показ идёт","Картинка появится через пару секунд","")
+        }else if screen && !self.ui.prefs.preview{
+            ("eye-off","Предпросмотр выключен","Так окно не тратит процессор","Включить")
+        }else if screen{
+            ("display","Выберите экран или окно","","")
+        }else{("broadcast","Выберите видео","Нажмите на ролик справа","")};
+        let standard=!f.english && f.font=="Golos Text" && f.scale==1.;
+        let title_width=match title{
+            "Предпросмотр выключен" if standard=>202.66,
+            "Выберите видео" if standard=>130.36,
+            "Показ идёт" if standard=>89.56,
+            _=>f.measure(title,16.,600.),
+        };
+        let sub_width=if standard && sub=="Картинка в окне выключена — так не тратится процессор"{369.14}
+            else if standard && sub=="Нажмите на ролик справа"{167.31}
+            else{f.measure(sub,13.,400.)};
+        let width=(r.w-48.).max(1.).min(title_width.max(sub_width.min(420.)).max(56.));
+        let line_height=19.5*f.scale;
+        let sub_h=if sub.is_empty(){0.}else if sub_width<=width+0.5{line_height}else{line_height*f.wrapped(sub,width,13.,400.).len() as f32};
+        let sub_y=64.+22.39*f.scale+if sub.is_empty(){0.}else{8.};
+        let row=r.centered(width,sub_y+sub_h+if action.is_empty(){0.}else{46.});
         f.mark("monitorPlaceholder",row.inset(-24.,-24.));
         let tile=row.row(0.,56.).square(56.);
         f.mark("monitorPlaceholderIcon",tile);
         f.fill(tile,16.,p.raise);
         f.icon(tile,icon,24.,p.accent_strong);
-        let heading=row.row(64.,22.39);
-        f.mark("monitorPlaceholderTitle",heading.centered(title_width,22.39));
+        let heading=row.row(64.,22.39*f.scale);
+        f.mark("monitorPlaceholderTitle",heading.centered(title_width,heading.h));
         f.center(heading.inset(-4.,0.),title,16.,600.,p.text);
-        f.center(row.row(94.39,19.5).inset(-4.,0.),sub,13.,400.,p.muted);
+        if !sub.is_empty(){
+            let text=row.row(sub_y,sub_h).centered(sub_width.min(width),sub_h);
+            f.mark("monitorPlaceholderText",text);
+            f.paragraph(text.inset(-4.,0.),sub,13.,400.,line_height,p.muted,true);
+        }
         if !action.is_empty(){
-            let b=row.row(127.89,32.).centered(22.+f.measure(action,13.,500.),32.);
+            let b=row.row(sub_y+sub_h+14.,32.).centered(if standard{86.}else{22.+f.measure(action,13.,500.)},32.);
             f.button("monitorPlaceholderAction",b,"",action,Button::Normal,true,"");
         }
     }
@@ -321,8 +369,24 @@ impl Bridge {
     fn deck(&self,f:&mut Frame,l:Layout){
         let p=f.palette;
         if !l.deck.visible(){return;}
-        f.glass(l.deck,16.);
-        let r=if l.short{l.deck.inset(17.,13.)}else{l.deck.inset(21.,17.)};
+        if f.midnight(){
+            f.shadow(l.deck,16.,30.,60.,-30.,rgba(0x000000cc));
+            f.fill(l.deck,16.,crate::painting::gradient(rgba(0x0e1122e6),rgba(0x080a16e6)));
+            f.hair(l.deck,16.,false);
+        }else if f.theme=="terminal"{
+            f.palette.text=rgb(0x101010);f.palette.soft=rgb(0x2b2b2b);f.palette.muted=rgb(0x5d5d5d);
+            f.palette.edge=rgb(0xcfcfcf);f.palette.raise=rgb(0xe1e1e1);f.palette.sel=rgb(0xd6d6d6);
+            f.palette.accent=rgb(0x101010);f.palette.accent_strong=rgb(0x101010);f.palette.surface=rgb(0xeeeeee);
+            f.fill(l.deck,4.,f.palette.surface);
+        }else if f.theme=="matrix"{f.plate(l.deck,16.,rgba(0x03140adb),1.,p.edge);}
+        else if f.theme!="stage"{f.glass(l.deck,16.);}
+        self.deck_content(f,l);
+        f.palette=p;
+    }
+
+    fn deck_content(&self,f:&mut Frame,l:Layout){
+        let p=f.palette;
+        let r=l.deck.inset(if f.theme=="stage"{5.}else if l.short{17.}else{21.},if l.short{13.}else{17.});
         if self.ui.transport(){self.transport(f,r,l);return;}
         let screen=self.ui.tab==Tab::Screen;
         f.mark(if screen{"screenDeck"}else{"hintDeck"},l.deck);
@@ -375,11 +439,14 @@ impl Bridge {
         f.text(label.inset(-1.,0.),title,16.,600.,p.soft);
         let mut list=panel.row(head.h,panel.h-head.h);
         if !self.ui.first(){
-            f.button("pickLocal",head.col(head.w-110.,98.).centered(98.,32.),"folder-plus","Файлы",Button::Plain,true,"Выбрать файлы — или просто перетащите их в окно");
-            let row=list.row(0.,40.).inset(16.,0.);
-            self.inputs.entry("mediaUrl".into()).or_default().paint(f,"mediaUrl",row.trim(100.),"Ссылка на видео",14.);
-            f.button("addButton",row.end(92.),"","Добавить",Button::Normal,true,"");
-            list=list.row(56.,list.h-56.);
+            let pick_width=if f.english || f.scale!=1.{46.+f.measure("Файлы",13.,500.)}else{90.};
+            f.button("pickLocal",head.trim(12.).end(pick_width).centered(pick_width,32.),"folder-plus","Файлы",Button::Plain,true,"Выбрать файлы — или просто перетащите их в окно");
+            let row=list.row(0.,40.).inset(20.,0.);
+            f.mark("addForm",row);
+            let add_width=if f.english || f.scale!=1.{34.+f.measure("Добавить",14.,500.)}else{100.};
+            self.inputs.entry("mediaUrl".into()).or_default().paint(f,"mediaUrl",row.trim(add_width+8.),"Ссылка на видео",14.);
+            f.button("addButton",row.end(add_width),"","Добавить",Button::Normal,true,"");
+            list=list.row(57.,list.h-57.);
         }
         f.mark("queueList",list);
         if self.ui.queue().is_empty(){
@@ -394,4 +461,44 @@ impl Bridge {
             self.queue_rows(f,list);
         }
     }
+}
+
+// Show one actionable diagnosis, preserving the release's order. A backlog
+// or an unverified route must not be hidden behind a generic startup message.
+fn health(state:&serde_json::Value)->Option<(String,bool,bool)>{
+    if state["running"]!=true{return None;}
+    let remote=&state["remote"];
+    let perf=&state["performance"];
+    let profile=&perf["outputProfile"];
+    let output=string(&state["config"]["outputMode"],"local");
+    let vpn=string(&state["network"]["vpn"],"");
+    let speed=state["tunnel"]["metrics"]["throughputMbps"].as_f64().unwrap_or_default();
+    let lag=perf["remoteBacklogSec"].as_f64().unwrap_or_default();
+    let ratio=perf["realtimeRatio"].as_f64().unwrap_or_default();
+    let ready=state["stream"]["ready"]==true;
+    let bad=|s:&str|Some((s.to_owned(),true,false));
+    let warning=|s:&str|Some((s.to_owned(),false,false));
+    if state["stream"]["state"]=="stalled"{return bad("Не успевает — снизьте качество");}
+    if output=="remote" && remote["configured"]==true && remote["reachable"]==false{return bad("Сервер не отвечает");}
+    if output=="remote" && remote["channelRejected"]==true{return bad("Сервер принимает только постоянную ссылку");}
+    if output=="tunnel" && state["tunnel"]["serves"]==false{
+        let error=string(&state["tunnel"]["error"],"");
+        return bad(if error.is_empty(){"Ссылка не отдаёт поток"}else{error});
+    }
+    if perf["hardware"]==false && (profile["quality"]=="1080p" || profile["fps"].as_u64().unwrap_or(0)>30){
+        return bad("Видеокарта не кодирует — поставьте 720p и 30 кадров");
+    }
+    if perf["events"].as_array().is_some_and(|events|events.iter().any(|e|e["kind"]=="remote-congestion" &&
+        e["at"].as_i64().is_some_and(|ms|(0..15000).contains(&(chrono::Utc::now().timestamp_millis().saturating_sub(ms)))))){
+        return warning("Свой сервер не успевал — битрейт снижен автоматически");
+    }
+    if lag>=1.{return warning(&format!("Свой сервер отстаёт на {lag:.1} с").replace('.',","));}
+    if output=="tunnel" && speed>0. && speed<1.2{return warning(&format!("Туннель медленный (~{speed} Мбит/с) — нужен свой сервер").replace('.',","));}
+    if output!="local" && state["network"]["route"]=="vpn" && !vpn.is_empty(){
+        return Some((format!("Поток идёт через VPN ({vpn}) — нажмите, чтобы обойти"),false,true));
+    }
+    if ready && ratio>0. && ratio<0.97{return warning(&format!("Отстаёт на {:.0}%",(1.-ratio)*100.));}
+    if state["playback"]["buffering"]==true{return warning("Загружаю видео");}
+    if !ready{return warning("Запускаю показ");}
+    None
 }

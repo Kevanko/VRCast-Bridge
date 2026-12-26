@@ -210,6 +210,7 @@ pub(super) const LOOP_TICKS: i64 = 144_000;
 pub(super) struct Still {
     frames: Arc<Vec<(i64, Frame)>>,
     pub profile: Profile,
+    transport_kbps: u32,
 }
 
 impl Still {
@@ -244,7 +245,14 @@ impl Still {
         }
         frames.sort_by_key(|(pts, unit)| (*pts, !unit.video));
         ensure!(frames.first().is_some_and(|(_, f)| f.key), "Заставка без ключевого кадра.");
-        Ok(Self { frames: Arc::new(frames), profile: p })
+        let bytes = frames.iter().map(|(_,f)|f.as_ref().len() as u64).sum::<u64>();
+        let transport_kbps = (bytes * 8).div_ceil(1600) as u32;
+        Ok(Self { frames: Arc::new(frames), profile: p, transport_kbps })
+    }
+
+    pub fn compatible(&self, target: Profile) -> bool {
+        self.profile.height == target.height && self.profile.fps == target.fps
+            && (self.profile.bitrate <= target.bitrate || self.transport_kbps <= target.bitrate)
     }
 
     pub fn start(&self, target: i64) -> Loop {

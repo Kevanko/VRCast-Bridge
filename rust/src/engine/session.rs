@@ -84,6 +84,7 @@ struct Session {
     advanced: bool,
     started: Option<Instant>,
     paused: bool,
+    frozen_source: Option<Source>,
     revision: u64,
     standby: Option<Still>,
     still: Option<Loop>,
@@ -123,7 +124,7 @@ pub(super) async fn run(state: Arc<Shared>, settings: Value, mut commands: mpsc:
         hardware: Encoder::Cpu, gpu_failed: false, features: Features::default(),
         limits: Limits::default(), audio: Audio::default(), mux: Mux::default(),
         origin: None, last_emit: None, wanted: None, next: None, playing: None, pending: None,
-        preroll: None, frame: None, advanced: false, started: None, paused: false, revision: 0,
+        preroll: None, frame: None, advanced: false, started: None, paused: false, frozen_source: None, revision: 0,
         standby: None, still: None, still_generation: 0, build: None, freeze: None, pause_started: None,
         controls: None, window: None, probe: None, encoder_probe: None, probed: false,
         source_failures: Failures::default(), quality: Quality::default(),
@@ -203,7 +204,7 @@ impl Session {
                 let _ = tx.send(Signal::Hardware(ffmpeg::detect_encoder(&tools).await));
             })));
         }
-        if !self.standby.as_ref().is_some_and(|s| s.profile.height == p.height && s.profile.fps == p.fps)
+        if !self.standby.as_ref().is_some_and(|s| s.compatible(p))
             && self.build.is_none() && tools.path("ffmpeg").is_file()
         {
             self.still_generation += 1;
@@ -296,6 +297,7 @@ impl Session {
         self.next = None;
         self.advanced = false;
         self.paused = false;
+        self.frozen_source = None;
         self.limits = Limits::default();
         self.gpu_failed = false;
         self.state.preview.close();
@@ -316,6 +318,7 @@ impl Session {
         }
         self.advanced = advanced;
         self.paused = false;
+        self.frozen_source = None;
         self.started = None;
         self.last_error.clear();
         let mut incoming = preroll.unwrap_or_else(|| Producer::open(self.setup(), source.clone()));
@@ -613,7 +616,7 @@ impl Session {
                 match result {
                     Ok(still) => {
                         let p = self.profile();
-                        if still.profile.height == p.height && still.profile.fps == p.fps {
+                        if still.compatible(p) {
                             self.standby = Some(still);
                             if !self.paused { self.fallback(); }
                         } else { self.prepare(); }
@@ -627,15 +630,26 @@ impl Session {
             Signal::Paused(revision, result) if self.paused && revision == self.revision => {
                 self.freeze = None;
                 self.pause_started = None;
-                self.state.monitor.broadcast(true, true);
                 match result {
                     Ok(still) => {
+                        self.last_error.clear();
+                        self.frozen_source = self.wanted.clone();
+                        self.state.monitor.broadcast(true, true);
                         self.origin.get_or_insert_with(Instant::now);
                         self.still = Some(still.start(self.mux.next(still.profile.frame_ticks())));
                     }
                     Err(error) => {
-                        self.quality.note("pause", &error.to_string());
-                        if self.still.is_none() { self.fallback(); }
+                        self.last_error = error.to_string();
+                        self.quality.note("pause", &self.last_error);
+                        // Failed paused seeks are transactional. Do not move
+                        // the playhead away from the image viewers still see
+                        // or clear the last good frame in the GPUI window.
+                        if let Some(held) = self.frozen_source.clone() {
+                            self.wanted = Some(held);
+                        } else {
+                            self.state.monitor.broadcast(true,true);
+                            if self.still.is_none() { self.fallback(); }
+                        }
                     }
                 }
             }
@@ -844,6 +858,7 @@ impl Session {
         } else {
             return false;
         }
+        if !self.standby.as_ref().is_some_and(|s|s.compatible(self.profile())) { self.prepare(); }
         self.restart();
         true
     }
@@ -862,7 +877,7 @@ impl Session {
         let progress = id.map(|_| json!({"elapsed":self.elapsed(),"duration":duration,"buffered":null}));
         let playback = json!({
             "paused":self.paused, "busy":busy, "buffering":self.quality.freeze.is_some(), "revision":self.revision,
-            "stillReady":self.paused && self.freeze.is_none() && self.still.is_some(),
+            "stillReady":self.paused && self.freeze.is_none() && self.frozen_source.is_some(),
             "speed":speed(settings), "loopMode":settings["loopMode"].as_str().unwrap_or("once"),
             "canSeek":kind == Some("queue") && duration.is_some(),
         });

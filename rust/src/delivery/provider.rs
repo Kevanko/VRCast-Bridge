@@ -57,6 +57,7 @@ pub(super) struct Session {
 
 impl Session {
     pub async fn wait(&mut self) { let _ = self.child.wait().await; }
+    pub async fn stop(&mut self) { let _ = self.child.kill().await; }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -126,6 +127,13 @@ pub(super) async fn launch(opts: &Options, provider: Provider, bind: Route, quic
     let mut command = if provider == Provider::Cloudflare {
         let path = opts.tools.cloudflared.as_deref().ok_or_else(|| Error::open("Cloudflared не найден"))?;
         let mut cmd = process(path);
+        #[cfg(all(test, target_os = "linux"))]
+        if opts.marker_stop.is_some() {
+            // A guest connector must not inherit credentials, proxy settings,
+            // config files or access to a preconfigured Cloudflare account.
+            cmd.env_clear().env("HOME", &opts.data_dir).env("XDG_CONFIG_HOME", &opts.data_dir)
+                .env("TMPDIR", &opts.data_dir).current_dir(&opts.data_dir);
+        }
         cmd.args(["tunnel", "--no-autoupdate", "--protocol", if quic { "quic" } else { "http2" }]);
         if let Some(ip) = bind {
             cmd.args(["--edge-bind-address", &ip.to_string()]);
@@ -157,8 +165,15 @@ pub(super) async fn launch(opts: &Options, provider: Provider, bind: Route, quic
         drain(child.stdout.take().ok_or_else(|| Error::open("Туннель не отвечает"))?, tx.clone()),
         drain(child.stderr.take().ok_or_else(|| Error::open("Туннель не отвечает"))?, tx),
     ];
-    let base = timeout(Duration::from_secs(25), registered(provider, rx, fallback)).await
-        .map_err(|_| Error::route("Сервис не выдал адрес за 25 с"))??;
+    let result = timeout(Duration::from_secs(25), registered(provider, rx, fallback)).await
+        .unwrap_or_else(|_| Err(Error::route("Сервис не выдал адрес за 25 с")));
+    let base = match result {
+        Ok(url) => url,
+        Err(error) => {
+            let _ = child.kill().await;
+            return Err(error);
+        }
+    };
     Ok(Session { child, base, metrics_port, _streams: streams, _bridge: bridge })
 }
 

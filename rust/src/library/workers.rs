@@ -281,6 +281,7 @@ impl Library {
                 let id = row["id"].as_str().unwrap_or_default();
                 let mut item;
                 if row["local"] == true {
+                    if storage::network_path(Path::new(source)) { continue; }
                     let valid_thumb = if let Some(file) = queue::thumb_file(&layout.data, thumb) {
                         match &thumbs {
                             Some(existing) => existing.contains(&file),

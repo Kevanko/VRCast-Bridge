@@ -141,21 +141,39 @@ impl Layout {
 
     pub fn find_tool(&self, name: &str) -> Option<PathBuf> {
         let filename = executable(name);
-        let mut dirs = vec![self.tools.clone(), self.data.join("tools")];
+        let bundled = self.tools.join(&filename);
+        if executable_file(&bundled) { return Some(bundled); }
+        let local = self.data.join("tools").join(&filename);
+        if local != bundled && executable_file(&local) { return Some(local); }
         if let Ok(exe) = env::current_exe()
             && let Some(base) = exe.parent()
         {
-            dirs.push(base.join("tools"));
+            let installed = base.join("tools").join(&filename);
+            if installed != bundled && installed != local && executable_file(&installed) {
+                return Some(installed);
+            }
         }
-        if let Some(path) = env::var_os("PATH") {
-            dirs.extend(env::split_paths(&path).filter(|dir| dir.is_absolute()));
-        }
-        dirs.into_iter().map(|dir| dir.join(&filename)).find(|path| executable_file(path))
+        // Most installations return above. Only now split PATH, stopping at
+        // the first match and avoiding automatic discovery on offline shares.
+        let path = env::var_os("PATH")?;
+        env::split_paths(&path).filter(|dir| dir.is_absolute() && !network_path(dir))
+            .map(|dir| dir.join(&filename)).find(|path| executable_file(path))
     }
 
     pub fn command(&self, name: &str) -> Result<Command> {
         Ok(command(self.tool(name)?))
     }
+}
+
+pub(super) fn network_path(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        matches!(path.components().next(), Some(Component::Prefix(prefix))
+            if matches!(prefix.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..)))
+    }
+    #[cfg(not(windows))]
+    { let _ = path; false }
 }
 
 fn redirected(meta: &fs::Metadata) -> bool {
@@ -276,6 +294,7 @@ pub(super) fn quarantine(path: &Path) -> Result<()> {
 pub(super) fn check_writable(dir: &Path) -> Result<()> {
     let result = (|| -> Result<()> {
         fs::create_dir_all(dir)?;
+        ensure!(ordinary_dir(dir), "Неверная папка кеша.");
         let mut probe = NamedTempFile::new_in(dir)?;
         probe.write_all(b"ok")?;
         probe.as_file().sync_all()?;

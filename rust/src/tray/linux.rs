@@ -12,7 +12,7 @@ use std::{
     os::{linux::net::SocketAddrExt, unix::{ffi::OsStrExt, net::{SocketAddr, UnixDatagram}}},
     rc::Rc,
     sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}},
-    thread,
+    thread, time::Duration,
 };
 use x11rb::{connection::Connection, protocol::xproto::ConnectionExt, rust_connection::RustConnection};
 
@@ -28,10 +28,33 @@ pub(super) struct Instance {
 fn wake(address: &SocketAddr) -> Result<()> {
     let peer = UnixDatagram::unbound()?;
     peer.set_nonblocking(true)?;
-    if let Err(e) = peer.send_to_addr(b"open", address) && e.kind() != ErrorKind::WouldBlock {
+    if let Err(e) = peer.send_to_addr(b"stop", address) && e.kind() != ErrorKind::WouldBlock {
         return Err(e.into());
     }
     Ok(())
+}
+
+// EADDRINUSE need not mean another window is listening. Between fork and
+// exec a child can briefly retain the close-on-exec socket of an exiting
+// instance. Only an acknowledged focus request proves a live receiver.
+fn focus(address: &SocketAddr) -> Result<bool> {
+    let id = format!("vrcast-wake-{}", uuid::Uuid::new_v4().simple());
+    let reply = SocketAddr::from_abstract_name(id.as_bytes())?;
+    let peer = UnixDatagram::bind_addr(&reply)?;
+    peer.set_write_timeout(Some(Duration::from_millis(100)))?;
+    peer.set_read_timeout(Some(Duration::from_millis(250)))?;
+    let gone = |error: &std::io::Error| matches!(error.kind(), ErrorKind::ConnectionRefused
+        | ErrorKind::NotFound | ErrorKind::WouldBlock | ErrorKind::TimedOut);
+    if let Err(error) = peer.send_to_addr(b"open", address) {
+        return if gone(&error) { Ok(false) } else { Err(error.into()) };
+    }
+    let mut buffer = [0u8; 8];
+    match peer.recv_from(&mut buffer) {
+        Ok((2, from)) => Ok(&buffer[..2] == b"ok" && from.as_abstract_name() == address.as_abstract_name()),
+        Ok(_) => Ok(false),
+        Err(error) if gone(&error) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
 }
 
 impl Drop for Instance {
@@ -47,11 +70,16 @@ fn acquire(address: SocketAddr) -> Result<Option<(Instance, Receiver<Event>)>> {
     let socket = match UnixDatagram::bind_addr(&address) {
         Ok(socket) => socket,
         Err(e) if e.kind() == ErrorKind::AddrInUse => {
-            wake(&address)?;
-            return Ok(None);
+            if focus(&address)? { return Ok(None); }
+            match UnixDatagram::bind_addr(&address) {
+                Ok(socket) => socket,
+                Err(e) if e.kind() == ErrorKind::AddrInUse => return Ok(None),
+                Err(e) => return Err(e.into()),
+            }
         }
         Err(e) => return Err(e.into()),
     };
+    socket.set_write_timeout(Some(Duration::from_millis(50)))?;
     let (events, rx) = async_channel::bounded(12);
     let commands = events.clone();
     let stopped = Arc::new(AtomicBool::new(false));
@@ -59,8 +87,13 @@ fn acquire(address: SocketAddr) -> Result<Option<(Instance, Receiver<Event>)>> {
     let worker = thread::Builder::new().name("vrcast-window".into()).spawn(move || {
         let mut bytes = [0u8; 8];
         while !finished.load(Ordering::Acquire) {
-            match socket.recv(&mut bytes) {
-                Ok(4) if &bytes[..4] == b"open" => { let _ = events.try_send(Event::Show); }
+            match socket.recv_from(&mut bytes) {
+                Ok((4, peer)) if &bytes[..4] == b"open" && !finished.load(Ordering::Acquire) => {
+                    if events.try_send(Event::Show).is_ok()
+                        && peer.as_abstract_name().is_some_and(|id| id.starts_with(b"vrcast-wake-")) {
+                        let _ = socket.send_to_addr(b"ok", &peer);
+                    }
+                }
                 Ok(_) => {}
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(_) => break,
@@ -185,6 +218,21 @@ mod tests {
         assert!(matches!(signal, Event::Show));
         drop(first);
         assert!(acquire(addr())?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn a_briefly_inherited_descriptor_is_not_a_second_window() -> Result<()> {
+        let id = format!("vrcast-transient-{}", uuid::Uuid::new_v4());
+        let addr = || SocketAddr::from_abstract_name(id.as_bytes()).unwrap();
+        let inherited = UnixDatagram::bind_addr(&addr())?;
+        let retiring = thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            drop(inherited);
+        });
+        let owner = acquire(addr())?;
+        retiring.join().unwrap();
+        assert!(owner.is_some(), "unanswered focus request prevented startup");
         Ok(())
     }
 }

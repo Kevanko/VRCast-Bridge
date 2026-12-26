@@ -424,6 +424,23 @@ impl Bridge{
                 }else{self.configure(json!({"outputMode":id}),cx);self.ui.close();}
             },
             "deliveryFix"=>{self.post("/api/delivery/auto",json!({}));self.ui.close();}
+            "healthChip"=>{
+                let adapter=self.ui.status["network"]["adapters"].as_array().into_iter().flatten()
+                    .filter(|card|card["online"]==true && card["vpn"]!=true && card["address"].as_str().is_some_and(|s|!s.is_empty()))
+                    .min_by(|a,b|{
+                        let rtt=|v:&Value|v["rttMs"].as_f64().filter(|v|*v>0.).unwrap_or(f64::MAX);
+                        rtt(a).total_cmp(&rtt(b))
+                    });
+                if let Some(card)=adapter{
+                    let patch=json!({"routeAuto":false,"remoteBindAddress":card["address"],"remoteBindName":card["name"]});
+                    self.configure(patch,cx);
+                }else{
+                    self.ui.section="setNet".into();
+                    self.ui.expand.insert("serverAdvancedSummary".into());
+                    self.ui.open(Panel::Settings);
+                    self.ui.notice("Не нашёл карту с интернетом мимо VPN — выберите вручную",true);
+                }
+            }
             "deliveryCheck"=>self.post("/api/link/check",json!({})),
             "testTunnels"=>self.post("/api/tunnels/test",json!({})),
             "serverSpeedTest"=>self.post("/api/servers/speedtest",json!({})),

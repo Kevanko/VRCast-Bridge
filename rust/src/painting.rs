@@ -93,8 +93,8 @@ impl Frame {
             "rubik"=>"Rubik", "comfortaa"=>"Comfortaa", "serif"=>"Playfair Display",
             "lora"=>"Lora","mono"=>"JetBrains Mono","pixel"=>"VT323",
             _=>match theme {
-                "terminal"|"matrix"=>"JetBrains Mono",
-                "minimal"|"minimal-light"=>"Geist",
+                "matrix"=>"JetBrains Mono",
+                "terminal"|"minimal"|"minimal-light"=>"Geist",
                 _=>"Golos Text",
             },
         };

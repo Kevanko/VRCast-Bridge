@@ -128,7 +128,6 @@ struct Entry {
     count: usize,
     duration: Option<u64>,
     cover: Option<String>,
-    signature: [u8; 32],
     // Retain future fields when updating a list in an older version.
     fields: Value,
 }
@@ -148,7 +147,6 @@ impl Entry {
             count: list.len(),
             duration: duration(list),
             cover: cover(data, list),
-            signature: signature(list),
             fields: Value::Object(fields),
         }
     }
@@ -186,6 +184,10 @@ impl Collections {
             index = None;
         }
         let mut seen = HashSet::new();
+        let mut saved_doc = None;
+        let legacy = ["queue.json", "templates.json"];
+        let may_migrate = index.is_none() && legacy.iter().any(|name| data.join(name).is_file());
+        let mut signatures = HashMap::new();
         if let Some(index) = &index {
             lists.index_fields = index.clone();
             lists.index_fields.as_object_mut().unwrap().remove("active");
@@ -201,6 +203,7 @@ impl Collections {
                 }
                 if let Some(doc) = read_doc(&path, id, &lists.recovery)? {
                     lists.entries.push(Entry::new(data, &doc));
+                    if index["active"] == id { saved_doc = Some(doc); }
                 }
             }
         }
@@ -214,11 +217,11 @@ impl Collections {
                 && let Some(doc) = read_doc(&file.path(), id, &lists.recovery)?
             {
                 lists.entries.push(Entry::new(data, &doc));
+                if may_migrate { signatures.insert(id.to_owned(), signature(items(&doc))); }
+                if index.as_ref().is_some_and(|index| index["active"] == id) { saved_doc = Some(doc); }
             }
         }
-        let legacy = ["queue.json", "templates.json"];
-        let to_migrate = index.is_none() && lists.entries.len() < MAX_COLLECTIONS
-            && legacy.iter().any(|name| data.join(name).is_file())
+        let to_migrate = may_migrate && lists.entries.len() < MAX_COLLECTIONS
             && (lists.entries.is_empty() || !legacy.iter().any(|name| data.join(format!("{name}.migrated")).exists()));
         if index.is_none() {
             lists.entries.sort_by(|a, b| {
@@ -228,13 +231,14 @@ impl Collections {
             });
         }
         if to_migrate {
-            lists.migrate(default_loop)?;
+            lists.migrate(default_loop, signatures)?;
         }
         if lists.entries.is_empty() {
             let doc = build(DEFAULT_NAME.to_owned(), vec![], default_loop);
             let entry = Entry::new(data, &doc);
             lists.recovery.save(&lists.path(&entry.id), &doc)?;
             lists.entries.push(entry);
+            saved_doc = Some(doc);
         }
         let saved = index.as_ref().and_then(|v| v["active"].as_str());
         lists.active = saved.filter(|id| lists.entries.iter().any(|e| e.id == *id))
@@ -252,8 +256,12 @@ impl Collections {
                 }
             }
         }
-        let doc = read_doc(&lists.path(&lists.active), &lists.active, &lists.recovery)?
-            .context("Не удалось прочитать активную коллекцию.")?;
+        // Reuse the active JSON already parsed during index validation.
+        let doc = match saved_doc {
+            Some(doc) if doc["id"] == lists.active => doc,
+            _ => read_doc(&lists.path(&lists.active), &lists.active, &lists.recovery)?
+                .context("Не удалось прочитать активную коллекцию.")?,
+        };
         lists.queue = Arc::new(lists.restored(items(&doc)));
         Ok(lists)
     }
@@ -279,11 +287,10 @@ impl Collections {
         rows
     }
 
-    fn migrate(&mut self, default_loop: &Value) -> Result<()> {
+    fn migrate(&mut self, default_loop: &Value, mut remaining: HashMap<String, [u8; 32]>) -> Result<()> {
         let queue = self.recovery.read(&self.data.join("queue.json"))?.unwrap_or(Value::Null);
         let templates = self.recovery.read(&self.data.join("templates.json"))?.unwrap_or(Value::Null);
         let old_order = self.entries.iter().map(|e| e.id.clone()).collect::<Vec<_>>();
-        let mut remaining = self.entries.iter().map(|e| (e.id.clone(), e.signature)).collect::<HashMap<_, _>>();
         let mut order = Vec::new();
         let mut seen_ids = HashSet::new();
         let mut seen_content = HashSet::new();

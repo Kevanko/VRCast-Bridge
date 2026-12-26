@@ -36,6 +36,8 @@ FIXTURE = WORK / "fixture.exe"
 PUBLISHER = RUST.parent / "launcher" / "assets" / "vrcast-code-signing.cer"
 URL = "https://github.com/Kevanko/VRCast-Bridge/releases/download/v0.62.6/VRCast.Bridge.exe"
 RELEASE_SHA = "a3da48cb074afe935a1bc16e9a08099b5d89f3fe0f7d4dc9bdfcd5e2afab123c"
+# Official w64/plink.exe digest at https://the.earth.li/~sgtatham/putty/0.85/sha256sums
+PLINK_SHA = "969f36879d5716aa1a9811f43a6a6510e8f08372dbeb9695b810b9c776f39c75"
 PARTS = {"VRCast.AudioCapture.exe", "VRCast.WindowCapture.exe", "plink.exe"}
 TEST_NAME = "update::activation::tests::upgrade_prepared_windows_layout"
 
@@ -98,6 +100,7 @@ def prepare():
     assert (ROOT / "app" / "0.62.6" / "src" / "server.js").is_file()
     plink = ROOT / "tools" / "plink.exe"
     assert 65536 < plink.stat().st_size < 32 << 20
+    assert digest(plink) == PLINK_SHA, "unexpected PuTTY 0.85 helper"
     with plink.open("rb") as source, (TOOLS / plink.name).open("xb") as target:
         shutil.copyfileobj(source, target)
     assert digest(plink) == digest(TOOLS / plink.name)
@@ -202,7 +205,8 @@ def signed_fixture():
 def test():
     assert WORK.resolve(strict=True).is_relative_to(TEMP)
     assert Path(os.environ["VRCAST_BUNDLE"]).resolve(strict=True) == TOOLS.parent
-    assert digest(PUBLISHED) == RELEASE_SHA and digest(TOOLS / "plink.exe") == digest(ROOT / "tools" / "plink.exe")
+    assert digest(PUBLISHED) == RELEASE_SHA
+    assert digest(TOOLS / "plink.exe") == digest(ROOT / "tools" / "plink.exe") == PLINK_SHA
     before = snapshot()
     native_sha = digest(NATIVE)
     issuer = signed_fixture()

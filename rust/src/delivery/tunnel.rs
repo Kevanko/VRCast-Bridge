@@ -1,5 +1,9 @@
 //! Pool selection, generation-safe verification, failover and rate control.
 //! Only worker-owned child processes are replaced during recovery.
+#[cfg(all(test, target_os = "linux"))]
+#[path = "markers.rs"]
+mod markers;
+
 use std::collections::{BTreeMap, VecDeque};
 use std::time::Duration;
 
@@ -232,8 +236,19 @@ impl Pool {
             let open = async {
                 let mut session = provider::launch(&opts, p, bind, quic, fallback).await?;
                 let _ = tx.send(Event::Verifying(p, serial)).await;
-                provider::verify(&opts, &mut session).await?;
+                if let Err(error) = provider::verify(&opts, &mut session).await {
+                    session.stop().await;
+                    return Err(error);
+                }
                 let _ = tx.send(Event::Ready(p, serial, session.base.clone(), session.metrics_port)).await;
+                #[cfg(all(test, target_os = "linux"))]
+                if let Some(stop) = &opts.marker_stop {
+                    tokio::select! {
+                        _ = stop.cancelled() => session.stop().await,
+                        _ = session.wait() => {},
+                    }
+                } else { session.wait().await; }
+                #[cfg(not(all(test, target_os = "linux")))]
                 session.wait().await;
                 Err::<(), _>(provider::Error { message:"Сервис оборвал соединение", retry:false, startup:false })
             }.await;

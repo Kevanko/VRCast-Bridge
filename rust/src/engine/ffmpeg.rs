@@ -26,21 +26,29 @@ pub(super) struct Tools {
 impl Tools {
     pub fn path(&self, name: &str) -> PathBuf {
         let file = format!("{name}{}", env::consts::EXE_SUFFIX);
-        let mut dirs = vec![self.directory.clone(), self.data.join("tools")];
-        if let Ok(exe) = env::current_exe()
-            && let Some(base) = exe.parent()
-        {
-            if matches!(name, "VRCast.AudioCapture" | "VRCast.WindowCapture") && base.join(".payload").is_file() {
-                return base.join("tools").join(file);
+        let bundled = self.directory.join(&file);
+        let helper = matches!(name, "VRCast.AudioCapture" | "VRCast.WindowCapture");
+        if !helper && bundled.is_file() { return bundled; }
+        let exe = env::current_exe().ok();
+        let base = exe.as_deref().and_then(Path::parent);
+        if helper && let Some(base) = base && base.join(".payload").is_file() {
+            return base.join("tools").join(&file);
+        }
+        if helper && bundled.is_file() { return bundled; }
+        let installed = self.data.join("tools").join(&file);
+        if installed.is_file() { return installed; }
+        if let Some(base) = base {
+            for path in [base.join(&file),base.join("tools").join(&file)] {
+                if path.is_file() { return path; }
             }
-            dirs.push(base.to_path_buf());
-            dirs.push(base.join("tools"));
         }
-        if let Some(path) = env::var_os("PATH") {
-            dirs.extend(env::split_paths(&path).filter(|p| p.is_absolute()));
+        if let Some(path) = env::var_os("PATH")
+            && let Some(found) = env::split_paths(&path).filter(|p|p.is_absolute())
+                .map(|dir|dir.join(&file)).find(|path|path.is_file())
+        {
+            return found;
         }
-        dirs.into_iter().map(|dir| dir.join(&file)).find(|path| path.is_file())
-            .unwrap_or_else(|| self.directory.join(file))
+        bundled
     }
 
     pub fn ffmpeg(&self) -> Command {
@@ -151,7 +159,9 @@ fn encode(args: &mut Vec<String>, p: Profile, still: bool) {
     let gop = if still { p.fps * 2 / 5 } else { p.fps / 2 }.to_string();
     let rate = format!("{}k", p.bitrate);
     let mut max = rate.clone();
-    let mut buffer = rate.clone();
+    // A frozen GOP is replayed every 400 ms. A one-second VBV would
+    // repeatedly spend its initial burst on the same I-frame.
+    let mut buffer = if still { format!("{}k",p.bitrate*3/10) } else { rate.clone() };
     let encoder = if still { Encoder::Cpu } else { p.encoder };
     push(args, &["-c:v", encoder.codec()]);
     match encoder {

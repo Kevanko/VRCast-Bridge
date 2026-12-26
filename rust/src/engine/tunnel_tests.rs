@@ -18,6 +18,8 @@ use super::*;
 
 #[path = "rtcp_tests.rs"]
 mod timing;
+#[path = "format_tests.rs"]
+pub(crate) mod formats;
 
 const START: f64 = 2.5;
 const PIECE: usize = 32768;
@@ -179,12 +181,15 @@ fn detectors(cmd: &mut tokio::process::Command) {
         "-af","silencedetect=n=0.03:d=0.1,ametadata=mode=print:key=lavfi.silence_end","-f","null","-"]);
 }
 
-fn inspect(label:&str,log:&[u8],baseline:bool) -> Result<()> {
+fn markers(log:&[u8]) -> (Vec<f64>,Vec<f64>) {
     let log = String::from_utf8_lossy(log);
     let parse = |key:&str|log.lines().filter_map(|line|line.split_once(key)?.1
         .split_ascii_whitespace().next()?.parse::<f64>().ok()).collect::<Vec<_>>();
-    let flashes = parse("lavfi.black_end=");
-    let tones = parse("lavfi.silence_end=");
+    (parse("lavfi.black_end="),parse("lavfi.silence_end="))
+}
+
+fn inspect(label:&str,log:&[u8],baseline:bool) -> Result<()> {
+    let (flashes,tones) = markers(log);
     println!("MARKERS {label} flashes_s={flashes:.3?} tones_s={tones:.3?}");
     let mut offsets = Vec::new();
     for t in tones.iter().filter(|t|**t>0.15) {

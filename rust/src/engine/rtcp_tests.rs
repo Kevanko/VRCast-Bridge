@@ -218,6 +218,11 @@ fn sender_reports_correlate_independent_random_wrapping_clocks() {
         }
     }
     watch.check().unwrap();
+    // A disconnected receiver's own clock must not affect media sync.
+    // A common one-day shift is harmless, unlike an inter-track offset.
+    watch.audio.reports[0].1 += 86400.;
+    watch.video.reports[0].1 += 86400.;
+    watch.check().unwrap();
     watch.audio.reports[0].1+=0.12;
     assert!(watch.check().is_err());
 }
