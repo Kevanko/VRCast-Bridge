@@ -29,7 +29,8 @@ set /a TRY=0
 :wait_node
 ping -n 6 127.0.0.1 > nul
 set /a TRY+=1
-if exist "%LOCALAPPDATA%\VRCastBridge\node\node.exe" set NODEEXE=%LOCALAPPDATA%\VRCastBridge\node\node.exe
+if exist "%LOCALAPPDATA%\VRCastBridge\node\node.exe" set "NODEEXE=%LOCALAPPDATA%\VRCastBridge\node\node.exe"
+if exist "%LOCALAPPDATA%\Programs\VRCast Bridge\runtime\node\node.exe" set "NODEEXE=%LOCALAPPDATA%\Programs\VRCast Bridge\runtime\node\node.exe"
 if defined NODEEXE goto run
 if !TRY! GEQ 150 goto no_node
 goto wait_node
@@ -45,7 +46,7 @@ copy /y "%SHARE%\scenario.js" "C:\Windows\Temp\scenario.mjs" > nul
 echo scenario finished %TIME% >> "%LOG%"
 
 :finish
-copy /y "%LOCALAPPDATA%\VRCastBridge\launcher.log" "%SHARE%\sandbox-launcher.log" > nul 2>&1
-copy /y "%LOCALAPPDATA%\VRCastBridge\vrcast.log" "%SHARE%\sandbox-vrcast.log" > nul 2>&1
-copy /y "%LOCALAPPDATA%\VRCastBridge\crash.log" "%SHARE%\sandbox-crash.log" > nul 2>&1
+for %%L in (launcher vrcast crash layout) do (
+  if exist "%LOCALAPPDATA%\VRCastBridge\logs\%%L.log" copy /y "%LOCALAPPDATA%\VRCastBridge\logs\%%L.log" "%SHARE%\sandbox-%%L.log" > nul 2>&1
+)
 echo done %TIME% >> "%LOG%"

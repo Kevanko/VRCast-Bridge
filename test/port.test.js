@@ -25,10 +25,13 @@ test('смена порта в настройках действует сраз�
   try {
     assert.ok(await waitFor(async () => (await get(first, '/api/status?logs=0')).status === 200), 'сервер запустился на порту из настроек');
 
-    await new Promise(resolve => busy.listen(second + 1, '0.0.0.0', resolve));
-    const refused = await post(first, '/api/config', { port: second + 1 });
+    // У фиксированного порта second + 1 два владельца: динамические
+    // клиенты Linux и новый RTSP. Порт для заглушки выдаёт сама ОС.
+    await new Promise((resolve, reject) => busy.once('error', reject).listen(0, '127.0.0.1', resolve));
+    const refused = await post(first, '/api/config', { port: busy.address().port });
     assert.equal(refused.status, 400, 'занятый порт не принимается');
     assert.equal((await get(first, '/api/status?logs=0')).status, 200, 'старый порт продолжает работать');
+    await new Promise(resolve => busy.close(resolve));
 
     const raced = createServer();
     try {
@@ -44,7 +47,7 @@ test('смена порта в настройках действует сраз�
     assert.equal(state.port, second);
     await assert.rejects(get(first, '/api/status?logs=0'), 'старый порт закрыт');
   } finally {
-    busy.close();
+    if (busy.listening) busy.close();
     server.kill();
     await new Promise(r => setTimeout(r, 300));
     await rm(dir, { recursive: true, force: true }).catch(() => {});

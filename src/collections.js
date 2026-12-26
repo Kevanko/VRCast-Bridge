@@ -183,7 +183,11 @@ export function createCollections(dir, { log = () => {}, legacyDir = null, defau
       const found = readdirSync(dir).filter(name => /\.json$/.test(name) && name !== 'index.json' && validId(name.slice(0, -5)));
       const migrated = legacyDir && ['queue.json', 'templates.json'].some(file => existsSync(join(legacyDir, `${file}.migrated`)));
       // Индекс потерян, а коллекции целы: собираем его из файлов.
-      const loaded = found.map(name => readCollection(name.slice(0, -5), true)).filter(Boolean).sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
+      // Несколько списков могут появиться в одну миллисекунду. При равной
+      // дате выбираем основную очередь, а не случайный порядок UUID на диске.
+      const loaded = found.map(name => readCollection(name.slice(0, -5), true)).filter(Boolean).sort((a, b) =>
+        String(a.createdAt).localeCompare(String(b.createdAt)) ||
+        Number(b.name === DEFAULT_NAME) - Number(a.name === DEFAULT_NAME) || a.id.localeCompare(b.id));
       meta.clear(); loaded.forEach(remember);
       if (legacy && !(migrated && found.length) && loaded.length < MAX_COLLECTIONS) {
         migrate(readLegacyQueue ? readLegacyQueue() : [], loaded); return;

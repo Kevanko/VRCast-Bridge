@@ -32,13 +32,31 @@ export function tunnelVideoBudget(kbps, ttfbMs) {
   return Math.max(600, Math.min(8000, Math.round(kbps * transferMs / 1000 - 128)));
 }
 
+// На медленном маршруте короткая проба часто завышает устойчивую скорость.
+// Оставляем место для первой проверки видео вместе с двумя плеерами.
+// 4500 — порог формата 1080p. После старта меняется только битрейт.
+export function initialTunnelBudget(kbps, ttfbMs) {
+  const ceiling = tunnelVideoBudget(kbps, ttfbMs);
+  if (ceiling <= 4500 || !(ttfbMs > 250)) return ceiling;
+  const shared = Math.round(kbps * (900 - ttfbMs) / 3000 - 128);
+  return Math.min(ceiling, Math.max(4500, shared));
+}
+
+// Запросы зрителей перемешаны. Проверяем расстояние до свежего сегмента
+// только внутри окна, которое действительно выдаём плееру.
+const PUBLIC_WINDOW = 12;
+export function nearPlaylistExpiry(index, latest) {
+  const behind = latest - index;
+  return Number.isSafeInteger(index) && Number.isSafeInteger(latest) && behind >= 6 && behind < PUBLIC_WINDOW;
+}
+
 // Небольшой джиттер перепроверяем. При явном перегрузе не ждём второго
 // полного сегмента. Измеряем весь TS вместе с AAC, заголовками и ожиданием.
 export function adjustTunnelBudget({ streak, elapsedMs, durationSec, rate, budget, ceiling, bytes, timeout = false }) {
   const unchanged = { streak: 0, budget };
   if (!(durationSec > 0) || !Number.isFinite(durationSec) || !(elapsedMs > 0) || !Number.isFinite(elapsedMs)) return unchanged;
   const fraction = elapsedMs / (durationSec * 1000);
-  if ((timeout || fraction >= 1) && rate > 600) {
+  if ((timeout || fraction >= 0.9) && rate > 600) {
     const slow = Math.max(0, streak) + 1;
     if (!timeout && fraction < 1.5 && slow < 2) return { streak: slow, budget };
     const capacity = bytes > 0 ? bytes * 8 / elapsedMs : (rate + 128) / Math.max(1, fraction);
@@ -65,15 +83,15 @@ export function tunnelFallingBehind(previous, index, now, latest, updatedAt) {
   return interval >= 1250 && interval <= 6000 && (latest > index || now - updatedAt >= 500);
 }
 
-// Старт плеера отсчитываем от конца списка. Четыре более старых сегмента
-// оставляем для догрузки после задержки сети, не сдвигая точку старта.
+// Релей уже хранит 12 сегментов. Оставляем их для догрузки после задержки
+// сети, не сдвигая точку старта и не уменьшая окно при смене битрейта.
 export function segmentWindow(budgetKbps, ttfbMs) {
   let offset = 3;
   if (Number.isFinite(budgetKbps) && Number.isFinite(ttfbMs) && ttfbMs > 0) {
     if (budgetKbps >= 4500 && ttfbMs <= 250) offset = 2;
     else if (budgetKbps >= 1800 && ttfbMs <= 450) offset = 2.5;
   }
-  return { limit: 2 * offset + 4, offset };
+  return { limit: PUBLIC_WINDOW, offset };
 }
 
 // PROGRAM-DATE-TIME относится к началу сегмента. Отрицательный TIME-OFFSET

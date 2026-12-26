@@ -21,7 +21,7 @@ import { findSidecarSubtitles, parseTracks, producerEncodeArgs as buildProducerE
 import { downloadShare } from './download-share.js';
 import { closeSse, sendSse } from './sse.js';
 import { classifyProbe, createTunnelWatchdog, fetchTransportStream, InvalidSegment, playlistTiming,
-  segmentWindow, tunnelVideoBudget, adjustTunnelBudget, tunnelFallingBehind, measureTunnelSpeed } from './tunnel-watchdog.js';
+  segmentWindow, tunnelVideoBudget, initialTunnelBudget, adjustTunnelBudget, tunnelFallingBehind, nearPlaylistExpiry, measureTunnelSpeed } from './tunnel-watchdog.js';
 import { updateCloudflared } from './cloudflared-update.js';
 import { closestByDuration, spotifyCover, spotifyLinks, spotifyTracks } from './spotify.js';
 import { CollectionError, createCollections, MAX_ITEMS } from './collections.js';
@@ -32,7 +32,7 @@ import { buildReport, parseLines } from './report.js';
 import { IS_LINUX, IS_WIN, dataDir, exe, listAudioLinux, listMonitorsX11, listWindowsX11, pulseSource, screenInput, toolSources, which } from './platform.js';
 
 // VRCAST_TEST_VERSION — только для тестов обновления: программа «старой» версии.
-const APP_VERSION = process.env.VRCAST_TEST_VERSION || '0.62.3';
+const APP_VERSION = process.env.VRCAST_TEST_VERSION || '0.62.4';
 
 // Свободное место проверяем редко и в фоне: на полном диске ffmpeg не может
 // дописывать сегменты, эфир встаёт рывками, а причина ниоткуда не видна.
@@ -214,6 +214,7 @@ let tunnelVerifyTimer = null;
 let tunnelVerification = null;
 function cancelTunnelVerification() {
   lastTunnelRequest = null;
+  earlyTunnelCheckAt = 0;
   nextTunnelSampleAt = 0;
   clearTimeout(tunnelVerifyTimer);
   tunnelVerifyTimer = null;
@@ -1108,7 +1109,7 @@ async function внешняяПроверка(url, путь, signal) {
 // Для туннеля оставляем запас на одновременную загрузку двух сегментов.
 function применитьСкорость(запись) {
   if (!запись.kbps) return;
-  tunnelBudgetKbps = tunnelVideoBudget(запись.kbps, запись.ttfbMs);
+  tunnelBudgetKbps = initialTunnelBudget(запись.kbps, запись.ttfbMs);
   scheduleBitrateUpdate();
   tunnelSpeedMbps = Number((запись.kbps / 1000).toFixed(2));
   if (tunnelMetrics) tunnelMetrics.throughputMbps = tunnelSpeedMbps;
@@ -1424,6 +1425,7 @@ function проверитьЗапасные() {
 let tunnelVerifyFails = 0;
 let tunnelSegmentStreak = 0;
 let lastTunnelRequest = null;
+let earlyTunnelCheckAt = 0;
 let nextTunnelSampleAt = 0;
 function observeTunnelSegment(elapsedMs, durationSec, bytes, timeout = false) {
   if (!activeProcess || queuePaused || config.outputMode !== 'tunnel') {
@@ -1460,12 +1462,19 @@ async function checkTunnelDemand(path, userAgent) {
   const index = Number(path.match(/^\/stream\/segment-(\d+)\.ts$/)?.[1]);
   if (!Number.isSafeInteger(index)) return;
   const now = Date.now(), previous = lastTunnelRequest;
-  lastTunnelRequest = { index, at: now };
-  if (!tunnelVerifyTimer || tunnelVerifyFails || now < nextTunnelSampleAt || !hlsHealth.ready || активнаяЗапись()?.снаружи) return;
+  if (!tunnelVerifyTimer || tunnelVerifyFails || !hlsHealth.ready || активнаяЗапись()?.снаружи) return;
   const latest = Number(hlsHealth.latest.match(/segment-(\d+)\.ts/)?.[1]);
-  if (!tunnelFallingBehind(previous, index, now, latest, hlsHealth.updatedAt)) return;
+  if (!Number.isSafeInteger(latest) || index > latest || latest - index >= segmentWindow().limit) return;
   const producer = activeProcess, rate = producer.videoKbps;
   if (!(rate > 600) || rate !== bitrateKbps(sessionProfile())) return;
+  lastTunnelRequest = { index, at: now };
+  if (rate >= 4500 && (!previous || now - previous.at > 30000)) {
+    earlyTunnelCheckAt = now + 6000;
+    scheduleTunnelVerification(signal);
+  }
+  if (now < nextTunnelSampleAt) return;
+  const expiring = nearPlaylistExpiry(index, latest);
+  if (!expiring && !tunnelFallingBehind(previous, index, now, latest, hlsHealth.updatedAt)) return;
   nextTunnelSampleAt = now + 10000;
   clearTimeout(tunnelVerifyTimer);
   tunnelVerifyTimer = null;
@@ -1475,15 +1484,21 @@ async function checkTunnelDemand(path, userAgent) {
       rate === bitrateKbps(sessionProfile()) && !buffered && rawKbps > 0 && rawKbps < (rate + 128) * 1.1) {
     tunnelSegmentStreak = 0;
     applyTunnelBudget(Math.max(600, Math.round(rawKbps * 0.75 - 128)), rate);
+  } else if (expiring && producer === activeProcess && !queuePaused && rate === bitrateKbps(sessionProfile())) {
+    // Быстрые 64 КиБ из буфера не подтверждают скорость видео. Не ждём
+    // обычные 30 секунд, если плеер уже у края доступной истории.
+    earlyTunnelCheckAt = now + 1500;
   }
   // Запросы зрителей не должны откладывать проверку настоящего видео.
   scheduleTunnelVerification(signal);
 }
 
 function scheduleTunnelVerification(signal) {
+  clearTimeout(tunnelVerifyTimer);
   const age = Math.max(0, Date.now() - (tunnelMetrics?.checkedAt ?? Date.now()));
+  const interval = tunnelSegmentStreak > 0 ? 4000 : 30000;
   const delay = tunnelServes === true && !tunnelVerifyFails
-    ? Math.max(1000, (tunnelSegmentStreak > 0 ? 8000 : 30000) - age)
+    ? Math.max(1000, Math.min(interval - age, earlyTunnelCheckAt > 0 ? earlyTunnelCheckAt - Date.now() : Infinity))
     : Math.min(30000, 1500 * 2 ** Math.min(5, tunnelVerifyFails - 1));
   tunnelVerifyTimer = setTimeout(verifyTunnelServes, delay, signal);
   tunnelVerifyTimer.unref?.();
@@ -1493,6 +1508,7 @@ async function verifyTunnelServes(signal) {
   const url = tunnelUrl, провайдер = tunnelProvider;
   if (!url || config.outputMode !== 'tunnel' || signal.aborted) return;
   tunnelVerifyTimer = null;
+  earlyTunnelCheckAt = 0;
   const producer = activeProcess;
   // Ссылка, которая с этого ПК не открывается, но снаружи открывается: отсюда её
   // не проверить, держим, пока жив процесс сервиса.

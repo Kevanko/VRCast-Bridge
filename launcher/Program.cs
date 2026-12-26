@@ -265,8 +265,8 @@ internal static class Program
                 File.Copy(source, destination, true);
             File.WriteAllText(Path.Combine(target, InstalledMarker), DateTime.Now.ToString("s"));
             RememberInstallFolder(target);
-            SetupWindow.MakeShortcut(destination, Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "VRCast Bridge.lnk"));
-            SetupWindow.MakeShortcut(destination, Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "VRCast Bridge.lnk"));
+            SetupWindow.MakeShortcut(destination, Environment.SpecialFolder.DesktopDirectory);
+            SetupWindow.MakeShortcut(destination, Environment.SpecialFolder.Programs);
             Process.Start(new ProcessStartInfo(destination) { WorkingDirectory = target, UseShellExecute = true });
         }
         catch (Exception error) { LogCrash(error); }
@@ -937,8 +937,8 @@ internal sealed class SetupWindow : Form
             Program.RememberInstallFolder(target);
 
             _status.Text = "Создаю ярлыки…";
-            if (_desktop.Checked) MakeShortcut(destination, Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "VRCast Bridge.lnk"));
-            if (_menu.Checked) MakeShortcut(destination, Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "VRCast Bridge.lnk"));
+            if (_desktop.Checked) MakeShortcut(destination, Environment.SpecialFolder.DesktopDirectory);
+            if (_menu.Checked) MakeShortcut(destination, Environment.SpecialFolder.Programs);
 
             _status.Text = "Готово. Запускаю программу…";
             Process.Start(new ProcessStartInfo(destination) { WorkingDirectory = target, UseShellExecute = true });
@@ -953,26 +953,52 @@ internal sealed class SetupWindow : Form
         }
     }
 
-    // Ярлык делаем через WScript.Shell: своих библиотек для этого не нужно.
-    internal static void MakeShortcut(string target, string linkPath)
+    // Оболочка Windows доступна и в чистой системе без рабочего PowerShell.
+    [ComImport, Guid("00021401-0000-0000-C000-000000000046")]
+    private class ShellLink { }
+
+    // Порядок методов соответствует таблице IShellLinkW вплоть до SetPath.
+    [ComImport, Guid("000214F9-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IShellLinkW
+    {
+        void GetPath(nint path, int length, nint findData, uint flags);
+        void GetIDList(out nint idList);
+        void SetIDList(nint idList);
+        void GetDescription(nint text, int length);
+        void SetDescription([MarshalAs(UnmanagedType.LPWStr)] string text);
+        void GetWorkingDirectory(nint directory, int length);
+        void SetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)] string directory);
+        void GetArguments(nint arguments, int length);
+        void SetArguments([MarshalAs(UnmanagedType.LPWStr)] string arguments);
+        void GetHotkey(out ushort hotkey);
+        void SetHotkey(ushort hotkey);
+        void GetShowCmd(out int command);
+        void SetShowCmd(int command);
+        void GetIconLocation(nint path, int length, out int index);
+        void SetIconLocation([MarshalAs(UnmanagedType.LPWStr)] string path, int index);
+        void SetRelativePath([MarshalAs(UnmanagedType.LPWStr)] string path, uint reserved);
+        void Resolve(nint window, uint flags);
+        void SetPath([MarshalAs(UnmanagedType.LPWStr)] string path);
+    }
+
+    internal static void MakeShortcut(string target, Environment.SpecialFolder folder)
     {
         try
         {
-            // Апостроф в пути (D:\Ivan's Games) рвал строку PowerShell, и ярлык
-            // молча не создавался. В одинарных кавычках он удваивается.
-            static string Escape(string value) => value.Replace("'", "''");
-            var script = $"$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{Escape(linkPath)}');" +
-                         $"$s.TargetPath='{Escape(target)}';$s.WorkingDirectory='{Escape(Path.GetDirectoryName(target) ?? string.Empty)}';$s.Save()";
-            using var process = Process.Start(new ProcessStartInfo
-            {
-                FileName = "powershell.exe",
-                Arguments = $"-NoProfile -NonInteractive -Command \"{script}\"",
-                UseShellExecute = false,
-                CreateNoWindow = true
-            });
-            process?.WaitForExit(15000);
+            var directory = Environment.GetFolderPath(folder, Environment.SpecialFolderOption.Create);
+            if (!Path.IsPathFullyQualified(directory)) throw new DirectoryNotFoundException();
+            var path = Path.GetFullPath(target);
+            var link = (IShellLinkW)new ShellLink();
+            link.SetPath(path);
+            link.SetWorkingDirectory(Path.GetDirectoryName(path)!);
+            var file = (System.Runtime.InteropServices.ComTypes.IPersistFile)link;
+            file.Save(Path.Combine(directory, "VRCast Bridge.lnk"), true);
         }
-        catch { }
+        catch (Exception error)
+        {
+            LauncherLog.Write("launcher.log", "warn", "установка", "SHORTCUT_FAILED",
+                $"Не удалось создать ярлык ({folder}, 0x{error.HResult:X8})");
+        }
     }
 }
 

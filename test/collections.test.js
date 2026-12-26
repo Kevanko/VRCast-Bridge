@@ -276,7 +276,7 @@ test('повреждённый файл уходит в .bad, остальные
   const data = temp();
   const a = open(data);
   const second = a.create('Вторая', items(2));
-  const third = a.create('Третья', items(3));
+  const third = a.create('Третья', items(3), { createdAt: a.read(a.active).createdAt });
   writeFileSync(join(data, 'collections', `${second.id}.json`), '{"id": "обрыв');
   const b = open(data);
   assert.deepEqual(b.list().map(x => x.name), ['Основная', 'Третья']);
@@ -286,6 +286,7 @@ test('повреждённый файл уходит в .bad, остальные
   const c = open(data);
   assert.deepEqual(c.list().map(x => x.name).sort(), ['Основная', 'Третья']);
   assert.ok(c.has(third.id) && c.has(c.active));
+  assert.equal(c.active, a.active, 'при совпадении времени создания восстановлена основная очередь');
   // Повреждение уже после запуска: чтение убирает коллекцию, остальные целы.
   writeFileSync(join(data, 'collections', `${third.id}.json`), 'x');
   assert.throws(() => c.read(third.id), e => e.status === 410);

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { classifyProbe, createTunnelWatchdog, friendsReason, InvalidSegment, verifyTransportStream, fetchTransportStream,
-  playlistTiming, segmentWindow, tunnelVideoBudget, adjustTunnelBudget, tunnelFallingBehind, measureTunnelSpeed } from '../src/tunnel-watchdog.js';
+  playlistTiming, segmentWindow, tunnelVideoBudget, initialTunnelBudget, adjustTunnelBudget, tunnelFallingBehind, nearPlaylistExpiry, measureTunnelSpeed } from '../src/tunnel-watchdog.js';
 import { isNewer, parseVersion, updateCloudflared } from '../src/cloudflared-update.js';
 
 const OK = { ok: true, kind: 'ok' };
@@ -18,6 +18,24 @@ test('Бюджет туннеля учитывает ожидание ответ
   assert.equal(tunnelVideoBudget(10000, NaN), 3872);
   assert.equal(tunnelVideoBudget(50000, 1200), 600);
   assert.equal(tunnelVideoBudget(50000, 50), 8000);
+});
+
+test('Высокий профиль оставляет запас на проверку видео, исходный потолок сохраняется', () => {
+  assert.equal(tunnelVideoBudget(26886, 392), 6701);
+  assert.equal(initialTunnelBudget(26886, 392), 4500);
+  assert.equal(initialTunnelBudget(9447, 327), 2579);
+  assert.equal(initialTunnelBudget(50000, 50), 8000);
+  assert.equal(initialTunnelBudget(50000, 360), 8000);
+  assert.equal(initialTunnelBudget(0, 320), 0);
+  const first = adjustTunnelBudget({ streak: 0, rate: 4500, budget: 4500, elapsedMs: 925, durationSec: 1 });
+  assert.deepEqual(first, { budget: 4500, streak: 1 });
+  assert.ok(adjustTunnelBudget({ ...first, rate: 4500, elapsedMs: 940, durationSec: 1 }).budget < 4500);
+});
+
+test('Отставание до края окна заметно и при перемешанных запросах двух плееров', () => {
+  for (const index of [89, 92, 94]) assert.equal(nearPlaylistExpiry(index, 100), true);
+  for (const index of [0, 88, 95, 100, 101, NaN, 94.2]) assert.equal(nearPlaylistExpiry(index, 100), false);
+  assert.equal(nearPlaylistExpiry(94, NaN), false);
 });
 
 test('Две загрузки помещаются в канал с запасом на TS на всех пресетах', () => {
@@ -91,10 +109,11 @@ test('Битрейт возвращается постепенно после в
 });
 
 test('Окно HLS сохраняет сегменты при задержке сети, точка старта зависит от канала', () => {
-  for (const [speed, ttfb, limit, offset] of [
-    [4500, 250, 8, 2], [4499, 250, 9, 2.5], [8000, 251, 9, 2.5], [1800, 450, 9, 2.5],
-    [1799, 50, 10, 3], [8000, 451, 10, 3], [0, 100, 10, 3], [NaN, 20, 10, 3],
-    [8000, 0, 10, 3], [8000, undefined, 10, 3],
+  const limit = 12;
+  for (const [speed, ttfb, offset] of [
+    [4500, 250, 2], [4499, 250, 2.5], [8000, 251, 2.5], [1800, 450, 2.5],
+    [1799, 50, 3], [8000, 451, 3], [0, 100, 3], [NaN, 20, 3],
+    [8000, 0, 3], [8000, undefined, 3],
   ]) {
     assert.deepEqual(segmentWindow(speed, ttfb), { limit, offset });
     assert.ok(limit - Math.ceil(offset) >= 5, 'доступен следующий сегмент после паузы на 4 с');
