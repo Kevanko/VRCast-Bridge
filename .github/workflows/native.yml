@@ -1,0 +1,63 @@
+name: Native desktop
+on:
+  push:
+    branches: [codex/rust-gpui]
+permissions:
+  contents: read
+concurrency:
+  group: native-${{ github.ref }}
+  cancel-in-progress: false
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  VRCAST_OFFLINE: "1"
+  VRCAST_NO_TOOL_DOWNLOAD: "1"
+  VRCAST_NO_OPEN: "1"
+  VRCAST_NO_GPU: "1"
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Native dependencies and isolated display
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libfontconfig1-dev libxcb1-dev libxcb-xkb-dev libx11-xcb-dev libx11-dev libasound2-dev libvulkan1 mesa-vulkan-drivers xvfb xauth xdotool ffmpeg
+      - name: Toolchain
+        run: |
+          rustup default stable
+          rustc --version
+          cargo --version
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            rust/target/debug
+          key: gpui-${{ runner.os }}-v1-${{ hashFiles('rust/Cargo.toml', 'rust/Cargo.lock') }}
+          restore-keys: gpui-${{ runner.os }}-v1-
+      - name: Dependency lock
+        shell: bash
+        run: if [ ! -f Cargo.lock ]; then cargo generate-lockfile; fi
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Linux'
+        with:
+          name: dependency-lock
+          path: rust/Cargo.lock
+          retention-days: 1
+      - name: Compile desktop
+        run: cargo build --locked
+      - name: Native tests
+        run: cargo test --locked --all-targets

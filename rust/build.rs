@@ -1,0 +1,68 @@
+//! Compile the original artwork into native data. The window does not load markup or styles.
+use std::{collections::BTreeMap, env, fmt::Write, fs, path::PathBuf};
+
+fn rgba(raw: &str) -> u32 {
+    if let Some(hex) = raw.strip_prefix('#') {
+        let n = u32::from_str_radix(hex, 16).unwrap();
+        return match hex.len() {
+            3 => ((n & 0xf00) << 16 | (n & 0xf0) << 12 | (n & 0xf) << 8) * 17 + 255,
+            6 => n << 8 | 255,
+            _ => panic!("Invalid theme color: {raw}"),
+        };
+    }
+    let parts: Vec<_> = raw.strip_prefix("rgba(").unwrap().trim_end_matches(')')
+        .split(',').map(|s| s.trim().parse::<f32>().unwrap()).collect();
+    (parts[0] as u32) << 24 | (parts[1] as u32) << 16 | (parts[2] as u32) << 8
+        | (parts[3] * 255.).round() as u32
+}
+
+fn main() {
+    println!("cargo:rerun-if-changed=../public/index.html");
+    println!("cargo:rerun-if-changed=../public/m/themes.css");
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let html = fs::read_to_string("../public/index.html").unwrap();
+    let mut sprites = BTreeMap::new();
+    for symbol in html.split("<symbol id=\"i-").skip(1) {
+        let (id, rest) = symbol.split_once('"').unwrap();
+        let data = rest.split_once("</symbol>").unwrap().0;
+        assert!(id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
+        let weight = if id == "chevron" { "2" } else { "1.8" };
+        let svg = format!("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" fill=\"none\" stroke=\"black\" stroke-width=\"{weight}\" stroke-linecap=\"round\" stroke-linejoin=\"round\"{data}</svg>").replace("currentColor", "black");
+        assert!(sprites.insert(id, svg).is_none());
+    }
+    let mut generated = String::new();
+    writeln!(generated, "pub const ICONS: &[(&str, &str)] = &[").unwrap();
+    for (name, data) in sprites {
+        writeln!(generated, "({name:?}, {data:?}),").unwrap();
+    }
+    writeln!(generated, "];").unwrap();
+    let css = fs::read_to_string("../public/m/themes.css").unwrap();
+    let mut names = Vec::new();
+    let fields = "bg bar side surface raise sel menu edge edge-strong text soft muted faint accent accent-strong accent-soft accent-line on-accent second live live-text ok ok-text cue danger shade glow-a glow-b glow-c";
+    writeln!(generated, "#[derive(Clone, Copy)] pub struct Palette {{").unwrap();
+    for key in fields.split_whitespace() {
+        writeln!(generated, "pub {}: gpui::Rgba,", key.replace('-', "_")).unwrap();
+    }
+    writeln!(generated, "}} pub fn theme(name: &str) -> Palette {{ match name {{").unwrap();
+    for part in css.split(":root").skip(1) {
+        let (selector, rest) = part.split_once('{').unwrap();
+        let name = if selector.is_empty() {
+            "night"
+        } else if let Some(key) = selector.strip_prefix("[data-theme=\"") {
+            key.strip_suffix("\"]").unwrap()
+        } else {
+            continue;
+        };
+        names.push(name);
+        let block = rest.split_once('}').unwrap().0;
+        writeln!(generated, "{name:?} => Palette {{").unwrap();
+        for key in fields.split_whitespace() {
+            let raw = block.split_once(&format!("--{key}:")).unwrap().1.split(';').next().unwrap();
+            writeln!(generated, "{}: gpui::rgba({:#010x}),", key.replace('-', "_"), rgba(raw)).unwrap();
+        }
+        writeln!(generated, "}},").unwrap();
+    }
+    assert!(names.contains(&"midnight"));
+    writeln!(generated, "_ => theme(\"midnight\"), }} }} pub const THEMES: &[&str] = &{names:?};").unwrap();
+    fs::write(out.join("artwork.rs"), generated).unwrap();
+}
