@@ -139,8 +139,13 @@ fn migrate_uuid_dirs(root: &Path, queue: &[Value]) {
 
 pub(super) fn scan(root: PathBuf, config: &Value, queue: &[Value], protected: &HashSet<String>, clear: bool) -> Disk {
     #[cfg(windows)]
-    let drives = (b'C'..=b'Z').map(|c| format!("{}:", c as char))
-        .filter(|s| Path::new(&format!("{s}\\")).is_dir()).collect();
+    let drives = {
+        // Opening every root may wake sleeping disks or block on an offline
+        // network mapping. Windows already tracks assigned drive letters.
+        let mask = unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() };
+        (b'C'..=b'Z').filter(|letter| mask & (1u32 << (*letter - b'A')) != 0)
+            .map(|letter| format!("{}:", letter as char)).collect()
+    };
     #[cfg(not(windows))]
     let drives = vec![];
     let mut disk = Disk {

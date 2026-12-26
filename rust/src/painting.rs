@@ -183,7 +183,23 @@ impl Frame {
         });
     }
     fn add_shadow(&mut self,r:Rect,radius:f32,s:BoxShadow) {
-        self.push(Primitive::Shadow(self.transform.map(r),radius,s));
+        if s.inset {
+            self.push(Primitive::Shadow(self.transform.map(r),radius,s));
+            return;
+        }
+        // A CSS outer shadow is transparent under the element itself.
+        // GPUI normally paints there too, tinting translucent surfaces.
+        let clip=self.clip;
+        for area in [
+            clip.row(0.,r.y-clip.y),
+            clip.row(r.bottom()-clip.y,clip.bottom()-r.bottom()),
+            clip.at(0.,r.y-clip.y,r.x-clip.x,r.h),
+            clip.at(r.right()-clip.x,r.y-clip.y,clip.right()-r.right(),r.h),
+        ] {
+            self.clip=clip.intersect(area);
+            self.push(Primitive::Shadow(self.transform.map(r),radius,s.clone()));
+        }
+        self.clip=clip;
     }
     pub fn hair(&mut self,r:Rect,radius:f32,strong:bool){
         let (edge,top)=if strong {(rgba(0xc8d6ff29),rgba(0xecf0ff2e))}else{(rgba(0xc4d4ff17),rgba(0xe8eeff1c))};

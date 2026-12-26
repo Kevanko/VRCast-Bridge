@@ -2,7 +2,7 @@
 //! removed after a successful restore. All OS operations can be replaced by a
 //! synthetic endpoint in tests.
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
@@ -90,7 +90,7 @@ impl Journal {
             Err(e) if e.kind() == ErrorKind::NotFound => Pending::default(),
             Err(e) => return Err(e.into()),
         };
-        ensure!(pending.volumes.values().all(|v| v.original.valid() && v.applied.is_finite()
+        ensure!(pending.volumes.values().all(|v| v.original.valid() && (0.0..=1.0).contains(&v.before)
             && (0.0..=1.0).contains(&v.applied)), "Invalid mixer values.");
         Ok(Self { path, legacy: dir.join("routed-apps.txt"), pending, _lease: lease })
     }
@@ -116,6 +116,8 @@ impl Journal {
         if !now.muted && same(now.level, level) { return Ok(now.level); }
         let info = endpoint.identity();
         ensure!(!info.app.is_empty() && !info.instance.is_empty(), "Unknown audio session.");
+        ensure!(self.pending.volumes.get(&info.instance).is_none_or(|saved| saved.app == info.app),
+            "Audio session identity changed.");
         self.update(|pending| {
             let saved = pending.volumes.entry(info.instance.clone()).or_insert_with(|| SavedVolume {
                 app: info.app.clone(), session: info.session.clone(), original: now,
@@ -153,6 +155,9 @@ impl Journal {
         if unchanged {
             if saved.original.muted && !current.muted { endpoint.set_mute(true)?; }
             if !same(current.level, saved.original.level) { endpoint.set_level(saved.original.level)?; }
+            let actual = endpoint.volume()?;
+            ensure!(same(actual.level, saved.original.level) && (!saved.original.muted || actual.muted),
+                "Application volume restoration is pending.");
         }
         self.update(|next| { next.volumes.remove(&key); })?;
         Ok(true)
@@ -173,29 +178,39 @@ impl Journal {
         self.update(|state| {
             state.routes.insert(app, SavedRoute { original: original.clone(), target: target.to_owned() });
         })?;
-        for (role, old) in original.iter().enumerate() {
-            if old != target && let Err(error) = endpoint.set_route(role, target) {
-                let _ = self.restore_route(endpoint);
-                return Err(error);
+        let changed = (|| -> Result<()> {
+            for (role, old) in original.iter().enumerate() {
+                if old != target { endpoint.set_route(role, target)?; }
             }
-        }
-        if endpoint.route(0)? != target || endpoint.route(1)? != target {
+            ensure!(endpoint.route(0)? == target && endpoint.route(1)? == target,
+                "The selected app output could not be verified.");
+            Ok(())
+        })();
+        if changed.is_err() {
+            // A readback failure can happen after both writes succeeded.
             let _ = self.restore_route(endpoint);
-            bail!("The selected app output could not be verified.");
         }
-        Ok(())
+        changed
     }
 
     pub fn restore_route(&mut self, endpoint: &impl Endpoint) -> Result<bool> {
         let app = &endpoint.identity().app;
         let Some(saved) = self.pending.routes.get(app) else { return Ok(false); };
         // Restore only the two roles actually changed by this process.
+        let mut result = Ok(());
         for (role, original) in saved.original.iter().enumerate() {
-            if *original != saved.target && endpoint.route(role)? == saved.target {
-                endpoint.set_route(role, original)?;
-                ensure!(endpoint.route(role)? == *original, "Application route restoration is pending.");
-            }
+            if *original == saved.target { continue; }
+            let restored = (|| -> Result<()> {
+                if endpoint.route(role)? == saved.target {
+                    endpoint.set_route(role, original)?;
+                    ensure!(endpoint.route(role)? == *original, "Application route restoration is pending.");
+                }
+                Ok(())
+            })();
+            // A failing role must not block recovery of the other endpoint.
+            if restored.is_err() { result = restored; }
         }
+        result?;
         self.update(|state| { state.routes.remove(app); })?;
         Ok(true)
     }

@@ -90,7 +90,7 @@ impl Bridge{
                 f.segments(lang,&[("lang:auto","Авто · Auto"),("lang:ru","Русский"),("lang:en","English")],&format!("lang:{}",ui.prefs.lang),&[97.,79.,69.]);
                 y+=56.;
                 f.theme_choices(b.row(y,114.2),&THEMES[..3]);
-                y+=132.2;
+                y+=153.19;
                 let ambient=b.row(y,40.);
                 f.hit("ambientToggle",ambient,Role::Button,true,"Живой фон и подсветка плеера");
                 let toggle=ambient.at(0.,1.,36.,20.);

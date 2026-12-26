@@ -580,3 +580,53 @@ async fn phone_media_paths_only_resolve_queue_ids_and_owned_thumbnails() {
     assert!(app.thumbnail_path("/thumbs/..%2fother.jpg").is_none());
     assert!(app.thumbnail_path("/thumbs/private.txt").is_none());
 }
+
+#[tokio::test]
+async fn active_track_survives_collection_switch_until_engine_handoff() {
+    let dir = fixture();
+    let app = open(&dir);
+    call(&app, "POST", "/api/queue/import", json!([row(1)])).await;
+    let id = app.queue()[0]["id"].as_str().unwrap().to_owned();
+    app.set_playing(Some(id.clone()));
+    call(&app, "POST", "/api/collections", json!({"name":"Other"})).await;
+    assert!(app.queue().is_empty());
+    assert_eq!(app.resolve(&id).await.unwrap()["combinedUrl"], row(1)["sourceUrl"]);
+    app.set_playing(None);
+    assert!(app.resolve(&id).await.is_err());
+}
+
+#[tokio::test]
+async fn deleted_upload_stays_readable_until_decoder_releases_it() {
+    let dir = fixture();
+    let app = open(&dir);
+    let uploads = dir.path().join("uploads");
+    fs::create_dir(&uploads).unwrap();
+    let path = uploads.join("0123abcd-fixture.mp4");
+    fs::write(&path, b"example").unwrap();
+    let row = json!({"id":"active","sourceUrl":path,"local":true,"duration":2,"probed":true,"hasVideo":true});
+    app.change(move |store| store.lists.append(vec![row], &store.config["loopMode"])).await.unwrap();
+    app.set_playing(Some("active".into()));
+    call(&app, "DELETE", "/api/queue/active", Value::Null).await;
+    assert_eq!(app.resolve("active").await.unwrap()["combinedUrl"], json!(path));
+    app.set_playing(None);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while path.exists() { tokio::time::sleep(Duration::from_millis(10)).await; }
+    }).await.unwrap();
+    assert!(app.resolve("active").await.is_err());
+}
+
+#[test]
+fn metadata_only_matches_owned_recordings_by_exact_title_and_duration() {
+    let queue = vec![
+        json!({"sourceUrl":"one.wav","title":"Мой тест","local":true,"duration":144}),
+        json!({"sourceUrl":"two.wav","title":"Мой тест","local":true,"duration":150,"unavailable":true}),
+        json!({"sourceUrl":"three.wav","title":"Мой тест","local":true,"duration":150,"hasAudio":false}),
+        json!({"sourceUrl":"Мой-ТЕСТ.flac","local":true,"duration":149}),
+    ];
+    for needle in ["мой тЕст", "Мой - тест"] {
+        let track = json!({"search":needle, "duration":150});
+        assert_eq!(sources::matching_file(&queue, &track), Some(&queue[3]));
+    }
+    assert!(sources::matching_file(&queue, &json!({"search":"Мой тест", "duration":195})).is_none());
+    assert!(sources::matching_file(&queue, &json!({"search":"Мой тест 2"})).is_none());
+}

@@ -51,7 +51,7 @@ fn public_ip(addr: IpAddr) -> bool {
     if private_ip(addr) { return false; }
     match addr.to_canonical() {
         IpAddr::V4(ip) => {
-            !matches!(ip.octets(), [0, ..] | [100, 64..=127, ..] | [224.., ..])
+            !matches!(ip.octets(), [0, ..] | [100, 64..=127, ..] | [224..=255, ..])
                 && !ip.is_documentation()
         }
         IpAddr::V6(ip) => !ip.is_multicast() && !ip.is_unspecified()

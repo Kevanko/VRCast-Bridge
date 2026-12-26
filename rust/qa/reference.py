@@ -82,7 +82,8 @@ MEASURE = """() => {
    const style = getComputedStyle(element);
    if (!r.width || !r.height || style.visibility === 'hidden' || r.bottom <= 0 ||
        r.top >= innerHeight || r.left >= innerWidth || r.right <= 0 || element.classList.contains('sr')) continue;
-   const name = element.id || element.dataset.section || element.dataset.preset ||
+   const section = element.id && element.id.startsWith('set') && element.matches('section');
+   const name = (section ? 'content-' + element.id : element.id) || element.dataset.section || element.dataset.preset ||
      element.dataset.output || (element.closest('[data-for]')?.dataset.for || '') + (element.dataset.value || '') ||
      (element.matches('.adv summary') ? element.parentNode.id + 'Summary' :
      element.matches('.hero-form button') ? 'heroAdd' : element.classList[0] || element.tagName);

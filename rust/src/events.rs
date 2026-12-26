@@ -275,7 +275,7 @@ impl Bridge{
             "phoneUnpair"=>self.post("/api/pair/clear",json!({})),
             "renamePhone"=>self.post("/api/pair/rename",json!({"id":key,"name":name})),
             "removePhone"=>self.post("/api/pair/remove",json!({"id":key})),
-            "removeServer"=>self.request("DELETE",&format!("/api/servers/{key}"),json!({})),
+            "removeServer"=>self.post(&format!("/api/servers/{key}/remove"),json!({"password":""})),
             _=>{}
         }
         self.dismiss();

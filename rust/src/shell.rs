@@ -254,16 +254,20 @@ impl Bridge {
         }else if self.ui.running(){
             ("broadcast","Подключаюсь к эфиру…","","")
         }else{("play","Выберите видео","Нажмите на ролик в очереди","")};
-        let row=r.centered((r.w-40.).min(420.),if action.is_empty(){116.}else{160.});
+        let title_width=if title=="Предпросмотр выключен" && f.font=="Golos Text"{202.66*f.scale}else{f.measure(title,16.,600.)};
+        let width=(r.w-48.).min(title_width.max(f.measure(sub,13.,400.)));
+        let row=r.centered(width,if action.is_empty(){116.}else{159.89});
         f.mark("monitorPlaceholder",row.inset(-24.,-24.));
         let tile=row.row(0.,56.).square(56.);
         f.mark("monitorPlaceholderIcon",tile);
         f.fill(tile,16.,p.raise);
         f.icon(tile,icon,24.,p.accent_strong);
-        f.center(row.row(64.,22.),title,16.,600.,p.text);
-        f.center(row.row(94.,20.),sub,13.,400.,p.muted);
+        let heading=row.row(64.,22.39);
+        f.mark("monitorPlaceholderTitle",heading.centered(title_width,22.39));
+        f.center(heading.inset(-4.,0.),title,16.,600.,p.text);
+        f.center(row.row(94.39,19.5).inset(-4.,0.),sub,13.,400.,p.muted);
         if !action.is_empty(){
-            let b=row.row(128.,32.).centered(22.+f.measure(action,13.,500.),32.);
+            let b=row.row(127.89,32.).centered(22.+f.measure(action,13.,500.),32.);
             f.button("monitorPlaceholderAction",b,"",action,Button::Normal,true,"");
         }
     }

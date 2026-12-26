@@ -104,11 +104,20 @@ class Desktop:
             raise
 
 
-def compare(original, actual, reference_rects, rects, required):
+def region(image):
+    sample = image[::max(1, image.shape[0]//48), ::max(1, image.shape[1]//64)]
+    bg = np.median(sample, axis=(0, 1))
+    # Text and icons are useful landmarks independent of container geometry.
+    ys, xs = np.where(image[:, :, 1] > min(225, max(78, bg[1]+54)))
+    ink = [int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max()), len(xs)] if xs.size else []
+    return {'bg': bg.tolist(), 'ink': ink}
+
+
+def compare(original, actual, reference_rects, rects, required, detail):
     assert original.shape == actual.shape
     delta = np.abs(original.astype(np.int16) - actual.astype(np.int16))
     diff = delta.max(axis=2)
-    positions, parts = {}, {}
+    positions, parts, colors = {}, {}, {}
     for key in required:
         assert key in rects and key in reference_rects, key
     for key in rects.keys() & reference_rects.keys():
@@ -118,12 +127,14 @@ def compare(original, actual, reference_rects, rects, required):
         sub = diff[max(0,y):y+h,max(0,x):x+w]
         if sub.size:
             parts[key] = round(float((sub > 24).mean()*100), 3)
+            if detail:
+                colors[key] = [region(i[max(0,y):y+h,max(0,x):x+w]) for i in [original,actual]]
     return {
         'mae': round(float(delta.mean()), 4),
         'different': round(float((diff > 0).mean()*100), 4),
         'over24': round(float((diff > 24).mean()*100), 4),
         'max_geometry_delta': max(positions.values()),
-        'positions': positions, 'regions_over24': parts,
+        'positions': positions, 'regions_over24': parts, 'colors': colors,
         'rects': rects,
         'rgb_mean': [np.round(i.mean((0,1)),2).tolist() for i in [original,actual]],
     }
@@ -147,7 +158,7 @@ def run():
                     native = driver.grab(w,h)
                     assert frame['rects']['app'] == [0,0,w,h], frame['rects']['app']
                     required = REQUIRED.get(name, ['settingsDialog','settingsBody','closeSettings'])
-                    results[key] = compare(original, native, metrics, frame['rects'], required)
+                    results[key] = compare(original, native, metrics, frame['rects'], required, ms == 250)
                     result = results[key]
                     if ms == 250:
                         print('visual', key, result['mae'], result['over24'], result['max_geometry_delta'], flush=True)

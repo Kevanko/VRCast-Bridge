@@ -209,6 +209,7 @@ struct Fake {
     level: Cell<Volume>,
     routes: RefCell<[String; 2]>,
     fail_role: Cell<Option<usize>>,
+    fail_read_after: Cell<Option<usize>>,
     fail_level: Cell<bool>,
     operations: RefCell<Vec<&'static str>>,
 }
@@ -219,7 +220,8 @@ impl Fake {
             identity: Identity { app: r"C:\fixture\example.exe".into(), instance: "instance".into(), session: "stable".into() },
             level: Cell::new(Volume { level: 0.7, muted: true }),
             routes: RefCell::new(["console output".into(), "multimedia output".into()]),
-            fail_role: Cell::new(None), fail_level: Cell::new(false), operations: RefCell::new(vec![]),
+            fail_role: Cell::new(None), fail_read_after: Cell::new(None),
+            fail_level: Cell::new(false), operations: RefCell::new(vec![]),
         }
     }
 }
@@ -238,7 +240,13 @@ impl Endpoint for Fake {
         self.level.set(Volume { muted: value, ..self.level.get() });
         Ok(())
     }
-    fn route(&self, role: usize) -> Result<String> { Ok(self.routes.borrow()[role].clone()) }
+    fn route(&self, role: usize) -> Result<String> {
+        if let Some(left) = self.fail_read_after.get() {
+            self.fail_read_after.set(left.checked_sub(1));
+            if left == 0 { bail!("simulated readback failure"); }
+        }
+        Ok(self.routes.borrow()[role].clone())
+    }
     fn set_route(&self, role: usize, target: &str) -> Result<()> {
         if self.fail_role.get() == Some(role) { bail!("simulated endpoint failure"); }
         self.routes.borrow_mut()[role] = target.to_owned();
@@ -294,6 +302,35 @@ fn partial_route_failure_rolls_back_first_role() {
     assert!(state.set_route(&fake, "silent").is_err());
     assert_eq!(*fake.routes.borrow(), original);
     assert!(!dir.path().join("audio-restore.json").exists());
+}
+
+#[test]
+fn readback_error_immediately_rolls_back_both_outputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Fake::new();
+    let original = fake.routes.borrow().clone();
+    fake.fail_read_after.set(Some(2));
+    let mut state = Journal::open(dir.path()).unwrap();
+    assert!(state.set_route(&fake, "silent").is_err());
+    assert_eq!(*fake.routes.borrow(), original);
+    assert!(!state.route_active(&fake.identity.app));
+}
+
+#[test]
+fn first_role_failure_does_not_prevent_restoring_the_second() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Fake::new();
+    let original = fake.routes.borrow().clone();
+    let mut state = Journal::open(dir.path()).unwrap();
+    state.set_route(&fake, "silent").unwrap();
+    fake.fail_role.set(Some(0));
+    assert!(state.restore_route(&fake).is_err());
+    assert!(state.route_active(&fake.identity.app));
+    assert_eq!(*fake.routes.borrow(), ["silent", "multimedia output"]);
+    fake.fail_role.set(None);
+    assert!(state.restore_route(&fake).unwrap());
+    assert_eq!(*fake.routes.borrow(), original);
+    assert!(!state.route_active(&fake.identity.app));
 }
 
 #[test]
