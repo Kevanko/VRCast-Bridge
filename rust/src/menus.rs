@@ -90,7 +90,7 @@ impl Bridge {
                     let row=body.row(9.+i as f32*18.-offset,18.).inset(10.,0.);
                     if row.intersect(f.clip).visible(){
                         let log=logs.and_then(|v|v.get(i)).and_then(|v|v.as_str().or_else(||v["message"].as_str())).unwrap_or("Запуск…");
-                        f.label(row,log,"JetBrains Mono",12.,400.,p.soft,gpui::TextAlign::Left);
+                        f.verbatim(row,log,"JetBrains Mono",12.,400.,p.soft,gpui::TextAlign::Left);
                     }
                 }
             },
@@ -284,7 +284,7 @@ impl Bridge {
             f.fill(art,7.,gradient(p.raise,p.sel));
             if !self.thumbnail(f,&c["cover"],art,7.){f.icon(art,"folder",16.,if on{p.accent_strong}else{p.muted});}
             let text=row.skip(52.).trim(if actions{130.}else{36.});
-            f.text(text.row(7.5,18.),name,14.,if on{600.}else{500.},p.text);
+            f.verbatim(text.row(7.5,18.),name,f.font,14.,if on{600.}else{500.},p.text,gpui::TextAlign::Left);
             let count=c["count"].as_u64().unwrap_or(0);
             let sub=if count==0{"пусто".into()}else{
                 let word=match (count%100,count%10){(11..=14,_)=>"роликов",(_,1)=>"ролик",(_,2..=4)=>"ролика",_=>"роликов"};

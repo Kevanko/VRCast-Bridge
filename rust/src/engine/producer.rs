@@ -98,6 +98,7 @@ pub(super) struct Producer {
     pub opened: Instant,
     pub control: Option<Control>,
     pub visibility: Visibility,
+    pub published: bool,
     pub delta: i64,
     task: JoinHandle<()>,
 }
@@ -115,7 +116,7 @@ impl Producer {
             }
         });
         Self { source, profile, receiver, opened: Instant::now(), control: None,
-            visibility: Visibility::Visible, delta: 0, task }
+            visibility: Visibility::Visible, published: false, delta: 0, task }
     }
 }
 
@@ -289,16 +290,19 @@ pub(super) async fn frozen(
     let Source::Queue { media, position, .. } = source else { anyhow::bail!("Нет кадра очереди."); };
     let mut args = ffmpeg::base();
     ffmpeg::push(&mut args,&["-threads","1"]);
-    let local = ffmpeg::media_source(&media).filter(|s| Path::new(s).is_absolute());
     let mut filter = String::new();
     let mut bitmap = None;
     let input = if media["hasVideo"] == false {
         ffmpeg::push(&mut args,&["-f","lavfi","-i","color=c=0x080611:s=32x18"]);
         None
-    } else if (from_file || gop.is_none()) && local.is_some() {
-        let path = local.as_deref().unwrap_or_default();
-        ffmpeg::push(&mut args,&["-ss",&format!("{position:.3}"),"-protocol_whitelist","file,pipe","-i",path]);
-        (filter,bitmap) = ffmpeg::preview_subtitles(&media,path,position);
+    } else if from_file || gop.is_none() {
+        let path = ffmpeg::source(&media,"videoUrl")
+            .or_else(||ffmpeg::source(&media,"combinedUrl")).context("Нет видео для паузы.")?;
+        if Path::new(&path).is_absolute() {
+            ffmpeg::push(&mut args,&["-protocol_whitelist","file,pipe"]);
+        }
+        ffmpeg::input(&mut args,&media,&path,position,false)?;
+        (filter,bitmap) = ffmpeg::preview_subtitles(&media,&path,position);
         None
     } else {
         let bytes = gop.context("Стоп-кадр ещё не получен.")?;

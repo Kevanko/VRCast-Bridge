@@ -394,11 +394,16 @@ async fn execute(service:&Service,updater:&Updater,tx:&Sender<Reply>,images:&Sen
     let (method,path,mut body)=command;
     let revision=body.as_object_mut().and_then(|b|b.remove("_revision")).and_then(|v|v.as_u64());
     if let Some(fields)=body.as_object_mut(){fields.remove("applyLive");}
-    let mut result=if path.starts_with("/api/update/"){
-        if path.ends_with("/apply") && service.engine().status()["running"]==true{
-            Err(anyhow::anyhow!("Сначала остановите показ."))
-        }else{updater.request(&method,&path).await}
-    }else{
+    let mut result=if path=="/api/update/apply"{
+        match service.begin_update().await{
+            Ok(guard)=>{
+                let result=updater.request(&method,&path).await;
+                if result.as_ref().is_ok_and(|v|v["restart"]==true){guard.handoff();}
+                result
+            }
+            Err(error)=>Err(error),
+        }
+    }else if path.starts_with("/api/update/"){updater.request(&method,&path).await}else{
         run_command(service,images,&method,&path,body).await
     };
     if let Ok(value)=&mut result && let Some(map)=value.as_object_mut(){

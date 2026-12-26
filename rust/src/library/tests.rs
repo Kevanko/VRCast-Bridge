@@ -1046,7 +1046,7 @@ async fn automatic_next_skips_missing_and_broken_files_in_all_repeat_modes() {
         {"id":"good", "sourceUrl":movie, "local":true, "duration":42, "hasVideo":true,
             "hasAudio":true,"probed":true, "thumbnail":"https://img.example.org/image.jpg"}
     ]);
-    profile(&dir, "queue.json", rows);
+    profile(&dir, "queue.json", rows.clone());
     let lib = open(&dir);
     lib.set_broadcast_active(true);
     lib.configure(json!({"loopMode":"once"})).await.unwrap();
@@ -1065,4 +1065,71 @@ async fn automatic_next_skips_missing_and_broken_files_in_all_repeat_modes() {
     })).await;
     lib.configure(json!({"loopMode":"all"})).await.unwrap();
     assert!(lib.resolve_next("good").await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn rollback_keeps_phone_uploads_but_new_unreferenced_media_is_removed() {
+    let dir = fixture();
+    let folder = dir.path().join("uploads");
+    fs::create_dir(&folder).unwrap();
+    let original = folder.join("01234567-Старый клип.mp4");
+    let new_file = folder.join("89abcdef-Новый клип.mp4");
+    fs::write(&original, b"old media").unwrap();
+    fs::write(&new_file, b"new media").unwrap();
+    let row = |id: &str, path: &Path| json!({
+        "id":id, "local":true, "sourceUrl":path, "duration":12, "probed":true,
+        "hasVideo":true,"thumbnail":"https://img.example.org/image.jpg"
+    });
+    let groups = dir.path().join("collections");
+    fs::create_dir(&groups).unwrap();
+    let group = storage::id();
+    profile(&dir, "collections/index.json", json!({"active":group,"order":[group]}));
+    profile(&dir, &format!("collections/{group}.json"),
+        json!({"id":group,"name":"Старый список","items":[row("saved",&original)]}));
+    let lib = open(&dir);
+    lib.set_broadcast_active(true);
+    call(&lib, "POST", "/api/queue/import", json!([row("new",&new_file)])).await;
+    call(&lib, "DELETE", "/api/queue", Value::Null).await;
+    assert_eq!(fs::read(&original).unwrap(), b"old media");
+    assert!(!new_file.try_exists().unwrap());
+    assert!(lib.queue().is_empty());
+    let saved = disk_value(dir.path().join(format!("recovery/0.62.x/collections/{group}.json")));
+    assert_eq!(saved["items"][0]["sourceUrl"], json!(original));
+    assert!(!dir.path().join("recovery/0.62.x/uploads").exists());
+}
+
+#[test]
+fn flat_playlist_keeps_stable_pages_and_recovers_omitted_thumbnails() {
+    let url = url::Url::parse("https://www.youtube.com/playlist?list=fixture").unwrap();
+    let rows = sources::playlist(&json!({"entries":[
+        {"id":"fixture123", "title":"One", "duration":12, "url":"https://cdn.example.org/file?expires=4",
+            "thumbnail":"", "thumbnails":[{"url":"https://images.example.org/fixture.webp"},{}]},
+        {"id":"fixture456", "title":"Two"},
+        {}, null
+    ]}), &url).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["sourceUrl"], "https://www.youtube.com/watch?v=fixture123");
+    assert_eq!(rows[0]["thumbnail"], "https://images.example.org/fixture.webp");
+    assert_eq!(rows[1]["sourceUrl"], "https://www.youtube.com/watch?v=fixture456");
+    assert!(sources::playlist(&json!({"entries":[]}), &url).is_err());
+    let single = sources::playlist(&json!({"title":"Single","url":"https://cdn.example.org/temporary"}), &url).unwrap();
+    assert_eq!(single[0]["sourceUrl"], url.as_str());
+}
+
+#[test]
+fn media_resolution_handles_missing_codec_hints_and_combined_or_split_variants() {
+    let item = row(0);
+    let source = "https://media.example.org/episode";
+    let resolved = sources::format_media(&json!({"url":source,"duration":"123.5"}), &item).unwrap();
+    assert_eq!(resolved["combinedUrl"], source);
+    assert!(resolved["hasVideo"] == true && resolved["hasAudio"] == true);
+    assert_eq!(resolved["duration"], 123.5);
+    let audio = sources::format_media(&json!({"url":source,"acodec":"aac","vcodec":"none"}), &item).unwrap();
+    assert!(audio["hasVideo"] == false && audio["hasAudio"] == true);
+    let combined = sources::format_media(&json!({"requested_formats":[
+        {"url":source,"vcodec":"h264","acodec":"aac"}
+    ]}), &item).unwrap();
+    assert_eq!(combined["combinedUrl"], source);
+    assert!(combined["videoUrl"].is_null() && combined["audioUrl"].is_null());
+    assert!(sources::format_media(&json!({"url":source,"acodec":"none","vcodec":"none"}), &item).is_err());
 }

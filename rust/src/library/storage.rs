@@ -172,6 +172,15 @@ pub(super) fn ordinary_dir(path: &Path) -> bool {
     path.symlink_metadata().is_ok_and(|meta| meta.is_dir() && !redirected(&meta))
 }
 
+/// Lexical comparison for previously saved Windows upload paths. Resolving
+/// arbitrary missing files here could block deletion on unrelated drives.
+pub(super) fn file_key(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    { PathBuf::from(path.to_string_lossy().replace('/', "\\").to_lowercase()) }
+    #[cfg(not(windows))]
+    { path.to_owned() }
+}
+
 fn check_file(path: &Path) -> Result<()> {
     match path.symlink_metadata() {
         Ok(meta) => ensure!(meta.is_file() && !redirected(&meta), "Ожидался обычный файл."),

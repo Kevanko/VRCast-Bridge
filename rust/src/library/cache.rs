@@ -13,6 +13,7 @@ use sha1::{Digest, Sha1};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::broadcast;
 
@@ -71,6 +72,14 @@ pub(super) struct State {
     pub resolved: HashMap<String, (Instant, Value)>,
     inspected: HashMap<PathBuf, Inspection>,
     pub preview_retry: HashMap<String, Instant>,
+    view: Option<CacheView>,
+}
+
+pub(super) type QueueKeys = Vec<(String, Option<String>)>;
+
+struct CacheView {
+    keys: Weak<QueueKeys>,
+    value: Value,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -116,22 +125,45 @@ impl State {
         keys
     }
 
-    pub fn status(&self, layout: &Layout, config: &Value, queue: &[(String, Option<String>)]) -> Value {
+    pub fn set_disk(&mut self, disk: Disk) {
+        self.view = None;
+        self.disk = disk;
+    }
+
+    fn set_downloading(&mut self, key: &str, id: Option<String>) {
+        self.view = None;
+        if let Some(id) = id { self.downloading.insert(key.to_owned(), id); }
+        else { self.downloading.remove(key); }
+    }
+
+    pub fn begin(&mut self, key: &str, id: String) {
+        self.set_downloading(key, Some(id));
+    }
+
+    pub fn status(&mut self, layout: &Layout, config: &Value, queue: &Arc<QueueKeys>) -> Value {
+        if let Some(view) = &self.view
+            && view.keys.as_ptr() == Arc::as_ptr(queue)
+            && view.value["root"] == config["cacheRoot"] && view.value["limitGb"] == config["cacheLimitGb"]
+        {
+            return view.value.clone();
+        }
         let mut local = 0;
         let mut ready = Vec::new();
-        for (id, key) in queue {
+        for (id, key) in queue.iter() {
             match key {
                 None => local += 1,
                 Some(key) if self.disk.ready.contains(key) && !self.downloading.contains_key(key) => ready.push(id),
                 _ => {}
             }
         }
-        json!({
+        let value = json!({
             "root": config["cacheRoot"], "path": layout.cache(config), "drives": self.disk.drives,
             "sizeMb": self.disk.size.div_ceil(MIB), "limitGb": config["cacheLimitGb"],
             "ready": ready.len() + local, "readyIds": ready, "total": queue.len(),
             "downloading": self.downloading.values().collect::<Vec<_>>()
-        })
+        });
+        self.view = Some(CacheView { keys: Arc::downgrade(queue), value: value.clone() });
+        value
     }
 
     pub fn failed(&mut self, key: &str) {
@@ -327,7 +359,7 @@ pub(super) struct Job {
 
 impl Drop for Job {
     fn drop(&mut self) {
-        self.state.lock().unwrap().downloading.remove(&self.key);
+        self.state.lock().unwrap().set_downloading(&self.key, None);
         let _ = self.events.send(());
     }
 }

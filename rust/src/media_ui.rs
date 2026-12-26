@@ -267,7 +267,7 @@ impl Bridge{
                 f.icon(circle.offset(1.,0.),"play",12.,rgba(0x14121aff));
             }
             let title=row.skip(112.).trim(40.);
-            f.text(title.row(11.,18.),name,14.,if playing{600.}else{500.},p.text);
+            f.verbatim(title.row(11.,18.),name,f.font,14.,if playing{600.}else{500.},p.text,TextAlign::Left);
             let source=crate::tracks::source(item);
             let (badge,color)=if item["unavailable"]==true{("недоступен — пропускается",p.danger)}
                 else if selected{("Начнётся с него",p.accent_strong)}

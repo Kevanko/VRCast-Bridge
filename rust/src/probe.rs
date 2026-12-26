@@ -53,6 +53,7 @@ impl Bridge{
                         }
                     }else if cmd["keep"]!=true{
                         v.ui=Ui::default();
+                        v.ui.prefs.lang="ru".into();
                         v.inputs.clear();
                         let status=serde_json::from_str(include_str!("../qa/idle.json")).unwrap();
                         v.ui.on_status(status);
@@ -81,6 +82,9 @@ impl Bridge{
         let info=json!({"running":self.ui.running(),"ready":self.ui.ready(),"busy":self.ui.busy,
             "queue":self.ui.queue().len(),"frame":self.preview.is_some(),"preview":self.ui.prefs.preview,
             "hasLocal":!self.ui.local_preview.is_empty(),"paused":s["playback"]["paused"],
+            "track":self.ui.data["tracks"]["audioTrack"],"subtitles":self.ui.data["tracks"]["subtitle"]["kind"],
+            "subStyle":self.ui.data["tracks"]["subStyle"],"art":self.pictures.len(),
+            "tracksPending":self.ui.data["trackSaving"]==true,
             "elapsed":s["progress"]["elapsed"],"height":self.ui.quality().height,
             "kbps":self.ui.quality().kbps,"fps":self.ui.quality().fps,"profile":s["performance"]["outputProfile"],
             "current":self.ui.queue().iter().position(|q|q["id"]==s["currentId"]),

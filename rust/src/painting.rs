@@ -76,6 +76,7 @@ pub struct Frame {
     pub pressed:String,
     pub window:Rect,
     pub keyboard:bool,
+    pub english:bool,
     pub edit_line:Option<(Rect,ShapedLine)>,
     pub marks:std::collections::BTreeMap<String,Rect>,
     pub pictures:Vec<String>,
@@ -102,7 +103,7 @@ impl Frame {
             palette:artwork::theme(theme), theme:theme.to_owned(), font:family,
             scale:scale.clamp(0.75,1.5)*boost, transform:Transition::rest(),
             clip:bounds, hits:Vec::with_capacity(48), window:bounds,
-            hover:String::new(),pressed:String::new(),focus:String::new(),keyboard:false,
+            hover:String::new(),pressed:String::new(),focus:String::new(),keyboard:false,english:false,
             system:window.text_system().clone(),commands:Vec::with_capacity(200),
             edit_line:None,marks:Default::default(),pictures:Vec::new(),
         }
@@ -261,10 +262,12 @@ impl Frame {
         self.edit_line=Some((r,line));
     }
     pub fn measure(&self,text:&str,size:f32,weight:f32)->f32{
-        let width:f32=self.line(text,self.font,size,weight,self.palette.text).width.into();
+        let text=crate::language::translate(text,self.english);
+        let width:f32=self.line(&text,self.font,size,weight,self.palette.text).width.into();
         width/self.transform.zoom
     }
     pub fn wrapped(&self,text:&str,max:f32,size:f32,weight:f32)->Vec<String>{
+        let text=crate::language::translate(text,self.english);
         let mut out=Vec::new();
         for paragraph in text.split('\n') {
             let mut line=String::new();
@@ -289,6 +292,10 @@ impl Frame {
         self.label(r,text,self.font,size,weight,color,TextAlign::Center);
     }
     pub fn label(&mut self,r:Rect,text:&str,family:&'static str,size:f32,weight:f32,color:Rgba,align:TextAlign) {
+        let translated=crate::language::translate(text,self.english);
+        self.verbatim(r,&translated,family,size,weight,color,align);
+    }
+    pub fn verbatim(&mut self,r:Rect,text:&str,family:&'static str,size:f32,weight:f32,color:Rgba,align:TextAlign) {
         if text.is_empty() || !r.intersect(self.clip).visible(){return;}
         let mut line=self.line(text,family,size,weight,color);
         let target=self.transform.map(r);

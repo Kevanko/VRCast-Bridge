@@ -79,6 +79,43 @@ async fn synthesize(tools: &Tools, path: &Path) -> Result<()> {
     Ok(())
 }
 
+async fn clip_server(file:&Path) -> Result<(Value,tokio_util::task::AbortOnDropHandle<()>)> {
+    use axum::{http::{HeaderMap,StatusCode,header},response::IntoResponse,routing::get};
+    let clip = Bytes::from(tokio::fs::read(file).await?);
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/movie.mp4",listener.local_addr()?);
+    let app = Router::new().route("/movie.mp4",get(move |headers:HeaderMap|{
+        let data = clip.clone();
+        async move {
+            if headers.get(header::USER_AGENT).and_then(|v|v.to_str().ok()) != Some("fixture-player") {
+                return StatusCode::FORBIDDEN.into_response();
+            }
+            let mut first = 0;
+            let mut last = data.len()-1;
+            let mut status = StatusCode::OK;
+            if let Some((a,b)) = headers.get(header::RANGE).and_then(|v|v.to_str().ok())
+                .and_then(|v|v.strip_prefix("bytes=")).and_then(|v|v.split_once('-'))
+            {
+                first = a.parse::<usize>().unwrap_or_default();
+                last = b.parse::<usize>().unwrap_or(last).min(last);
+                if first>last { return StatusCode::RANGE_NOT_SATISFIABLE.into_response(); }
+                status = StatusCode::PARTIAL_CONTENT;
+            }
+            let mut response = (status,[(header::CONTENT_TYPE,"video/mp4"),(header::ACCEPT_RANGES,"bytes")],
+                data.slice(first..=last)).into_response();
+            if status == StatusCode::PARTIAL_CONTENT {
+                response.headers_mut().insert(header::CONTENT_RANGE,
+                    format!("bytes {first}-{last}/{}",data.len()).parse().unwrap());
+            }
+            response
+        }
+    }));
+    let task = tokio::spawn(async move { let _ = axum::serve(listener,app).await; });
+    let media = json!({"videoUrl":url,"audioUrl":url,"hasVideo":true,"hasAudio":true,
+        "duration":6.,"headers":{"User-Agent":"fixture-player"}});
+    Ok((media,tokio_util::task::AbortOnDropHandle::new(task)))
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "CI VM with FFmpeg + libx264, simulated PCM sink"]
 async fn preview_pipeline() -> Result<()> {
@@ -175,6 +212,19 @@ async fn preview_pipeline() -> Result<()> {
     engine.replace_tracks("live".into(),media.clone()).await?;
     let playing = wait_for(&engine,"live track switch",8,|v|v["playback"]["busy"] == false).await?;
     ensure!(playing["playback"]["paused"] == false && playing["progress"]["elapsed"].as_f64().is_some_and(|s|s>2.8));
+    let (network,_server) = clip_server(&file).await?;
+    engine.play("remote".into(),network,0.).await?;
+    engine.pause().await?;
+    let held = wait_for(&engine,"immediate HTTP pause",10,frozen).await?;
+    ensure!(held["currentId"] == "remote" && held["playback"]["paused"] == true);
+    let remote = engine.preview_frame().context("missing remote initial frame")?.2;
+    ensure!(changed(&first,&remote) < changed(&reference,&remote),"wrong opening frame on immediate pause");
+    engine.seek(2.5).await?;
+    let held = wait_for(&engine,"HTTP paused seek",10,frozen).await?;
+    ensure!(held["progress"]["elapsed"] == 2.5 && held["playback"]["paused"] == true);
+    let moved = engine.preview_frame().context("missing remote seek frame")?.2;
+    ensure!(changed(&reference,&moved) < changed(&first,&moved),"remote paused seek kept a previous video frame");
+    ensure!(held["performance"]["events"].as_array().is_some_and(|ev| ev.iter().all(|e|e["kind"]!="pause")));
     engine.preview_options(false,false);
     ensure!(engine.preview_frame().is_none());
     engine.stop().await?;
@@ -188,7 +238,7 @@ async fn preview_pipeline() -> Result<()> {
     engine.local_control("stop",0.).await?;
     ensure!(engine.status()["localPreview"].is_null());
     engine.shutdown().await?;
-    println!("PREVIEW 800x450 BGRA, pause, hidden, play, seek, live/private track and subtitle switch, stereo peak={peak:.5}, frozen_frame_mae={mae:.3}");
+    println!("PREVIEW 800x450 BGRA, local and HTTP pause/seek, live/private track and subtitle switch, stereo peak={peak:.5}, frozen_frame_mae={mae:.3}");
     Ok(())
 }
 

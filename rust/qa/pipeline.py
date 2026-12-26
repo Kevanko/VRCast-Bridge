@@ -23,9 +23,12 @@ def prepare():
     PROFILE.mkdir(mode=0o700)
     for name, pattern, freq in [('clip.mp4', 'testsrc2', 440), ('next.mp4', 'smptebars', 712)]:
         sp.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', f'{pattern}=size=320x180:rate=30',
-                '-f', 'lavfi', '-i', f'sine=frequency={freq}:sample_rate=48000', '-t', '45',
+                '-f', 'lavfi', '-i', f'sine=frequency={freq}:sample_rate=48000',
+                '-f', 'lavfi', '-i', f'sine=frequency={freq+100}:sample_rate=48000', '-t', '45',
+                '-map','0:v','-map','1:a','-map','2:a','-metadata:s:a:0','language=rus','-metadata:s:a:1','language=eng',
                 '-codec:v', 'libx264', '-threads', '2', '-preset', 'ultrafast', '-g', '15',
                 '-codec:a', 'aac', str(PROFILE / name)], check=True)
+        (PROFILE / name).with_suffix('.ru.srt').write_text('1\n00:00:00,000 --> 00:00:34,000\nCI subtitles\n\n', encoding='utf-8')
     with socket.socket() as sock:
         sock.bind(('127.0.0.1', 0))
         port = sock.getsockname()[1]
@@ -130,6 +133,17 @@ def run():
         app.click('previewToggle')
         app.click('item:')
         app.wait('private file ready', lambda f, s: s['hasLocal'] and s['frame'] and s['paused'] and not s['running'])
+        app.wait('audio and sidecar selectors', lambda f,s: 'trackAudio' in f['rects'] and 'enableSidecar' in f['rects'])
+        app.click('trackAudio')
+        app.click('option:1')
+        app.wait('second audio selected on pause',lambda f,s:s['track']==1 and not s['tracksPending'] and s['paused'])
+        app.click('enableSidecar')
+        app.wait('adjacent subtitle enabled',lambda f,s:s['subtitles']=='external' and not s['tracksPending'])
+        app.click('subStyle:large')
+        app.wait('subtitle size',lambda f,s:s['subStyle']=='large' and not s['tracksPending'])
+        app.click('trackSubtitle')
+        app.click('option:0')
+        app.wait('subtitle off',lambda f,s:s['subtitles'] is None and not s['tracksPending'])
         app.click('togglePause')
         app.wait('local playback', lambda f, s: not s['paused'] and s['elapsed'] > .25 and not s['running'])
         app.click('previewToggle')
@@ -141,6 +155,9 @@ def run():
             assert b'.ts' in response.read(65000)
         app.click('togglePause')
         app.wait('on-air pause', lambda f, s: s['paused'] and s['running'])
+        app.click('trackAudio')
+        app.click('option:0')
+        app.wait('on-air track change keeps pause',lambda f,s:s['track']==0 and not s['tracksPending'] and s['paused'] and s['running'])
         app.click('togglePause')
         app.wait('on-air resume', lambda f, s: not s['paused'] and s['running'])
         app.click('seekBar', .4)

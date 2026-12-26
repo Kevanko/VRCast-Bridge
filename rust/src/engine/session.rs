@@ -345,7 +345,14 @@ impl Session {
         let mut source = self.wanted.clone().context("Нет активного видео.")?;
         ensure!(matches!(source, Source::Queue { .. }), "Пауза доступна только в очереди.");
         source.seek(position);
-        let gop = self.hls.last_gop();
+        // A newly selected file can still be opening while the previous
+        // source (possibly a window) is the last GOP in the public buffer.
+        // Only freeze that GOP if it belongs to the confirmed current file.
+        let gop = if !from_file && self.pending.is_none() && self.still.is_none()
+            && self.playing.as_ref().is_some_and(|p|p.published && p.source.id() == source.id())
+        {
+            self.hls.last_gop()
+        } else { None };
         self.invalidate();
         self.clear_playing();
         self.started = None;
@@ -682,6 +689,7 @@ impl Session {
     fn commit(&mut self, time: i64, frame: Frame) {
         let key = frame.key;
         if key {
+            if self.still.is_none() && let Some(p) = self.playing.as_mut() { p.published = true; }
             let profile = self.still.as_ref().map(Loop::profile)
                 .or_else(|| self.playing.as_ref().map(|p| p.profile));
             if let Some(profile) = profile { self.outputs.key_frame(profile.height); }

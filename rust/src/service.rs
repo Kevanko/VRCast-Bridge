@@ -12,7 +12,7 @@ use serde_json::{Value,json};
 use std::{
     collections::VecDeque,
     net::{Ipv4Addr,SocketAddr},path::{Path,PathBuf},
-    sync::{Arc,Mutex as StdMutex,atomic::{AtomicU64,AtomicU16,Ordering}},time::Duration,
+    sync::{Arc,Mutex as StdMutex,atomic::{AtomicBool,AtomicU64,AtomicU16,Ordering}},time::Duration,
 };
 use tokio::{net::TcpListener,sync::{Mutex,broadcast},task::JoinHandle};
 use tokio_util::sync::CancellationToken;
@@ -31,6 +31,7 @@ struct Inner{
     shutdown:CancellationToken,
     settings:Mutex<Settings>,
     transport:Mutex<()>,
+    updating:AtomicBool,
     generation:AtomicU64,
     prefetch:StdMutex<Option<JoinHandle<()>>>,
     playlist:StdMutex<Option<(u64,String)>>,
@@ -39,6 +40,21 @@ struct Inner{
     local_server:Mutex<Option<Listener>>,
     phone:crate::phone::Phone,
     configuration:Mutex<()>,
+}
+
+/// Reserving installation and starting a stream share a single decision
+/// point. A failed or cancelled download must release the reservation.
+pub struct InstallGuard(Option<Service>);
+impl InstallGuard{
+    pub fn handoff(mut self){self.0.take();}
+}
+impl Drop for InstallGuard{
+    fn drop(&mut self){
+        if let Some(app)=self.0.take(){
+            app.0.updating.store(false,Ordering::Release);
+            app.changed();
+        }
+    }
 }
 
 struct Settings{
@@ -141,7 +157,7 @@ impl Service{
             library,engine,delivery,data,port:AtomicU16::new(port),public_port,
             events:broadcast::channel(16).0,shutdown:CancellationToken::new(),
             settings:Mutex::new(Settings{saved,engine:settings}),
-            transport:Mutex::new(()),generation:AtomicU64::new(0),
+            transport:Mutex::new(()),updating:AtomicBool::new(false),generation:AtomicU64::new(0),
             prefetch:StdMutex::new(None),playlist:StdMutex::new(None),logs:StdMutex::new(VecDeque::with_capacity(150)),
             downloading:StdMutex::new(json!({})),local_server:Mutex::new(None),
             phone,configuration:Mutex::new(()),
@@ -162,6 +178,20 @@ impl Service{
     }
 
     pub fn engine(&self)->&Engine{&self.0.engine}
+    fn may_start(&self)->Result<()>{
+        ensure!(!self.0.updating.load(Ordering::Acquire),"Дождитесь окончания обновления.");
+        ensure!(!self.0.shutdown.is_cancelled(),"Программа закрывается.");
+        Ok(())
+    }
+    pub async fn begin_update(&self)->Result<InstallGuard>{
+        let _lock=self.0.transport.lock().await;
+        self.may_start()?;
+        ensure!(self.engine().status()["running"]!=true,"Сначала остановите показ.");
+        self.0.updating.store(true,Ordering::Release);
+        self.interrupt();
+        self.changed();
+        Ok(InstallGuard(Some(self.clone())))
+    }
     pub fn library(&self)->&Library{&self.0.library}
     pub fn data_dir(&self)->&Path{&self.0.data}
     pub fn port(&self)->u16{self.0.port.load(Ordering::Acquire)}
@@ -304,7 +334,7 @@ impl Service{
                 Err(_)=>{app.note("Не удалось подготовить следующий ролик");return;}
             };
             let _lock=app.0.transport.lock().await;
-            if token!=app.0.generation.load(Ordering::Acquire){return;}
+            if token!=app.0.generation.load(Ordering::Acquire) || app.may_start().is_err(){return;}
             let state=app.engine().status();
             if ended && state["running"]!=true{
                 if app.engine().play(id.clone(),media,0.).await.is_err(){
@@ -316,7 +346,22 @@ impl Service{
                 app.note("Следующий ролик в эфире");
                 app.schedule_next(&id);
             }else if !ended && state["currentId"]==current{
-                let _=app.engine().queue_next(id,media).await;
+                let ready=media["cached"]==true;
+                if app.engine().queue_next(id.clone(),media).await.is_err() || ready{return;}
+                drop(_lock);
+                while let Ok(Some(updated))=app.library().watch_next(&id).await{
+                    let _lock=app.0.transport.lock().await;
+                    if token!=app.0.generation.load(Ordering::Acquire) || app.may_start().is_err(){break;}
+                    let state=app.engine().status();
+                    if state["currentId"]!=current{break;}
+                    let progress=&state["progress"];
+                    let end=progress["duration"].as_f64().unwrap_or_default();
+                    let elapsed=progress["elapsed"].as_f64().unwrap_or_default();
+                    let speed=state["playback"]["speed"].as_f64().unwrap_or(1.).max(0.1);
+                    if end>0. && (end-elapsed)/speed<2.5{break;}
+                    let cached=updated["cached"]==true;
+                    if app.engine().queue_next(id.clone(),updated).await.is_err() || cached{break;}
+                }
             }
         }));
     }
@@ -418,8 +463,10 @@ impl Service{
         Ok(())
     }
     async fn start_item(&self,id:&str,generation:u64,position:f64)->Result<()>{
+        self.may_start()?;
         let media=self.library().resolve(id).await?;
         let _guard=self.0.transport.lock().await;
+        self.may_start()?;
         ensure!(generation==self.0.generation.load(Ordering::Acquire),"Выбран другой источник.");
         ensure!(self.library().queue().iter().any(|item|item["id"]==id),"Ролик удалён из очереди.");
         self.engine().play(id.into(),media,position).await?;
@@ -487,11 +534,14 @@ impl Service{
                 return Ok(json!({"lines":logs.iter().collect::<Vec<_>>()}));
             },
             ("POST","/api/start/queue"|"/api/start/screen")=>{
+                self.may_start()?;
                 let status=self.summary();
                 ensure!(status["linkReady"]==true,"Ссылка ещё готовится. Дождитесь готовности канала.");
                 if path.ends_with("screen"){
-                    self.interrupt();
+                    let generation=self.interrupt();
                     let _guard=self.0.transport.lock().await;
+                    self.may_start()?;
+                    ensure!(generation==self.0.generation.load(Ordering::Acquire),"Выбран другой источник.");
                     self.engine().screen().await?;
                     self.note("Запуск показа экрана");
                 }else{
@@ -607,6 +657,25 @@ mod tests{
     }
 
     #[tokio::test]
+    async fn installation_and_remote_start_are_mutually_exclusive()->Result<()>{
+        if !offline(){return Ok(());}
+        let dir=tempfile::tempdir()?;
+        let service=setup(dir.path()).await?;
+        let guard=service.begin_update().await?;
+        assert!(service.begin_update().await.is_err());
+        for path in ["/api/start/screen","/api/start/queue"]{
+            let error=service.request("POST",path,Value::Null).await.unwrap_err();
+            assert!(error.to_string().contains("обновлен"));
+        }
+        drop(guard);
+        service.may_start()?;
+        service.begin_update().await?.handoff();
+        assert!(service.may_start().is_err());
+        service.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn public_origin_and_loopback_do_not_expose_desktop_controls()->Result<()>{
         if !offline(){return Ok(());}
         let dir=tempfile::tempdir()?;
@@ -644,6 +713,64 @@ mod tests{
         assert_eq!(service.port(),target);
         assert_eq!(port_of(&service.library().config()),target);
         service.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    #[ignore="Synthetic clips and real MediaMTX on an isolated hosted runner"]
+    async fn collection_playback_pipeline()->Result<()>{
+        ensure!(offline() && std::env::var("RUNNER_ENVIRONMENT").as_deref()==Ok("github-hosted"));
+        let dir=tempfile::tempdir()?;
+        let a=dir.path().join("first clip.mp4");
+        let gone=dir.path().join("missing clip.mp4");
+        let b=dir.path().join("последний ролик.mp4");
+        let code=tokio::process::Command::new("ffmpeg").args(["-v","error","-nostdin",
+            "-f","lavfi","-i","testsrc2=size=480x270:rate=30","-f","lavfi","-i","sine=frequency=340:sample_rate=48000",
+            "-t","5","-codec:v","libx264","-preset","ultrafast","-threads","2","-g","15","-codec:a","aac"])
+            .arg(&a).status().await?;
+        ensure!(code.success(),"synthetic clip");
+        fs::copy(&a,&b)?;
+        fs::copy(&a,&gone)?;
+        let app=setup(dir.path()).await?;
+        let wait=|what:&'static str, test:Box<dyn Fn(&Value)->bool + Send>|{
+            let app=app.clone();
+            async move{
+                for _ in 0..250{
+                    if test(&app.summary()){return Ok::<(),anyhow::Error>(());}
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                }
+                bail!("timeout waiting for {what}");
+            }
+        };
+        let primary=app.summary()["collections"]["active"].as_str().context("collection")?.to_owned();
+        app.request("POST","/api/queue/local",json!({"paths":[a]})).await?;
+        let first=app.library().queue()[0]["id"].clone();
+        wait("link",Box::new(|s|s["linkReady"]==true)).await?;
+        app.request("POST","/api/start/queue",json!({"id":first})).await?;
+        wait("media",Box::new(|s|s["progress"]["elapsed"].as_f64().unwrap_or_default()>0.25)).await?;
+        assert!(app.begin_update().await.is_err());
+        app.request("POST","/api/playback",json!({"action":"pause"})).await?;
+        wait("pause",Box::new(|s|s["playback"]["paused"]==true)).await?;
+        let second=app.request("POST","/api/collections",json!({"name":"Вторая"})).await?;
+        let other=second["active"].as_str().context("active collection")?.to_owned();
+        assert_ne!(other,primary);
+        app.request("POST","/api/queue/local",json!({"paths":[gone,b]})).await?;
+        fs::rename(&gone,dir.path().join("detached.mp4"))?;
+        app.request("POST","/api/playback",json!({"action":"loop","mode":"once"})).await?;
+        let last=app.library().queue()[1]["id"].clone();
+        assert_eq!(app.summary()["currentId"],first);
+        assert_eq!(app.summary()["playback"]["paused"],true);
+        app.request("POST","/api/playback",json!({"action":"resume"})).await?;
+        let expected=last.clone();
+        wait("next playable entry from the new list",Box::new(move|s|s["currentId"]==expected && s["playback"]["busy"]!=true)).await?;
+        app.request("POST",&format!("/api/collections/{primary}/clear"),json!({})).await?;
+        assert_eq!(app.summary()["currentId"],last);
+        app.request("POST",&format!("/api/collections/{other}/clear"),json!({})).await?;
+        wait("active collection cleared",Box::new(|s|s["running"]!=true)).await?;
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        assert_ne!(app.summary()["running"],true);
+        app.shutdown().await;
+        println!("COLLECTION paused switch, missing source skip, next collection, inactive clear, active clear, no restart");
         Ok(())
     }
 }

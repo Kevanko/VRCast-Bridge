@@ -19,7 +19,22 @@ fn rgba(raw: &str) -> u32 {
 fn main() {
     println!("cargo:rerun-if-changed=../public/index.html");
     println!("cargo:rerun-if-changed=../public/m/themes.css");
+    println!("cargo:rerun-if-changed=../public/m/en.js");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    // Extract the shipped data only. No script is evaluated during the build
+    // or when switching languages in the native desktop.
+    let english=fs::read_to_string("../public/m/en.js").unwrap();
+    let dictionary=english.lines().find_map(|s|s.strip_prefix("window.VRCAST_EN = ")).expect("base translation table");
+    fs::write(out.join("english.json"),dictionary.trim_end_matches(';')).unwrap();
+    let mut extra=String::from("pub const ADDITIONS:&[(&str,&str)]=&[\n");
+    for pair in english.lines().skip_while(|line|!line.starts_with("Object.assign(")).skip(1){
+        let pair=pair.trim().trim_end_matches(',');
+        if pair.is_empty() || pair=="});"{continue;}
+        let (ru,en)=pair.trim_matches('\'').split_once("': '").expect("translation pair");
+        writeln!(extra,"({ru:?},{en:?}),").unwrap();
+    }
+    extra.push_str("];\n");
+    fs::write(out.join("translations.rs"),extra).unwrap();
     bundle(&out);
     #[cfg(windows)] windows_resources(&out);
     let html = fs::read_to_string("../public/index.html").unwrap();

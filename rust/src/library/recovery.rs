@@ -5,7 +5,8 @@
 use super::{collections::valid_id, storage};
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
@@ -156,6 +157,7 @@ fn snapshot(data: &Path, limit: u64) -> Result<()> {
 pub(super) struct Recovery {
     data: PathBuf,
     pending: Cell<bool>,
+    uploads: OnceCell<HashSet<PathBuf>>,
 }
 
 impl Recovery {
@@ -170,7 +172,7 @@ impl Recovery {
         } else {
             true
         };
-        Ok(Self { data: data.to_owned(), pending: Cell::new(pending) })
+        Ok(Self { data: data.to_owned(), pending: Cell::new(pending), uploads: OnceCell::new() })
     }
 
     pub fn before_change(&self) -> Result<()> {
@@ -193,6 +195,55 @@ impl Recovery {
 
     pub fn read(&self, path: &Path) -> Result<Option<Value>> {
         storage::read_checked(path, |path| self.quarantine(path))
+    }
+
+    /// Old queue files point directly at phone uploads. Keeping their JSON
+    /// without the referenced uploads would make a rollback incomplete. Read
+    /// the immutable snapshot once, only when an upload is due for deletion.
+    /// On any read or permission failure the caller leaves all media in place.
+    pub fn protect_uploads(&self, pending: &mut HashSet<PathBuf>) -> Result<()> {
+        if pending.is_empty() { return Ok(()); }
+        let protected = if let Some(paths) = self.uploads.get() {
+            paths
+        } else {
+            let root = self.data.join("recovery");
+            let backup = root.join(VERSION);
+            if !backup.try_exists()? { return Ok(()); }
+            private::verify(&root)?;
+            private::verify(&backup)?;
+            private::verify(&backup.join("collections"))?;
+            let done = backup.join(".complete");
+            ensure!(existing(&done)? && done.metadata()?.len() == COMPLETE.len() as u64
+                && fs::read(done)? == COMPLETE, "Не завершено сохранение прежнего профиля.");
+            let mut uploads = HashSet::new();
+            let folder = storage::file_key(&self.data.join("uploads"));
+            let mut visit = |items: &Value| {
+                for row in items.as_array().into_iter().flatten() {
+                    if row["local"] != true { continue; }
+                    let Some(source) = row["sourceUrl"].as_str() else { continue };
+                    let key = storage::file_key(Path::new(source));
+                    if key.parent() == Some(folder.as_path()) { uploads.insert(key); }
+                }
+            };
+            for name in paths(&backup)? {
+                if name == Path::new("config.json") || name == Path::new("collections/index.json") {
+                    continue;
+                }
+                let doc = storage::read_checked(&backup.join(&name), |_| {
+                    anyhow::bail!("Не удалось проверить сохранённые ссылки на файлы.")
+                })?.context("Отсутствует прежний список.")?;
+                if name == Path::new("queue.json") {
+                    visit(&doc);
+                } else if name == Path::new("templates.json") {
+                    for template in doc.as_array().into_iter().flatten() { visit(&template["items"]); }
+                } else {
+                    visit(&doc["items"]);
+                }
+            }
+            self.uploads.get_or_init(|| uploads)
+        };
+        pending.retain(|file| !protected.contains(&storage::file_key(file)));
+        Ok(())
     }
 }
 

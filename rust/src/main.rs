@@ -7,6 +7,7 @@ mod bridge_io;
 mod edit;
 mod events;
 mod geometry;
+mod language;
 mod media_ui;
 mod menus;
 mod painting;

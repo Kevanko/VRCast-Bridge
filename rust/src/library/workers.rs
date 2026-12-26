@@ -1,7 +1,7 @@
 //! Background jobs hold weak references to the profile. Closing the window or
 //! changing the active collection cancels pending work without a polling loop.
 
-use super::{Library, cache, media, queue, sources};
+use super::{Library, cache, media, queue, sources, storage};
 use anyhow::Result;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -12,7 +12,83 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use tokio::time::sleep;
 
+pub(super) struct NextWatch {
+    generation: u64,
+    id: String,
+    key: String,
+    after: Instant,
+    ignore_ready: bool,
+}
+
 impl Library {
+    pub(super) fn arm_next(&self, generation: u64, item: &Value, media: &Value, ignore_ready: bool) {
+        if item["local"] == true || item["direct"] == true || item["live"] == true
+            || media["cached"] == true || media["live"] == true
+            || !["combinedUrl", "videoUrl", "audioUrl"].iter()
+                .any(|field| media[*field].as_str().and_then(queue::web_url).is_some())
+        {
+            return;
+        }
+        let (Some(id), Some(url)) = (item["id"].as_str(), item["sourceUrl"].as_str()) else { return };
+        let key = cache::key(url);
+        let earliest = Instant::now() + Duration::from_secs(30);
+        let after = self.0.cache.lock().unwrap().resolved.get(&key)
+            .map_or(earliest, |(until, _)| (*until).max(earliest));
+        let mut slot = self.0.next_watch.lock().unwrap();
+        if generation == self.0.next_generation.load(Ordering::Acquire) {
+            *slot = Some(NextWatch { generation, id: id.into(), key, after, ignore_ready });
+        }
+    }
+
+    /// One cancellable change to a previously returned online successor. A
+    /// local/cache hit is terminal. A renewed URL arms exactly one further
+    /// wait. Subscribing before checking disk state closes the completion race.
+    pub async fn watch_next(&self, id: &str) -> Result<Option<Value>> {
+        let mut events = self.subscribe();
+        let mut watch = {
+            let mut slot = self.0.next_watch.lock().unwrap();
+            if slot.as_ref().is_none_or(|watch| watch.id != id) { return Ok(None); }
+            slot.take().unwrap()
+        };
+        let snap = self.snapshot();
+        loop {
+            if watch.generation != self.0.next_generation.load(Ordering::Acquire)
+                || !snap.same_play_order(&self.snapshot())
+            {
+                return Ok(None);
+            }
+            let ready = self.0.cache.lock().unwrap().disk.ready.contains(&watch.key);
+            if !ready { watch.ignore_ready = false; }
+            let renew = Instant::now() >= watch.after;
+            if renew || (ready && !watch.ignore_ready) {
+                let current = self.snapshot();
+                let item = current.item(id)?;
+                let media = self.resolve_item(&current, item.clone()).await?;
+                if watch.generation != self.0.next_generation.load(Ordering::Acquire)
+                    || !snap.same_play_order(&self.snapshot())
+                {
+                    return Ok(None);
+                }
+                if media["cached"] == true { return Ok(Some(media)); }
+                // The scan may have seen a file which disappeared or failed
+                // its probe. Never spin on that stale ready bit.
+                watch.ignore_ready = true;
+                if renew {
+                    self.arm_next(watch.generation, &item, &media, ready);
+                    return Ok(Some(media));
+                }
+            }
+            tokio::select! {
+                _ = tokio::time::sleep_until(watch.after.into()) => {}
+                result = events.recv() => {
+                    if matches!(result, Err(tokio::sync::broadcast::error::RecvError::Closed)) {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+    }
+
     pub(super) fn stop_prefetch(&self) {
         self.0.warm_generation.fetch_add(1, Ordering::Relaxed);
         let mut stop = self.0.warm_stop.lock().unwrap();
@@ -33,7 +109,7 @@ impl Library {
             let protected = state.lock().unwrap().protected();
             let disk = tokio::task::spawn_blocking(move ||
                 cache::scan(root, &snap.config, &snap.queue, &protected, clear)).await?;
-            state.lock().unwrap().disk = disk;
+            state.lock().unwrap().set_disk(disk);
             let _ = events.send(());
             Ok(())
         }
@@ -98,7 +174,7 @@ impl Library {
                     {
                         continue;
                     }
-                    cache.downloading.insert(key.clone(), item["id"].as_str().unwrap_or_default().to_owned());
+                    cache.begin(&key, item["id"].as_str().unwrap_or_default().to_owned());
                     cache.playing.is_some()
                 };
                 let job = cache::Job { key: key.clone(), state: state.clone(), events: events.clone() };
@@ -261,19 +337,25 @@ impl Library {
         if let Some(path) = self.0.cache.lock().unwrap().playing_item.as_ref()
             .and_then(|row| row["sourceUrl"].as_str())
         {
-            pending.remove(Path::new(path));
+            let playing = storage::file_key(Path::new(path));
+            pending.retain(|file| storage::file_key(file) != playing);
         }
         if pending.is_empty() { return; }
         for delay in [0, 60, 150, 300, 600] {
             if delay != 0 { sleep(Duration::from_millis(delay)).await; }
             let result = self.change(move |store| {
+                store.lists.recovery.protect_uploads(&mut pending)?;
+                if pending.is_empty() { return Ok(pending); }
+                let mut references = pending.iter()
+                    .map(|file| storage::file_key(file)).collect::<HashSet<_>>();
                 store.lists.visit_sources(|row| {
-                    if row["local"] == true && let Some(path) = row["sourceUrl"].as_str() {
-                        pending.remove(Path::new(path));
+                    if !references.is_empty() && row["local"] == true && let Some(path) = row["sourceUrl"].as_str() {
+                        references.remove(&storage::file_key(Path::new(path)));
                     }
                 })?;
+                pending.retain(|file| references.contains(&storage::file_key(file)));
                 let folder = store.layout.data.join("uploads");
-                if folder.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                if storage::ordinary_dir(&folder) {
                     pending.retain(|file| {
                         file.symlink_metadata().is_ok_and(|m| m.is_file()) && std::fs::remove_file(file).is_err()
                     });

@@ -297,7 +297,7 @@ pub(super) fn media_source(media: &Value) -> Option<String> {
     ["combinedUrl", "videoUrl", "audioUrl"].iter().find_map(|key| source(media, key))
 }
 
-fn input(args: &mut Vec<String>, media: &Value, path: &str, position: f64, hw: bool) -> Result<()> {
+pub(super) fn input(args: &mut Vec<String>, media: &Value, path: &str, position: f64, hw: bool) -> Result<()> {
     ensure!(!path.is_empty() && !path.contains('\0'), "Пустой или недопустимый источник.");
     let remote = path.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://"))
         || path.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://"));

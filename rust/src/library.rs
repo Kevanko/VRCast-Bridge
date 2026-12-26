@@ -127,7 +127,7 @@ struct Snapshot {
     public_config: Value,
     collections: Value,
     queue: Arc<Vec<Value>>,
-    keys: Arc<Vec<(String, Option<String>)>>,
+    keys: Arc<cache::QueueKeys>,
 }
 
 impl Snapshot {
@@ -159,6 +159,8 @@ struct Shared {
     pending: Mutex<Option<sources::Pending>>,
     inspecting: Semaphore,
     resolving: [AsyncMutex<()>; 32],
+    next_watch: Mutex<Option<workers::NextWatch>>,
+    next_generation: AtomicU64,
     cache: Arc<Mutex<cache::State>>,
     scan: Arc<AsyncMutex<()>>,
     upload: AsyncMutex<()>,
@@ -205,6 +207,7 @@ impl Library {
             pending: Mutex::new(None), cache: Arc::new(Mutex::new(cache::State::default())),
             inspecting: Semaphore::new(2),
             resolving: std::array::from_fn(|_| AsyncMutex::new(())),
+            next_watch: Mutex::new(None), next_generation: AtomicU64::new(0),
             scan: Arc::new(AsyncMutex::new(())), upload: AsyncMutex::new(()),
             probe: Arc::new(AsyncMutex::new(())), download: Arc::new(AsyncMutex::new(())),
             broadcasting: AtomicBool::new(false),
@@ -302,7 +305,7 @@ impl Library {
 
     fn summary(&self, snap: &Snapshot) -> Value {
         let (disk, cache) = {
-            let state = self.0.cache.lock().unwrap();
+            let mut state = self.0.cache.lock().unwrap();
             (state.disk.free_space(), state.status(&self.0.layout, &snap.config, &snap.keys))
         };
         let mut status = json!({"toolDownloads": {}});
@@ -626,6 +629,8 @@ impl Library {
     /// Automatic progression is cancellable by dropping this future. No probe
     /// is detached, and a manual selection can still retry a failed source.
     pub async fn resolve_next(&self, current: &str) -> Result<Option<(String, Value)>> {
+        let generation = self.0.next_generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        self.0.next_watch.lock().unwrap().take();
         let snap = self.snapshot();
         let mut attempted = std::collections::HashSet::new();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
@@ -639,6 +644,7 @@ impl Library {
                 .await.context("Истекло время поиска доступного ролика.")?;
             if let Ok(media) = result {
                 ensure!(snap.same_play_order(&self.snapshot()), "Очередь уже изменилась.");
+                self.arm_next(generation, item, &media, false);
                 return Ok(Some((id.to_owned(), media)));
             }
         }

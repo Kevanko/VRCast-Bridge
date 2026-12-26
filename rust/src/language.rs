@@ -1,0 +1,105 @@
+//! Same translation data and fallback ordering as the published desktop.
+use serde::Deserialize;
+use std::{borrow::Cow,collections::HashMap,sync::LazyLock};
+include!(concat!(env!("OUT_DIR"),"/translations.rs"));
+
+#[derive(Deserialize)]
+struct Dictionary{
+    exact:HashMap<String,String>,
+    patterns:Vec<(String,String)>,
+}
+
+struct Messages{
+    exact:HashMap<String,String>,
+    templates:Vec<(Vec<String>,String)>,
+}
+
+static EN:LazyLock<Messages>=LazyLock::new(||{
+    let source=include_str!(concat!(env!("OUT_DIR"),"/english.json"));
+    let Dictionary{mut exact,patterns}=serde_json::from_str(source).expect("translation table");
+    exact.extend(ADDITIONS.iter().map(|(k,v)|(k.to_string(),v.to_string())));
+    let templates=patterns.into_iter().map(|(ru,en)|(ru.split("{}").map(str::to_owned).collect(),en)).collect();
+    Messages{exact,templates}
+});
+
+fn russian_locale(locale:&str)->bool{
+    let base=locale.split(['-','_','.']).next().unwrap_or("");
+    ["ru","uk","be","kk"].iter().any(|key|base.eq_ignore_ascii_case(key))
+}
+
+pub fn english(value:&str)->bool{
+    static AUTO:LazyLock<bool>=LazyLock::new(||!russian_locale(&sys_locale::get_locale().unwrap_or_else(||"ru".into())));
+    match value{"en"=>true,"ru"=>false,_=>*AUTO}
+}
+
+fn lookup<'a>(text:&'a str,level:usize)->Cow<'a,str>{
+    if text.is_ascii() || !text.chars().any(|c|matches!(c,'А'..='я'|'Ё'|'ё')){return Cow::Borrowed(text);}
+    let trimmed=text.trim();
+    if trimmed.len()!=text.len(){
+        let core=lookup(trimmed,level);
+        return if core==trimmed{Cow::Borrowed(text)}else{Cow::Owned(text.replacen(trimmed,&core,1))};
+    }
+    if let Some(value)=EN.exact.get(trimmed){return Cow::Borrowed(value);}
+    if level>2{return Cow::Borrowed(text);}
+    let part=|s|lookup(s,level+1);
+    if text.contains('\n'){
+        return Cow::Owned(text.split('\n').map(part).collect::<Vec<_>>().join("\n"));
+    }
+    if let Some(base)=text.strip_suffix(['·','—',':']){
+        return Cow::Owned(format!("{}{}",part(base),&text[base.len()..]));
+    }
+    for (parts,pattern) in &EN.templates{
+        if parts.len()<2{continue;}
+        let Some(middle)=text.strip_prefix(parts[0].as_str())
+            .and_then(|s|s.strip_suffix(parts.last().unwrap().as_str()))else{continue;};
+        let mut rest=middle;
+        let mut slots=Vec::with_capacity(parts.len()-1);
+        for fixed in &parts[1..parts.len()-1]{
+            let Some((value,tail))=rest.split_once(fixed.as_str())else{break;};
+            slots.push(value);
+            rest=tail;
+        }
+        if slots.len()+2!=parts.len(){continue;}
+        slots.push(rest);
+        let mut output=String::new();
+        let mut holes=slots.into_iter();
+        for (i,piece) in pattern.split("{}").enumerate(){
+            if i!=0{output.push_str(&part(holes.next().unwrap_or("")));}
+            output.push_str(piece);
+        }
+        return Cow::Owned(output);
+    }
+    if text.contains(" · "){
+        return Cow::Owned(text.split(" · ").map(part).collect::<Vec<_>>().join(" · "));
+    }
+    if let Some((n,label))=text.split_once(' ') && n.bytes().any(|b|b.is_ascii_digit())
+        && n.chars().all(|c|c.is_ascii_digit()||matches!(c,','|'.'|'≥'|'≈'|'~'))
+        && let Some(unit)=EN.exact.get(label){
+        return Cow::Owned(format!("{n} {unit}"));
+    }
+    Cow::Borrowed(text)
+}
+
+pub fn translate(text:&str,enabled:bool)->Cow<'_,str>{
+    if enabled{lookup(text,0)}else{Cow::Borrowed(text)}
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn original_labels_templates_and_locale_selection(){
+        for lang in ["ru","RU-ru","uk_UA","be-BY","kk-KZ"]{assert!(russian_locale(lang));}
+        assert!(!russian_locale("en-US"));
+        assert!(!russian_locale("russian"));
+        assert!(english("en"));
+        assert!(!english("ru"));
+        assert_eq!(translate("Доступ с телефона",true),"Phone access");
+        assert_eq!(translate(" Доступ с телефона ",true)," Phone access ");
+        assert_eq!(translate("14 МБ",true),"14 MB");
+        assert_eq!(translate("14 МБ",false),"14 МБ");
+        assert_eq!(translate("Имя файла 13579.mkv",true),"Имя файла 13579.mkv");
+        assert_eq!(translate("720p · 30 к/с",true),"720p · 30 fps");
+        assert!(EN.exact.len()>200 && EN.templates.len()>10);
+    }
+}

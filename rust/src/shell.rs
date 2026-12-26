@@ -36,6 +36,7 @@ impl Bridge {
     pub fn compose(&mut self,window:&Window)->Frame{
         let ui=&self.ui;
         let mut f=Frame::new(window,&ui.prefs.theme,&ui.prefs.font,ui.prefs.scale);
+        f.english=crate::language::english(&ui.prefs.lang);
         f.hover=ui.hover.clone();f.focus=ui.focus.clone();f.pressed=ui.pressed.clone();f.keyboard=ui.keyboard;
         let (w,h)=(f.window.w,f.window.h);
         let mut l=Layout::new(w,h,0.);
