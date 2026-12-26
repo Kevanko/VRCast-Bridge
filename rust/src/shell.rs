@@ -47,7 +47,11 @@ impl Bridge {
             let lines=f.wrapped(HINT,width,12.,400.).len() as f32;
             (24.+lines*16.).max(44.)+if l.short{26.}else{34.}
         }else if ui.tab==Tab::Screen{
-            if l.short{70.}else{78.}
+            let pad=if f.theme=="stage"{10.}else if l.short{34.}else{42.};
+            let (sub,_,highlight,refresh)=self.screen_description(&f);
+            let width=l.toolbar.w-pad-92.-highlight-refresh;
+            let lines=f.wrapped(&sub,width,12.,400.).len() as f32;
+            (24.+lines*16.).max(44.)+if l.short{26.}else{34.}
         }else if ui.transport(){
             if l.short{96.}else{108.}
         }else{0.};
@@ -485,6 +489,17 @@ impl Bridge {
         f.palette=p;
     }
 
+    fn screen_description(&self,f:&Frame)->(String,&'static str,f32,f32){
+        let window=self.ui.config()["captureMode"]=="window";
+        let (_,audio)=self.capture_labels();
+        let sub=if window{format!("{audio} · чужие окна поверх него в кадр не попадут")}else{audio.to_string()};
+        let label=if window{"Подсветить окно"}else{"Подсветить"};
+        let default=!f.english && f.font=="Golos Text" && f.scale==1.;
+        let highlight=if default{if window{166.}else{131.}}else{54.+f.measure(label,13.,500.)};
+        let refresh=if default{151.}else{54.+f.measure("Обновить кадр",13.,500.)};
+        (sub,label,highlight,refresh)
+    }
+
     fn deck_content(&self,f:&mut Frame,l:Layout){
         let p=f.palette;
         let r=l.deck.inset(if f.theme=="stage"{5.}else if l.short{17.}else{21.},if l.short{13.}else{17.});
@@ -495,15 +510,21 @@ impl Bridge {
         f.fill(tile,10.,p.raise);
         f.icon(tile,if screen{"display"}else{"link"},20.,p.accent_strong);
         let help=help_width(f);
-        let copy=r.skip(60.).trim(if screen{314.}else{help+64.});
         if screen{
-            let (title,sub)=self.capture_labels();
-            f.mark("deck-copy",copy.centered(copy.w,40.));
-            f.text(copy.row(copy.h/2.-20.,20.),&title,15.,600.,p.text);
-            f.text(copy.row(copy.h/2.+4.,16.),sub,12.,400.,p.muted);
-            f.button("highlightSource",r.col(r.w-298.,131.).centered(131.,36.),"target","Подсветить",Button::Normal,true,"");
-            f.button("refreshPreview",r.end(151.).centered(151.,36.),"refresh","Обновить кадр",Button::Normal,true,"");
+            let (title,_)=self.capture_labels();
+            let (sub,label,highlight,refresh)=self.screen_description(f);
+            let copy=r.skip(60.).trim(highlight+refresh+32.);
+            let height=f.wrapped(&sub,copy.w,12.,400.).len() as f32*16.;
+            let text=copy.centered(copy.w,24.+height);
+            f.mark("deck-copy",text);
+            f.mark("captureTitle",text.row(0.,20.));
+            f.text(text.row(0.,20.),&title,15.,600.,p.text);
+            f.mark("captureSub",text.row(24.,height));
+            f.paragraph(text.row(24.,height),&sub,12.,400.,16.,p.muted,false);
+            f.button("highlightSource",r.trim(refresh+16.).end(highlight).centered(highlight,36.),"target",label,Button::Normal,true,"");
+            f.button("refreshPreview",r.end(refresh).centered(refresh,36.),"refresh","Обновить кадр",Button::Normal,true,"");
         }else{
+            let copy=r.skip(60.).trim(help+64.);
             let lines=f.wrapped(HINT,copy.w,12.,400.).len() as f32;
             let text=copy.centered(copy.w,24.+16.*lines);
             f.mark("deck-copy",text);

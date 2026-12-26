@@ -250,13 +250,20 @@ def run():
         for _ in range(16):
             app.key('Tab')
             frame = app.frame()
-            if frame['focus']=='tunnelProviderSelect':
+            if frame['focus']=='netAdvancedSummary':
                 break
-        assert frame['focus']=='tunnelProviderSelect', frame['focus']
-        _, y, _, h = frame['rects']['tunnelProviderSelect']
+        assert frame['focus']=='netAdvancedSummary', frame['focus']
+        _, y, _, h = frame['rects']['netAdvancedSummary']
         _, top, _, height = frame['rects']['settingsBody']
         assert top <= y and y+h <= top+height
-        assert y < start['rects']['tunnelProviderSelect'][1]
+        assert y < start['rects']['netAdvancedSummary'][1]
+        assert 'tunnelProviderSelect' not in frame['rects']
+        app.key('Return')
+        app.wait('advanced network options',lambda f,s:'tunnelProviderSelect' in f['rects'])
+        app.key('Tab')
+        frame=app.wait('reach service selector',lambda f,s:f['focus']=='tunnelProviderSelect')
+        _, y, _, h = frame['rects']['tunnelProviderSelect']
+        assert top <= y and y+h <= top+height
         print('passed tab into previously clipped settings',flush=True)
         app.click('setNet')
         app.click('addServerCancel')
