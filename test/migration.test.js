@@ -7,7 +7,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { randomInt } from 'node:crypto';
 import { tmpdir } from 'node:os';
@@ -340,7 +340,12 @@ test('откат на предыдущую версию новой раскла�
     assert.match(log, /FAKE-SERVER/);
     assert.ok(existsSync(join(layout.data, 'version-ready')), 'готовность только после ответа с версией');
     const tools = readFileSync(join(layout.data, 'version-ready'), 'utf8');
-    assert.ok(tools === join(layout.program, 'tools'), 'сервер предыдущей версии получает папку tools рядом с программой');
+    // .NET может развернуть короткое имя TEMP (8.3). Сверяем существующие
+    // каталоги и проверяем файл именно по пути, переданному серверу.
+    assert.ok(tools && existsSync(tools), 'сервер предыдущей версии получил доступную папку tools');
+    assert.ok(realpathSync.native(tools) === realpathSync.native(join(layout.program, 'tools')),
+      'сервер предыдущей версии получает папку tools рядом с программой');
+    assert.equal(readFileSync(join(tools, 'pinggy.exe'), 'utf8'), 'legacy pinggy.exe');
     assert.equal(readFileSync(join(layout.program, 'current.txt'), 'utf8').trim(), '0.0.1', 'current остался на рабочей версии');
     assert.ok(existsSync(join(layout.program, 'app', '0.0.1')));
   } finally { layout.cleanup(); }

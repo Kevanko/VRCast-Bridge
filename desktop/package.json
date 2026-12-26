@@ -1,6 +1,6 @@
 {
   "name": "vrcast-bridge",
-  "version": "0.62.5",
+  "version": "0.62.6",
   "private": true,
   "description": "Оболочка VRCast Bridge для Linux (окно, трей, диалоги)",
   "main": "main.js",

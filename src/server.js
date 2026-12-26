@@ -32,7 +32,7 @@ import { buildReport, parseLines } from './report.js';
 import { IS_LINUX, IS_WIN, dataDir, exe, listAudioLinux, listMonitorsX11, listWindowsX11, pulseSource, screenInput, toolSources, which } from './platform.js';
 
 // VRCAST_TEST_VERSION — только для тестов обновления: программа «старой» версии.
-const APP_VERSION = process.env.VRCAST_TEST_VERSION || '0.62.5';
+const APP_VERSION = process.env.VRCAST_TEST_VERSION || '0.62.6';
 
 // Свободное место проверяем редко и в фоне: на полном диске ffmpeg не может
 // дописывать сегменты, эфир встаёт рывками, а причина ниоткуда не видна.
