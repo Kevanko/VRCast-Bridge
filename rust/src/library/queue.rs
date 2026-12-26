@@ -136,6 +136,10 @@ pub(super) fn valid_loop(value: &Value) -> bool {
 }
 
 pub(super) fn normalize(raw: &Value, fresh: bool) -> Option<Value> {
+    normalize_item(raw, fresh, &mut super::storage::DriveKinds::default())
+}
+
+fn normalize_item(raw: &Value, fresh: bool, drives: &mut super::storage::DriveKinds) -> Option<Value> {
     let source = raw["sourceUrl"].as_str()?.trim();
     if source.is_empty() || source.contains('\0') {
         return None;
@@ -145,7 +149,7 @@ pub(super) fn normalize(raw: &Value, fresh: bool) -> Option<Value> {
         let path = local_path(source)?;
         // A sleeping network share can block stat() for tens of seconds
         // per row. Only reconnect on an explicit playback request.
-        let missing = if super::storage::network_path(&path) {
+        let missing = if drives.network(&path) {
             raw["missing"] == true
         } else {
             match path.metadata() {
@@ -218,8 +222,9 @@ pub(super) fn normalize(raw: &Value, fresh: bool) -> Option<Value> {
 /// replacement is ready, rather than holding two complete 10k-item lists.
 pub(super) fn restore_owned(mut rows: Vec<Value>) -> Vec<Value> {
     let mut seen = HashSet::with_capacity(rows.len());
+    let mut drives = super::storage::DriveKinds::default();
     rows.retain_mut(|raw| {
-        let Some(mut item) = normalize(raw, false) else { return false; };
+        let Some(mut item) = normalize_item(raw, false, &mut drives) else { return false; };
         if !seen.insert(item["id"].as_str().unwrap_or_default().to_owned()) {
             item["id"] = json!(id());
         }
@@ -231,11 +236,12 @@ pub(super) fn restore_owned(mut rows: Vec<Value>) -> Vec<Value> {
 
 pub(super) fn normalize_list(items: &[Value], fresh: bool) -> Vec<Value> {
     let mut seen = HashSet::new();
+    let mut drives = super::storage::DriveKinds::default();
     // Untrusted imports stop once the first overflow is known. Existing
     // profiles from versions without a limit retain every valid entry.
     let limit = if fresh { MAX_ITEMS + 1 } else { usize::MAX };
     items.iter().filter_map(|raw| {
-        let mut item = normalize(raw, fresh)?;
+        let mut item = normalize_item(raw, fresh, &mut drives)?;
         if !seen.insert(item["id"].as_str()?.to_owned()) {
             item["id"] = json!(id());
         }

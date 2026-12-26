@@ -289,6 +289,8 @@ impl Outputs {
             json!({
                 "live":stats.live, "pushing":stats.pushing, "channelRejected":stats.rejected,
                 "configured":self.remote.is_some(), "channel":channel, "url":play_url, "error":stats.error, "bindAddress":bind,
+                "sourceAddress":stats.source_address.map(|ip|ip.to_string()).unwrap_or_default(),
+                "tunPeer":stats.tun_peer,
                 "reconnects":stats.reconnects,
             })
         } else { Value::Null };

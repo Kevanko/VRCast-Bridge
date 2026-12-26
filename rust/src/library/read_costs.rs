@@ -142,11 +142,25 @@ fn measure(name: &str, lists: usize, rows: usize) -> Result<()> {
     })?;
     let (full, response) = timed(|| library.status())?;
     ensure!(full["queue"].as_array().unwrap().len() == rows);
+    drop(full);
+    // Simulate an already indexed queue. No synthetic movie files or calls
+    // to third-party services are required to measure this event hot path.
+    let mut disk = super::cache::Disk::default();
+    disk.ready = library.snapshot().keys.iter().filter_map(|row| row.1.clone()).collect();
+    library.0.cache.lock().unwrap().set_disk(disk);
+    ensure!(library.display_summary()["cache"]["ready"] == rows);
+    let (_, display) = timed(|| {
+        for _ in 0..100 { black_box(library.display_summary()); }
+    })?;
+    let (_, ready_ids) = timed(|| {
+        for _ in 0..100 { black_box(library.status_summary()); }
+    })?;
     println!("VRCAST_LIBRARY_PROFILE {}", json!({
         "name":name,"os":std::env::consts::OS,"debug":cfg!(debug_assertions),
         "lists":lists, "rows":rows, "fixture_bytes":bytes, "base_kib":baseline, "open":open, "first":first,
         "handles_100000":handles, "get_1000":requests, "recompute_20":recompute,
-        "summary_100":summaries, "full_status_1":response
+        "summary_100":summaries, "full_status_1":response,
+        "sim_ready_display_100":display, "sim_ready_public_100":ready_ids
     }));
     library.shutdown();
     Ok(())

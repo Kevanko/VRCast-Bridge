@@ -271,6 +271,7 @@ pub(super) async fn request(opts: &Options, view: &Snapshot, method: &str, path:
 #[derive(Default)]
 pub(super) struct Capacity {
     current: u32,
+    vpn: bool,
     at: i64,
     error: String,
     running: bool,
@@ -281,12 +282,13 @@ impl Capacity {
 
     pub fn cancel(&mut self) { self.running = false; }
 
-    pub fn finish(&mut self, result: Result<u32>) {
+    pub fn finish(&mut self, result: Result<u32>, vpn: bool) {
         self.running = false;
         self.at = now_ms();
         match result {
             Ok(kbps) => {
                 self.current = kbps;
+                self.vpn = vpn;
                 self.error.clear();
             }
             Err(err) => self.error = err.to_string(),
@@ -294,7 +296,7 @@ impl Capacity {
     }
 
     fn capacity(&self, server: &Value, vpn: bool) -> u32 {
-        if self.current != 0 { self.current }
+        if self.current != 0 && self.vpn == vpn { self.current }
         else { number(&server["channelKbps"][if vpn { "vpn" } else { "direct" }]) }
     }
 
@@ -309,7 +311,8 @@ impl Capacity {
     pub fn public(&self, server: Option<&Value>, vpn: bool) -> Value {
         let kbps = server.map_or(0, |item| self.capacity(item, vpn));
         let test = if server.is_some() {
-            json!({"running":self.running, "kbps":self.current, "at":self.at, "error":self.error})
+            let current = if self.vpn == vpn { self.current } else { 0 };
+            json!({"running":self.running, "kbps":current, "at":self.at, "error":self.error})
         } else { Value::Null };
         json!({"remoteCapacityKbps":kbps, "remoteBudgetKbps":self.budget(server, vpn), "remoteSpeedTest":test})
     }

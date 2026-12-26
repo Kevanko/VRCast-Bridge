@@ -16,6 +16,29 @@ fn profile_library_read_costs() -> Result<()> {
 }
 
 #[test]
+fn display_summary_omits_only_per_item_ready_ids_and_does_not_change_public_cache_status() {
+    let dir = fixture();
+    profile(&dir, "queue.json", json!([row(1),row(2),row(3)]));
+    let lib = open(&dir);
+    let snap = lib.snapshot();
+    let mut disk = cache::Disk::default();
+    disk.ready = snap.keys.iter().filter_map(|row| row.1.clone()).collect();
+    let transfer = snap.keys[1].1.as_deref().unwrap();
+    {
+        let mut state = lib.0.cache.lock().unwrap();
+        state.set_disk(disk);
+        state.begin(transfer, "id-2".into());
+    }
+    let mut expected = lib.status_summary();
+    assert_eq!(expected["cache"]["readyIds"], json!(["id-1","id-3"]));
+    assert_eq!(expected["cache"]["downloading"], json!(["id-2"]));
+    assert_eq!(expected["cache"]["ready"], 2);
+    expected["cache"].as_object_mut().unwrap().remove("readyIds");
+    for _ in 0..10 { assert_eq!(lib.display_summary(), expected); }
+    assert_eq!(lib.status()["cache"]["readyIds"], json!(["id-1","id-3"]));
+}
+
+#[test]
 fn opening_a_large_collection_view_takes_no_writer_and_reuses_all_rows() {
     use futures_util::FutureExt;
     let dir = fixture();
@@ -36,6 +59,47 @@ fn opening_a_large_collection_view_takes_no_writer_and_reuses_all_rows() {
         assert_eq!(&response, catalog.as_ref());
         assert!(response.get("queue").is_none());
     }
+}
+
+#[tokio::test]
+async fn inactive_summary_preserves_unknown_fields_when_an_old_list_is_activated_and_saved() {
+    let dir = fixture();
+    fs::create_dir(dir.path().join("collections")).unwrap();
+    let first = storage::id();
+    let other = storage::id();
+    profile(&dir, "collections/index.json", json!({"active":first,"order":[first,other]}));
+    profile(&dir, &format!("collections/{first}.json"), json!({"id":first,"name":"First","items":[]}));
+    let saved = json!({
+        "id":other,"name":"Other","future":{"display":"keep"},"loopMode":"one",
+        "updatedAt":"2026-01-15T12:11:35.000Z",
+        "items":[
+            {"sourceUrl":"   ","duration":700,"thumbnail":"https://example.invalid/ignore.png"},
+            {"id":"a","sourceUrl":"https://example.invalid/one.mp4","direct":true,
+             "duration":"5.4","thumbnail":"/thumbs/gone.png","extension":{"profile":"keep"}},
+            {"id":"b","sourceUrl":"https://example.invalid/two.mp4","direct":true,
+             "duration":4.3,"thumbnail":"https://example.invalid/valid.webp","audioTracks":[{"lang":"eng"}]}
+        ]
+    });
+    let path = dir.path().join(format!("collections/{other}.json"));
+    let mut bytes = vec![0xef,0xbb,0xbf];
+    bytes.extend(serde_json::to_vec_pretty(&saved).unwrap());
+    fs::write(&path, &bytes).unwrap();
+    let lib = open(&dir);
+    let catalog = lib.collections_view();
+    assert_eq!(catalog["collections"][1], json!({
+        "id":other,"name":"Other","count":2,"durationSec":10,
+        "cover":"https://example.invalid/valid.webp","updatedAt":"2026-01-15T12:11:35.000Z"
+    }));
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    call(&lib, "POST", &format!("/api/collections/{other}/activate"), Value::Null).await;
+    assert_eq!(lib.config()["loopMode"], "one");
+    assert_eq!(lib.queue().len(), 2);
+    assert_eq!(lib.queue()[1]["audioTracks"][0]["lang"], "eng");
+    assert!(lib.queue()[0].get("extension").is_none());
+    call(&lib, "POST", "/api/queue/move", json!({"id":"a","to":1})).await;
+    let written = disk_value(&path);
+    assert_eq!(written["future"], saved["future"]);
+    assert_eq!(written["items"][1]["extension"], saved["items"][1]["extension"]);
 }
 
 #[tokio::test]
@@ -1655,6 +1719,50 @@ fn public_metadata_never_leaks_signed_streams_or_replaces_user_fields() {
     let saved = json!({"title":"My custom title", "duration":60, "thumbnail":"https://img.example.org/custom.png",
         "hasVideo":true,"hasAudio":true});
     assert!(sources::supplement(&saved, &data).is_empty());
+}
+
+#[test]
+fn cache_scan_observes_cancellation_before_purging_or_moving_any_owned_files() {
+    let root = fixture();
+    let id = storage::id();
+    let old = root.path().join(&id);
+    fs::create_dir(&old).unwrap();
+    fs::write(old.join("source.mp4"), [4u8; 2048]).unwrap();
+    let mut entry = row(9);
+    entry["id"] = json!(id);
+    cache::scan_active(root.path().to_owned(), &json!({}), &[entry], |_| false, true, || true);
+    assert!(old.join("source.mp4").is_file());
+}
+
+#[tokio::test]
+async fn redundant_cache_scans_release_old_snapshots_and_publish_only_the_latest_scan() {
+    let root = fixture();
+    profile(&root, "queue.json", json!([row(1)]));
+    let data = root.path().to_owned();
+    let lib = std::thread::spawn(move || Library::open(data.clone(), data.join("tools")).unwrap()).join().unwrap();
+    let snapshot = lib.snapshot();
+    let mut changes = lib.subscribe();
+    let references = Arc::strong_count(&snapshot);
+    let slot = lib.0.scan.lock().await;
+    let stale = lib.refresh_storage(false);
+    let latest = lib.refresh_storage(false);
+    assert_eq!(Arc::strong_count(&snapshot), references);
+    tokio::time::timeout(Duration::from_secs(1), stale).await.unwrap().unwrap();
+    assert!(changes.try_recv().is_err());
+    drop(slot);
+    latest.await.unwrap();
+    assert!(changes.try_recv().is_ok());
+    assert!(changes.try_recv().is_err());
+    let key = cache::key(snapshot.queue[0]["sourceUrl"].as_str().unwrap());
+    let dir = root.path().join("media-cache").join(&key);
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("source.mp4"), [42u8;2048]).unwrap();
+    let explicit = lib.refresh_storage(true);
+    let after = lib.refresh_storage(false);
+    explicit.await.unwrap();
+    assert!(!dir.join("source.mp4").exists());
+    after.await.unwrap();
+    assert!(!lib.0.cache.lock().unwrap().disk.ready.contains(&key));
 }
 
 #[test]

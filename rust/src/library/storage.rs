@@ -193,6 +193,31 @@ impl Layout {
     }
 }
 
+/// Cache drive kinds only for a single list scan. A later manual retry must
+/// observe a remapped drive, while 10k rows on D: need one DOS lookup.
+#[derive(Default)]
+pub(super) struct DriveKinds {
+    #[cfg(windows)]
+    letters: [Option<bool>; 26],
+}
+
+impl DriveKinds {
+    pub fn network(&mut self, path: &Path) -> bool {
+        #[cfg(windows)]
+        {
+            use std::path::{Component, Prefix};
+            if let Some(Component::Prefix(prefix)) = path.components().next()
+                && let Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) = prefix.kind()
+                && letter.is_ascii_alphabetic()
+            {
+                let i = (letter.to_ascii_uppercase() - b'A') as usize;
+                return *self.letters[i].get_or_insert_with(|| network_path(path));
+            }
+        }
+        network_path(path)
+    }
+}
+
 pub(super) fn network_path(path: &Path) -> bool {
     #[cfg(windows)]
     {

@@ -87,6 +87,7 @@ pub(super) type QueueKeys = Vec<(String, Option<String>)>;
 struct CacheView {
     keys: Weak<QueueKeys>,
     value: Value,
+    ready: Vec<usize>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -146,29 +147,39 @@ impl State {
     }
 
     pub fn status(&mut self, layout: &Layout, config: &Value, queue: &Arc<QueueKeys>) -> Value {
-        if let Some(view) = &self.view
-            && view.keys.as_ptr() == Arc::as_ptr(queue)
-            && view.value["root"] == config["cacheRoot"] && view.value["limitGb"] == config["cacheLimitGb"]
-        {
-            return view.value.clone();
+        let view = self.refresh_view(layout, config, queue);
+        let mut result = view.value.clone();
+        result["readyIds"] = Value::Array(view.ready.iter().map(|&index| Value::String(queue[index].0.clone())).collect());
+        result
+    }
+
+    pub fn display(&mut self, layout: &Layout, config: &Value, queue: &Arc<QueueKeys>) -> Value {
+        self.refresh_view(layout, config, queue).value.clone()
+    }
+
+    fn refresh_view(&mut self, layout: &Layout, config: &Value, queue: &Arc<QueueKeys>) -> &CacheView {
+        if self.view.as_ref().is_some_and(|view| {
+            view.keys.as_ptr() == Arc::as_ptr(queue)
+                && view.value["root"] == config["cacheRoot"] && view.value["limitGb"] == config["cacheLimitGb"]
+        }) {
+            return self.view.as_ref().unwrap();
         }
         let mut local = 0;
         let mut ready = Vec::new();
-        for (id, key) in queue.iter() {
+        for (index, (_, key)) in queue.iter().enumerate() {
             match key {
                 None => local += 1,
-                Some(key) if self.disk.ready.contains(key) && !self.downloading.contains_key(key) => ready.push(id),
+                Some(key) if self.disk.ready.contains(key) && !self.downloading.contains_key(key) => ready.push(index),
                 _ => {}
             }
         }
         let value = json!({
             "root": config["cacheRoot"], "path": layout.cache(config), "drives": self.disk.drives,
             "sizeMb": self.disk.size.div_ceil(MIB), "limitGb": config["cacheLimitGb"],
-            "ready": ready.len() + local, "readyIds": ready, "total": queue.len(),
+            "ready": ready.len() + local, "total": queue.len(),
             "downloading": self.downloading.values().collect::<Vec<_>>()
         });
-        self.view = Some(CacheView { keys: Arc::downgrade(queue), value: value.clone() });
-        value
+        self.view.insert(CacheView { keys: Arc::downgrade(queue), value, ready })
     }
 
     pub fn failed(&mut self, key: &str) {
@@ -394,25 +405,62 @@ fn prefetch_kib(config: &Value) -> u64 {
     (kbps.saturating_mul(1000) / 4096).clamp(360, 2000)
 }
 
+enum Destination {
+    Existing(PathBuf),
+    New(PathBuf, tempfile::TempDir, u64),
+}
+
+fn destination(root: &Path, key: &str, config: &Value) -> Result<Destination> {
+    ensure!(valid_key(key), "Неверный ключ кеша.");
+    let dir = root.join(key);
+    fs::create_dir_all(root)?;
+    ensure!(ordinary_dir(root), "Некорректная папка кеша.");
+    fs::create_dir_all(&dir)?;
+    ensure!(ordinary_dir(&dir), "Некорректная папка кеша.");
+    // A background index can be stale during startup or a drive switch.
+    // Consult the real destination before spending bandwidth or replacing
+    // any bytes. Files managed by an older version stay available offline.
+    if let Some(path) = checked_media_path(root, key) { return Ok(Destination::Existing(path)); }
+    let out = dir.join("source.mp4");
+    super::storage::check_file(&out)?;
+    ensure!(!out.try_exists()?, "Файл кеша уже существует.");
+    let free = fs2::available_space(&dir)?;
+    // Audio, video and the remuxed file coexist during post-processing.
+    let allowed = limit(config, 0, Some(free)).min(free.saturating_sub(2 * GIB) / 3);
+    ensure!(allowed >= 16 * MIB, "Недостаточно места для кеша.");
+    let stage = tempfile::Builder::new().prefix(".download-").tempdir_in(&dir)?;
+    Ok(Destination::New(out, stage, allowed))
+}
+
+fn publish(file: PathBuf, out: PathBuf, stage: tempfile::TempDir) -> Result<PathBuf> {
+    let parent = out.parent().context("Не указана папка кеша.")?;
+    ensure!(parent.parent().is_some_and(ordinary_dir) && ordinary_dir(parent) && ordinary_dir(stage.path())
+        && stage.path().parent() == Some(parent) && file.parent() == Some(stage.path()),
+        "Папка кеша изменилась во время загрузки.");
+    super::storage::check_file(&file)?;
+    let source = tempfile::TempPath::try_from_path(file)?;
+    source.persist_noclobber(&out).map_err(|error| error.error)?;
+    drop(stage);
+    Ok(out)
+}
+
 pub(super) async fn download(
     layout: &Layout, client: &Client, item: &Value, config: &Value, playing: bool,
 ) -> Result<(PathBuf, Option<FileStamp>, Value, f64)> {
     ensure!(eligible(item), "Этот источник не кешируется.");
     let root = layout.cache(config);
     let key = key(item["sourceUrl"].as_str().context("Источник не найден.")?);
-    let dir = root.join(&key);
-    tokio::fs::create_dir_all(&root).await?;
-    ensure!(ordinary_dir(&root), "Некорректная папка кеша.");
-    tokio::fs::create_dir_all(&dir).await?;
-    ensure!(ordinary_dir(&dir), "Некорректная папка кеша.");
-    let free = fs2::available_space(&dir)?;
-    // Audio, video and the remuxed file coexist during post-processing.
-    let allowed = limit(config, 0, Some(free)).min(free.saturating_sub(2 * GIB) / 3);
-    ensure!(allowed >= 16 * MIB, "Недостаточно места для кеша.");
+    let quota = json!({"cacheLimitGb":config["cacheLimitGb"]});
+    let preparing = tokio::task::spawn_blocking(move || destination(&root, &key, &quota));
+    let prepared = tokio::time::timeout(Duration::from_secs(4), preparing)
+        .await.context("Диск кеша не ответил вовремя.")?;
+    let (out, stage, allowed) = match prepared?? {
+        Destination::Existing(path) => return Ok((path, None, Value::Null, 0.)),
+        Destination::New(out, stage, allowed) => (out, stage, allowed),
+    };
     let source = tokio::time::timeout(Duration::from_secs(23), sources::address(client, item))
         .await.context("Источник не ответил вовремя.")??;
     ensure!(web_url(&source).is_some(), "Некорректный адрес видео.");
-    let stage = tempfile::Builder::new().prefix(".download-").tempdir_in(&dir)?;
     let ffmpeg = layout.tool("ffmpeg")?;
     let height = sources::height(config);
     let fps = if config["mediaFps"] == 30 { 30 } else { 60 };
@@ -434,8 +482,7 @@ pub(super) async fn download(
     let (info, start) = tokio::join!(media::probe(layout, raw, false), media::start_at(layout, &file));
     let info = info?;
     ensure!(info["hasAudio"] == true || info["hasVideo"] == true, "Нет звука и видео.");
-    let out = dir.join("source.mp4");
-    tokio::fs::rename(file, &out).await?;
+    let out = tokio::task::spawn_blocking(move || publish(file, out, stage)).await??;
     Ok((out, FileStamp::from(&meta), info, start))
 }
 
@@ -455,6 +502,42 @@ impl Drop for Job {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_disk_indexes_never_trigger_replacement_of_an_existing_movie() {
+        let dir = tempfile::tempdir().unwrap();
+        let source_key = key("https://example.invalid/synthetic");
+        let folder = dir.path().join(&source_key);
+        fs::create_dir(&folder).unwrap();
+        let existing = folder.join("source.webm");
+        fs::write(&existing, [8u8; 2048]).unwrap();
+        let Destination::Existing(path) = destination(dir.path(), &source_key, &json!({})).unwrap()
+            else { panic!("An existing movie must be reused before making a request") };
+        assert_eq!(path, existing);
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
+        let out = folder.join("source.mp4");
+        let stage = tempfile::tempdir_in(&folder).unwrap();
+        let staged = stage.path().join("source.mp4");
+        fs::write(&staged, [7u8; 2048]).unwrap();
+        fs::write(&out, b"existing bytes").unwrap();
+        assert!(publish(staged, out.clone(), stage).is_err());
+        assert_eq!(fs::read(out).unwrap(), b"existing bytes");
+        assert_eq!(fs::read(path).unwrap(), [8u8; 2048]);
+    }
+
+    #[test]
+    fn successful_publication_moves_only_the_verified_file_out_of_its_stage() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join(key("https://example.invalid/synthetic"));
+        fs::create_dir(&folder).unwrap();
+        let stage = tempfile::tempdir_in(&folder).unwrap();
+        let staged = stage.path().join("source.mp4");
+        fs::write(&staged, [7u8; 2048]).unwrap();
+        let out = folder.join("source.mp4");
+        assert_eq!(publish(staged, out.clone(), stage).unwrap(), out);
+        assert_eq!(fs::read(&out).unwrap(), [7u8; 2048]);
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
+    }
 
     #[test]
     fn signed_stream_expires_before_the_first_split_url_and_never_extends_live_playback() {

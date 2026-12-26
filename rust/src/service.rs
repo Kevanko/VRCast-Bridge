@@ -398,7 +398,10 @@ impl Service{
     }
 
     pub fn summary(&self)->Value{
-        let mut status=self.library().status_summary();
+        self.combine_summary(self.library().display_summary())
+    }
+
+    fn combine_summary(&self,mut status:Value)->Value{
         merge(&mut status,self.engine().status());
         let mut routing=self.0.delivery.status();
         let remote=routing["remotePerformance"].take();
@@ -419,7 +422,7 @@ impl Service{
         status
     }
     pub fn status(&self)->Value{
-        let mut s=self.summary();
+        let mut s=self.combine_summary(self.library().status_summary());
         s["queue"]=Value::Array(self.library().queue().as_ref().clone());
         s
     }
@@ -753,12 +756,14 @@ mod tests{
         let reply=service.desktop_command("POST","/api/config",json!({"mediaVolume":1.5})).await?;
         assert!(reply.is_null());
         assert_eq!(service.summary()["config"]["mediaVolume"],1.5);
+        assert!(service.summary()["cache"].get("readyIds").is_none());
         let collection=service.desktop_command("POST","/api/collections",json!({"name":"Test"})).await?;
         assert!(collection.get("status").is_none());
         assert!(collection["collections"].is_array());
         let full=service.request("POST","/api/config",json!({"mediaVolume":0.5})).await?;
         assert_eq!(full["config"]["mediaVolume"],0.5);
         assert!(full["queue"].is_array());
+        assert!(full["cache"]["readyIds"].is_array());
         service.shutdown().await;
         Ok(())
     }

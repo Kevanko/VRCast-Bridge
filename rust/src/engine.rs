@@ -177,7 +177,10 @@ impl Engine {
     pub async fn sources(&self) -> Result<Value> { sources::list(&self.state.tools).await }
 
     pub async fn windows(&self) -> Result<Value> {
-        Ok(Value::Array(sources::windows().await?))
+        let windows=sources::windows().await?;
+        #[cfg(windows)]
+        let windows=sources::with_icons(windows).await;
+        Ok(Value::Array(windows))
     }
 
     /// A snapshot of the selected capture target, only on explicit request.

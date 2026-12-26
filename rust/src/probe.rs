@@ -96,11 +96,18 @@ impl Bridge{
         }
         let marks:std::collections::BTreeMap<_,_>=frame.marks.iter().map(|(k,r)|(k,[r.x,r.y,r.w,r.h])).collect();
         let s=&self.ui.status;
+        let groups=s["collections"]["collections"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let active=groups.iter().find(|row|row["id"]==s["collections"]["active"]);
         // Never expose clipboard text to the probe. Check equality only in a
         // disposable profile after starting the local synthetic stream.
         let copied=self.desktop.is_some() && self.ui.running() && !self.ui.link().is_empty()
             && cx.read_from_clipboard().and_then(|item|item.text()).as_deref()==Some(self.ui.link());
         let info=json!({"running":self.ui.running(),"ready":self.ui.ready(),"busy":self.ui.busy,
+            "collectionCount":groups.len(),"collectionBusy":self.ui.data["collBusy"]==true,
+            "testName":active.is_some_and(|row|row["name"]=="123"),
+            "renamed":active.is_some_and(|row|row["name"]=="456"),
+            "editingCollection":self.ui.data["collEdit"].is_string(),
+            "cacheLimit":self.ui.config()["cacheLimitGb"],"mediaVolume":self.ui.config()["mediaVolume"],
             "renders":probe.renders,"updates":probe.updates,"software":self.software,
             "linkVerified":self.checks.passed(),"checking":self.checks.pending(),"linkCopied":copied,
             "logLevel":s["logs"]["level"],"logCount":s["logs"]["entries"].as_array().map(Vec::len),

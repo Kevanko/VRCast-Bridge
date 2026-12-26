@@ -16,6 +16,14 @@ pub(super) async fn windows() -> Result<Vec<Value>> {
     Ok(list)
 }
 
+// Only the explicit picker request needs icons. Checking capture visibility
+// and discovering devices must not open image resources or encode any PNGs.
+#[cfg(windows)]
+pub(super) async fn with_icons(mut rows: Vec<Value>) -> Vec<Value> {
+    picker::decorate(&mut rows).await;
+    rows
+}
+
 #[cfg(windows)]
 pub(super) fn window_state(handle: u64, pid: Option<u64>) -> super::screen::Visibility {
     platform::window_state(handle,pid)
@@ -76,19 +84,23 @@ mod platform {
         Ok(list)
     }
 
-    fn process_name(pid: u32) -> String {
+    pub(super) fn process_path(pid: u32) -> Option<String> {
         // SAFETY: Query only the executable name and close the handle on all paths.
         unsafe {
             let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-            if process.is_null() { return String::new(); }
+            if process.is_null() { return None; }
             let mut buf = [0; 1024];
             let mut length = buf.len() as u32;
             let ok = QueryFullProcessImageNameW(process, 0, buf.as_mut_ptr(), &mut length);
             CloseHandle(process);
-            if ok == 0 { return String::new(); }
-            let path = String::from_utf16_lossy(&buf[..length as usize]);
-            Path::new(&path).file_stem().unwrap_or_default().to_string_lossy().into_owned()
+            if ok == 0 { return None; }
+            String::from_utf16(buf.get(..length as usize)?).ok()
         }
+    }
+
+    fn process_name(pid: u32) -> String {
+        let Some(path)=process_path(pid) else {return String::new();};
+        Path::new(&path).file_stem().unwrap_or_default().to_string_lossy().into_owned()
     }
 
     pub fn window_state(handle: u64, expected_pid: Option<u64>) -> super::super::screen::Visibility {
@@ -171,6 +183,201 @@ mod platform {
         }
         let outputs = outputs.ok().and_then(|r| serde_json::from_slice(&r.stdout).ok()).unwrap_or_default();
         (devices, outputs)
+    }
+}
+
+#[cfg(windows)]
+mod picker {
+    use std::{collections::HashMap, mem::size_of, path::Path, ptr, time::{Duration, Instant}};
+
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
+    use serde_json::Value;
+    use tokio::sync::{Semaphore, mpsc};
+    use windows_sys::Win32::{
+        Foundation::HWND,
+        Graphics::Gdi::{
+            BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection,
+            DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, HBITMAP, HDC, HGDIOBJ, SelectObject,
+        },
+        Storage::FileSystem::GetDriveTypeW,
+        UI::{
+            Shell::ExtractIconExW,
+            WindowsAndMessaging::{
+                DestroyIcon, DrawIconEx, DI_NORMAL, GCLP_HICON, GCLP_HICONSM,
+                GetWindowThreadProcessId, HICON,
+            },
+        },
+    };
+
+    const SIDE:i32=32;
+    const LEN:usize=(SIDE*SIDE*4) as usize;
+    const MAX_ROWS:usize=64;
+    const MAX_TOTAL:usize=256*1024;
+    const BUDGET:Duration=Duration::from_millis(180);
+    static BUSY:Semaphore=Semaphore::const_new(1);
+
+    // The DIB belongs to this worker only. This DC never points at a display
+    // or a window, and is destroyed on the same thread that allocated it.
+    struct Surface {
+        dc:HDC,
+        bitmap:HBITMAP,
+        saved:HGDIOBJ,
+        pixels:*mut std::ffi::c_void,
+    }
+
+    impl Drop for Surface {
+        fn drop(&mut self) {
+            // SAFETY: restore the stock bitmap before releasing our objects.
+            unsafe {
+                if !self.saved.is_null() {SelectObject(self.dc,self.saved);}
+                if !self.bitmap.is_null() {DeleteObject(self.bitmap);}
+                if !self.dc.is_null() {DeleteDC(self.dc);}
+            }
+        }
+    }
+
+    impl Surface {
+        fn new() -> Option<Self> {
+            let info=BITMAPINFO{bmiHeader:BITMAPINFOHEADER{
+                biSize:size_of::<BITMAPINFOHEADER>() as u32,biWidth:SIDE,biHeight:-SIDE,
+                biPlanes:1,biBitCount:32,biCompression:BI_RGB,..Default::default()
+            },..Default::default()};
+            // SAFETY: a top-down 32-bit bitmap has exactly SIDE*4 bytes per
+            // row. The guard owns all resources on intermediate failures.
+            unsafe {
+                let mut out=Self{dc:CreateCompatibleDC(ptr::null_mut()),bitmap:ptr::null_mut(),
+                    saved:ptr::null_mut(),pixels:ptr::null_mut()};
+                if out.dc.is_null() {return None;}
+                out.bitmap=CreateDIBSection(out.dc,&info,DIB_RGB_COLORS,&mut out.pixels,ptr::null_mut(),0);
+                if out.bitmap.is_null() || out.pixels.is_null() {return None;}
+                let saved=SelectObject(out.dc,out.bitmap);
+                if saved.is_null() || saved as isize == -1 {return None;}
+                out.saved=saved;
+                Some(out)
+            }
+        }
+
+        fn paint(&mut self, icon:HICON, background:u8) -> Option<[u8;LEN]> {
+            let mut out=[0;LEN];
+            // SAFETY: GDI is flushed before accessing the DIB from Rust.
+            // Never retain references while GDI can write to the bitmap.
+            unsafe {
+                if GdiFlush()==0 {return None;}
+                ptr::write_bytes(self.pixels.cast::<u8>(),background,LEN);
+                if DrawIconEx(self.dc,0,0,icon,SIDE,SIDE,0,ptr::null_mut(),DI_NORMAL)==0
+                    || GdiFlush()==0 {return None;}
+                ptr::copy_nonoverlapping(self.pixels.cast::<u8>(),out.as_mut_ptr(),LEN);
+            }
+            Some(out)
+        }
+
+        fn png(&mut self, icon:HICON) -> Option<String> {
+            if icon.is_null() {return None;}
+            // Two mattes recover transparency for both legacy AND masks and
+            // 32-bit premultiplied resources. DIB's fourth byte is unreliable.
+            let mut rgba=self.paint(icon,0)?;
+            let white=self.paint(icon,255)?;
+            let mut visible=false;
+            for (p,w) in rgba.chunks_exact_mut(4).zip(white.chunks_exact(4)) {
+                let alpha=255-(0..3).map(|i|w[i].saturating_sub(p[i])).max()?;
+                visible|=alpha>0;
+                p.swap(0,2);
+                p[3]=alpha;
+                for channel in &mut p[..3] {
+                    let a=u32::from(alpha);
+                    *channel=((u32::from(*channel)*255+a/2)/a.max(1)).min(255) as u8;
+                }
+            }
+            if !visible {return None;}
+            let mut bytes=Vec::with_capacity(LEN);
+            PngEncoder::new(&mut bytes).write_image(&rgba,SIDE as u32,SIDE as u32,ExtendedColorType::Rgba8).ok()?;
+            if bytes.len()>6144 {return None;}
+            Some(format!("data:image/png;base64,{}",STANDARD.encode(bytes)))
+        }
+    }
+
+    struct OwnedIcon(HICON);
+    impl Drop for OwnedIcon {
+        fn drop(&mut self) {
+            // SAFETY: only non-null icons allocated by ExtractIconExW enter here.
+            unsafe {DestroyIcon(self.0);}
+        }
+    }
+
+    fn executable_icon(path:&str) -> Option<OwnedIcon> {
+        const DRIVE_FIXED:u32=3;
+        // No network volumes, shell associations, device paths or guesses
+        // based on the title. Only the running executable's own resources.
+        let b=path.as_bytes();
+        if b.len()<4 || !b[0].is_ascii_alphabetic() || &b[1..3]!=b":\\"
+            || !Path::new(path).extension()?.eq_ignore_ascii_case("exe")
+        { return None; }
+        let volume=[u16::from(b[0]),58,92,0];
+        let wide=path.encode_utf16().chain([0]).collect::<Vec<_>>();
+        let mut icon=ptr::null_mut();
+        // SAFETY: the volume and filename are NUL terminated. Request one
+        // large HICON with no small icon array, and own exactly that result.
+        unsafe {
+            if GetDriveTypeW(volume.as_ptr())!=DRIVE_FIXED {return None;}
+            if ExtractIconExW(wide.as_ptr(),0,&mut icon,ptr::null_mut(),1)!=1 || icon.is_null() {
+                return None;
+            }
+        }
+        Some(OwnedIcon(icon))
+    }
+
+    fn class_icon(surface:&mut Surface, window:HWND) -> Option<String> {
+        // Class handles are borrowed. Never send WM_GETICON, wait for
+        // another application's message pump or destroy its shared icon.
+        for key in [GCLP_HICON,GCLP_HICONSM] {
+            #[cfg(target_pointer_width="64")]
+            let icon=unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetClassLongPtrW(window,key) };
+            #[cfg(target_pointer_width="32")]
+            let icon=unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetClassLongW(window,key) };
+            if let Some(png)=surface.png(icon as HICON) {return Some(png);}
+        }
+        None
+    }
+
+    pub(super) async fn decorate(rows:&mut [Value]) {
+        if rows.is_empty() {return;}
+        let Ok(permit)=BUSY.try_acquire() else {return;};
+        let deadline=Instant::now()+BUDGET;
+        let targets=rows.iter().take(MAX_ROWS).enumerate().filter_map(|(index,row)| {
+            let pid=u32::try_from(row["pid"].as_u64()?).ok()?;
+            let hwnd=row["handle"].as_str()?.parse::<usize>().ok()?;
+            (pid>0 && hwnd!=0).then_some((index,pid,hwnd))
+        }).collect::<Vec<_>>();
+        let (send,mut receive)=mpsc::channel(MAX_ROWS);
+        // A slow storage device cannot hold up the picker. Retain the single
+        // permit until the worker really exits, even if its caller times out.
+        tokio::task::spawn_blocking(move || {
+            let _permit=permit;
+            let Some(mut surface)=Surface::new() else {return;};
+            let mut by_path=HashMap::<String,Option<String>>::new();
+            let mut total=0;
+            for (index,pid,id) in targets {
+                if send.is_closed() || Instant::now()>=deadline {break;}
+                let window=id as HWND;
+                let mut actual=0;
+                // SAFETY: the HWND is checked again after enumeration. No
+                // window data other than its class icon is read here.
+                if unsafe{GetWindowThreadProcessId(window,&mut actual)}==0 || actual!=pid {continue;}
+                let exe=super::platform::process_path(pid).and_then(|path|{
+                    by_path.entry(path).or_insert_with_key(|path|{
+                        let icon=executable_icon(path)?;
+                        surface.png(icon.0)
+                    }).clone()
+                });
+                let Some(icon)=exe.or_else(||class_icon(&mut surface,window)) else {continue;};
+                total+=icon.len();
+                if total>MAX_TOTAL || send.try_send((index,icon)).is_err() {break;}
+            }
+        });
+        while let Ok(Some((index,icon)))=tokio::time::timeout_at(deadline.into(),receive.recv()).await {
+            rows[index]["icon"]=Value::String(icon);
+        }
     }
 }
 

@@ -169,6 +169,7 @@ struct Air {
     remote_live: bool,
     remote_url: String,
     remote_bind: Route,
+    remote_path: network::SocketPath,
     remote_error: String,
     remote_reconnects: u64,
     pushing: bool,
@@ -196,6 +197,10 @@ impl Air {
             remote_live: remote["live"] == true, pushing: remote["pushing"] == true,
             remote_url: string(&remote["url"]).to_owned(),
             remote_bind: string(&remote["bindAddress"]).parse().ok(),
+            remote_path: network::SocketPath {
+                source: string(&remote["sourceAddress"]).parse().ok(),
+                tun_peer: remote["tunPeer"] == true,
+            },
             remote_error: string(&remote["error"]).to_owned(),
             remote_reconnects: remote["reconnects"].as_u64().unwrap_or(0),
             rejected: remote["channelRejected"] == true,
@@ -427,7 +432,7 @@ enum Update {
     Probed(u64, Reach),
     Tunnel(u64, Box<tunnel::Status>),
     Test(u64, Value),
-    Capacity(u64, Result<u32>),
+    Capacity(u64, Result<(u32, network::SocketPath)>),
 }
 
 #[derive(Clone, Copy)]
@@ -497,6 +502,21 @@ impl Runner {
         }
     }
 
+    fn socket_path(&self, air: &Air) -> network::SocketPath {
+        let Some(server) = self.target() else { return network::SocketPath::default() };
+        if air.pushing && air.remote_bind == self.bind() && air.remote_url == servers::play_url(server)
+            && air.remote_path != network::SocketPath::default() {
+            return air.remote_path;
+        }
+        self.reach.get(&self.active.1).filter(|p| p.reachable)
+            .map(|p| p.path).unwrap_or_default()
+    }
+
+    fn pending_choice(&self, running: bool) -> bool {
+        !running && !self.opts.offline && !self.tunnel.confirmed()
+            && choice(&self.config, &self.reach, self.opts.tools.has_tunnel()).is_none()
+    }
+
     fn reason(&self, visible: bool) -> String {
         if !automatic(&self.config) {
             return if self.active.0 == Mode::Local {
@@ -549,12 +569,16 @@ impl Runner {
         } else { Value::Null };
         let tun = self.tunnel.public(&self.test, &self.config);
         let hls = string(&tun["url"]);
-        let ready = match mode {
+        // A saved local mode or a surviving idle RTSP process can become
+        // ready before the first server check. Starting then would freeze
+        // that provisional choice for the entire broadcast.
+        let deciding = self.pending_choice(air.running);
+        let ready = !deciding && match mode {
             Mode::Local => air.local_live || (air.ready && air.local_url.is_empty()),
             Mode::Remote => target.is_some() && reachable == Some(true) && remote_live && !air.rejected,
             Mode::Tunnel => tun["ready"] == true && air.ready,
         };
-        let failed = match mode {
+        let failed = !deciding && match mode {
             Mode::Tunnel => self.tunnel.failed(),
             Mode::Remote => reachable == Some(false) || (current_remote && air.rejected) || target.is_none(),
             Mode::Local => false,
@@ -562,6 +586,7 @@ impl Runner {
         let phase = if ready { "ready" } else if failed { "failed" }
             else if *mode == Mode::Tunnel && !hls.is_empty() { "verifying" } else { "preparing" };
         let error = match mode {
+            _ if deciding => "",
             Mode::Tunnel => string(&tun["error"]),
             Mode::Remote if current_remote && air.rejected => "Сервер не принял канал.",
             Mode::Remote if failed => "Сервер не отвечает.",
@@ -591,12 +616,14 @@ impl Runner {
             _ => local_url.as_str(),
         };
         let bound = self.bind();
-        let mut remote_performance = self.capacity.public(target, self.via_vpn());
+        let path = self.socket_path(&air);
+        let vpn = self.uses_vpn(path);
+        let mut remote_performance = self.capacity.public(target, vpn);
         if target.is_some() && current_remote && air.running && air.remote_budget > 0 {
             remote_performance["remoteBudgetKbps"] = air.remote_budget.into();
         }
         let status = json!({
-            "network":network::network_status(&self.config, &self.adapters, bound),
+            "network":network::network_status(&self.config, &self.adapters, bound, path),
             "delivery":delivery, "linkReady":ready, "rtsp":rtsp, "tunnel":tun,
             "playbackUrl":playback, "localPlaybackUrl":local,
             "servers":servers::public_list(&self.config, &self.reach),
@@ -605,13 +632,13 @@ impl Runner {
         let waiting_for_nic = self.last_refresh.is_none()
             && (!string(&self.config["remoteBindName"]).is_empty()
                 || !string(&self.config["remoteBindAddress"]).is_empty());
-        let push = if self.opts.offline || waiting_for_nic {
+        let push = if self.opts.offline || waiting_for_nic || deciding {
             String::new()
         } else { target.map(|s| servers::push_url(s, None)).unwrap_or_default() };
         let engine = json!({
             "outputMode":mode.name(), "activeServerId":id, "remotePushUrl":push, "remotePlaybackUrl":remote_url,
             "remoteBindAddress":network::route_string(bound),
-            "remoteBudgetKbps":self.capacity.budget(target, self.via_vpn()),
+            "remoteBudgetKbps":self.capacity.budget(target, vpn),
             "remoteCapacityKbps":remote_performance["remoteCapacityKbps"],
             "tunnelBudgetKbps":self.tunnel.budget, "tunnelStartOffset":self.tunnel.offset(),
         });
@@ -619,8 +646,13 @@ impl Runner {
             routes:self.routes(), reach:self.reach.clone(), measurements:self.measurements.clone() }
     }
 
+    fn uses_vpn(&self, path: network::SocketPath) -> bool {
+        path.vpn(&self.adapters, self.bind())
+            .unwrap_or_else(|| self.adapters.iter().any(|a| a.vpn))
+    }
+
     fn via_vpn(&self) -> bool {
-        self.bind().is_none() && self.adapters.iter().any(|a| a.vpn)
+        self.uses_vpn(self.socket_path(&self.air.borrow()))
     }
 
     fn publish(&self, output: &watch::Sender<Snapshot>, signal: &broadcast::Sender<()>) {
@@ -787,7 +819,7 @@ impl Runner {
             } else { self.tunnel = tunnel::Status::default(); }
             return;
         }
-        if self.last_refresh.is_none() {
+        if self.last_refresh.is_none() || (self.pool.is_none() && self.pending_choice(running)) {
             self.tunnel = tunnel::Status::starting();
             return;
         }
@@ -905,11 +937,10 @@ impl Runner {
             }
             Update::Capacity(id, result) if id == self.test_id => {
                 self.test_job = None;
-                if let Ok(kbps) = &result {
-                    let vpn = self.via_vpn();
-                    self.measurements.server(&self.active.1, vpn, *kbps);
-                }
-                self.capacity.finish(result);
+                let vpn = result.as_ref().ok().and_then(|(_, path)| path.vpn(&self.adapters, self.bind()))
+                    .unwrap_or_else(|| self.via_vpn());
+                if let Ok((kbps,_)) = &result { self.measurements.server(&self.active.1, vpn, *kbps); }
+                self.capacity.finish(result.map(|(kbps,_)| kbps), vpn);
             }
             _ => {}
         }
@@ -1010,6 +1041,80 @@ mod tests {
         assert_eq!(choice(&config, &reach, true), Some((Mode::Remote,"two".into())));
     }
 
+    #[test]
+    fn pending_server_check_cannot_advertise_a_saved_mode_or_boot_a_connector() {
+        // This is a synchronous state-machine test. There is no runtime,
+        // runner loop, network request, child process or real tool path.
+        for saved in ["local", "remote", "tunnel"] {
+            let mut config = profiles();
+            config["outputMode"] = saved.into();
+            let mut options = isolated();
+            options.offline = false;
+            options.tools.cloudflared = Some(PathBuf::new());
+            let (_sender, air) = watch::channel(Air {
+                ready:true, local_live:true, remote_live:true, pushing:true,
+                remote_url:"rtspt://second.invalid:8554/live".into(), ..Air::default()
+            });
+            let (_, demand) = watch::channel(Demand::default());
+            let mut runner = Runner::new(options,config,air,demand);
+            runner.last_refresh = Some(Instant::now());
+            runner.reach.insert("one".into(), network::Probe::default());
+            runner.reconcile();
+            let pending = runner.snapshot();
+            assert_eq!(pending.public["linkReady"],false);
+            assert_eq!(pending.public["delivery"]["phase"],"preparing");
+            assert_eq!(pending.engine["remotePushUrl"],"");
+            assert!(runner.pool.is_none());
+            runner.reach.insert("two".into(), network::Probe { reachable:true, ..Default::default() });
+            runner.reconcile();
+            let selected = runner.snapshot();
+            assert_eq!(selected.engine["outputMode"],"remote");
+            assert_eq!(selected.engine["activeServerId"],"two");
+            assert_eq!(selected.public["linkReady"],true);
+            assert!(runner.pool.is_none());
+        }
+    }
+
+    #[test]
+    fn measured_socket_overrides_dormant_tun_and_keeps_each_speed_in_its_profile() {
+        let mut settings = profiles();
+        settings["deliveryAuto"] = false.into();
+        settings["outputMode"] = "remote".into();
+        settings["servers"][1]["channelKbps"] = json!({"direct":6000,"vpn":2000});
+        let (sender,air) = watch::channel(Air::default());
+        let (_,demand) = watch::channel(Demand::default());
+        let mut runner = Runner::new(isolated(),settings,air,demand);
+        let lan = std::net::Ipv4Addr::new(192,168,10,20);
+        let tunnel = std::net::Ipv4Addr::new(198,18,0,1);
+        runner.adapters = vec![
+            Adapter { name:"Ethernet".into(),address:lan,vpn:false,online:true,rtt_ms:12 },
+            Adapter { name:"TUN".into(),address:tunnel,vpn:true,online:false,rtt_ms:0 },
+        ];
+        let direct = network::SocketPath { source:Some(lan),tun_peer:false };
+        runner.reach.insert("two".into(),network::Probe {reachable:true,path:direct,..Default::default()});
+        assert_eq!(runner.snapshot().public["network"]["route"],"direct");
+        runner.update(Update::Capacity(0,Ok((8600,direct))));
+        assert_eq!(runner.snapshot().engine["remoteCapacityKbps"],8600);
+        let mut state = json!({"running":true,"rtsp":{"remote":{
+            "live":true,"pushing":true,"url":"rtspt://second.invalid:8554/live",
+            "sourceAddress":tunnel.to_string(),"tunPeer":true
+        }}});
+        sender.send_replace(Air::read(&state));
+        let active = runner.snapshot();
+        assert_eq!(active.public["network"]["route"],"vpn");
+        assert_eq!(active.public["network"]["bound"],"");
+        assert_eq!(active.engine["remoteCapacityKbps"],2000);
+        assert_eq!(active.engine["remoteBudgetKbps"],1400);
+        assert!(active.public["rtsp"]["remote"].get("sourceAddress").is_none());
+        assert!(active.public["rtsp"]["remote"].get("tunPeer").is_none());
+        state["rtsp"]["remote"]["url"] = "rtspt://first.invalid:8554/live".into();
+        sender.send_replace(Air::read(&state));
+        let old = runner.snapshot();
+        assert_eq!(old.public["network"]["route"],"direct");
+        assert_eq!(old.engine["remoteCapacityKbps"],8600);
+        assert_eq!(old.public["linkReady"],false);
+    }
+
     #[tokio::test]
     async fn stale_network_updates_and_manual_route_changes_cannot_announce_the_old_server() {
         let (air, receiver) = watch::channel(Air::default());
@@ -1051,7 +1156,7 @@ mod tests {
         let ip = std::net::Ipv4Addr::LOCALHOST;
         let mut late = Reach::new();
         late.insert("one".into(),network::Probe {reachable:true,..Default::default()});
-        late.insert("two".into(),network::Probe {reachable:true,bound:Some(ip),next:Some(ip)});
+        late.insert("two".into(),network::Probe {reachable:true,bound:Some(ip),next:Some(ip),..Default::default()});
         runner.update(Update::Probed(0,late.clone()));
         assert!(runner.reach["one"].reachable);
         assert_eq!(runner.bind(),None);
@@ -1075,7 +1180,7 @@ mod tests {
         let (_, air) = watch::channel(Air::default());
         let (_, demand) = watch::channel(Demand::default());
         let mut runner = Runner::new(isolated(),lib.config(),air,demand);
-        runner.update(Update::Capacity(0, Ok(6300)));
+        runner.update(Update::Capacity(0, Ok((6300,network::SocketPath::default()))));
         runner.update(Update::Test(0,json!({
             "running":false, "results":{"cloudflare":{"kbps":4000},"serveo":{"error":"not available"}}
         })));
@@ -1091,7 +1196,7 @@ mod tests {
         assert_eq!(after.revision,epoch);
         assert_eq!(after.public["remotePerformance"]["remoteSpeedTest"]["kbps"],6300);
         assert!(!lib.save_measurements(move |profile| after.measurements.patch(&after.config,profile)).await?);
-        runner.update(Update::Capacity(1, Ok(9999)));
+        runner.update(Update::Capacity(1, Ok((9999,network::SocketPath::default()))));
         assert!(runner.measurements.patch(&runner.config,&saved).is_none());
         Ok(())
     }
@@ -1115,7 +1220,7 @@ mod tests {
         requested["remoteBindName"] = "guest".into();
         requested["remoteBindAddress"] = ip.to_string().into();
         requested["routeAuto"] = false.into();
-        let candidate = network::Probe {reachable:true,bound:Some(ip),next:Some(ip)};
+        let candidate = network::Probe {reachable:true,bound:Some(ip),next:Some(ip),..Default::default()};
         for outcome in ["unreachable","rejected","expired","accepted"] {
             runner.apply_config(requested.clone());
             runner.reconcile();
@@ -1166,7 +1271,7 @@ mod tests {
         next["servers"][1]["host"] = "127.0.0.1".into();
         let proof = servers::Attachment {
             id:"two".into(),host:"127.0.0.1".into(),port:8554,revision:0,checked:Instant::now(),
-            probe:network::Probe {reachable:true,bound:Some(address),next:Some(address)},
+            probe:network::Probe {reachable:true,bound:Some(address),next:Some(address),..Default::default()},
         };
         assert!(!proof.applies(&next, 1, &runner.routes()));
         assert!(!proof.applies(&next, 0, &[None]));

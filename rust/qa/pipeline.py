@@ -86,13 +86,22 @@ class Live(Desktop):
         time.sleep(.04)
         UI.mouse_event(4,0,0,0,0)
 
-    def escape(self):
+    def key(self, key):
         if WINDOWS:
             self.window()
-            UI.keybd_event(0x1B,0,0,0)
-            UI.keybd_event(0x1B,0,2,0)
+            code = ord(key) if len(key)==1 and key.isdigit() else {
+                'Escape':0x1B, 'Home':0x24, 'End':0x23, 'Return':0x0D,
+                'Up':0x26, 'Down':0x28, 'Left':0x25, 'Right':0x27, 'Tab':0x09,
+            }[key]
+            flags = int(0x23 <= code <= 0x28)
+            UI.keybd_event(code,0,flags,0)
+            UI.keybd_event(code,0,flags | 2,0)
         else:
-            xdo('key', 'Escape')
+            xdo('key', key)
+        time.sleep(.06)
+
+    def escape(self):
+        self.key('Escape')
 
     def wait(self, name, condition, timeout=14):
         deadline = time.monotonic() + timeout
@@ -152,6 +161,50 @@ class Live(Desktop):
               'updates',end['updates']-begin['updates'],'fps',round(n/seconds,2),flush=True)
 
 
+def collections(app):
+    app.click('collectionButton')
+    app.wait('original collection', lambda f,s: f['panel']=='Collections' and s['collectionCount']==1)
+    app.click('collectionNewName')
+    for key in ('1','2','3','Return'):
+        app.key(key)
+    app.wait('new collection by keyboard',lambda f,s: s['testName'] and s['queue']==0 and f['panel']=='None')
+    app.click('collectionButton')
+    app.click('rename:')
+    app.wait('rename opened', lambda f,s:s['editingCollection'])
+    app.key('1')
+    app.escape()
+    app.wait('cancel rename', lambda f,s: not s['editingCollection'] and s['testName'] and f['panel']=='Collections')
+    app.click('rename:')
+    for key in ('4','5','6','Return'):
+        app.key(key)
+    app.wait('save rename',lambda f,s: s['renamed'] and not s['editingCollection'])
+    app.click('delete:')
+    app.wait('confirm deletion', lambda f,s:f['panel']=='Confirm')
+    app.click('confirmCancel')
+    app.wait('cancel deletion',lambda f,s: s['collectionCount']==2 and f['panel']=='Collections' and s['renamed'])
+    app.click('delete:')
+    app.click('confirmOk')
+    app.wait('original queue restored',lambda f,s:s['collectionCount']==1 and s['queue']==2 and f['panel']=='Collections')
+    app.key('Home')
+    app.click('duplicate:')
+    app.wait('copy collection',lambda f,s:s['collectionCount']==2 and not s['collectionBusy'])
+    app.key('End')
+    app.key('Return')
+    app.wait('switch to copy',lambda f,s:f['panel']=='None' and s['queue']==2)
+    app.click('collectionButton')
+    app.click('clear:')
+    app.escape()
+    app.wait('cancel clear queue',lambda f,s:f['panel']=='Collections' and s['queue']==2)
+    app.click('clear:')
+    app.click('confirmOk')
+    app.wait('clear copy only',lambda f,s:f['panel']=='Collections' and s['queue']==0 and s['collectionCount']==2)
+    app.click('delete:')
+    app.click('confirmOk')
+    app.wait('delete copy only',lambda f,s:f['panel']=='Collections' and s['collectionCount']==1 and s['queue']==2)
+    app.escape()
+    app.wait('collection list closed', lambda f,s:f['panel']=='None')
+
+
 def run():
     check_environment()
     port = prepare()
@@ -190,6 +243,19 @@ def run():
         app.wait('open disk options', lambda f,s: f['panel'] == 'Select')
         app.escape()
         app.wait('return to disk settings', lambda f,s: f['section'] == 'setDisk' and f['panel'] == 'Settings')
+        app.click('cacheLimit')
+        app.key('End')
+        app.wait('last disk option', lambda f,s: f['focus']=='option:5')
+        app.key('Home')
+        app.key('Down')
+        app.key('Return')
+        app.wait('choose 1 GB with keyboard', lambda f,s: f['panel']=='Settings' and f['focus']=='cacheLimit'
+                 and not s['pending'] and s['cacheLimit']==1)
+        app.click('cacheLimit')
+        app.wait('current disk option', lambda f,s: f['focus']=='option:1')
+        app.key('Home')
+        app.key('Return')
+        app.wait('restore automatic cache', lambda f,s:s['cacheLimit']==0 and not s['pending'])
         app.click('setApp')
         app.click('appAdvancedSummary')
         app.click('showLogs')
@@ -260,6 +326,7 @@ def run():
         app.click('stopLive')
         app.wait('stopped', lambda f, s: not s['running'] and not s['busy'])
         app.measure(5)
+        collections(app)
     finally:
         app.stop()
     app = Live()

@@ -175,7 +175,7 @@ async fn upload(mut source: TcpStream, mut peer: TcpStream) -> Result<u32> {
     Ok((sent as f64 * 8.0 / started.elapsed().as_secs_f64().max(0.5) / 1000.0).round() as u32)
 }
 
-pub(super) async fn measure_server(opts: &Options, target: &Value, bind: Route) -> Result<u32> {
+pub(super) async fn measure_server(opts: &Options, target: &Value, bind: Route) -> Result<(u32, network::SocketPath)> {
     ensure!(!opts.offline, super::DISABLED);
     let exe = opts.tools.ffmpeg.as_deref().ok_or_else(|| anyhow!("FFmpeg не найден"))?;
     let _guard = opts.samples.lock.acquire().await?;
@@ -199,9 +199,11 @@ pub(super) async fn measure_server(opts: &Options, target: &Value, bind: Route) 
         pair = timeout(Duration::from_secs(8), transmission) => pair??,
         _ = child.wait() => bail!("Не удалось запустить пробный поток FFmpeg")
     };
+    let path = network::SocketPath::from_stream(&streams.1);
     let result = timeout(Duration::from_secs(54), upload(streams.0, streams.1)).await;
-    let _ = child.kill().await;
-    result.map_err(|_| anyhow!("Сервер не подтвердил завершение замера"))?
+    let _ = timeout(Duration::from_secs(2), child.kill()).await;
+    let kbps = result.map_err(|_| anyhow!("Сервер не подтвердил завершение замера"))??;
+    Ok((kbps,path))
 }
 
 #[cfg(test)]

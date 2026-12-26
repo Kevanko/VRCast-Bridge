@@ -89,15 +89,29 @@ mod win {
 
     use tokio::{io::AsyncReadExt, time::timeout};
     use windows_sys::Win32::{
-        Foundation::RECT,
+        Foundation::{HINSTANCE,RECT},
         Graphics::Gdi::{CreateSolidBrush, DeleteObject, FillRect, GetDC, ReleaseDC},
+        System::{
+            LibraryLoader::GetModuleHandleW,
+            Threading::{GetCurrentProcess, GetGuiResources, GR_GDIOBJECTS, GR_USEROBJECTS},
+        },
         UI::WindowsAndMessaging::{
-            CreateWindowExW, DestroyWindow, DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
-            WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, IDI_INFORMATION,
+            LoadIconW, MSG, PM_REMOVE, PeekMessageW, RegisterClassW, TranslateMessage,
+            UnregisterClassW, WNDCLASSW, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
         },
     };
 
     use super::*;
+
+    struct Registered(Vec<u16>,HINSTANCE);
+    impl Drop for Registered {
+        fn drop(&mut self) {
+            // SAFETY: this test registered the class on this thread. Its
+            // window has already been destroyed on every exit path.
+            unsafe {UnregisterClassW(self.0.as_ptr(),self.1);}
+        }
+    }
 
     pub(super) struct Pattern {
         alive: Arc<AtomicBool>,
@@ -118,16 +132,23 @@ mod win {
             let running = alive.clone();
             let (send, receive) = std::sync::mpsc::sync_channel(1);
             let task = thread::spawn(move || {
-                let class: Vec<_> = "STATIC\0".encode_utf16().collect();
+                let class: Vec<_> = format!("VRCast.Test.{}\0",uuid::Uuid::new_v4()).encode_utf16().collect();
                 let title: Vec<_> = "VRCast synthetic capture\0".encode_utf16().collect();
                 // SAFETY: all window and brush handles are owned by this
                 // thread. They are destroyed before the thread exits.
                 unsafe {
+                    let instance=GetModuleHandleW(ptr::null());
+                    let icon=LoadIconW(ptr::null_mut(),IDI_INFORMATION);
+                    if instance.is_null() || icon.is_null() {return;}
+                    let definition=WNDCLASSW{lpfnWndProc:Some(DefWindowProcW),
+                        hInstance:instance,hIcon:icon,lpszClassName:class.as_ptr(),..Default::default()};
+                    if RegisterClassW(&definition)==0 {return;}
+                    let class=Registered(class,instance);
                     // WGC rejects tool windows. Exercise the same kind of
                     // visible top-level window offered in the application UI.
                     let hwnd = CreateWindowExW(WS_EX_APPWINDOW,
-                        class.as_ptr(), title.as_ptr(), WS_VISIBLE | WS_OVERLAPPEDWINDOW, 10, 10, 640, 360,
-                        ptr::null_mut(),ptr::null_mut(),ptr::null_mut(),ptr::null());
+                        class.0.as_ptr(), title.as_ptr(), WS_VISIBLE | WS_OVERLAPPEDWINDOW, 10, 10, 640, 360,
+                        ptr::null_mut(),ptr::null_mut(),instance,ptr::null());
                     if hwnd.is_null() { return; }
                     if send.send((hwnd as usize).to_string()).is_err() {
                         DestroyWindow(hwnd);
@@ -160,6 +181,38 @@ mod win {
             pattern.hwnd = receive.recv_timeout(Duration::from_secs(5))?;
             Ok(pattern)
         }
+    }
+
+    pub async fn check_picker(hwnd:&str) -> Result<()> {
+        use base64::{Engine as _,engine::general_purpose::STANDARD};
+        let pid=std::process::id();
+        let rows=vec![
+            json!({"handle":hwnd,"id":pid,"pid":pid,"icon":""}),
+            json!({"handle":hwnd,"id":pid+1,"pid":pid+1,"icon":""}),
+        ];
+        let resources=|| {
+            // SAFETY: only the current test process is queried.
+            unsafe {
+                let process=GetCurrentProcess();
+                (GetGuiResources(process,GR_GDIOBJECTS),GetGuiResources(process,GR_USEROBJECTS))
+            }
+        };
+        let mut baseline=(0,0);
+        for i in 0..12 {
+            let result=sources::with_icons(rows.clone()).await;
+            ensure!(result.len()==2 && result[1]["icon"]=="","stale icon PID accepted");
+            let encoded=result[0]["icon"].as_str().and_then(|s|s.strip_prefix("data:image/png;base64,"))
+                .context("missing synthetic picker icon")?;
+            ensure!(encoded.len()<=8192);
+            let bytes=STANDARD.decode(encoded)?;
+            let icon=image::load_from_memory_with_format(&bytes,image::ImageFormat::Png)?.into_rgba8();
+            ensure!(icon.dimensions()==(32,32) && icon.pixels().any(|p|p[3]>0));
+            if i==1 {baseline=resources();}
+        }
+        let after=resources();
+        ensure!(after.0<=baseline.0+1 && after.1<=baseline.1+1,"picker retained GDI or USER objects");
+        println!("WINDOW picker verified 12 refreshes, RGBA PNG, rejected stale PID, bounded GUI resources");
+        Ok(())
     }
 
     pub async fn read(executable: &Path, hwnd: &str, warp: bool) -> Result<()> {
@@ -213,6 +266,7 @@ async fn windows_capture_pipeline() -> Result<()> {
         "Window helper opened a console");
     println!("WINDOW console_visible=false");
     sleep(Duration::from_millis(300)).await;
+    win::check_picker(&pattern.hwnd).await?;
     let mut cmd = ffmpeg::command(&path);
     cmd.args(["--hwnd",&pattern.hwnd,"--state"]);
     let state: Value = serde_json::from_slice(&ffmpeg::collect(cmd,None,5).await?.stdout)?;

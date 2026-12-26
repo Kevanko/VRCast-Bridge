@@ -28,11 +28,27 @@ const MAX_RTP: usize = 1200;
 pub(super) struct Stats {
     pub pushing: bool,
     pub live: bool,
+    pub source_address: Option<IpAddr>,
+    pub tun_peer: bool,
     pub rejected: bool,
     pub backlog: f64,
     pub congestion: u64,
     pub reconnects: u64,
     pub error: &'static str,
+}
+
+fn tun_peer(ip:IpAddr) -> bool {
+    matches!(ip.to_canonical(),IpAddr::V4(v) if matches!(v.octets(),[198,18 | 19,_,_]))
+}
+
+impl Stats {
+    fn disconnected(&mut self) {
+        self.pushing=false;
+        self.live=false;
+        self.source_address=None;
+        self.tun_peer=false;
+        self.backlog=0.;
+    }
 }
 
 pub(super) type State = Arc<Mutex<Stats>>;
@@ -337,7 +353,17 @@ async fn publish(endpoint: &Endpoint, input: &mut Receiver<Bytes>, state: &State
     let first = wait_for_idr(input).await?;
     let info = sdp(&first)?;
     let socket = timeout(Duration::from_secs(8), Handshake::connect(endpoint, &info)).await??;
-    update(state, |s| { s.pushing = true; s.rejected = false; s.error = ""; });
+    // Report the route used by this successful RECORD connection. A
+    // configured bind or a different probe connection can be misleading.
+    let source=socket.local_addr().ok().map(|addr|addr.ip().to_canonical());
+    let tunnel=socket.peer_addr().is_ok_and(|addr|tun_peer(addr.ip()));
+    update(state, |s| {
+        s.pushing=true;
+        s.source_address=source;
+        s.tun_peer=tunnel;
+        s.rejected=false;
+        s.error="";
+    });
     let (mut reader, mut writer) = socket.into_split();
     let mut discard = tokio::io::sink();
     let read = tokio::io::copy(&mut reader, &mut discard);
@@ -464,14 +490,12 @@ pub(super) async fn run(raw: String, bind: Option<Ipv4Addr>, mut input: Receiver
             result = publish(&endpoint, &mut input, &state) => result,
             _ = readiness(&endpoint, &state) => break,
         };
-        let Err(error) = result else { break; };
+        let Err(error) = result else { update(&state,Stats::disconnected); break; };
         let message = error.to_string();
         update(&state, |s| {
-            s.live = false;
-            s.pushing = false;
+            s.disconnected();
             s.rejected = message == "RTSP 400";
             s.reconnects += 1;
-            s.backlog = 0.0;
             s.error = match message.as_str() {
                 "RTSP 401" | "RTSP 403" => "Сервер отклонил публикацию. Проверьте ключ.",
                 "RTSP 400" => "Сервер отклонил имя канала.",
@@ -490,6 +514,21 @@ pub(super) async fn run(raw: String, bind: Option<Ipv4Addr>, mut input: Receiver
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn actual_route_is_scoped_to_the_current_record_connection() {
+        for value in ["198.18.0.0","198.19.255.255","::ffff:198.18.0.1"] {
+            assert!(tun_peer(value.parse().unwrap()));
+        }
+        for value in ["198.17.255.255","198.20.0.0","192.0.2.1","127.0.0.1","::1"] {
+            assert!(!tun_peer(value.parse().unwrap()));
+        }
+        let mut stats=Stats{source_address:Some(Ipv4Addr::LOCALHOST.into()),tun_peer:true,
+            live:true,pushing:true,congestion:1,..Default::default()};
+        stats.disconnected();
+        assert!(stats.source_address.is_none() && !stats.live && !stats.pushing && !stats.tun_peer);
+        assert_eq!(stats.congestion,1);
+    }
 
     #[test]
     fn a_single_write_spike_is_not_sustained_congestion() {

@@ -803,6 +803,8 @@ pub(super) async fn remote() -> Result<()> {
         v["rtsp"]["remote"]["live"] == true && v["performance"]["outputProfile"]["bitrateKbps"] == 4800
     ).await?;
     ensure!(started["rtsp"]["remote"]["url"] == playback && !started.to_string().contains(&password));
+    ensure!(started["rtsp"]["remote"]["sourceAddress"]=="127.0.0.1"
+        && started["rtsp"]["remote"]["tunPeer"]==false,"unexpected publishing route");
     let hls = AbortOnDropHandle::new(tokio::spawn(Observer::watch(sandbox.base.clone(),14)));
     let viewer = AbortOnDropHandle::new(tokio::spawn(Viewer::read(
         tools.clone(),sandbox.rtsp.clone(),"tcp",12,Instant::now(),

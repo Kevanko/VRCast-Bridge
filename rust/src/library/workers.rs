@@ -390,6 +390,7 @@ impl Library {
                 _ = sleep(Duration::from_millis(450)) => {}
             }
             let mut changed = Vec::new();
+            let mut drives = storage::DriveKinds::default();
             let thumbs = existing_thumbs(&layout.data, &snap.queue).await;
             for row in snap.queue.iter() {
                 if stop.is_cancelled() { return; }
@@ -398,7 +399,7 @@ impl Library {
                 let id = row["id"].as_str().unwrap_or_default();
                 let mut item;
                 if row["local"] == true {
-                    if storage::network_path(Path::new(source)) { continue; }
+                    if drives.network(Path::new(source)) { continue; }
                     let valid_thumb = if let Some(file) = queue::thumb_file(&layout.data, thumb) {
                         match &thumbs {
                             Some(existing) => existing.contains(&file),

@@ -337,6 +337,17 @@ fn decode(data:Vec<u8>)->Result<Arc<RenderImage>>{
     Ok(render_image(image::load_from_memory(&data)?.into_rgba8()))
 }
 
+pub fn window_icon(data:&str)->Option<Arc<RenderImage>>{
+    use base64::{Engine as _,engine::general_purpose::STANDARD};
+    let data=data.strip_prefix("data:image/png;base64,")?;
+    if data.len()>16384{return None;}
+    let bytes=STANDARD.decode(data).ok()?;
+    // The local window enumerator emits a fixed 32px RGBA icon.
+    let reader=image::ImageReader::with_format(std::io::Cursor::new(&bytes),image::ImageFormat::Png);
+    if reader.into_dimensions().ok()? != (32,32){return None;}
+    decode(bytes).ok()
+}
+
 fn render_image(mut image:image::RgbaImage)->Arc<RenderImage>{
     for pixel in image.pixels_mut(){pixel.0.swap(0,2);}
     Arc::new(RenderImage::new(vec![image::Frame::new(image)]))

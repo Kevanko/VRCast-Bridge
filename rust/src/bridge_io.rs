@@ -249,8 +249,7 @@ impl Bridge{
                 if result["update"]["available"]==true{self.ui.open(Panel::Update);}
                 else{self.ui.notice("Установлена последняя версия",false);}
             }
-            "/api/capture-sources"=>self.ui.sources=result,
-            "/api/windows"=>self.ui.sources["windows"]=result,
+            "/api/capture-sources"|"/api/windows"=>self.apply_sources(path=="/api/capture-sources",reply.revision.unwrap_or_default(),result,cx),
             "/api/report"=>{
                 let text=string(&result["text"],"");
                 if !text.is_empty(){

@@ -61,6 +61,9 @@ struct Bridge {
     preview:Option<Arc<RenderImage>>,
     pictures:BTreeMap<String,Arc<RenderImage>>,
     track_labels:BTreeMap<String,String>,
+    window_icons:BTreeMap<String,Arc<RenderImage>>,
+    source_revision:u64,
+    windows_revision:u64,
     started:Instant,
     desktop:Option<desktop::Desktop>,
     tray:Option<tray::Tray>,
@@ -84,6 +87,7 @@ impl Bridge {
             phone:Default::default(),
             ui:Ui::default(),handle,hits:vec![],inputs:BTreeMap::new(),edit_line:None,
             scroll_limits:BTreeMap::new(),preview:None,pictures:BTreeMap::new(),track_labels:BTreeMap::new(),started:Instant::now(),
+            window_icons:BTreeMap::new(),source_revision:0,windows_revision:0,
             desktop,tray,setup:install.as_ref().map(setup::Setup::new),notice_timer:None,tooltip:None,
             #[cfg(feature="qa")]
             probe:None,

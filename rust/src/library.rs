@@ -383,7 +383,13 @@ impl Library {
     /// The caller can retain its previous queue when Arc::ptr_eq is true.
     /// This keeps position, volume and delivery events cheap on large lists.
     pub fn status_summary(&self) -> Value {
-        self.summary(&self.snapshot())
+        self.summary(&self.snapshot(), true)
+    }
+
+    /// Internal progress events use counters and current transfers only.
+    /// Public status responses keep the full ordered cache.readyIds list.
+    pub fn display_summary(&self) -> Value {
+        self.summary(&self.snapshot(), false)
     }
 
     pub fn status(&self) -> Value {
@@ -392,15 +398,20 @@ impl Library {
     }
 
     fn status_for(&self, snap: &Snapshot) -> Value {
-        let mut status = self.summary(snap);
+        let mut status = self.summary(snap, true);
         status["queue"] = Value::Array(snap.queue.as_ref().clone());
         status
     }
 
-    fn summary(&self, snap: &Snapshot) -> Value {
+    fn summary(&self, snap: &Snapshot, include_ids: bool) -> Value {
         let (disk, cache) = {
             let mut state = self.0.cache.lock().unwrap();
-            (state.disk.free_space(), state.status(&self.0.layout, &snap.config, &snap.keys))
+            let cache = if include_ids {
+                state.status(&self.0.layout, &snap.config, &snap.keys)
+            } else {
+                state.display(&self.0.layout, &snap.config, &snap.keys)
+            };
+            (state.disk.free_space(), cache)
         };
         let mut status = json!({"toolDownloads": {}});
         status["config"] = snap.public_config.clone();

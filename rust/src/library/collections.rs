@@ -8,6 +8,7 @@ use super::recovery::Recovery;
 use super::storage::{id, now, suffixed};
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, SecondsFormat};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -149,7 +150,50 @@ struct Entry {
     fields: Value,
 }
 
+// Inactive lists need only three row fields for their menu. Skip titles,
+// tracks and other nested data while parsing. Keep all document-level
+// extensions so activation and the next save retain forward compatibility.
+#[derive(Deserialize)]
+struct InactiveDocument {
+    items: Vec<InactiveItem>,
+    #[serde(flatten)]
+    fields: serde_json::Map<String, Value>,
+}
+
+#[derive(Deserialize)]
+struct InactiveItem {
+    #[serde(rename = "sourceUrl")]
+    source: Option<String>,
+    thumbnail: Option<String>,
+    #[serde(default)]
+    duration: Value,
+}
+
 impl Entry {
+    fn read_inactive(data: &Path, path: &Path, expected: &str) -> Option<Self> {
+        let bytes = super::storage::profile_hint(path, 64 << 20)?;
+        let raw = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes);
+        let InactiveDocument { items, fields } = serde_json::from_slice(raw).ok()?;
+        let fields = Value::Object(fields);
+        if fields["id"] != expected { return None; }
+        let name = fields["name"].as_str()?.to_owned();
+        let mut count = 0;
+        let mut duration = 0.;
+        let mut cover = None;
+        for item in items {
+            if item.source.as_deref().is_none_or(|s| s.trim().is_empty()) { continue; }
+            count += 1;
+            if let Some(sec) = number(&item.duration).filter(|s| *s > 0.) { duration += sec; }
+            if count <= 12 && cover.is_none() {
+                cover = item.thumbnail.filter(|url| valid_thumb(data, url));
+            }
+        }
+        Some(Self {
+            id: expected.to_owned(), name, count, cover, fields,
+            duration: (duration > 0.).then(|| duration.round() as u64),
+        })
+    }
+
     fn new(data: &Path, doc: &Value) -> Self {
         let list = items(doc);
         let mut fields = serde_json::Map::new();
@@ -222,6 +266,12 @@ impl Collections {
                     super::storage::check_file(&path)?;
                     super::storage::check_file(&tombstone)?;
                     fs::rename(&tombstone, &path)?;
+                }
+                // Ambiguous or malformed old files go through the ordinary
+                // recovery path instead of being modified by the fast reader.
+                if index["active"] != id && let Some(entry) = Entry::read_inactive(data, &path, id) {
+                    lists.entries.push(entry);
+                    continue;
                 }
                 let mut doc = read_doc(&path, id, &lists.recovery)?;
                 if doc.is_none() { doc = pending_doc(&path, id, &lists.recovery)?; }

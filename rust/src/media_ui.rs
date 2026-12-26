@@ -117,9 +117,20 @@ impl Bridge{
         }
         if mode=="window"||audio=="process"{
             f.mark("windowFields",b.row(y,64.));
-            let value=self.source_for("windows","handle",&cfg["captureWindowHandle"]).map_or("Выберите окно",|row|string(&row["title"],"Выберите окно"));
+            let selected=self.source_for("windows","handle",&cfg["captureWindowHandle"]);
+            let value=selected.map_or("Выберите окно",|row|string(&row["title"],"Выберите окно"));
             f.text(b.row(y,16.),"Окно",13.,600.,p.soft);
-            f.select("windowPickerButton",b.row(y+24.,40.).trim(48.),value,true);
+            let button=b.row(y+24.,40.).trim(48.);
+            f.hit("windowPickerButton",button,Role::Button,true,value);
+            f.field_bg(button,10.,f.hover=="windowPickerButton",f.focus=="windowPickerButton");
+            let mut title=button.skip(13.).trim(36.);
+            if let Some(image)=self.window_icons.get(string(&cfg["captureWindowHandle"],"")){
+                f.image(title.left(18.).square(18.),4.,image.clone(),false);
+                title=title.skip(28.);
+            }
+            if selected.is_some(){f.verbatim(title,value,f.font,14.,500.,p.text,TextAlign::Left);}
+            else{f.text(title,value,14.,500.,p.text);}
+            f.icon(button.end(40.),"chevron",14.,p.muted);
             f.button("refreshSources",b.row(y+24.,40.).end(40.),"refresh","",Button::Normal,true,"Обновить список окон");
             y+=80.;
         }

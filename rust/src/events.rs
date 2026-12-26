@@ -113,6 +113,11 @@ impl Bridge{
             self.cancel_collection_edit();
         }else if key=="escape"{
             if self.ui.panel!=Panel::None{self.dismiss();}else{self.ui.focus.clear();}
+        }else if self.ui.panel==Panel::Select && matches!(key,"up"|"down"|"left"|"right"|"home"|"end"|"pageup"|"pagedown"){
+            self.focus_option(key);
+        }else if key=="tab" && self.ui.panel==Panel::Select{
+            self.ui.keyboard=true;
+            self.close_select();
         }else if key=="tab"{
             self.commit_field(cx);
             let targets=self.hits.iter().filter(|h|h.focusable()).collect::<Vec<_>>();
@@ -164,6 +169,9 @@ impl Bridge{
             }else if self.ui.transport() && self.ui.panel==Panel::None{self.activate("togglePause",w,cx);}
         }else if self.ui.panel==Panel::Collections && matches!(key,"up"|"down"|"home"|"end"){
             self.focus_collection(key);
+        }else if matches!(key,"left"|"right"|"up"|"down"|"home"|"end"|"pageup"|"pagedown")
+            && self.hits.iter().any(|h|h.id==self.ui.focus && h.enabled && h.role==Role::Slider){
+            self.slider_key(key,cx);
         }else if matches!(key,"left"|"right"|"up"|"down"|"home"|"end"){
             self.radio_key(key,w,cx);
         }else if ctrl && matches!(key,"v"|"м") && self.ui.panel==Panel::None{
@@ -176,6 +184,31 @@ impl Bridge{
         cx.stop_propagation();
         cx.notify();
     }
+    fn slider_key(&mut self,key:&str,cx:&mut Context<Self>){
+        let id=self.ui.focus.clone();
+        let seek=id=="seekBar";
+        let maximum=if seek{self.ui.status["progress"]["duration"].as_f64().unwrap_or_default()}
+            else if id=="captureVolume"{6.}else{4.};
+        if maximum<=0.{return;}
+        let current=if seek{self.ui.status["progress"]["elapsed"].as_f64().unwrap_or_default()}
+            else{self.ui.config()[&id].as_f64().unwrap_or(if id=="captureVolume"{1.5}else{1.})};
+        let step=if seek{maximum/1000.}else{0.05};
+        let value=match key{
+            "home"=>0.,"end"=>maximum,
+            "pageup"=>current+maximum/10.,"pagedown"=>current-maximum/10.,
+            "down"|"left"=>current-step,
+            _=>current+step
+        }.clamp(0.,maximum);
+        self.ui.keyboard=true;
+        if seek{
+            self.ui.status["progress"]["elapsed"]=json!(value);
+            let path=if self.ui.running(){"/api/playback"}else{"/native/control-local"};
+            self.post(path,json!({"action":"seek","position":value}));
+        }else{
+            self.configure(json!({(id):(value*20.).round()/20.}),cx);
+        }
+    }
+
     fn radio_key(&mut self,key:&str,w:&mut Window,cx:&mut Context<Self>){
         for group in [
             &["queueTab","screenTab"][..], &["auto","eco","max"],&["quality480p","quality720p","quality1080p"],
@@ -183,7 +216,13 @@ impl Bridge{
             &["capture:monitor","capture:window"],&["capture:region","capture:desktop"],
             &["audio:process","audio:system","audio:output","audio:device","audio:none"],
             &["lang:auto","lang:ru","lang:en"],&["closeActiontray","closeActionexit"],&["encoderModeauto","encoderModegpu","encoderModecpu"],
+            &["scale:0.9","scale:1","scale:1.1","scale:1.2"],&["important","all","debug"],
+            &["subStyle:small","subStyle:normal","subStyle:large"],&["scope:one","scope:from","scope:all"],
+            &["animeQ:1080","animeQ:720","animeQ:480","animeQ:360"],&["localAppVolume:100","localAppVolume:35","localAppVolume:15","localAppVolume:5"],
+            &["setNet","setLook","setPhone","setDisk","setApp","setHelp"],
         ]{
+            if !group.contains(&self.ui.focus.as_str()){continue;}
+            let group=group.iter().copied().filter(|id|self.hits.iter().any(|h|h.id==*id && h.focusable())).collect::<Vec<_>>();
             let Some(i)=group.iter().position(|s|*s==self.ui.focus)else{continue};
             let next=match key{"home"=>0,"end"=>group.len()-1,"up"|"left"=>(i+group.len()-1)%group.len(),_=>(i+1)%group.len()};
             self.ui.focus=group[next].into();
@@ -374,7 +413,7 @@ impl Bridge{
             "screenTab"|"tileScreen"=>{
                 self.ui.tab=Tab::Screen;
                 if !self.ui.local_preview.is_empty(){self.post("/native/control-local",json!({"action":"stop"}));}
-                self.request("GET","/api/capture-sources",json!({}));
+                self.refresh_sources(false);
             }
             "tileFile"|"pickLocal"=>self.pick_files(false,cx),
             "heroAdd"=>self.add_url("heroUrl"),
@@ -412,7 +451,7 @@ impl Bridge{
                 }
             }
             "previewMute"=>self.ui.prefs.muted=!self.ui.prefs.muted,
-            "refreshSources"|"refreshOutputs"=>self.request("GET","/api/capture-sources",json!({})),
+            "refreshSources"|"refreshOutputs"=>self.refresh_sources(false),
             "refreshPreview" if self.ui.running()=>self.ui.notice("Идёт эфир — картинка источника видна в самом эфире",true),
             "refreshPreview"=>{
                 self.commit_field(cx);
@@ -542,13 +581,17 @@ impl Bridge{
                 "capture"=>{
                     let mut patch=json!({"captureMode":key});
                     if key=="window" && self.ui.config()["audioMode"]=="system"{patch["audioMode"]=json!("process");}
+                    if key=="window"{self.refresh_sources(true);}
                     self.configure(patch,cx);
                 },
                 "subStyle"=>{
                     let id=crate::tracks::focus(&self.ui).to_owned();
                     self.update_tracks(&id,json!({"subStyle":key}));
                 }
-                "audio"=>self.configure(json!({"audioMode":key}),cx),
+                "audio"=>{
+                    if key=="process"{self.refresh_sources(true);}
+                    self.configure(json!({"audioMode":key}),cx);
+                }
                 "localAppVolume"=>self.configure(json!({"localAppVolume":key.parse::<f64>().unwrap_or(100.)/100.}),cx),
                 "server" if !self.ui.running() && self.ui.data["serverActivating"].is_null()=>{
                     if self.ui.config()["activeServerId"]!=key || self.ui.config()["outputMode"]!="remote"{

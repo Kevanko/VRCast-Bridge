@@ -19,6 +19,38 @@ pub(super) struct Probe {
     pub reachable: bool,
     pub next: Route,
     pub bound: Route,
+    pub path: SocketPath,
+}
+
+/// Evidence from this application's successful RTSP connection only. A
+/// dormant virtual interface does not prove that the OS used it. Do not read
+/// other processes' connections, sniff traffic or retain the peer's address.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct SocketPath {
+    pub source: Route,
+    pub tun_peer: bool,
+}
+
+impl SocketPath {
+    pub fn from_stream(stream: &TcpStream) -> Self {
+        let ipv4 = |addr: SocketAddr| match addr.ip().to_canonical() {
+            IpAddr::V4(ip) => Some(ip),
+            IpAddr::V6(_) => None,
+        };
+        Self {
+            source: stream.local_addr().ok().and_then(ipv4),
+            tun_peer: stream.peer_addr().ok().and_then(ipv4).is_some_and(synthetic),
+        }
+    }
+
+    pub fn vpn(self, adapters: &[Adapter], bound: Route) -> Option<bool> {
+        if bound.is_some() { return Some(false); }
+        if self.tun_peer { return Some(true); }
+        let source = self.source?;
+        if synthetic(source) { return Some(true); }
+        if source.is_loopback() { return Some(false); }
+        adapters.iter().find(|a| a.address == source).map(|a| a.vpn)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -121,11 +153,16 @@ pub(super) fn next(routes: &[Route], prior: Route) -> Route {
     routes[(i + 1) % routes.len()]
 }
 
-pub(super) fn network_status(config: &Value, adapters: &[Adapter], bound: Route) -> Value {
-    let vpn = adapters.iter().find(|a| a.vpn).map_or("", |a| a.name.as_str());
-    // An adapter name alone cannot tell whether a TUN handled the connection.
+pub(super) fn network_status(config: &Value, adapters: &[Adapter], bound: Route, path: SocketPath) -> Value {
+    let vpn = adapters.iter().filter(|a| a.vpn).min_by_key(|a| Some(a.address) != path.source)
+        .map_or("", |a| a.name.as_str());
+    let route = match path.vpn(adapters, bound) {
+        Some(true) => "vpn",
+        Some(false) => "direct",
+        None => "",
+    };
     json!({
-        "vpn": vpn, "route": if bound.is_some() { "direct" } else { "" },
+        "vpn": vpn, "route": route,
         "adapters": adapters, "chosen": route_string(pinned(config, adapters)),
         "bound": route_string(bound)
     })
@@ -242,14 +279,19 @@ pub(crate) async fn connect_peer(host: &str, port: u16, bind: Route) -> Result<T
 /// A TCP accept is not proof of RTSP reachability when a VPN intercepts TCP.
 /// OPTIONS confirms the protocol. DESCRIBE additionally confirms a live path.
 pub(crate) async fn probe_channel(host: &str, port: u16, channel: &str, bind: Route) -> bool {
+    checked_path(host, port, channel, bind).await.is_some()
+}
+
+async fn checked_path(host: &str, port: u16, channel: &str, bind: Route) -> Option<SocketPath> {
     if channel.len() > 128 || !channel.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')) {
-        return false;
+        return None;
     }
     let ms = if channel.is_empty() { 3000 } else { 2500 };
-    matches!(timeout(Duration::from_millis(ms), async {
-        let stream = connect_peer(host, port, bind).await?;
-        rtsp_response(stream, host, port, channel).await
-    }).await, Ok(Ok(true)))
+    timeout(Duration::from_millis(ms), async {
+        let stream = connect_peer(host, port, bind).await.ok()?;
+        let path = SocketPath::from_stream(&stream);
+        rtsp_response(stream, host, port, channel).await.ok()?.then_some(path)
+    }).await.ok().flatten()
 }
 
 async fn rtsp_response(mut stream: TcpStream, host: &str, port: u16, channel: &str) -> Result<bool> {
@@ -285,8 +327,8 @@ pub(super) async fn probe_routes(host: &str, port: u16, routes: &[Route], prior:
     let first = if routes.contains(&remembered) { remembered } else { routes.first().copied().flatten() };
     let second = next(routes, first);
     for bind in [first, second] {
-        if probe_channel(host, port, "", bind).await {
-            return Probe { reachable: true, next: bind, bound: bind };
+        if let Some(path) = checked_path(host, port, "", bind).await {
+            return Probe { reachable: true, next: bind, bound: bind, path };
         }
         if first == second { break; }
     }
@@ -294,6 +336,7 @@ pub(super) async fn probe_routes(host: &str, port: u16, routes: &[Route], prior:
         reachable: false,
         next: next(routes, second),
         bound: prior.map(|p| p.bound).filter(|v| routes.contains(v)).unwrap_or(first),
+        path: SocketPath::default(),
     }
 }
 
@@ -386,6 +429,35 @@ mod tests {
         let result = probe_channel("127.0.0.1", port, channel, Some(Ipv4Addr::LOCALHOST)).await;
         peer.await.unwrap();
         result
+    }
+
+    #[tokio::test]
+    async fn accepting_tcp_is_not_rtsp_and_the_working_spare_is_reused() -> Result<()> {
+        let ip = Ipv4Addr::LOCALHOST;
+        let listener = TcpListener::bind((ip,0)).await?;
+        let port = listener.local_addr()?.port();
+        let peer = tokio::spawn(async move {
+            for protocol in ["HTTP/1.1","RTSP/1.0","RTSP/1.0"] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut verb = [0;8];
+                socket.read_exact(&mut verb).await.unwrap();
+                assert_eq!(&verb,b"OPTIONS ");
+                let mut tail = Vec::new();
+                while !tail.ends_with(b"\r\n\r\n") && tail.len() < 512 {
+                    if socket.read_buf(&mut tail).await.unwrap() == 0 { break; }
+                }
+                socket.write_all(format!("{protocol} 200 OK\r\nCSeq: 1\r\n\r\n").as_bytes()).await.unwrap();
+            }
+        });
+        let routes = [None,Some(ip)];
+        let fallback = probe_routes("127.0.0.1",port,&routes,None).await;
+        assert!(fallback.reachable);
+        assert_eq!(fallback.bound,Some(ip));
+        assert_eq!(fallback.path.source,Some(ip));
+        let kept = probe_routes("127.0.0.1",port,&routes,Some(&fallback)).await;
+        assert_eq!(kept,fallback);
+        timeout(Duration::from_secs(2),peer).await??;
+        Ok(())
     }
 
     #[tokio::test]
