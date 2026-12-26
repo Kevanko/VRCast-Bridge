@@ -1,6 +1,7 @@
 //! Public delivery is independent from the local encoder. Reconfiguring or
 //! restarting a tunnel must never reset the local timeline.
 mod media;
+mod measurements;
 mod network;
 mod provider;
 mod servers;
@@ -217,6 +218,7 @@ struct Snapshot {
     config: Arc<Value>,
     routes: Vec<Route>,
     reach: Reach,
+    measurements: measurements::Measurements,
 }
 
 enum Action {
@@ -262,6 +264,13 @@ impl Delivery {
     }
 
     pub fn status(&self) -> Value { self.0.current.borrow().public.clone() }
+
+    /// Internal profile patch only. May include the existing private server
+    /// records. Never expose it to control API responses or event listeners.
+    pub fn measurement_patch(&self, config: &Value) -> Option<Value> {
+        let view = self.0.current.borrow();
+        view.measurements.patch(&view.config, config)
+    }
 
     /// Private engine-only fields. remotePushUrl may contain a publishing key;
     /// never serialize this object as part of the UI or LAN snapshot.
@@ -447,6 +456,7 @@ struct Runner {
     test_id: u64,
     test_job: Option<Task>,
     capacity: servers::Capacity,
+    measurements: measurements::Measurements,
     last_refresh: Option<Instant>,
 }
 
@@ -462,6 +472,7 @@ impl Runner {
             pool: None, pool_id: 0, tunnel: tunnel::Status::default(),
             test: json!({"running":false, "current":"", "results":{}}), test_id: 0,
             test_job: None, capacity: servers::Capacity::default(), last_refresh: None,
+            measurements: measurements::Measurements::default(),
         }
     }
 
@@ -600,7 +611,7 @@ impl Runner {
             "tunnelBudgetKbps":self.tunnel.budget, "tunnelStartOffset":self.tunnel.offset(),
         });
         Snapshot { revision: self.revision, public: status, engine, config: self.config.clone(),
-            routes:self.routes(), reach:self.reach.clone() }
+            routes:self.routes(), reach:self.reach.clone(), measurements:self.measurements.clone() }
     }
 
     fn via_vpn(&self) -> bool {
@@ -786,7 +797,8 @@ impl Runner {
             .any(|k| self.config[*k] != config[*k]);
         let changed_target = ["activeServerId", "outputMode", "deliveryAuto"].iter()
             .any(|k| self.config[*k] != config[*k]);
-        let server_change = self.config["servers"] != config["servers"];
+        self.measurements.changed(&self.config, &config);
+        let server_change = !measurements::same_servers(&self.config, &config);
         let routing_change = changed_card || changed_target || server_change || attached.is_some()
             || self.config["tunnelProvider"] != config["tunnelProvider"];
         if routing_change {
@@ -794,8 +806,8 @@ impl Runner {
             self.probes = None;
             self.revision += 1;
         }
-        let same_server = !changed_target
-            && servers::find(&self.config, &self.active.1) == servers::find(&config, &self.active.1);
+        let same_server = !changed_target && measurements::same_server(
+            servers::find(&self.config, &self.active.1),servers::find(&config, &self.active.1));
         if !same_server { self.remote_change = None; }
         if changed_card {
             if self.pool.is_some() && self.tunnel.confirmed() && self.air.borrow().running {
@@ -833,6 +845,7 @@ impl Runner {
                     self.adapters = cards;
                     let routes = self.routes();
                     if before.iter().any(|a| !routes.contains(a)) || routes.iter().any(|a| !before.contains(a)) {
+                        self.measurements = measurements::Measurements::default();
                         self.cancel_test();
                         self.probes = None;
                         self.revision += 1;
@@ -857,13 +870,21 @@ impl Runner {
                     self.capacity = servers::Capacity::default();
                 }
             }
-            Update::Tunnel(id, value) if id == self.pool_id => { self.tunnel = *value; }
+            Update::Tunnel(id, value) if id == self.pool_id => {
+                if !self.air.borrow().running { self.measurements.tunnel(&self.tunnel, &value); }
+                self.tunnel = *value;
+            }
             Update::Test(id, test) if id == self.test_id => {
                 if test["running"] != true { self.test_job = None; }
+                self.measurements.report(&self.config, &test);
                 self.test = test;
             }
             Update::Capacity(id, result) if id == self.test_id => {
                 self.test_job = None;
+                if let Ok(kbps) = &result {
+                    let vpn = self.via_vpn();
+                    self.measurements.server(&self.active.1, vpn, *kbps);
+                }
                 self.capacity.finish(result);
             }
             _ => {}
@@ -982,6 +1003,39 @@ mod tests {
         assert_eq!(view.public["linkReady"], false);
         assert_eq!(view.public["delivery"]["friendsCanSee"], false);
         assert_eq!(view.public["rtsp"]["remote"]["live"], false);
+    }
+
+    #[tokio::test]
+    async fn persisting_completed_measurements_keeps_the_live_publisher_and_private_profile() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let lib = crate::library::Library::open(dir.path().into(),dir.path().join("tools"))?;
+        let mut settings = profiles();
+        settings["deliveryAuto"] = false.into();
+        settings["outputMode"] = "remote".into();
+        settings["tunnelSpeeds"] = json!({"cloudflare":2000,"future":700});
+        lib.configure(settings).await?;
+        let (_, air) = watch::channel(Air::default());
+        let (_, demand) = watch::channel(Demand::default());
+        let mut runner = Runner::new(isolated(),lib.config(),air,demand);
+        runner.update(Update::Capacity(0, Ok(6300)));
+        runner.update(Update::Test(0,json!({
+            "running":false, "results":{"cloudflare":{"kbps":4000},"serveo":{"error":"not available"}}
+        })));
+        let before = runner.snapshot();
+        let epoch = before.revision;
+        assert!(lib.save_measurements(move |profile| before.measurements.patch(&before.config,profile)).await?);
+        let saved = lib.config();
+        assert_eq!(saved["servers"][1]["publishKey"],"private-b");
+        assert_eq!(saved["servers"][1]["channelKbps"]["direct"],6300);
+        assert_eq!(saved["tunnelSpeeds"],json!({"cloudflare":3000,"future":700}));
+        runner.apply_config(saved.clone());
+        let after = runner.snapshot();
+        assert_eq!(after.revision,epoch);
+        assert_eq!(after.public["remotePerformance"]["remoteSpeedTest"]["kbps"],6300);
+        assert!(!lib.save_measurements(move |profile| after.measurements.patch(&after.config,profile)).await?);
+        runner.update(Update::Capacity(1, Ok(9999)));
+        assert!(runner.measurements.patch(&runner.config,&saved).is_none());
+        Ok(())
     }
 
     #[tokio::test]

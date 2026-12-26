@@ -1,7 +1,7 @@
 use crate::{
-    Bridge,artwork,edit::Edit,geometry::Rect,model::{Panel,string},painting::{Button,Frame,Role},
+    Bridge,edit::Edit,geometry::Rect,model::{Panel,string},painting::{Button,Frame,Role,mix},
 };
-use gpui::{rgb,rgba};
+use gpui::{TextAlign,rgb,rgba};
 
 pub const SECTIONS:[(&str,&str,&str);6]=[
     ("setNet","link","Ссылки и серверы"),("setLook","palette","Оформление"),
@@ -34,19 +34,67 @@ impl Frame{
     fn theme_choices(&mut self,r:Rect,themes:&[(&str,&str)]){
         let p=self.palette;
         let width=(r.w-20.)/3.;
+        let height=96.+18.2*self.scale;
         for (i,(theme,title)) in themes.iter().copied().enumerate(){
             let id=format!("theme:{theme}");
-            let card=r.at((i%3) as f32*(width+10.),(i/3) as f32*124.2,width,114.2);
+            let card=r.at((i%3) as f32*(width+10.),(i/3) as f32*(height+10.),width,height);
             let on=self.theme==theme;
             self.hit(&id,card,Role::Button,true,title);
-            self.plate(card,12.,if on{p.accent_soft}else{p.bg},1.,if on{p.accent}else if self.hover==id{p.edge_strong}else{p.edge});
-            let q=artwork::theme(theme);
+            let outer=self.press(&id,card,0.985);
+            let heat=self.heat(&id);
+            self.plate(card,12.,if on{p.accent_soft}else{p.bg},1.,if on{p.accent}else{mix(p.edge,p.edge_strong,heat)});
+            // These are fixed theme samples. The active theme only affects
+            // the enclosing card and its selection ring.
+            let (base,pane,accent)=match theme{
+                "minimal-light"=>(0xffffff,0xe4e4e7,0x6d5ae6),
+                "minimal"=>(0x000000,0x1c1c1f,0x9281f7),
+                "stage"=>(0x000000,0x7a5cff,0xffb547),
+                "terminal"=>(0x101010,0xeeeeee,0xff6a1f),
+                "matrix"=>(0x010a04,0x0d3a20,0x00ff6a),
+                "night"=>(0x0e0c18,0x1e1a36,0x8f6bff),
+                "broadcast"=>(0x0d0d0d,0x212121,0x339cff),
+                "projector"=>(0x262624,0x3a3936,0xd97757),
+                _=>(0x03040a,0x141a30,0x8a5cff),
+            };
             let swatch=card.inset(11.,0.).row(11.,64.);
-            self.fill(swatch,7.,q.bg);
-            self.fill(swatch.skip(swatch.w/3.),7.,q.raise);
-            self.fill(swatch.end(swatch.w/3.),7.,q.accent);
-            self.text(card.inset(13.,0.).row(85.,18.2),title,13.,600.,if on{p.text}else{p.soft});
+            let inner=swatch.inset(8.,8.);
+            let left=(inner.w-6.)*1.6/2.6;
+            let right=inner.skip(left+6.);
+            let midnight=theme=="midnight";
+            if !midnight{self.fill(swatch,8.,rgb(base));}
+            self.fill(inner.left(left),5.,rgb(if midnight{base}else{pane}));
+            self.fill(right.row(0.,21.),4.,rgb(if midnight{pane}else{accent}));
+            self.fill(right.row(27.,21.),4.,rgb(if midnight{accent}else{pane}));
+            self.text(card.inset(13.,0.).row(85.,18.2*self.scale),title,13.,600.,if on{p.text}else{mix(p.soft,p.text,heat)});
+            self.transform=outer;
         }
+    }
+
+    fn font_choices(&mut self,r:Rect,selected:&str){
+        let p=self.palette;
+        let width=(r.w-16.)/3.;
+        let user=self.scale;
+        self.scale=1.;
+        for (i,(font,name)) in FONTS.into_iter().enumerate(){
+            let row=r.at((i%3) as f32*(width+8.),(i/3) as f32*64.,width,if i>=6{64.}else{56.});
+            let id=format!("font:{font}");
+            self.hit(&id,row,Role::Button,true,name);
+            let outer=self.press(&id,row,0.96);
+            let on=selected==font;
+            let heat=self.heat(&id);
+            self.plate(row,12.,if on{p.accent_soft}else{p.bg},1.,if on{p.accent}else{mix(p.edge,p.edge_strong,heat)});
+            let family=crate::painting::font_family(font,&self.theme);
+            let pixel=font=="pixel";
+            let size=if pixel{38.}else{30.};
+            let sample=f32::from(self.line("Аа",family,size,500.,p.text).width)/self.transform.zoom;
+            let cell=row.inset(15.,0.);
+            let width=sample.clamp(46.,cell.w.max(46.));
+            self.label(cell.left(width),"Аа",family,size,500.,p.text,TextAlign::Center);
+            self.label(cell.skip(width+12.),name,family,if pixel{18.}else{13.},600.,
+                if on{p.text}else{mix(p.soft,p.text,heat)},TextAlign::Left);
+            self.transform=outer;
+        }
+        self.scale=user;
     }
 }
 
@@ -68,11 +116,14 @@ impl Bridge{
         for (i,(id,icon,label)) in SECTIONS.into_iter().enumerate(){
             let button=nav.row(43.19+42.*i as f32,40.);
             f.hit(id,button,Role::Button,true,label);
+            let outer=f.press(id,button,0.96);
             let on=ui.section==id;
             if on{heading=label;}
-            if on || f.hover==id{f.fill(button,9.,if on{p.sel}else{p.raise});}
+            let heat=f.heat(id);
+            if on || heat>0.{f.fill(button,9.,if on{p.sel}else{p.raise.opacity(heat)});}
             f.icon(button.col(12.,16.),icon,16.,if on{p.accent_strong}else{p.muted});
-            f.text(button.skip(38.),label,14.,if on{600.}else{400.},if on{p.text}else{p.soft});
+            f.text(button.skip(38.),label,14.,if on{600.}else{400.},if on{p.text}else{mix(p.soft,p.text,heat)});
+            f.transform=outer;
         }
         let body=inside.skip(220.);
         f.mark("settingsBody",body);
@@ -89,8 +140,9 @@ impl Bridge{
                 f.mark("uiLang",lang);
                 f.segments(lang,&[("lang:auto","Авто · Auto"),("lang:ru","Русский"),("lang:en","English")],&format!("lang:{}",ui.prefs.lang),&[97.,79.,69.]);
                 y+=56.;
-                f.theme_choices(b.row(y,114.2),&THEMES[..3]);
-                y+=153.19;
+                let card_height=96.+18.19*f.scale;
+                f.theme_choices(b.row(y,card_height),&THEMES[..3]);
+                y+=card_height+39.;
                 let ambient=b.row(y,40.);
                 f.hit("ambientToggle",ambient,Role::Button,true,"Живой фон и подсветка плеера");
                 let toggle=ambient.at(0.,1.,36.,20.);
@@ -104,24 +156,19 @@ impl Bridge{
                 f.summary("moreLookSummary",b.row(y,41.),"Ещё оформление",more);
                 y+=41.;
                 if more{
-                    f.text(b.row(y+5.,20.),"Другие темы",13.,600.,p.muted);
-                    f.theme_choices(b.row(y+30.,240.),&THEMES[3..]);
-                    y+=282.;
-                    f.text(b.row(y,20.),"Шрифт",13.,600.,p.muted);
-                    let width=(b.w-20.)/3.;
-                    for (i,(font,name)) in FONTS.into_iter().enumerate(){
-                        let row=b.at((i%3) as f32*(width+10.),y+28.+(i/3) as f32*56.,width,48.);
-                        let key=format!("font:{font}");
-                        f.hit(&key,row,Role::Button,true,name);
-                        let on=ui.prefs.font==font;
-                        f.plate(row,10.,if on{p.accent_soft}else{p.bg},1.,if on{p.accent}else{p.edge});
-                        f.text(row.col(10.,35.),"Аа",17.,600.,p.accent_strong);
-                        f.text(row.skip(46.),name,13.,500.,p.soft);
-                    }
-                    y+=206.;
-                    let scale=f.setting(b.row(y,58.),220.,"Размер текста","Меняется только текст — кнопки и окно остаются прежними",false);
+                    let line=18.19*f.scale;
+                    f.text(b.row(y+4.,line),"Другие темы",13.,600.,p.muted);
+                    y+=12.+line;
+                    f.theme_choices(b.row(y,2.*card_height+10.),&THEMES[3..]);
+                    y+=2.*card_height+36.;
+                    f.text(b.row(y,line),"Шрифт",13.,600.,p.muted);
+                    y+=line+16.;
+                    f.font_choices(b.row(y,192.),&ui.prefs.font);
+                    y+=218.;
+                    let scale=f.setting(b.row(y,56.),190.,"Размер текста","Меняется только текст — кнопки и окно остаются прежними",false).inset(0.,1.);
+                    f.mark("uiScale",scale);
                     f.segments(scale,&[("scale:0.9","А"),("scale:1","А"),("scale:1.1","А"),("scale:1.2","А")],&format!("scale:{}",ui.prefs.scale),&[]);
-                    y+=58.;
+                    y+=64.;
                 }
             },
             "setApp"=>{

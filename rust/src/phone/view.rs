@@ -160,11 +160,15 @@ pub(super) fn response(path: &str, value: &Value, snapshot: &Value) -> Value {
         return result;
     }
     if path == "/api/queue/inspect" {
-        let mut metadata = fields(value, &["kind","title","count","name","id"]);
+        let mut metadata = fields(value, &["kind","title","count","name","id","site","episode","team","translation"]);
+        if value.get("cover").is_some() { metadata["cover"] = url(&value["cover"], true).into(); }
+        if let Some(choices) = value["qualities"].as_array() {
+            metadata["qualities"] = Value::Array(choices.iter().filter(|v| v.is_number()).cloned().collect());
+        }
         for key in ["teams","seasons","episodes","translations"] {
             if let Some(array) = value[key].as_array() {
                 metadata[key] = Value::Array(array.iter().map(|v| {
-                    if v.is_object() { fields(v, &["id","name","number","count","title"]) }
+                    if v.is_object() { fields(v, &["id","name","number","count","title","translation","kind"]) }
                     else if v.is_number() || v.is_string() { v.clone() } else { Value::Null }
                 }).collect());
             }
@@ -197,10 +201,11 @@ impl Phone {
                 view["kind"] = "pc".into();
                 view["rtspPort"] = port.saturating_add(1).into();
                 view["lanAccess"] = (config["lanAccess"] == true).into();
-                if playback.is_none() {
-                    let id = string(&config["deviceId"]);
-                    view["id"] = if id.is_empty() { self.0.device_id.clone() } else { id.to_owned() }.into();
-                }
+                let id = string(&config["deviceId"]);
+                // 0.62.x issued UUIDs. Keep non-UUID legacy data local.
+                view["id"] = if id.is_empty() || playback.is_some() && uuid::Uuid::parse_str(id).is_err() {
+                    self.0.device_id.clone()
+                } else { id.to_owned() }.into();
             }
             view
         });
@@ -222,6 +227,30 @@ impl Phone {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn episode_picker_round_trips_quality_translation_and_scope_with_no_private_urls() {
+        let mut source = json!({
+            "kind":"anime","site":"AnimeLib","title":"Synthetic series","cover":"/thumbs/show.jpg?v=2",
+            "episode":"7","team":"4","translation":"5","qualities":[1080,720,480,360,"private"],
+            "episodes":[{"id":"7","number":"1","name":"Pilot","sourceUrl":"private-stream"}],
+            "teams":[{"id":"4","name":"Guest","translation":"5","kind":"Voice","key":"private"}]
+        });
+        let page = response("/api/queue/inspect", &source, &Value::Null);
+        assert_eq!(page["site"],"AnimeLib");
+        assert_eq!(page["cover"],"/thumbs/show.jpg?v=2");
+        assert_eq!(page["teams"][0]["kind"],"Voice");
+        assert_eq!(page["qualities"],json!([1080,720,480,360]));
+        assert!(!page.to_string().contains("private"));
+        let request = policy::body("/api/queue", &json!({
+            "anime":{"episode":page["episode"],"team":page["team"],"scope":"from",
+                "translation":page["teams"][0]["translation"],"quality":page["qualities"][1],
+                "file":"private-path"}
+        })).unwrap();
+        assert_eq!(request["anime"],json!({"episode":"7","team":"4","scope":"from","translation":"5","quality":720}));
+        source["cover"] = "https://guest.invalid/logo.jpg?token=private".into();
+        assert_eq!(response("/api/queue/inspect",&source,&Value::Null)["cover"],"");
+    }
 
     #[test]
     fn a_phone_gets_hls_instead_of_an_inaccessible_loopback_rtsp_port() {

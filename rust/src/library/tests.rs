@@ -1366,3 +1366,44 @@ fn migrating_a_uuid_cache_only_moves_the_owned_source_file() {
     cache::scan(root.path().to_owned(), &json!({}), &[], &Default::default(), true);
     assert_eq!(fs::read(old.join("source.family.mp4")).unwrap(), b"keep original");
 }
+
+#[tokio::test]
+async fn channel_samples_merge_inside_the_writer_without_replacing_server_settings() {
+    let dir = fixture();
+    let lib = open(&dir);
+    lib.configure(json!({
+        "servers": [{"id":"one","name":"Edited","channelKbps":{"future":36}},{"id":"two","name":"Unrelated"}],
+        "tunnelSpeeds": {"future":550}
+    })).await.unwrap();
+    let save = |kind: &'static str, rate: u32| {
+        let lib = lib.clone();
+        async move {
+            lib.save_measurements(move |config| {
+                let mut servers = config["servers"].clone();
+                servers[0]["channelKbps"][kind] = json!(rate);
+                Some(json!({"servers":servers}))
+            }).await.unwrap()
+        }
+    };
+    assert_eq!(tokio::join!(save("direct", 12000), save("vpn", 4800)), (true, true));
+    assert!(!save("direct", 12000).await);
+    assert!(lib.save_measurements(|c| {
+        let mut rates = c["tunnelSpeeds"].clone();
+        rates["cloudflare"] = json!(7000);
+        Some(json!({"tunnelSpeeds":rates}))
+    }).await.unwrap());
+    let saved = disk_value(dir.path().join("config.json"));
+    assert_eq!(saved["servers"][0]["channelKbps"], json!({"future":36,"direct":12000,"vpn":4800}));
+    assert_eq!(saved["tunnelSpeeds"], json!({"future":550,"cloudflare":7000}));
+    assert_eq!(saved["servers"][1]["name"], "Unrelated");
+    assert!(!lib.save_measurements(|_| None).await.unwrap());
+    assert!(lib.save_measurements(|_| Some(json!({"servers":[]}))).await.is_err());
+    assert!(lib.save_measurements(|_| Some(json!({"quality":"480p"}))).await.is_err());
+    assert!(lib.save_measurements(|c| {
+        let mut stale = c["servers"].clone();
+        stale[0]["name"] = json!("Before rename");
+        stale[0]["channelKbps"]["direct"] = json!(250);
+        Some(json!({"servers":stale}))
+    }).await.is_err());
+    assert_eq!(disk_value(dir.path().join("config.json")), saved);
+}

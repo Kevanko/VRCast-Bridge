@@ -117,7 +117,19 @@ pub(super) fn load(layout: &Layout, recovery: &Recovery) -> Result<(Value, bool)
     let path = layout.data.join("config.json");
     let mut config = defaults();
     let mut stored_loop = false;
-    if let Some(saved) = recovery.read(&path)? {
+    let mut saved = recovery.read(&path)?;
+    if saved.as_ref().is_some_and(|v| !v.is_object()) {
+        recovery.quarantine(&path)?;
+        saved = None;
+    }
+    if saved.is_none() {
+        saved = recovery.pending(&path, 4 << 20, |v| {
+            matches!(v["outputMode"].as_str(), Some("local" | "tunnel" | "remote"))
+                && v["servers"].is_array() && v["quality"].is_string()
+                && super::queue::valid_loop(&v["loopMode"])
+        })?;
+    }
+    if let Some(saved) = saved {
         if let Some(values) = saved.as_object() {
             config["routeAuto"] = json!(false);
             config.as_object_mut().unwrap().extend(values.clone());
@@ -145,14 +157,43 @@ pub(super) fn load(layout: &Layout, recovery: &Recovery) -> Result<(Value, bool)
                     config[field] = json!([]);
                 }
             }
-        } else {
-            recovery.quarantine(&path)?;
         }
     }
     if !config["deliveryAuto"].is_boolean() {
         config["deliveryAuto"] = json!(config["outputMode"] == "local");
     }
     Ok((config, stored_loop))
+}
+
+pub(super) fn only_measurements(current: &Value, changes: &Value) -> bool {
+    fn rates(before: &Value, after: &Value, keys: &[&str]) -> bool {
+        let Some(fields) = after.as_object() else { return false; };
+        let mut allowed = if before.is_object() { before.clone() } else { json!({}) };
+        for &key in keys {
+            if let Some(new) = fields.get(key) && new != &before[key] {
+                if !new.as_u64().is_some_and(|v| v > 0 && v <= u32::MAX as u64) { return false; }
+                allowed[key] = new.clone();
+            }
+        }
+        &allowed == after
+    }
+    let Some(fields) = changes.as_object() else { return false; };
+    fields.iter().all(|(name, value)| match name.as_str() {
+        "tunnelSpeeds" => rates(&current[name], value, &["cloudflare", "serveo", "pinggy"]),
+        "servers" => {
+            let (Some(before), Some(after)) = (current[name].as_array(), value.as_array()) else { return false; };
+            before.len() == after.len() && before.iter().zip(after).all(|(a, b)| {
+                if a == b { return true; }
+                if !a.is_object() || !b.is_object()
+                    || !rates(&a["channelKbps"], &b["channelKbps"], &["direct", "vpn"])
+                { return false; }
+                let mut allowed = a.clone();
+                allowed["channelKbps"] = b["channelKbps"].clone();
+                &allowed == b
+            })
+        }
+        _ => false,
+    })
 }
 
 pub(super) fn patch(current: &Value, incoming: &Value) -> Result<Value> {

@@ -86,6 +86,23 @@ fn read_doc(path: &Path, id: &str, recovery: &Recovery) -> Result<Option<Value>>
     Ok(Some(doc))
 }
 
+fn pending_doc(path: &Path, id: &str, recovery: &Recovery) -> Result<Option<Value>> {
+    recovery.pending(path, 64 << 20, |doc| {
+        doc["id"] == id
+            && doc["name"].as_str().is_some_and(|name| clean_name(name).is_ok())
+            && doc["items"].as_array().is_some_and(|items| items.iter().all(good_item))
+    })
+}
+
+fn pending_index(doc: &Value) -> bool {
+    let Some(order) = doc["order"].as_array() else { return false; };
+    let Some(active) = doc["active"].as_str() else { return false; };
+    let mut seen = HashSet::new();
+    order.len() <= MAX_COLLECTIONS
+        && order.iter().all(|id| id.as_str().is_some_and(|id| valid_id(id) && seen.insert(id)))
+        && seen.contains(active)
+}
+
 fn items(doc: &Value) -> &[Value] {
     doc["items"].as_array().map(Vec::as_slice).unwrap_or_default()
 }
@@ -183,6 +200,9 @@ impl Collections {
             lists.recovery.quarantine(&index_file)?;
             index = None;
         }
+        if index.is_none() {
+            index = lists.recovery.pending(&index_file, 1024 * 1024, pending_index)?;
+        }
         let mut seen = HashSet::new();
         let mut saved_doc = None;
         let legacy = ["queue.json", "templates.json"];
@@ -199,9 +219,13 @@ impl Collections {
                 let path = lists.path(id);
                 let tombstone = suffixed(&path, ".removed");
                 if !path.try_exists()? && tombstone.try_exists()? {
+                    super::storage::check_file(&path)?;
+                    super::storage::check_file(&tombstone)?;
                     fs::rename(&tombstone, &path)?;
                 }
-                if let Some(doc) = read_doc(&path, id, &lists.recovery)? {
+                let mut doc = read_doc(&path, id, &lists.recovery)?;
+                if doc.is_none() { doc = pending_doc(&path, id, &lists.recovery)?; }
+                if let Some(doc) = doc {
                     lists.entries.push(Entry::new(data, &doc));
                     if index["active"] == id { saved_doc = Some(doc); }
                 }
@@ -212,6 +236,20 @@ impl Collections {
         for file in fs::read_dir(&lists.dir)? {
             let file = file?;
             let name = file.file_name();
+            if index.is_none() && lists.entries.len() < MAX_COLLECTIONS
+                && let Some(id) = name.to_str().and_then(|s| s.strip_suffix(".json.tmp"))
+                && valid_id(id) && !seen.contains(id)
+            {
+                let path = lists.path(id);
+                if !path.try_exists()? && !suffixed(&path, ".removed").try_exists()?
+                    && let Some(doc) = pending_doc(&path, id, &lists.recovery)?
+                {
+                    seen.insert(id.to_owned());
+                    lists.entries.push(Entry::new(data, &doc));
+                    if may_migrate { signatures.insert(id.to_owned(), signature(items(&doc))); }
+                }
+                continue;
+            }
             let Some(id) = name.to_str().and_then(|s| s.strip_suffix(".json")) else { continue };
             if valid_id(id) && seen.insert(id.to_owned())
                 && let Some(doc) = read_doc(&file.path(), id, &lists.recovery)?

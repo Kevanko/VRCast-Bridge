@@ -61,6 +61,7 @@ impl Drop for InstallGuard{
 struct Settings{
     saved:Value,
     engine:Value,
+    measurement_error:Option<std::time::Instant>,
 }
 
 struct Listener{
@@ -99,7 +100,7 @@ fn effective(config:&Value,overrides:Value,port:u16)->Value{
     // Only the push URL may contain a private publish key, and it is for
     // the in-process RTSP component exclusively.
     if let Some(fields)=out.as_object_mut(){
-        for name in ["servers","pairedPhones","deviceId","accessPin"]{fields.remove(name);}
+        for name in ["servers","pairedPhones","deviceId","accessPin","tunnelSpeeds"]{fields.remove(name);}
     }
     out["port"]=port.into();
     out
@@ -157,7 +158,7 @@ impl Service{
         let app=Self(Arc::new(Inner{
             library,engine,delivery,data,tools:tools.clone(),port:AtomicU16::new(port),public_port,
             events:broadcast::channel(16).0,shutdown:CancellationToken::new(),
-            settings:Mutex::new(Settings{saved,engine:settings}),
+            settings:Mutex::new(Settings{saved,engine:settings,measurement_error:None}),
             transport:Mutex::new(()),updating:AtomicBool::new(false),generation:AtomicU64::new(0),
             prefetch:StdMutex::new(None),playlist:StdMutex::new(None),logs:StdMutex::new(VecDeque::with_capacity(150)),
             downloading:StdMutex::new(json!({})),local_server:Mutex::new(None),
@@ -413,6 +414,20 @@ impl Service{
     async fn sync(&self,force:bool)->Result<()>{
         let mut settings=self.0.settings.lock().await;
         let mut current=self.library().config();
+        if settings.measurement_error.is_none_or(|t|t.elapsed()>=Duration::from_secs(60))
+            && self.0.delivery.measurement_patch(&current).is_some(){
+            let delivery=self.0.delivery.clone();
+            // Re-evaluate the diff after the profile writer has been acquired.
+            // An interactive edit may have replaced the active server meanwhile.
+            match self.library().save_measurements(move|cfg|delivery.measurement_patch(cfg)).await{
+                Ok(_)=>settings.measurement_error=None,
+                Err(_)=>{
+                    settings.measurement_error=Some(std::time::Instant::now());
+                    self.note("Не удалось сохранить результат замера скорости. Эфир продолжается.");
+                }
+            }
+            current=self.library().config();
+        }
         current["port"]=self.port().into();
         if force || settings.saved!=current {
             self.0.delivery.configure(current.clone()).await?;

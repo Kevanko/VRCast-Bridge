@@ -143,7 +143,8 @@ pub(super) fn body(path: &str, input: &Value) -> Option<Value> {
         "/api/queue" | "/api/queue/inspect" => {
             let mut selected = fields(input, &["url", "confirm"]);
             if input["anime"].is_object() {
-                selected["anime"] = fields(&input["anime"], &["translation", "translationId", "season", "episode", "from", "to", "all"]);
+                selected["anime"] = fields(&input["anime"], &["episode", "team", "translation", "scope",
+                    "quality", "translationId", "season", "from", "to", "all"]);
             }
             selected
         }

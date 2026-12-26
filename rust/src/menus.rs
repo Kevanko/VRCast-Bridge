@@ -48,7 +48,8 @@ impl Frame {
                 if self.midnight(){self.fill(b,7.,rgba(0x9eacff1f));self.hair(b,7.,true);}
                 else{self.fill(b,7.,p.sel);}
             }
-            self.center(b,label,13.,if on{600.}else{500.},if on{p.text}else{crate::painting::mix(p.muted,p.text,self.heat(id))});
+            let size=if id.starts_with("scale:"){(11.+i as f32*2.)/self.scale}else{13.};
+            self.center(b,label,size,if on||id.starts_with("scale:"){600.}else{500.},if on{p.text}else{crate::painting::mix(p.muted,p.text,self.heat(id))});
             self.transform=outer;
             x+=width+2.;
         }

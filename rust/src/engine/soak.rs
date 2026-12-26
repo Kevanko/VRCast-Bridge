@@ -161,9 +161,92 @@ impl Delivery {
     }
 }
 
+// Encode the source picture number into 12 high-contrast cells in the top
+// 1.7% of the test image. Guard cells distinguish it from a standby picture.
+// The counter survives scaling, compression, 30 fps decimation and cuts.
+fn numbered_source() -> String {
+    let mut source=String::from("testsrc2=size=854x480:rate=60,drawbox=x=0:y=0:w=288:h=24:color=black:t=fill,drawbox=x=0:y=0:w=24:h=24:color=white:t=fill");
+    for bit in 0..10 {
+        source.push_str(&format!(",drawbox=x={}:y=0:w=24:h=24:color=white:t=fill:enable='mod(floor(n/{}),2)'",
+            24*(bit+2),1<<bit));
+    }
+    source
+}
+
+struct Motion {
+    file: tempfile::NamedTempFile,
+    start:f64,
+    end:f64,
+    frames:usize,
+    bytes:usize,
+}
+
+impl Motion {
+    fn new(tools:&Tools,start:f64,end:f64) -> Result<Self> {
+        Ok(Self{file:tempfile::NamedTempFile::new_in(&tools.data)?,start,end,frames:0,bytes:0})
+    }
+
+    fn save(&mut self,now:f64,data:&[u8],video:bool) -> Result<()> {
+        if !(self.start..self.end).contains(&now) {return Ok(());}
+        // A PAT prefix means a complete, independently decodable key picture.
+        if self.frames==0 && (!video || data[1]&31!=0 || data[2]!=0) {return Ok(());}
+        self.bytes+=data.len();
+        ensure!(self.bytes<=40*1024*1024,"oversized motion sample");
+        std::io::Write::write_all(&mut self.file,data)?;
+        self.frames+=usize::from(video);
+        Ok(())
+    }
+
+    /// Decode only after the load and CPU sampling have stopped. PTS checks
+    /// alone cannot detect an encoder repeating a portion of the source.
+    async fn check(self,tools:&Tools,tag:&str,fps:u32) -> Result<()> {
+        let mut cmd=tools.ffmpeg();
+        cmd.args(ffmpeg::base()).args(["-threads","2","-f","mpegts","-i"]).arg(self.file.path())
+            .args(["-an","-vf","crop=iw*288/854:ih/20:0:0,scale=12:2:flags=area,format=gray",
+                "-fps_mode","passthrough","-pix_fmt","gray","-f","rawvideo","pipe:1"]);
+        let output=ffmpeg::collect(cmd,None,40).await?;
+        ensure!(output.status.success() && output.stdout.len()==self.frames*24,
+            "motion decode {tag} expected {} pictures, got {}",self.frames,output.stdout.len()/24);
+        ensure!(self.frames>fps as usize*2,"motion sample too short");
+        let mut previous=None;
+        let mut wraps=0;
+        let mut repeats=0;
+        let mut held=0;
+        let mut longest=0;
+        let mut backward=0;
+        let mut step=0;
+        for (i,pixels) in output.stdout.chunks_exact(24).enumerate() {
+            ensure!(pixels[0]>180 && pixels[1]<75,"missing source guard in {tag} picture {i}");
+            let current=pixels[2..12].iter().enumerate().fold(0_i32,
+                |n,(bit,v)|n | (i32::from(*v>128)<<bit));
+            ensure!(current<720,"damaged source number {current} in {tag} picture {i}");
+            if let Some(last)=previous.replace(current) {
+                let delta=(current-last).rem_euclid(720);
+                if delta>360 {
+                    backward=backward.max(720-delta);
+                } else {
+                    if current<last {wraps+=1;}
+                    step=step.max(delta);
+                }
+                if delta==0 { repeats+=1; held+=1; longest=longest.max(held); } else {held=0;}
+            }
+        }
+        println!("MOTION {tag} window_s={:.1}-{:.1} decoded={} wraps={wraps} repeated={repeats} longest_repeat_ms={:.2} max_backward_frames={backward} max_forward_frames={step}",
+            self.start,self.end,self.frames,f64::from(longest)*1000./f64::from(fps));
+        ensure!(longest<=1 && backward<=2 && step<=6,"missing or repeated motion in {tag}");
+        Ok(())
+    }
+}
+
 async fn observe_delivery(
-    mut receiver: broadcast::Receiver<Bytes>, start: Instant, duration: u64,
+    receiver: broadcast::Receiver<Bytes>, start: Instant, duration:u64,
 ) -> Result<[Delivery;2]> {
+    Ok(observe_motion(receiver,start,duration,[]).await?.0)
+}
+
+async fn observe_motion<const N:usize>(
+    mut receiver: broadcast::Receiver<Bytes>, start: Instant, duration: u64, mut samples:[Motion;N],
+) -> Result<([Delivery;2],[Motion;N])> {
     let mut tracks = [Delivery::default(), Delivery::default()];
     let deadline = tokio::time::Instant::from_std(start + Duration::from_secs(duration));
     while let Ok(received) = tokio::time::timeout_at(deadline, receiver.recv()).await {
@@ -172,8 +255,9 @@ async fn observe_delivery(
         let pid = unit.chunks_exact(188).map(|p| u16::from_be_bytes([p[1] & 31,p[2]]))
             .find(|id| matches!(id, 256 | 257)).context("missing stream PID")?;
         tracks[usize::from(pid-256)].push(clock);
+        for sample in &mut samples { sample.save(clock,&unit,pid==256)?; }
     }
-    Ok(tracks)
+    Ok((tracks,samples))
 }
 
 #[derive(Default)]
@@ -400,7 +484,8 @@ async fn profile_run(tools: &Tools, media: &Value, height: u32, fps: u32, durati
     active.load_tid = pressure.tid;
     let start = Instant::now();
     active.sample();
-    let arrivals = AbortOnDropHandle::new(tokio::spawn(observe_delivery(engine.subscribe_transport(),start,duration)));
+    let samples=[Motion::new(tools,10.,25.)?,Motion::new(tools,duration as f64-4.,duration as f64)?];
+    let arrivals = AbortOnDropHandle::new(tokio::spawn(observe_motion(engine.subscribe_transport(),start,duration,samples)));
     let tcp = AbortOnDropHandle::new(tokio::spawn(Viewer::read(tools.clone(),sandbox.rtsp.clone(),"tcp",duration,start)));
     let udp = AbortOnDropHandle::new(tokio::spawn(Viewer::read(tools.clone(),sandbox.rtsp.clone(),"udp",duration,start)));
     let hls = AbortOnDropHandle::new(tokio::spawn(Observer::watch(sandbox.base.clone(),duration)));
@@ -487,7 +572,7 @@ async fn profile_run(tools: &Tools, media: &Value, height: u32, fps: u32, durati
     let tcp = tcp.await??;
     let udp = udp.await??;
     let hls = hls.await??;
-    let [picture, sound] = arrivals.await??;
+    let ([picture, sound],motion) = arrivals.await??;
     picture.describe(&tag,"video");
     sound.describe(&tag,"audio");
     tcp.describe(&tag);
@@ -498,6 +583,7 @@ async fn profile_run(tools: &Tools, media: &Value, height: u32, fps: u32, durati
     println!("SOAK {tag} active {} transitions={advances} edge_peak_ms={:.1} viewer_growth_delta_ms={:.1} busy_pct={:.1} quality={quality}",
         active.detail(hz),peak_lag*1000.,divergence*1000.,100.*f64::from(pending)/f64::from(samples));
     sandbox.close().await?;
+    for sample in motion { sample.check(tools,&tag,fps).await?; }
     hls.cadence(&tag,fps)?;
     tcp.check(duration)?;
     udp.check(duration)?;
@@ -519,7 +605,7 @@ pub(super) async fn run() -> Result<()> {
     let tools = Tools { data:dir.path().to_path_buf(),directory:dir.path().join("tools") };
     let clip = dir.path().join("broadcast fixture.mp4");
     let mut cmd = tools.ffmpeg();
-    cmd.args(["-hide_banner","-loglevel","error","-f","lavfi","-i","testsrc2=size=854x480:rate=60",
+    cmd.args(["-hide_banner","-loglevel","error","-f","lavfi","-i",&numbered_source(),
         "-f","lavfi","-i","sine=frequency=617:sample_rate=48000","-t","12",
         "-c:v","libx264","-preset","ultrafast","-threads","2","-c:a","aac","-ac","2","-y"]).arg(&clip);
     let output = ffmpeg::collect(cmd,None,40).await?;

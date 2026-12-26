@@ -98,6 +98,8 @@ impl Status {
 
     pub fn offset(&self) -> f64 { media::offset(self.budget, self.ttfb) }
 
+    pub fn measured(&self, provider: Provider) -> u32 { number(&self.speeds[provider.key()]) }
+
     pub fn public(&self, test: &Value, config: &Value) -> Value {
         let mut speeds = config["tunnelSpeeds"].clone();
         if !speeds.is_object() { speeds = json!({}); }

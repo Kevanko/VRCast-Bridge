@@ -352,6 +352,22 @@ impl Library {
         }).await?
     }
 
+    /// Derive the patch inside the single profile writer. A measurement can
+    /// arrive after an interactive edit removed or replaced its server.
+    pub async fn save_measurements(
+        &self, patch: impl FnOnce(&Value) -> Option<Value> + Send + 'static,
+    ) -> Result<bool> {
+        self.change(move |store| {
+            let Some(changes) = patch(&store.config) else { return Ok(false); };
+            ensure!(config::only_measurements(&store.config, &changes), "Некорректные данные замера канала.");
+            if changes.as_object().is_some_and(|fields| fields.iter().all(|(k, v)| &store.config[k] == v)) {
+                return Ok(false);
+            }
+            store.set_config(&changes)?;
+            Ok(true)
+        }).await
+    }
+
     pub async fn configure(&self, patch: Value) -> Result<()> {
         let old = self.config();
         if patch.get("cacheRoot").is_some() {

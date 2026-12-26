@@ -162,6 +162,29 @@ async fn browser_assets_discovery_and_stream_are_read_only() {
 }
 
 #[tokio::test]
+async fn pairing_persists_the_pc_id_once_without_writing_on_discovery() {
+    let fixture = Fixture::open().await;
+    fixture.mock.library.configure(json!({"deviceId":""})).await.unwrap();
+    let info: Value = fixture.get("/api/lan-info","").await.json().await.unwrap();
+    assert!(info.get("id").is_none());
+    assert_eq!(fixture.mock.library.config()["deviceId"], "");
+    let token = fixture.pair().await;
+    let id = fixture.mock.library.config()["deviceId"].clone();
+    assert!(Uuid::parse_str(string(&id)).is_ok());
+    let info: Value = fixture.get("/api/lan-info",&token).await.json().await.unwrap();
+    assert_eq!(info["id"],id);
+    let status: Value = fixture.get("/api/status",&token).await.json().await.unwrap();
+    assert!(!status.to_string().contains(string(&id)));
+    let restored = Phone::new(fixture.mock.library.clone(),fixture.phone.port());
+    assert_eq!(restored.lan_info(true, Some(fixture.mock.status())).await["id"],id);
+    assert_eq!(fixture.post("/api/pair/forget",json!({}),&token).await.status(), 200);
+    let info: Value = fixture.get("/api/lan-info",&token).await.json().await.unwrap();
+    assert!(info.get("id").is_none());
+    assert_ne!(fixture.pair().await, token);
+    assert_eq!(fixture.mock.library.config()["deviceId"],id);
+}
+
+#[tokio::test]
 async fn successful_pairing_resets_consecutive_errors_but_not_the_shared_budget() {
     let fixture = Fixture::open().await;
     for batch in [4, 4, 4, 3] {

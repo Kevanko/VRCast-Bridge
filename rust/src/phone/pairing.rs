@@ -150,7 +150,15 @@ impl Phone {
         });
         let mut paired = self.0.library.with_config(|cfg| records(cfg).iter().take(MAX_CLIENTS - 1).cloned().collect::<Vec<_>>());
         paired.insert(0, device);
-        self.save(paired).await.map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR,"Не удалось сохранить привязку."))?;
+        // Establish a stable PC identity on successful pairing, never on a
+        // read-only discovery request. Preserve pre-existing 0.62.x IDs.
+        let mut patch = json!({"pairedPhones":paired});
+        if self.0.library.with_config(|cfg| string(&cfg["deviceId"]).is_empty()) {
+            patch["deviceId"] = self.0.device_id.clone().into();
+        }
+        self.0.library.configure(patch).await.map_err(|_|
+            (StatusCode::INTERNAL_SERVER_ERROR,"Не удалось сохранить привязку."))?;
+        let _ = self.0.changed.send(());
         pairing.rotate();
         pairing.accepted(ip);
         Ok(json!({"token":token}))

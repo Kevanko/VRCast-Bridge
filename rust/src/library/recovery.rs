@@ -197,6 +197,26 @@ impl Recovery {
         storage::read_checked(path, |path| self.quarantine(path))
     }
 
+    /// The 0.62.x writer can stop after finishing foo.json.tmp but before
+    /// its rename. Only finish that rename when there is no committed file
+    /// and the complete document matches the expected schema and identity.
+    /// Truncated, redirected and unrelated files stay exactly as found.
+    pub fn pending(&self, path: &Path, limit: u64, valid: impl FnOnce(&Value) -> bool) -> Result<Option<Value>> {
+        let part = storage::suffixed(path, ".tmp");
+        let Some(raw) = storage::profile_hint(&part, limit) else { return Ok(None); };
+        let bytes = raw.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&raw);
+        let Ok(value) = serde_json::from_slice::<Value>(bytes) else { return Ok(None); };
+        if !valid(&value) || existing(path)? { return Ok(None); }
+        self.before_change()?;
+        if !existing(&part)? || existing(path)? { return Ok(None); }
+        fs::rename(&part, path)?;
+        #[cfg(unix)]
+        if let Some(parent) = path.parent().and_then(|dir| File::open(dir).ok()) {
+            let _ = parent.sync_all();
+        }
+        Ok(Some(value))
+    }
+
     /// Old queue files point directly at phone uploads. Keeping their JSON
     /// without the referenced uploads would make a rollback incomplete. Read
     /// the immutable snapshot once, only when an upload is due for deletion.

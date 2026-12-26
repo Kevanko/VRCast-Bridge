@@ -84,11 +84,8 @@ pub struct Frame {
     commands:Vec<(Rect,Primitive)>,
 }
 
-impl Frame {
-    pub fn new(window:&Window,theme:&str,face:&str,scale:f32) -> Self {
-        let dim=window.viewport_size();
-        let bounds=rect(0.,0.,dim.width.into(),dim.height.into());
-        let family=match face {
+pub fn font_family(face:&str,theme:&str)->&'static str {
+        match face {
             "golos"=>"Golos Text", "unbounded"=>"Unbounded", "exo"=>"Exo 2",
             "rubik"=>"Rubik", "comfortaa"=>"Comfortaa", "serif"=>"Playfair Display",
             "lora"=>"Lora","mono"=>"JetBrains Mono","pixel"=>"VT323",
@@ -97,7 +94,14 @@ impl Frame {
                 "terminal"|"minimal"|"minimal-light"=>"Geist",
                 _=>"Golos Text",
             },
-        };
+        }
+}
+
+impl Frame {
+    pub fn new(window:&Window,theme:&str,face:&str,scale:f32) -> Self {
+        let dim=window.viewport_size();
+        let bounds=rect(0.,0.,dim.width.into(),dim.height.into());
+        let family=font_family(face,theme);
         let boost=match face { "pixel"=>1.3, "comfortaa"=>1.03, "unbounded"=>0.9, _=>1. };
         Self {
             palette:artwork::theme(theme), theme:theme.to_owned(), font:family,
