@@ -1,0 +1,300 @@
+use crate::{
+    Bridge, geometry::{Layout,Rect,ease,rect}, model::{Panel,decimal,string},
+    painting::{Button,Frame,Role,Transition},
+};
+use gpui::{rgb,rgba};
+
+impl Frame {
+    pub fn popup(&mut self, id:&str,r:Rect,panel:Panel,ms:f32,closing:bool){
+        let modal=panel.dialog();
+        let k=ease(ms/if modal&&!closing{180.}else{140.});
+        let p=self.palette;
+        let progress=if closing{1.-k}else{k};
+        self.hits.clear();
+        self.hit("outside",self.window,Role::Dismiss,true,"");
+        if modal{
+            let backdrop=if self.midnight(){rgba(0x03040a99)}else{p.shade};
+            self.fill(self.window,0.,backdrop.opacity(progress));
+        }
+        let offset=if modal {r.h*if closing{0.01}else{0.02}} else {-4.};
+        self.transform=Transition{anchor:r,zoom:0.98+progress*0.02,dy:offset*(1.-progress),alpha:progress};
+        self.mark(id,r);
+        self.hit("panel",r,Role::Block,true,"");
+        let radius=if modal{20.}else{14.};
+        if self.midnight(){
+            self.shadow(r,radius,40.,100.,0.,rgba(0x000000b3));
+            self.fill(r,radius,rgb(0x0c0f20));
+            self.hair(r,radius,true);
+        }else{
+            self.shadow(r,radius,24.,64.,0.,rgba(0x0000008c));
+            self.plate(r,radius,p.menu,1.,p.edge_strong);
+        }
+        self.clip=r.inset(1.,1.);
+    }
+
+    pub fn segments(&mut self,r:Rect,items:&[(&str,&str)],selected:&str,widths:&[f32]){
+        let p=self.palette;
+        if self.midnight(){self.fill(r,10.,rgba(0x9eacff0a));self.hair(r,10.,false);}
+        else{self.plate(r,10.,p.bg,1.,p.edge);}
+        let cell=(r.w-8.-(items.len() as f32-1.)*2.)/items.len() as f32;
+        let mut x=4.;
+        for (i,(id,label)) in items.iter().copied().enumerate(){
+            let width=widths.get(i).copied().unwrap_or(cell);
+            let b=r.at(x,4.,width,r.h-8.);
+            self.hit(id,b,Role::Button,true,label);
+            let on=id==selected;
+            if on{
+                if self.midnight(){self.fill(b,7.,rgba(0x9eacff1f));self.hair(b,7.,true);}
+                else{self.fill(b,7.,p.sel);}
+            }
+            self.center(b,label,13.,if on{600.}else{500.},if on||self.hover==id{p.text}else{p.muted});
+            x+=width+2.;
+        }
+    }
+}
+
+impl Bridge {
+    pub fn overlay(&mut self,f:&mut Frame,l:Layout){
+        let ui=&self.ui;
+        let p=f.palette;
+        let ms=ui.panel_elapsed();
+        match ui.panel{
+            Panel::None=>return,
+            Panel::Quality=>self.quality_menu(f,l),
+            Panel::Delivery=>self.delivery_menu(f,l),
+            Panel::Collections=>self.collection_menu(f),
+            Panel::Settings=>self.settings(f),
+            Panel::Logs=>{
+                let logs=ui.data["logs"].as_array().or_else(||ui.status["logs"].as_array());
+                let count=logs.map_or(0,Vec::len).max(1);
+                let r=l.window.centered(820f32.min(l.window.w*0.86), (114.+count as f32*18.).min(l.window.h*0.8));
+                f.popup("logDialog",r,ui.panel,ms,ui.closing);
+                let head=r.inset(21.,0.).row(21.,38.);
+                f.text(head.left(120.),"Журнал",16.,700.,p.text);
+                let buttons=head.end(542.);
+                f.mark("logLevel",buttons.left(225.));
+                f.segments(buttons.left(225.),&[("important","Важное"),("all","Всё"),("debug","Подробно")],
+                    string(&ui.data["level"],"important"),&[78.,48.,87.]);
+                f.button("saveReport",buttons.at(233.,3.,171.,32.),"copy","Скопировать отчёт",Button::Normal,true,"");
+                f.button("openLogFolder",buttons.at(412.,3.,86.,32.),"folder-plus","Папка",Button::Normal,true,"");
+                f.button("closeLogs",buttons.end(36.).square(36.),"close","",Button::Plain,true,"Закрыть");
+                let body=r.inset(21.,0.).row(75.,r.h-96.);
+                f.mark("logs",body);
+                f.fill(body,10.,p.bg);
+                f.hit("logsScroll",body,Role::Scroll,true,"");
+                let max=(count as f32*18.+18.-body.h).max(0.);
+                self.scroll_limits.insert("logsScroll".into(),max);
+                let offset=ui.scroll.get("logsScroll").copied().unwrap_or(max).min(max);
+                f.clip=body.inset(9.,6.);
+                for i in 0..count{
+                    let row=body.row(9.+i as f32*18.-offset,18.).inset(10.,0.);
+                    if row.intersect(f.clip).visible(){
+                        let log=logs.and_then(|v|v.get(i)).and_then(|v|v.as_str().or_else(||v["message"].as_str())).unwrap_or("Запуск…");
+                        f.label(row,log,"JetBrains Mono",12.,400.,p.soft,gpui::TextAlign::Left);
+                    }
+                }
+            },
+            Panel::Speed|Panel::Loop=>{
+                let speed=ui.panel==Panel::Speed;
+                let id=if speed{"speedSelect"}else{"loopSelect"};
+                let Some(anchor)=f.marks.get(id).copied() else{return};
+                let rows:&[(&str,&str)]=if speed{
+                    &[("speed:0.5","0,5×"),("speed:0.75","0,75×"),("speed:1","1×"),("speed:1.25","1,25×"),("speed:1.5","1,5×"),("speed:2","2×")]
+                }else{&[("loop:once","Без повтора"),("loop:all","Повтор очереди"),("loop:one","Повтор трека")]};
+                let h=rows.len() as f32*38.+16.;
+                let r=rect(anchor.right()-178.,anchor.y-h-8.,178.,h);
+                f.popup(id,r,ui.panel,ms,false);
+                for (i,(key,label)) in rows.iter().enumerate(){
+                    f.button(key,r.inset(8.,0.).row(8.+i as f32*38.,36.),"",label,Button::Plain,true,"");
+                }
+            },
+            _=>self.secondary(f,l),
+        }
+        f.clip=l.window;
+        f.transform=Transition::rest();
+    }
+
+    fn quality_menu(&self,f:&mut Frame,l:Layout){
+        let ui=&self.ui;
+        let p=f.palette;
+        let advanced=ui.expand.contains("qualityAdvancedSummary");
+        let q=ui.quality();
+        let (preset,hint)=q.preset();
+        let perf=&ui.status["performance"];
+        let running=ui.running() && perf["outputProfile"].is_object();
+        let profile=if running{&perf["outputProfile"]}else{&perf["desiredProfile"]};
+        let bitrate=if running{perf["targetBitrateKbps"].as_f64()}else{None}
+            .or_else(||profile["bitrateKbps"].as_f64()).unwrap_or(q.kbps as f64);
+        let mode=if running{"В эфире"}else{"Следующий эфир"};
+        let h=string(&profile["quality"],&format!("{}p",q.height)).to_owned();
+        let fps=profile["fps"].as_u64().unwrap_or(q.fps);
+        let mut caption=format!("{mode} · {h} · {fps} к/с");
+        if bitrate>0.{
+            let actual=profile["bitrateKbps"].as_f64().unwrap_or(0.);
+            let mb=decimal(bitrate/1000.);
+            if running && actual>0. && actual!=bitrate{caption+=&format!(" · {} → {mb} Мбит/с",decimal(actual/1000.));}
+            else{caption+=&format!(" · битрейт {mb} Мбит/с");}
+        }
+        let mut notices=Vec::new();
+        if perf["pendingProfile"]==true {notices.push("Новый формат применится при следующем запуске эфира.");}
+        if perf["bitrateLimited"]==true {notices.push("Битрейт снижен из-за скорости канала.");}
+        else if notices.is_empty() && (h!=format!("{}p",q.height) || fps!=q.fps){
+            notices.push("Программа снизила качество для стабильного эфира.");
+        }
+        let notice=notices.join(" ");
+        let notice_h=if notice.is_empty(){0.}else{10.+18.*f.wrapped(&notice,314.,12.,400.).len() as f32};
+        let extra=if preset=="custom"{0.}else{18.};
+        let height=178.59+notice_h+extra+if advanced{240.19}else{0.};
+        let r=rect(l.toolbar.right()-340.,l.toolbar.bottom()+6.,340.,height.min(l.window.h-144.));
+        f.popup("playerMenu",r,ui.panel,ui.panel_elapsed(),false);
+        let b=r.inset(9.,9.);
+        f.mark("qualityStatus",b.row(0.,41.59));
+        let balanced=if caption.chars().count()>43{
+            caption.replacen(&format!(" · {fps} к/с"),&format!(" · {fps} к/с\n"),1).replace("\n · "," ·\n")
+        }else{caption};
+        f.paragraph(b.row(4.,33.6).inset(4.,0.),&balanced,12.,600.,16.8,p.text,false);
+        if notice_h>0.{
+            f.paragraph(b.row(47.59,notice_h).inset(4.,0.),&notice,12.,400.,18.,p.cue,false);
+        }
+        let y=47.59+notice_h;
+        let presets=b.row(y,38.);
+        f.mark("qualityPresets",presets);
+        f.segments(presets,&[("auto","Авто"),("eco","Экономно"),("max","Максимум")],preset,&[]);
+        f.mark("presetHint",b.row(y+44.,22.+extra));
+        f.paragraph(b.row(y+46.,18.+extra).inset(4.,0.),hint,12.,400.,18.,p.muted,false);
+        let y=y+76.+extra;
+        f.mark("qualityAdvanced",b.row(y,if advanced{277.19}else{37.}));
+        f.summary("qualityAdvancedSummary",b.row(y,37.),"Дополнительно",advanced);
+        if advanced{
+            let content=b.inset(8.,0.);
+            let row=content.row(y+45.,38.);
+            f.text(row.left(138.),"Разрешение",13.,400.,p.soft);
+            f.segments(row.end(161.),&[("quality480p","480p"),("quality720p","720p"),("quality1080p","1080p")],
+                &format!("quality{}p",q.height),&[48.,47.,54.]);
+            let row=content.row(y+99.,38.);
+            f.text(row.left(200.),"Кадров в секунду",13.,400.,p.soft);
+            f.segments(row.end(90.),&[("fps30","30"),("fps60","60")],&format!("fps{}",q.fps),&[40.,40.]);
+            f.text(content.row(y+153.,18.2),"Битрейт видео, Мбит/с",13.,400.,p.soft);
+            f.segments(content.row(y+179.19,38.),&[
+                ("videoBitrate0","Авто"),("videoBitrate1500","1,5"),("videoBitrate2500","2,5"),
+                ("videoBitrate4500","4,5"),("videoBitrate8000","8")
+            ],&format!("videoBitrate{}",q.kbps),&[69.6,56.6,58.6,58.6,46.6]);
+            let note=content.row(y+225.19,40.);
+            f.mark("bitrateHint",note);
+            let hint=if q.kbps==0{"Программа подбирает битрейт по скорости канала."}else{"Чем выше битрейт, тем больше нагрузка на канал."};
+            f.paragraph(note.inset(4.,2.),hint,12.,400.,18.,p.muted,false);
+        }
+    }
+
+    fn delivery_menu(&self,f:&mut Frame,_l:Layout){
+        let p=f.palette;
+        let ui=&self.ui;
+        let state=&ui.status;
+        let d=&state["delivery"];
+        let advanced=ui.expand.contains("deliveryAdvancedSummary");
+        let ready=d["friendsCanSee"]==true;
+        let recovery=d["tunnel"]["state"]=="recovering";
+        let waiting=recovery || (!ready && d["mode"]!="local" && matches!(d["phase"].as_str(),Some("preparing"|"verifying")));
+        let title=if recovery{"Восстанавливаю ссылку для друзей"}else if ready{"Друзья видят картинку"}
+            else if waiting{"Готовлю ссылку для друзей"}else{"Друзья пока не видят картинку"};
+        let reason=string(&d["error"],string(&d["friendsReason"],""));
+        let lines=f.wrapped(reason,390.,13.,400.).len() as f32;
+        let show_fix=!ready&&!waiting;
+        let quest=d["quest"]["available"]==true;
+        let buttons=(u8::from(show_fix)+u8::from(ui.running())) as f32*44.;
+        let base=15.+25.+19.5*lines+12.+buttons+if quest{100.}else{0.};
+        let h=base+52.+if advanced{337.17}else{0.};
+        let anchor=f.marks["linkbar"];
+        let r=rect((anchor.right()-421.).max(8.),anchor.bottom()+7.,420.,h);
+        f.popup("deliveryMenu",r,ui.panel,ui.panel_elapsed(),false);
+        let b=r.inset(15.,0.);
+        f.mark("deliveryTitle",b.row(15.,21.));
+        f.text(b.row(15.,21.),title,15.,700.,p.text);
+        f.mark("deliveryReason",b.row(40.,lines*19.5));
+        f.paragraph(b.row(40.,19.5*lines),reason,13.,400.,19.5,p.muted,false);
+        let mut y=52.+19.5*lines;
+        if show_fix{
+            f.button("deliveryFix",b.row(y,32.),"","Включить для друзей",Button::Primary,!ui.running()&&!ui.busy,"");
+            y+=44.;
+        }
+        if ui.running(){
+            f.button("deliveryCheck",b.row(y,32.),"check","Проверить ссылку",Button::Normal,true,"");
+            y+=44.;
+        }
+        if quest{
+            f.text(b.row(y,18.),"Для Quest",13.,600.,p.soft);
+            f.button("questCopy",b.row(y+22.,32.),"copy",string(&d["quest"]["url"],""),Button::Normal,true,"Скопировать ссылку для Quest");
+            f.paragraph(b.row(y+58.,36.),string(&d["quest"]["note"],""),12.,400.,18.,p.muted,false);
+        }
+        f.mark("deliveryAdvanced",b.row(base,h-base-15.));
+        f.summary("deliveryAdvancedSummary",b.row(base,37.),"Дополнительно",advanced);
+        if advanced{
+            let body=b.row(base+37.,337.17);
+            f.mark("audienceMenu",body);
+            f.mark("audienceCaption",body.row(4.,26.8));
+            f.text(body.row(4.,26.8).inset(12.,0.),if ui.running(){"Во время показа не меняется — сначала остановите показ"}else{"Выбрать способ вручную"},12.,600.,p.muted);
+            for (id,icon,label,sub,top,height) in [
+                ("local","display","Этот ПК","Прямая ссылка для сети включается отдельно",34.8,67.59),
+                ("tunnel","globe","Бесплатный туннель","Без настройки. Скорость нестабильна, адрес меняется при запуске",106.39,85.59),
+                ("remote","server","Свой сервер","VPS с белым IP. Постоянный адрес и минимальная задержка",195.98,86.)
+            ]{
+                let b=body.row(top,height);
+                f.hit(id,b,Role::Button,!ui.running()&&!ui.busy,label);
+                let on=ui.config()["outputMode"]==id;
+                if on || f.hover==id{f.fill(b,10.,if on{p.accent_soft}else{p.raise});}
+                f.icon(b.col(12.,20.),icon,20.,if on{p.accent_strong}else{p.soft});
+                f.text(b.skip(44.).row(12.,20.),label,14.,600.,p.text);
+                f.paragraph(b.skip(44.).trim(26.).row(37.,36.),sub,12.,400.,18.,p.muted,false);
+                if on{f.icon(b.end(36.),"check",16.,p.accent_strong);}
+            }
+            f.button("manageServers",body.row(289.98,39.19),"gear","Серверы и ссылки",Button::Plain,true,"");
+        }
+    }
+
+    fn collection_menu(&mut self,f:&mut Frame){
+        let ui=&self.ui;
+        let p=f.palette;
+        let anchor=f.marks["collectionButton"];
+        let groups=&ui.status["collections"];
+        let list=groups["collections"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let items_h=(list.len().max(1) as f32*50.).min(270.);
+        let r=rect(anchor.x-6.,anchor.bottom()+8.,318.,157.19+items_h);
+        f.popup("collectionMenu",r,ui.panel,ui.panel_elapsed(),false);
+        let b=r.inset(9.,9.);
+        let rows=b.row(0.,items_h);
+        f.mark("collectionList",rows);
+        f.hit("collectionsScroll",rows,Role::Scroll,true,"");
+        self.scroll_limits.insert("collectionsScroll".into(),(list.len() as f32*50.-items_h).max(0.));
+        let clip=f.clip;
+        f.clip=rows;
+        let scroll=ui.scroll.get("collectionsScroll").copied().unwrap_or(0.);
+        for (i,c) in list.iter().enumerate(){
+            let row=rows.row(i as f32*50.-scroll,50.);
+            if !row.intersect(rows).visible(){continue;}
+            let key=string(&c["id"],"");
+            let id=format!("collection:{key}");
+            let name=string(&c["name"],"Очередь");
+            let on=c["id"]==groups["active"];
+            f.hit(&id,row,Role::Row,true,name);
+            if on || f.hover==id{f.fill(row,9.,if on{p.accent_soft}else{p.raise});}
+            f.icon(row.left(34.),"folder",16.,if on{p.accent_strong}else{p.muted});
+            f.text(row.skip(34.).trim(124.),name,14.,600.,p.text);
+            for (i,(kind,icon,tip)) in [("rename","pencil","Переименовать"),("duplicate","copy","Создать копию"),("clear","clear","Очистить"),("delete","trash","Удалить")].iter().enumerate(){
+                f.button(&format!("{kind}:{key}"),row.col(176.+30.*i as f32,30.).square(30.),icon,"",Button::Plain,true,tip);
+            }
+        }
+        f.clip=clip;
+        let y=items_h+6.;
+        f.mark("collectionNew",b.row(y,40.));
+        let field=self.inputs.entry("collectionNewName".into()).or_default();
+        field.limit=60;
+        field.paint(f,"collectionNewName",b.at(2.,y+2.,252.,38.),"Новая коллекция",14.);
+        f.button("newCollection",b.at(262.,y+2.,36.,36.),"plus","",Button::Normal,true,"Создать коллекцию");
+        f.fill(b.row(y+50.,1.),0.,p.edge);
+        f.button("collectionFolder",b.row(y+57.,36.19),"folder-plus","Открыть папку на диске",Button::Plain,true,"");
+        let io=b.row(y+99.19,30.);
+        f.text(io.left(130.),"Экспорт / Импорт",12.,400.,p.muted);
+        f.button("exportQueue",io.col(133.,77.),"","Экспорт",Button::Normal,true,"Сохранить очередь в файл JSON");
+        f.button("importQueue",io.col(218.,72.),"","Импорт",Button::Normal,true,"Добавить ролики из файла JSON в конец очереди");
+    }
+}

@@ -1,0 +1,347 @@
+use crate::{
+    Bridge, geometry::{Layout,Rect,rect,ease_in_out}, model::{Panel,Tab,string},
+    painting::{Button,Frame,Role,mix},
+};
+use gpui::{TextAlign,Window,rgb,rgba};
+
+const HINT:&str="Без этого плеер в мире не откроет ссылку. Настройка своя у каждого аккаунта";
+
+impl Bridge {
+    pub fn compose(&mut self,window:&Window)->Frame{
+        let ui=&self.ui;
+        let mut f=Frame::new(window,&ui.prefs.theme,&ui.prefs.font,ui.prefs.scale);
+        f.hover=ui.hover.clone();f.focus=ui.focus.clone();f.pressed=ui.pressed.clone();f.keyboard=ui.keyboard;
+        let (w,h)=(f.window.w,f.window.h);
+        let mut l=Layout::new(w,h,0.);
+        let deck_height=if ui.first() && !ui.prefs.hide_hint{
+            let width=l.toolbar.w-if l.short{277.}else{285.};
+            let lines=f.wrapped(HINT,width,12.,400.).len() as f32;
+            (24.+lines*16.).max(44.)+if l.short{26.}else{34.}
+        }else if ui.tab==Tab::Screen{
+            if l.short{70.}else{78.}
+        }else if ui.transport(){
+            if l.short{100.}else{114.}
+        }else{0.};
+        l=Layout::new(w,h,deck_height);
+        let p=f.palette;
+        f.fill(l.window,0.,p.bg);
+        for (id,r) in [("app",l.window),("topbar",l.top),("stage",l.stage),("toolbar",l.toolbar),
+                       ("monitor",l.player),("side",l.side),("statusbar",l.footer)]{
+            f.mark(id,r);
+        }
+        let (bar,side,edge)=if f.midnight(){(rgba(0x0608128c),rgba(0x080a166b),rgba(0xbecdff12))}
+            else{(p.bar,p.side,p.edge)};
+        f.fill(l.top,0.,bar);
+        f.fill(l.top.row(l.top.h-1.,1.),0.,edge);
+        f.fill(l.side,0.,side);
+        f.fill(l.side.left(1.),0.,edge);
+        f.fill(l.footer,0.,bar);
+        f.fill(l.footer.row(0.,1.),0.,edge);
+        self.topbar(&mut f,l);
+        self.toolbar(&mut f,l);
+        self.monitor(&mut f,l);
+        self.deck(&mut f,l);
+        self.sidebar(&mut f,l);
+        let logs=rect(l.footer.right()-101.,l.footer.cy()-12.5,89.,26.);
+        f.hit("showLogsBar",logs,Role::Button,true,"Журнал");
+        if f.hover=="showLogsBar" && !f.midnight(){f.fill(logs,8.,p.raise);}
+        f.symbol_text(logs,"log",16.,"Журнал",12.,500.,p.muted,p.muted);
+        self.overlay(&mut f,l);
+        if let Some((text,error,_))=&self.ui.notification{
+            let r=rect(0.,h-74.,w,44.).centered((f.measure(text,13.,500.)+34.).min(w-100.),42.);
+            f.shadow(r,12.,8.,30.,0.,rgba(0x00000088));
+            f.plate(r,12.,p.menu,1.,if *error{p.live}else{p.edge_strong});
+            f.center(r.inset(12.,0.),text,13.,500.,if *error{p.live_text}else{p.text});
+        }
+        f
+    }
+
+    fn topbar(&self,f:&mut Frame,l:Layout){
+        let p=f.palette;
+        let ui=&self.ui;
+        let state=&ui.status;
+        let (pad,gap)=if l.narrow{(14.,12.)}else{(20.,16.)};
+        let row=l.top.inset(pad,0.).offset(0.,-0.5);
+        let brand=row.left(if l.narrow{34.}else{44.+111.34*f.scale}).centered(if l.narrow{34.}else{44.+111.34*f.scale},34.);
+        f.mark("brand",brand);
+        let logo=brand.left(34.);
+        f.mark("brand-mark",logo);
+        f.icon(logo,"brand",34.,mix(p.accent_strong,p.accent,0.5));
+        let running=ui.running();
+        let now=if running {self.started.elapsed().as_secs_f32()} else {0.};
+        for (i,(height,delay,duration,live_duration,alpha)) in
+            [(9.,0.8,2.9,1.8,0.8),(16.,2.2,3.6,2.1,1.),(12.,1.4,3.2,1.6,0.9)].into_iter().enumerate(){
+            let phase=((now+delay)/if running{live_duration}else{duration}).fract()*5.;
+            let keys=[0.5,1.1,0.7,1.,0.6,0.5];
+            let j=(phase as usize).min(4);
+            let height=height*(keys[j]+(keys[j+1]-keys[j])*ease_in_out(phase.fract()));
+            f.fill(logo.at(8.+i as f32*7.,22.-height,4.,height),2.,p.on_accent.opacity(alpha));
+        }
+        if !l.narrow{f.text(brand.skip(44.).inset(-1.5,0.),"VRCast Bridge",16.,700.,p.text);}
+        let settings=row.end(36.).square(36.);
+        f.button("openSettings",settings,"gear","",Button::Normal,true,"Настройки");
+        let mut end=settings.x-10.;
+        let screen=ui.tab==Tab::Screen;
+        let other=running && state["activeKind"]!=if screen{"screen"}else{"queue"};
+        if running{
+            let width=if other {44.} else {46.+18.+152.*f.scale};
+            let stop=rect(end-width,row.cy()-22.,width,44.);
+            f.hit("stopLive",stop,Role::Button,true,"Остановить показ");
+            f.plate(stop,12.,p.live.opacity(if f.hover=="stopLive"{0.18}else{0.1}),1.,p.live.opacity(0.5));
+            let x=if other{stop.cx()-5.}else{stop.x+23.};
+            f.fill(rect(x,stop.cy()-5.,10.,10.),5.,p.live);
+            if !other{f.text(stop.skip(41.),"Остановить показ",15.,700.,p.live_text);}
+            end=stop.x-10.;
+        }
+        if !running || other{
+            let label=if other {if screen{"Показать экран"}else{"Показать видео"}}else if !ui.ready(){"Готовлю ссылку…"}else{"Показать в VRChat"};
+            let width=74.+if label=="Показать в VRChat" {144.*f.scale} else {f.measure(label,15.,700.)};
+            let go=rect(end-width,row.cy()-22.,width,44.);
+            let enabled=!ui.busy && (screen || !ui.queue().is_empty()) && (running || ui.ready());
+            f.hit("goLive",go,Role::Button,enabled,if other{"Эфир не прервётся: зрители сразу увидят новый источник"}else{label});
+            let b=f.focus_zoom("goLive",go);
+            if enabled{f.primary_bg(b,12.,f.hover=="goLive");}else{
+                f.fill(b,12.,p.raise);
+                if f.midnight(){f.hair(b,12.,false);}
+            }
+            let ink=if enabled{p.on_accent}else{p.faint};
+            f.icon(b.col(21.,20.),"broadcast",20.,ink);
+            let text=b.skip(49.).trim(25.);
+            f.mark("goLiveLabel",text.centered(text.w,15.*f.scale));
+            f.text(text.inset(-2.,0.),label,15.,700.,ink);
+            end=go.x;
+        }
+        let issue=if state["disk"]["low"]==true{"Мало места на диске"}
+            else if state["tools"]["ffmpeg"]==false{"Нужен FFmpeg"}else{""};
+        if !issue.is_empty(){
+            let width=if l.narrow{34.}else{44.+f.measure(issue,13.,600.)};
+            let status=rect(end-10.-width,row.cy()-18.,width,36.);
+            f.fill(status,18.,p.live.opacity(0.12));
+            f.fill(status.col(13.,8.).square(8.),4.,p.live);
+            if !l.narrow{f.text(status.skip(29.),issue,13.,600.,p.live_text);}
+            end=status.x;
+        }
+        let room=rect(brand.right()+gap,row.cy()-20.,(end-gap-brand.right()-gap).max(0.),40.);
+        let bar=room.centered(room.w.min(720.),40.);
+        f.mark("linkbar",bar);
+        f.glass(bar,11.);
+        let delivery=&state["delivery"];
+        let ready=delivery["friendsCanSee"]==true;
+        let recovering=delivery["tunnel"]["state"]=="recovering";
+        let waiting=recovering || !ready && ((delivery["mode"]!="local" && matches!(delivery["phase"].as_str(),Some("preparing"|"verifying"))) ||
+            string(&delivery["friendsReason"],"").starts_with("Проверяю") || string(&delivery["friendsReason"],"").starts_with("Поднимаю"));
+        let (label,color,dot,bg,width)=if recovering {("Восстанавливаю ссылку…",p.soft,p.faint,rgba(0x9eacff0a),168.)}
+            else if ready{("Друзья видят",p.ok_text,p.ok,p.ok.opacity(0.11),90.)}
+            else if waiting{("Готовлю ссылку…",p.soft,p.faint,rgba(0x9eacff0a),117.)}
+            else{("Только вы — исправить",p.cue,p.cue,p.cue.opacity(0.12),147.)};
+        let pill=bar.inset(4.,4.).end((width*f.scale+60.).min((bar.w-84.).max(32.)));
+        f.hit("deliveryButton",pill,Role::Button,true,"Кто видит ссылку");
+        f.plate(pill,8.,bg,1.,if f.midnight(){rgba(0)}else{p.edge});
+        if f.midnight(){f.hair(pill,8.,f.hover=="deliveryButton");}
+        let dot_rect=pill.col(11.,8.).square(8.);
+        f.mark("deliveryDot",dot_rect);
+        f.fill(dot_rect,4.,dot);
+        let label_rect=pill.skip(27.).trim(33.);
+        f.mark("deliveryLabel",label_rect.centered(label_rect.w,13.*f.scale));
+        f.text(label_rect.inset(-1.,0.),label,13.,600.,color);
+        f.icon(pill.col(pill.w-25.,14.),"chevron",14.,p.muted);
+        let copy=rect(pill.x-36.,pill.y,32.,32.);
+        f.button("copyUrl",copy,"copy","",Button::Plain,!ui.link().is_empty(),"Скопировать ссылку");
+        f.icon(bar.col(14.,16.),"link",16.,p.accent_strong);
+        let url=if ui.link().is_empty(){if delivery["phase"]=="failed"{"Ссылка пока недоступна"}else{"Подготовка ссылки…"}}else{ui.link()};
+        let link=bar.skip(38.).left((copy.x-bar.x-52.).max(0.));
+        let label_width=(url.chars().count() as f32*7.8*f.scale).min(link.w);
+        f.mark("playbackUrl",link.left(label_width).centered(label_width,17.*f.scale));
+        f.label(link,url,"JetBrains Mono",13.,500.,p.text,TextAlign::Left);
+    }
+
+    fn toolbar(&self,f:&mut Frame,l:Layout){
+        let p=f.palette;
+        let tabs=l.toolbar.left(210.).centered(210.,40.);
+        f.mark("tabs",tabs);
+        f.plate(tabs,11.,p.surface,1.,p.edge);
+        for (id,icon,label,tab,x) in [("queueTab","note","Видео",Tab::Queue,4.),("screenTab","display","Экран",Tab::Screen,106.)]{
+            let b=tabs.at(x,4.,100.,32.);
+            f.hit(id,b,Role::Button,true,label);
+            let active=self.ui.tab==tab;
+            if active{f.fill(b,8.,p.sel);}
+            let color=if active||f.hover==id{p.text}else{p.muted};
+            f.symbol_text(b,icon,16.,label,14.,if active{600.}else{500.},color,if active{p.accent_strong}else{color});
+        }
+        let perf=&self.ui.status["performance"];
+        let active=if self.ui.running(){&perf["outputProfile"]}else{&perf["desiredProfile"]};
+        let q=self.ui.quality();
+        let label=format!("{} · {}",string(&active["quality"],&format!("{}p",q.height)),active["fps"].as_u64().unwrap_or(q.fps));
+        let extra=if l.narrow{0.}else{60.*f.scale+8.};
+        let width=(if label=="720p · 60"{57.*f.scale}else{f.measure(&label,13.,600.)})+extra+52.;
+        let b=l.toolbar.end(width).centered(width,40.);
+        f.hit("playerSettings",b,Role::Button,true,"Что уходит в эфир");
+        f.button_bg(b,10.,f.hover=="playerSettings");
+        if !l.narrow{f.text(b.col(15.,extra),"Качество",13.,500.,p.muted);}
+        let text=b.skip(15.+extra).trim(37.);
+        f.mark("qualityLabel",text.centered(text.w,13.*f.scale));
+        f.text(text.inset(-1.,0.),&label,13.,600.,p.text);
+        f.icon(b.col(width-29.,14.),"chevron",14.,p.muted);
+    }
+
+    fn monitor(&mut self,f:&mut Frame,l:Layout){
+        let p=f.palette;
+        let r=l.player;
+        let ui=&self.ui;
+        if f.midnight(){f.shadow(r,16.,40.,120.,-40.,rgba(0x6a3cff73));}
+        f.fill(r,16.,if f.midnight(){rgba(0x02030a73)}else{rgb(0)});
+        if ui.first(){
+            f.mark("firstRun",r);
+            f.dashed(r,16.,mix(rgb(0),p.bg,0.70),p.edge_strong);
+            let width=(r.w-50.).clamp(0.,620.);
+            let title_height=30.*f.scale;
+            let tile_height=74.+37.8*f.scale;
+            let hero=r.centered(width,title_height+18.+48.+18.+tile_height);
+            f.mark("dropHero",hero);
+            let title=hero.row(0.,title_height);
+            f.mark("H1",title);
+            f.center(title,"Вставьте ссылку или перетащите файл",24.,700.,p.text);
+            let form=hero.row(title_height+18.,48.);
+            f.mark("heroForm",form);
+            let submit=form.end(46.+72.*f.scale);
+            self.inputs.entry("heroUrl".into()).or_default().paint(f,"heroUrl",form.trim(submit.w+8.),"Ссылка на видео, плейлист или аниме",15.);
+            f.hit("heroAdd",submit,Role::Button,true,"Добавить");
+            let b=f.focus_zoom("heroAdd",submit);
+            f.button_bg(b,12.,f.hover=="heroAdd");
+            f.center(b,"Добавить",15.,500.,p.soft);
+            let tiles=hero.row(title_height+84.,tile_height);
+            f.mark("hero-tiles",tiles);
+            let tile_width=(tiles.w-12.)/2.;
+            for (id,tile,icon,title,sub) in [
+                ("tileFile",tiles.left(tile_width),"folder-plus","Файл","Видео или звук с компьютера"),
+                ("tileScreen",tiles.end(tile_width),"display","Экран","Монитор или окно программы")
+            ]{
+                f.hit(id,tile,Role::Button,true,sub);
+                let r=f.focus_zoom(id,tile);
+                let hot=f.hover==id;
+                f.dashed(r,14.,if hot{p.surface}else{rgba(0)},if hot{p.accent_line}else{p.edge_strong});
+                f.icon(r.row(19.,24.),icon,24.,p.accent_strong);
+                f.center(r.row(49.,21.*f.scale),title,15.,600.,p.text);
+                f.center(r.row(55.+21.*f.scale,16.8*f.scale),sub,12.,400.,p.muted);
+            }
+        }else if let Some(image)=&self.preview{
+            f.image(r,16.,image.clone(),false);
+        }else{
+            self.placeholder(f,r);
+        }
+        if f.midnight(){f.border(r,16.,1.,rgba(0xc4d4ff1a));}
+        if ui.running(){f.border(r,16.,2.,p.live);}
+        let eye=r.at(r.w-42.,16.,26.,26.);
+        let preview=ui.prefs.preview;
+        f.hit("previewToggle",eye,Role::Button,true,if preview{"Выключить предпросмотр — разгрузит процессор"}else{"Включить предпросмотр"});
+        f.fill(eye,7.,p.shade);
+        f.icon(eye,if preview{"eye"}else{"eye-off"},16.,if preview{p.soft}else{p.cue});
+        if preview && (ui.running()||!ui.local_preview.is_empty()){
+            let sound=eye.offset(-34.,0.);
+            f.hit("previewMute",sound,Role::Button,true,"Звук предпросмотра");
+            f.fill(sound,7.,p.shade);
+            f.icon(sound,if ui.prefs.muted{"mute"}else{"sound"},16.,p.soft);
+        }
+    }
+
+    fn placeholder(&self,f:&mut Frame,r:Rect){
+        let p=f.palette;
+        let screen=self.ui.tab==Tab::Screen;
+        let (icon,title,sub,action)=if !self.ui.prefs.preview{
+            ("eye-off","Предпросмотр выключен","Так окно не тратит процессор","Включить")
+        }else if screen && !self.ui.running(){
+            ("display","Подготовка кадра…","Выберите, что показывать, справа","Обновить кадр")
+        }else if self.ui.running(){
+            ("broadcast","Подключаюсь к эфиру…","","")
+        }else{("play","Выберите видео","Нажмите на ролик в очереди","")};
+        let row=r.centered((r.w-40.).min(420.),if action.is_empty(){116.}else{160.});
+        f.mark("monitorPlaceholder",row.inset(-24.,-24.));
+        let tile=row.row(0.,56.).square(56.);
+        f.mark("monitorPlaceholderIcon",tile);
+        f.fill(tile,16.,p.raise);
+        f.icon(tile,icon,24.,p.accent_strong);
+        f.center(row.row(64.,22.),title,16.,600.,p.text);
+        f.center(row.row(94.,20.),sub,13.,400.,p.muted);
+        if !action.is_empty(){
+            let b=row.row(128.,32.).centered(22.+f.measure(action,13.,500.),32.);
+            f.button("monitorPlaceholderAction",b,"",action,Button::Normal,true,"");
+        }
+    }
+
+    fn deck(&self,f:&mut Frame,l:Layout){
+        let p=f.palette;
+        if !l.deck.visible(){return;}
+        f.glass(l.deck,16.);
+        let r=if l.short{l.deck.inset(17.,13.)}else{l.deck.inset(21.,17.)};
+        if self.ui.transport(){self.transport(f,r,l);return;}
+        let screen=self.ui.tab==Tab::Screen;
+        f.mark(if screen{"screenDeck"}else{"hintDeck"},l.deck);
+        let tile=r.left(44.).square(44.);
+        f.fill(tile,10.,p.raise);
+        f.icon(tile,if screen{"display"}else{"link"},20.,p.accent_strong);
+        let copy=r.skip(60.).trim(if screen{314.}else{183.});
+        if screen{
+            let (title,sub)=self.capture_labels();
+            f.mark("deck-copy",copy.centered(copy.w,40.));
+            f.text(copy.row(copy.h/2.-20.,20.),&title,15.,600.,p.text);
+            f.text(copy.row(copy.h/2.+4.,16.),sub,12.,400.,p.muted);
+            f.button("highlightSource",r.col(r.w-298.,131.).centered(131.,36.),"target","Подсветить",Button::Normal,true,"");
+            f.button("refreshPreview",r.end(151.).centered(151.,36.),"refresh","Обновить кадр",Button::Normal,true,"");
+        }else{
+            let lines=f.wrapped(HINT,copy.w,12.,400.).len() as f32;
+            let text=copy.centered(copy.w,24.+16.*lines);
+            f.mark("deck-copy",text);
+            f.text(text.row(0.,20.),"В VRChat включите Untrusted URLs",15.,600.,p.text);
+            f.paragraph(text.row(24.,16.*lines),HINT,12.,400.,16.,p.muted,false);
+            f.button("untrustedHelp",r.col(r.w-167.,119.).centered(119.,36.),"","Как включить",Button::Normal,true,"");
+            f.button("untrustedClose",r.end(32.).square(32.),"close","",Button::Plain,true,"Больше не показывать");
+        }
+    }
+
+    fn sidebar(&mut self,f:&mut Frame,l:Layout){
+        let p=f.palette;
+        let panel=l.side.skip(1.);
+        let head=panel.row(0.,l.side_head);
+        if self.ui.tab==Tab::Screen{
+            f.mark("screenPanel",panel);
+            f.text(head.inset(20.,0.),"Что показывать",18.,700.,p.text);
+            self.screen_controls(f,panel.row(head.h,panel.h-head.h));
+            return;
+        }
+        f.mark("queuePanel",panel);
+        let collections=&self.ui.status["collections"];
+        let active=collections["collections"].as_array().and_then(|list|list.iter().find(|c|c["id"]==collections["active"]).or(list.first()));
+        let title=active.map(|c|string(&c["name"],"Очередь")).unwrap_or("Очередь");
+        let width=(70.+if title=="Очередь"{68.*f.scale}else{f.measure(title,16.,600.)}).min(head.w-145.);
+        let b=head.at(14.,if l.short{10.}else{15.},width,40.);
+        f.hit("collectionButton",b,Role::Button,true,"Коллекции");
+        if f.hover=="collectionButton"||self.ui.panel==Panel::Collections || collections["collections"].as_array().is_some_and(|c|c.len()>1){
+            f.plate(b,10.,p.surface,1.,p.edge);
+        }
+        f.icon(b.col(13.,16.),"folder",16.,p.muted);
+        f.icon(b.col(b.w-25.,14.),"chevron",14.,p.muted);
+        let label=b.skip(37.).trim(33.);
+        f.mark("collectionName",label.centered(label.w,22.4*f.scale));
+        f.text(label.inset(-1.,0.),title,16.,600.,p.soft);
+        let mut list=panel.row(head.h,panel.h-head.h);
+        if !self.ui.first(){
+            f.button("pickLocal",head.col(head.w-110.,98.).centered(98.,32.),"folder-plus","Файлы",Button::Plain,true,"Выбрать файлы — или просто перетащите их в окно");
+            let row=list.row(0.,40.).inset(16.,0.);
+            self.inputs.entry("mediaUrl".into()).or_default().paint(f,"mediaUrl",row.trim(100.),"Ссылка на видео",14.);
+            f.button("addButton",row.end(92.),"","Добавить",Button::Normal,true,"");
+            list=list.row(56.,list.h-56.);
+        }
+        f.mark("queueList",list);
+        if self.ui.queue().is_empty(){
+            let r=list.inset(20.,20.);
+            f.mark("queue-empty",r);
+            f.dashed(r,16.,rgba(0),p.edge_strong);
+            let tile=r.square(56.).offset(0.,-27.);
+            f.fill(tile,16.,p.raise);
+            f.icon(tile,"note",20.,p.accent_strong);
+            f.paragraph(r.centered((r.w-50.).min(260.),40.).offset(0.,35.),"Ролики из ссылок и файлов встанут сюда по порядку",13.,400.,20.,p.muted,true);
+        }else{
+            self.queue_rows(f,list);
+        }
+    }
+}

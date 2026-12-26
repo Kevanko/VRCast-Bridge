@@ -1,0 +1,166 @@
+"""Numerically compare genuine desktop frames and v0.62.6 at the same instant.
+
+All inputs are test fixtures and all files stay in the hosted runner's temp
+directory. Only aggregate pixel distances and UI geometry leave the runner.
+"""
+from pathlib import Path
+from queue import Queue, Empty
+from threading import Thread
+import ctypes
+import json
+import os
+import subprocess as sp
+import sys
+import time
+
+import numpy as np
+from PIL import Image, ImageGrab
+import psutil
+
+import reference
+
+HERE = reference.HERE
+TMP = Path(os.environ["RUNNER_TEMP"])
+WINDOWS = sys.platform == "win32"
+ACTIONS = {
+    'idle': [], 'quality': ['playerSettings'],
+    'advanced': ['playerSettings', 'qualityAdvancedSummary'],
+    'delivery': ['deliveryButton'], 'routes': ['deliveryButton', 'deliveryAdvancedSummary'],
+    'collections': ['collectionButton'], 'screen': ['screenTab'], 'logs': ['showLogsBar'],
+    **{s: ['openSettings', s] for s in reference.CASES if s.startswith('set')},
+}
+REQUIRED = {
+    'idle': ['brand-mark', 'linkbar', 'copyUrl', 'openSettings', 'screenTab', 'queueTab',
+             'playerSettings', 'monitor', 'heroUrl', 'heroAdd', 'tileFile', 'tileScreen',
+             'queue-empty', 'hintDeck', 'showLogsBar'],
+    'quality': ['playerMenu', 'auto', 'eco', 'max'],
+    'advanced': ['qualityAdvancedSummary', 'quality720p', 'videoBitrate8000', 'fps60'],
+    'screen': ['screenPanel', 'captureCards', 'monitorSource', 'audioCards', 'screenDeck'],
+    'delivery': ['deliveryMenu', 'deliveryFix'], 'routes': ['local', 'tunnel', 'remote'],
+    'collections': ['collectionMenu', 'collectionNewName'],
+    'logs': ['logDialog', 'closeLogs'],
+}
+
+
+class Desktop:
+    def __init__(self):
+        exe = HERE.parent / 'target/debug' / ('vrcast-bridge.exe' if WINDOWS else 'vrcast-bridge')
+        self.p = sp.Popen([str(exe), '--visual-probe'], stdin=sp.PIPE, stdout=sp.PIPE,
+                          text=True, encoding='utf-8', bufsize=1)
+        self.process = psutil.Process(self.p.pid)
+        self.frames = Queue()
+        Thread(target=self.read, daemon=True).start()
+
+    def read(self):
+        for line in self.p.stdout:
+            if line.startswith('VRCAST_FRAME '):
+                self.frames.put(json.loads(line.split(' ', 1)[1]))
+            else:
+                print(line.rstrip()[:350])
+        self.frames.put(None)
+
+    def send(self, name, w, h, ms, keep=False):
+        self.p.stdin.write(json.dumps(dict(stem=name, actions=ACTIONS[name], w=w, h=h, ms=ms, keep=keep)) + '\n')
+        self.p.stdin.flush()
+        try:
+            frame = self.frames.get(timeout=40)
+        except Empty:
+            raise TimeoutError('No presented native frame, check display and renderer')
+        assert frame is not None, f'native process exited with {self.p.wait(5)}'
+        assert frame['name'] == name and frame['dpi'] == 1, frame['name']
+        time.sleep(0.04)
+        return frame
+
+    def bounds(self):
+        if WINDOWS:
+            from ctypes import wintypes
+            user = ctypes.windll.user32
+            user.SetProcessDPIAware()
+            user.FindWindowW.restype = wintypes.HWND
+            hwnd = wintypes.HWND(user.FindWindowW(None, 'VRCast Bridge'))
+            box, origin = wintypes.RECT(), wintypes.POINT()
+            assert user.GetClientRect(hwnd, ctypes.byref(box))
+            assert user.ClientToScreen(hwnd, ctypes.byref(origin))
+            return origin.x, origin.y, box.right, box.bottom
+        windows = sp.check_output(['xdotool', 'search', '--onlyvisible', '--name', '^VRCast Bridge$'], text=True).split()
+        props = sp.check_output(['xdotool', 'getwindowgeometry', '--shell', windows[-1]], text=True)
+        values = dict(row.split('=', 1) for row in props.splitlines() if '=' in row)
+        return tuple(int(values[k]) for k in ('X', 'Y', 'WIDTH', 'HEIGHT'))
+
+    def grab(self, w, h):
+        x, y, width, height = self.bounds()
+        assert (w,h) == (width,height), (w,h,x,y,width,height)
+        pixels = np.asarray(ImageGrab.grab(bbox=(x,y,x+w,y+h), all_screens=WINDOWS))[:,:,:3]
+        assert pixels.std() > 5, 'Blank native surface'
+        return pixels
+
+    def stop(self):
+        self.p.stdin.close()
+        try:
+            assert self.p.wait(12) == 0
+        except sp.TimeoutExpired:
+            self.p.kill()
+            self.p.wait()
+            raise
+
+
+def compare(original, actual, reference_rects, rects, required):
+    assert original.shape == actual.shape
+    delta = np.abs(original.astype(np.int16) - actual.astype(np.int16))
+    diff = delta.max(axis=2)
+    positions, parts = {}, {}
+    for key in required:
+        assert key in rects and key in reference_rects, key
+    for key in rects.keys() & reference_rects.keys():
+        r = reference_rects[key]['r']
+        positions[key] = round(max(abs(a-b) for a,b in zip(r,rects[key])), 3)
+        x,y,w,h = map(round,r)
+        sub = diff[max(0,y):y+h,max(0,x):x+w]
+        if sub.size:
+            parts[key] = round(float((sub > 24).mean()*100), 3)
+    return {
+        'mae': round(float(delta.mean()), 4),
+        'different': round(float((diff > 0).mean()*100), 4),
+        'over24': round(float((diff > 24).mean()*100), 4),
+        'max_geometry_delta': max(positions.values()),
+        'positions': positions, 'regions_over24': parts,
+        'rects': rects,
+        'rgb_mean': [np.round(i.mean((0,1)),2).tolist() for i in [original,actual]],
+    }
+
+
+def run():
+    assert os.environ.get('GITHUB_ACTIONS') == 'true' and os.environ.get('RUNNER_ENVIRONMENT') == 'github-hosted'
+    folder = TMP / 'reference'
+    folder.mkdir(exist_ok=True)
+    reference.capture(folder, True)
+    driver = Desktop()
+    results = {}
+    try:
+        for w,h in reference.SIZES:
+            for name in ACTIONS:
+                for ms in reference.frame_times(name):
+                    key = f'{w}-{h}-{name}-{ms}'
+                    frame = driver.send(name, w, h, ms)
+                    original = np.asarray(Image.open(folder/f'{key}.png').convert('RGB'))
+                    metrics = json.loads((folder/f'{key}.json').read_text('utf-8'))
+                    native = driver.grab(w,h)
+                    assert frame['rects']['app'] == [0,0,w,h], frame['rects']['app']
+                    required = REQUIRED.get(name, ['settingsDialog','settingsBody','closeSettings'])
+                    results[key] = compare(original, native, metrics, frame['rects'], required)
+                    result = results[key]
+                    if ms == 250:
+                        print('visual', key, result['mae'], result['over24'], result['max_geometry_delta'], flush=True)
+        driver.send('idle',1180,760,250)
+        driver.process.cpu_percent()
+        time.sleep(5)
+        print('VM idle probe (debug, display included) RSS MiB',round(driver.process.memory_info().rss / 1048576, 2),
+              'single-core percent',driver.process.cpu_percent(), flush=True)
+        print('compared frames', len(results))
+    finally:
+        (TMP/'comparison.json').write_text(json.dumps(results), 'utf-8')
+        driver.stop()
+
+
+if __name__ == '__main__':
+    run()

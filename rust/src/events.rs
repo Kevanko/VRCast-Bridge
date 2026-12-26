@@ -1,0 +1,426 @@
+use crate::{
+    Bridge,edit::Edit,model::{Panel,Quality,Tab,string},painting::{Hit,Role},settings::SECTIONS
+};
+use gpui::{
+    ClipboardItem,Context,ExternalPaths,KeyDownEvent,MouseButton,MouseDownEvent,MouseMoveEvent,
+    MouseUpEvent,PathPromptOptions,Pixels,Point,ScrollWheelEvent,Window,px,
+};
+use serde_json::{Value,json};
+use std::time::{Duration,Instant};
+
+impl Bridge{
+    fn hit(&self,p:Point<Pixels>)->Option<&Hit>{
+        self.hits.iter().rev().find(|h|h.area.contains(p))
+    }
+
+    pub fn mouse_down(&mut self,ev:&MouseDownEvent,w:&mut Window,cx:&mut Context<Self>){
+        w.focus(&self.handle,cx);
+        self.ui.keyboard=false;
+        let hit=self.hit(ev.position).cloned().filter(|h|h.enabled);
+        let id=hit.as_ref().map(|h|h.id.clone()).unwrap_or_default();
+        let same=self.ui.focus==id;
+        if !same{ self.commit_field(cx); }
+        self.ui.pressed=id.clone();
+        self.ui.focus=id.clone();
+        if let Some(hit)=hit{
+            if hit.role==Role::Slider{self.slider(&hit,ev.position,false,cx);}
+            if hit.role==Role::Input{
+                let pos=if same{self.cursor_at(ev.position)}else{None};
+                if let Some(e)=self.active_edit(){
+                    if ev.click_count>=2{e.all();}
+                    else{e.select(pos.unwrap_or(e.value.len()),ev.modifiers.shift);}
+                }
+            }
+        }
+        cx.notify();
+    }
+    pub fn mouse_move(&mut self,ev:&MouseMoveEvent,_:&mut Window,cx:&mut Context<Self>){
+        let key=self.hit(ev.position).map(|h|h.id.as_str()).unwrap_or("");
+        if key!=self.ui.hover{
+            self.ui.hover=key.to_owned();
+            self.ui.hover_since=Some(Instant::now());
+            cx.notify();
+        }
+        if ev.pressed_button==Some(MouseButton::Left) && !self.ui.pressed.is_empty(){
+            if let Some(h)=self.hits.iter().find(|h|h.id==self.ui.pressed && h.role==Role::Slider).cloned(){
+                self.slider(&h,ev.position,false,cx);
+            }else if self.ui.pressed==self.ui.focus && let Some(i)=self.cursor_at(ev.position) && let Some(e)=self.active_edit(){
+                e.select(i,true);cx.notify();
+            }
+        }
+    }
+    pub fn mouse_up(&mut self,ev:&MouseUpEvent,w:&mut Window,cx:&mut Context<Self>){
+        let down=std::mem::take(&mut self.ui.pressed);
+        if down.is_empty(){return;}
+        let hit=self.hit(ev.position).cloned().filter(|h|h.enabled);
+        if let Some(h)=self.hits.iter().find(|h|h.id==down && h.role==Role::Slider).cloned(){
+            self.slider(&h,ev.position,true,cx);
+        }else if let Some(h)=hit{
+            if let Some(from)=down.strip_prefix("grip:") && let Some(to)=h.id.split_once(':').map(|r|r.1)
+                && let Some(i)=self.ui.queue().iter().position(|v|v["id"]==to){
+                if from!=to{self.post("/api/queue/move",json!({"id":from,"to":i}));}
+            }else if h.id==down && matches!(h.role,Role::Button|Role::Row|Role::Dismiss){
+                self.activate(&h.id,w,cx);
+            }
+        }
+        cx.notify();
+    }
+    fn slider(&mut self,h:&Hit,pos:Point<Pixels>,commit:bool,cx:&mut Context<Self>){
+        let fraction=((f32::from(pos.x)-h.area.x-7.)/(h.area.w-14.).max(1.)).clamp(0.,1.) as f64;
+        match h.id.as_str(){
+            "seekBar"=>{
+                let at=fraction*self.ui.status["progress"]["duration"].as_f64().unwrap_or(0.);
+                self.ui.status["progress"]["elapsed"]=json!(at);
+                if commit{self.post("/api/playback",json!({"action":"seek","position":at}));}
+            },
+            "mediaVolume"|"captureVolume"=>{
+                let max=if h.id=="captureVolume"{6.}else{4.};
+                let value=(fraction*max*20.).round()/20.;
+                self.ui.status["config"][h.id.as_str()]=json!(value);
+                if commit {self.configure(json!({(h.id.as_str()):value}),cx);}
+            },
+            _=>{}
+        }
+        cx.notify();
+    }
+    pub fn scroll(&mut self,ev:&ScrollWheelEvent,_:&mut Window,cx:&mut Context<Self>){
+        let Some(hit)=self.hits.iter().rev().find(|h|h.role==Role::Scroll && h.area.contains(ev.position))else{return};
+        let id=hit.id.clone();
+        let limit=self.scroll_limits.get(&id).copied().unwrap_or(0.);
+        let y=f32::from(ev.delta.pixel_delta(px(36.)).y);
+        let at=self.ui.scroll.entry(id.clone()).or_insert(if id=="logsScroll"{limit}else{0.});
+        *at=(*at-y).clamp(0.,limit);
+        cx.notify();
+    }
+    pub fn key_down(&mut self,ev:&KeyDownEvent,w:&mut Window,cx:&mut Context<Self>){
+        let ks=&ev.keystroke;
+        let key=ks.key.as_str();
+        let ctrl=(ks.modifiers.control || ks.modifiers.platform) && !ev.prefer_character_input;
+        let shift=ks.modifiers.shift;
+        if key=="escape"{
+            if self.ui.panel!=Panel::None{self.dismiss();}else{self.ui.focus.clear();}
+        }else if key=="tab"{
+            self.commit_field(cx);
+            let targets=self.hits.iter().filter(|h|h.focusable()).collect::<Vec<_>>();
+            if !targets.is_empty(){
+                let n=targets.len();
+                let i=targets.iter().position(|h|h.id==self.ui.focus)
+                    .map(|j|if shift{(j+n-1)%n}else{(j+1)%n}).unwrap_or(if shift{n-1}else{0});
+                self.ui.focus=targets[i].id.clone();
+                self.ui.keyboard=true;
+            }
+        }else if let Some(field)=self.active_edit(){
+            match (ctrl,key){
+                (true,"a"|"ф")=>field.all(),
+                (true,"c"|"с"|"x"|"ч") if !field.secret=>{
+                    let text=&field.value[field.selection()];
+                    if !text.is_empty(){
+                        cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
+                        if key=="x"||key=="ч"{field.delete(true);}
+                    }
+                },
+                (true,"v"|"м")=>{
+                    if let Some(s)=cx.read_from_clipboard().and_then(|v|v.text()){
+                        gpui::EntityInputHandler::replace_text_in_range(self,None,&s,w,cx);
+                    }
+                },
+                (true,"z"|"я")=>field.undo(shift),
+                (true,"y"|"н")=>field.undo(true),
+                (_,"backspace")=>field.delete(false),
+                (_,"delete")=>field.delete(true),
+                (_,"left"|"right")=>field.step(key=="right",shift),
+                (_,"home")=>field.select(0,shift),
+                (_,"end")=>field.select(field.value.len(),shift),
+                (_,"enter")=>{
+                    let id=self.ui.focus.clone();
+                    match id.as_str(){
+                        "heroUrl"|"mediaUrl"=>self.add_url(&id),
+                        "collectionNewName"=>self.activate("newCollection",w,cx),
+                        "renameField"=>self.activate("confirmOk",w,cx),
+                        _=>self.commit_field(cx),
+                    }
+                },
+                _=>return,
+            }
+            self.edited(w,cx);
+        }else if key=="enter"||key=="space"{
+            if let Some(id)=self.hits.iter().find(|h|h.id==self.ui.focus && h.focusable()).map(|h|h.id.clone()){
+                self.activate(&id,w,cx);
+            }else if self.ui.transport() && self.ui.panel==Panel::None{self.activate("togglePause",w,cx);}
+        }else if matches!(key,"left"|"right"|"up"|"down"|"home"|"end"){
+            self.radio_key(key,w,cx);
+        }else if ctrl && matches!(key,"v"|"м") && self.ui.panel==Panel::None{
+            if let Some(s)=cx.read_from_clipboard().and_then(|v|v.text()) && matches!(s.split_once(':').map(|v|v.0),Some("http"|"https")){
+                let id=if self.ui.first(){"heroUrl"}else{"mediaUrl"};
+                self.inputs.insert(id.into(),Edit::from(s));
+                self.ui.focus=id.into();
+            }
+        }else{return;}
+        cx.stop_propagation();
+        cx.notify();
+    }
+    fn radio_key(&mut self,key:&str,w:&mut Window,cx:&mut Context<Self>){
+        for group in [
+            &["queueTab","screenTab"][..], &["auto","eco","max"],&["quality480p","quality720p","quality1080p"],
+            &["fps30","fps60"],&["videoBitrate0","videoBitrate1500","videoBitrate2500","videoBitrate4500","videoBitrate8000"],
+            &["capture:monitor","capture:window"],&["capture:region","capture:desktop"],
+            &["audio:process","audio:system","audio:output","audio:device","audio:none"],
+            &["lang:auto","lang:ru","lang:en"],&["closeActiontray","closeActionexit"],&["encoderModeauto","encoderModegpu","encoderModecpu"],
+        ]{
+            let Some(i)=group.iter().position(|s|*s==self.ui.focus)else{continue};
+            let next=match key{"home"=>0,"end"=>group.len()-1,"up"|"left"=>(i+group.len()-1)%group.len(),_=>(i+1)%group.len()};
+            self.ui.focus=group[next].into();
+            self.ui.keyboard=true;
+            self.activate(group[next],w,cx);
+            break;
+        }
+    }
+    pub fn files_dropped(&mut self,paths:&ExternalPaths,_:&mut Window,cx:&mut Context<Self>){
+        if self.ui.panel==Panel::None{
+            self.post("/api/queue/local",json!({"paths":paths.paths()}));
+            self.ui.tab=Tab::Queue;
+            cx.notify();
+        }
+    }
+    fn pick_files(&mut self,import:bool,cx:&mut Context<Self>){
+        let pick=cx.prompt_for_paths(PathPromptOptions{
+            files:true,directories:false,multiple:!import,prompt:Some(if import{"Импорт".into()}else{"Файлы".into()})
+        });
+        cx.spawn(async move|weak,cx|{
+            let Ok(result)=pick.await else{return};
+            let _=weak.update(cx,|v,cx|{
+                match result{
+                    Ok(Some(paths)) if !paths.is_empty()=>{
+                        if import{v.post("/native/import",json!({"path":paths[0]}));}
+                        else{v.ui.tab=Tab::Queue;v.post("/api/queue/local",json!({"paths":paths}));}
+                        v.ui.open(Panel::None);
+                    },
+                    Err(e)=>v.ui.notice(e.to_string(),true),
+                    _=>{}
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    pub fn request(&mut self,method:&str,path:&str,body:Value){
+        if let Some(tx)=&self.commands{
+            if tx.try_send((method.into(),path.into(),body)).is_err(){
+                self.ui.notice("Пожалуйста, дождитесь завершения предыдущей команды.",true);
+            }
+        }
+    }
+    fn post(&mut self,path:&str,body:Value){self.request("POST",path,body);}
+    pub fn configure(&mut self,patch:Value,cx:&mut Context<Self>){
+        self.ui.choose(patch);
+        let rev=self.ui.config_revision;
+        cx.spawn(async move |weak,cx|{
+            cx.background_executor().timer(Duration::from_millis(250)).await;
+            let _=weak.update(cx,|v,_|{if v.ui.config_revision==rev{v.flush();}});
+        }).detach();
+    }
+    fn flush(&mut self){
+        if self.ui.config_at.take().is_none(){return;}
+        let mut patch=self.ui.pending_config.clone();
+        patch["applyLive"]=json!(true);
+        patch["_revision"]=json!(self.ui.config_revision);
+        self.post("/api/config",patch);
+    }
+    fn commit_field(&mut self,cx:&mut Context<Self>){
+        let id=self.ui.focus.clone();
+        let Some(text)=self.inputs.get(&id).map(|v|v.value.trim().to_owned())else{return};
+        match id.as_str(){
+            "regionX"|"regionY"|"regionWidth"|"regionHeight"|"portInput"=>{
+                if let Ok(value)=text.parse::<i64>(){
+                    let key=if id=="portInput"{"port"}else{&id};
+                    if self.ui.config()[key]!=value{self.configure(json!({(key):value}),cx);}
+                }
+            },
+            "whiteIp"=>self.configure(json!({"whiteIp":text}),cx),
+            _=>{}
+        }
+    }
+    pub fn value(&self,id:&str)->String{self.inputs.get(id).map(|e|e.value.trim().to_owned()).unwrap_or_default()}
+    fn add_url(&mut self,id:&str){
+        let url=self.value(id);
+        if url.is_empty(){self.ui.focus=id.into();return;}
+        self.ui.data["addField"]=json!(id);
+        self.ui.data["addUrl"]=json!(url);
+        self.post("/api/queue/inspect",json!({"url":url}));
+    }
+    fn dismiss(&mut self){
+        if self.ui.panel==Panel::Select{self.close_select();return;}
+        for id in ["serverKey","serverPassword","renameField"]{self.inputs.remove(id);}
+        self.ui.close();
+    }
+    fn copy(&mut self,text:String,cx:&mut Context<Self>){
+        if !text.is_empty(){
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            self.ui.notice("Ссылка скопирована",false);
+        }
+    }
+    fn confirm(&mut self,action:&str,title:&str,detail:&str,label:&str){
+        self.ui.data["confirm"]=json!({"action":action,"title":title,"detail":detail,"ok":label});
+        self.ui.open(Panel::Confirm);
+    }
+    fn confirmed(&mut self){
+        let action=string(&self.ui.data["confirm"]["action"],"").to_owned();
+        let name=self.value("renameField");
+        let (kind,key)=action.split_once(':').unwrap_or((&action,""));
+        match kind{
+            "rename"=>self.request("PATCH",&format!("/api/collections/{key}"),json!({"name":name})),
+            "delete"=>self.request("DELETE",&format!("/api/collections/{key}"),json!({})),
+            "clear"=>self.post(&format!("/api/collections/{key}/clear"),json!({})),
+            "clearCache"=>self.post("/api/cache/clear",json!({})),
+            "phoneUnpair"=>self.post("/api/pair/clear",json!({})),
+            "renamePhone"=>self.post("/api/pair/rename",json!({"id":key,"name":name})),
+            "removePhone"=>self.post("/api/pair/remove",json!({"id":key})),
+            "removeServer"=>self.request("DELETE",&format!("/api/servers/{key}"),json!({})),
+            _=>{}
+        }
+        self.dismiss();
+    }
+
+    pub fn activate(&mut self,id:&str,_w:&mut Window,cx:&mut Context<Self>){
+        if let Some(patch)=Quality::patch(id){self.configure(patch,cx);return;}
+        if id.ends_with("Summary") || id=="addServerToggle"{self.ui.toggle(id);return;}
+        if SECTIONS.iter().any(|s|s.0==id){
+            self.ui.section=id.into();
+            self.ui.scroll.remove("panelScroll");
+            if id=="setPhone"{self.request("GET","/api/lan-info",json!({}));}
+            return;
+        }
+        let (prefix,key)=id.split_once(':').unwrap_or(("",id));
+        match id{
+            "outside"|"closeSettings"|"closeLogs"|"confirmCancel"|"addDialogClose"|"updateLater"=>self.dismiss(),
+            "openSettings"|"manageServers"|"untrustedHelp"|"openMuteSettings"=>{
+                if id=="untrustedHelp"{self.ui.section="setHelp".into();}
+                if id=="manageServers"{self.ui.section="setNet".into();}
+                if id=="openMuteSettings"{self.ui.section="setApp".into();self.ui.expand.insert("appAdvancedSummary".into());}
+                self.ui.open(Panel::Settings);
+            },
+            "showLogsBar"|"showLogs"=>{
+                self.ui.open(Panel::Logs);
+                self.request("GET","/api/logs",json!({"level":"important"}));
+            },
+            "important"|"all"|"debug"=>{self.ui.data["level"]=json!(id);self.request("GET","/api/logs",json!({"level":id}));}
+            "openLogFolder"=>self.post("/api/logs/open",json!({})),
+            "saveReport"=>self.post("/api/report",json!({"lang":self.ui.prefs.lang})),
+            "checkUpdate"=>self.post("/api/update/check",json!({})),
+            "updateButton"=>self.ui.open(Panel::Update),
+            "applyUpdate"=>self.post("/api/update/apply",json!({})),
+            "queueTab"=>self.ui.tab=Tab::Queue,
+            "screenTab"|"tileScreen"=>{self.ui.tab=Tab::Screen;self.request("GET","/api/capture-sources",json!({}));}
+            "tileFile"|"pickLocal"=>self.pick_files(false,cx),
+            "heroAdd"=>self.add_url("heroUrl"),
+            "addButton"=>self.add_url("mediaUrl"),
+            "copyUrl"=>self.copy(self.ui.link().to_owned(),cx),
+            "questCopy"=>self.copy(string(&self.ui.status["delivery"]["quest"]["url"],"").into(),cx),
+            "phoneLinkCopy"=>self.copy(string(&self.ui.data["phoneUrl"],"").into(),cx),
+            "playerSettings"=>self.ui.toggle_panel(Panel::Quality),
+            "deliveryButton"=>self.ui.toggle_panel(Panel::Delivery),
+            "collectionButton"=>self.ui.toggle_panel(Panel::Collections),
+            "speedSelect"=>self.ui.toggle_panel(Panel::Speed),
+            "loopSelect"=>self.ui.toggle_panel(Panel::Loop),
+            "ambientToggle"=>self.ui.prefs.ambient=!self.ui.prefs.ambient,
+            "untrustedClose"=>self.ui.prefs.hide_hint=true,
+            "previewToggle"|"monitorPlaceholderAction"=>{
+                self.ui.prefs.preview=if id=="monitorPlaceholderAction"{true}else{!self.ui.prefs.preview};
+                self.preview=None;
+            }
+            "previewMute"=>self.ui.prefs.muted=!self.ui.prefs.muted,
+            "refreshSources"|"refreshOutputs"=>self.request("GET","/api/capture-sources",json!({})),
+            "refreshPreview"=>self.post("/api/capture-preview",json!({})),
+            "highlightSource"|"selectRegion"=>self.post(&format!("/native/{id}"),json!({})),
+            "goLive"|"applyCapture"=>{
+                self.commit_field(cx);self.flush();
+                if self.ui.tab==Tab::Screen{self.post("/api/start/screen",json!({}));}
+                else{self.post("/api/start/queue",json!({"id":self.ui.selected}));}
+            },
+            "stopLive"=>self.post("/api/stop",json!({})),
+            "togglePause"=>self.post("/api/playback",json!({"action":if self.ui.status["playback"]["paused"]==true{"resume"}else{"pause"}})),
+            "previousTrack"|"nextTrack"=>self.post("/api/playback",json!({"action":if id=="previousTrack"{"previous"}else{"next"}})),
+            "local"|"tunnel"|"remote"=>{
+                if id=="remote"&& self.ui.config()["servers"].as_array().is_none_or(Vec::is_empty){
+                    self.ui.section="setNet".into();self.ui.open(Panel::Settings);
+                }else{self.configure(json!({"outputMode":id}),cx);self.ui.close();}
+            },
+            "deliveryFix"=>{self.post("/api/delivery/auto",json!({}));self.ui.close();}
+            "deliveryCheck"=>self.post("/api/link/check",json!({})),
+            "testTunnels"=>self.post("/api/tunnels/test",json!({})),
+            "serverSpeedTest"=>self.post("/api/servers/speedtest",json!({})),
+            "directAccess"|"muteLocalApp"=>self.configure(json!({(id):self.ui.config()[id]!=true}),cx),
+            "closeActiontray"|"closeActionexit"=>self.configure(json!({"closeToTray":id=="closeActiontray"}),cx),
+            "encoderModeauto"|"encoderModegpu"|"encoderModecpu"=>self.configure(json!({"encoderMode":&id[11..]}),cx),
+            "newCollection"=>{
+                let name=self.value("collectionNewName");
+                if !name.is_empty(){self.post("/api/collections",json!({"name":name}));self.ui.close();}
+            },
+            "collectionFolder"=>self.post("/api/collections/open-folder",json!({})),
+            "importQueue"=>self.pick_files(true,cx),
+            "exportQueue"=>self.export(cx),
+            "phonePinNew"=>self.post("/api/pair/pin/rotate",json!({})),
+            "phoneUnpair"=>self.confirm(id,"Забыть все устройства?","Для управления понадобится новый код.","Забыть"),
+            "clearCache"=>self.confirm(id,"Очистить кеш?","Скачанные видео придётся загрузить заново.","Очистить"),
+            "confirmOk"=>self.confirmed(),
+            "attach"|"deploy"=>self.ui.data["deploy"]=json!(id=="deploy"),
+            "addServerCancel"=>{self.ui.expand.remove("addServerToggle");self.inputs.remove("serverPassword");self.inputs.remove("serverKey");}
+            "addServerSubmit"=>{
+                let deploy=self.ui.data["deploy"]==true;
+                let mut body=json!({"name":self.value("serverName"),"host":self.value("serverHost")});
+                if deploy{body["password"]=json!(self.inputs.remove("serverPassword").unwrap_or_default().value);}
+                else{body["key"]=json!(self.inputs.remove("serverKey").unwrap_or_default().value);}
+                self.post(if deploy{"/api/servers"}else{"/api/servers/attach"},body);
+            },
+            "phoneAccess"|"cacheRoot"|"cacheLimit"|"muteDevice"|"remoteAdapter"|"tunnelProviderSelect"|"windowPickerButton"|"monitorSource"|"audioDevice"|"audioOutput"=>{
+                self.open_select(id);
+            },
+            _=>match prefix{
+                "theme"=>{self.ui.prefs.theme=key.into();self.configure(json!({"theme":key}),cx);}
+                "lang"=>self.ui.prefs.lang=key.into(),
+                "font"=>self.ui.prefs.font=key.into(),
+                "scale"=>self.ui.prefs.scale=key.parse().unwrap_or(1.),
+                "item"=>{
+                    self.ui.selected=key.into();
+                    if self.ui.running(){self.post("/api/playback",json!({"action":"jump","id":key}));}
+                    else{self.request("GET",&format!("/api/queue/{key}/tracks"),json!({}));}
+                }
+                "remove"=>self.request("DELETE",&format!("/api/queue/{key}"),json!({})),
+                "collection"=>{self.post(&format!("/api/collections/{key}/activate"),json!({}));self.ui.close();}
+                "duplicate"=>self.post(&format!("/api/collections/{key}/duplicate"),json!({})),
+                "rename"|"renamePhone"=>{
+                    self.inputs.insert("renameField".into(),Edit::default());
+                    self.confirm(id,"Переименовать","","Сохранить");
+                    self.ui.focus="renameField".into();
+                }
+                "clear"=>self.confirm(id,"Очистить коллекцию?","Все ролики исчезнут из списка.","Очистить"),
+                "delete"=>self.confirm(id,"Удалить коллекцию?","Файлы на компьютере сохранятся.","Удалить"),
+                "removePhone"=>self.confirm(id,"Забыть устройство?","Для подключения понадобится новый код.","Забыть"),
+                "speed"=>{self.post("/api/playback",json!({"action":"speed","speed":key.parse::<f64>().unwrap_or(1.)}));self.ui.close();}
+                "loop"=>{self.post("/api/playback",json!({"action":"loop","mode":key}));self.ui.close();}
+                "capture"=>{
+                    let mut patch=json!({"captureMode":key});
+                    if key=="window" && self.ui.config()["audioMode"]=="system"{patch["audioMode"]=json!("process");}
+                    self.configure(patch,cx);
+                },
+                "audio"=>self.configure(json!({"audioMode":key}),cx),
+                "localAppVolume"=>self.configure(json!({"localAppVolume":key.parse::<f64>().unwrap_or(100.)/100.}),cx),
+                "server"=>self.configure(json!({"activeServerId":key,"outputMode":"remote"}),cx),
+                "editServer"=>{self.ui.data["server"]=json!(key);self.ui.open(Panel::Server);}
+                "removeServer"=>self.confirm(id,"Убрать сервер из списка?","Настройка на сервере сохранится.","Убрать"),
+                "option"=>self.selected_option(key,cx),
+                _=>{}
+            }
+        }
+        cx.notify();
+    }
+    fn export(&mut self,cx:&mut Context<Self>){
+        let home=std::env::var_os("USERPROFILE").or_else(||std::env::var_os("HOME")).unwrap_or_default();
+        let picker=cx.prompt_for_new_path(std::path::Path::new(&home),Some("VRCast Bridge.json"));
+        cx.spawn(async move|weak,cx|{
+            if let Ok(Ok(Some(path)))=picker.await{
+                let _=weak.update(cx,|v,_|v.post("/native/export",json!({"path":path})));
+            }
+        }).detach();
+    }
+}

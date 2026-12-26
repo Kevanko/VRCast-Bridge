@@ -1,0 +1,326 @@
+use crate::{
+    Bridge,artwork,edit::Edit,geometry::{Layout,Rect,rect},model::{Panel,string},painting::{Button,Frame,Role},
+};
+use gpui::{rgb,rgba};
+
+pub const SECTIONS:[(&str,&str,&str);6]=[
+    ("setNet","link","Ссылки и серверы"),("setLook","palette","Оформление"),
+    ("setPhone","phone","Телефон"),("setDisk","folder","Скачанные видео"),
+    ("setApp","gear","Программа"),("setHelp","help","Помощь")
+];
+pub const THEMES:[(&str,&str);9]=[
+    ("midnight","Полночь"),("minimal-light","Минимализм светлая"),("minimal","Минимализм"),
+    ("stage","Сцена"),("terminal","Терминал"),("matrix","Матрица"),
+    ("night","Ночной мир"),("broadcast","Эфирная"),("projector","Глина"),
+];
+pub const FONTS:[(&str,&str);9]=[
+    ("","Как в теме"),("unbounded","Unbounded"),("exo","Exo 2"),("rubik","Rubik"),
+    ("comfortaa","Comfortaa"),("serif","Playfair"),("lora","Lora"),("mono","JetBrains Mono"),("pixel","VT323")
+];
+
+impl Frame{
+    fn setting(&mut self,r:Rect,width:f32,title:&str,note:&str,separator:bool)->Rect{
+        let p=self.palette;
+        if separator{self.fill(r.row(0.,1.),0.,p.edge);}
+        let text=r.trim(width+16.);
+        let lines=if note.is_empty(){0.}else{self.wrapped(note,text.w,12.,400.).len() as f32};
+        let h=if lines==0.{20.}else{22.6+lines*17.4};
+        let body=text.centered(text.w,h);
+        self.text(body.row(0.,20.),title,14.,600.,p.text);
+        self.paragraph(body.row(22.6,lines*17.4),note,12.,400.,17.4,p.muted,false);
+        r.end(width).centered(width,40.)
+    }
+
+    fn theme_choices(&mut self,r:Rect,themes:&[(&str,&str)]){
+        let p=self.palette;
+        let width=(r.w-20.)/3.;
+        for (i,(theme,title)) in themes.iter().copied().enumerate(){
+            let id=format!("theme:{theme}");
+            let card=r.at((i%3) as f32*(width+10.),(i/3) as f32*124.2,width,114.2);
+            let on=self.theme==theme;
+            self.hit(&id,card,Role::Button,true,title);
+            self.plate(card,12.,if on{p.accent_soft}else{p.bg},1.,if on{p.accent}else if self.hover==id{p.edge_strong}else{p.edge});
+            let q=artwork::theme(theme);
+            let swatch=card.inset(11.,0.).row(11.,64.);
+            self.fill(swatch,7.,q.bg);
+            self.fill(swatch.skip(swatch.w/3.),7.,q.raise);
+            self.fill(swatch.end(swatch.w/3.),7.,q.accent);
+            self.text(card.inset(13.,0.).row(85.,18.2),title,13.,600.,if on{p.text}else{p.soft});
+        }
+    }
+}
+
+impl Bridge{
+    pub fn settings(&mut self,f:&mut Frame){
+        let ui=&self.ui;
+        let p=f.palette;
+        let r=f.window.centered((f.window.w*0.94).min(920.),(f.window.h*0.90).min(800.));
+        f.popup("settingsDialog",r,Panel::Settings,ui.panel_elapsed(),ui.closing);
+        let inside=r.inset(1.,1.);
+        let left=inside.left(220.);
+        f.mark("settings-nav",left);
+        f.fill(left,0.,if f.midnight(){rgba(0xffffff04)}else{p.side});
+        f.fill(left.end(1.),0.,if f.midnight(){rgba(0xbecdff12)}else{p.edge});
+        let nav=left.trim(1.).inset(12.,24.);
+        f.mark("settingsTitle",nav.row(0.,41.19));
+        f.text(nav.row(0.,25.19).skip(12.),"Настройки",18.,700.,p.text);
+        let mut heading="";
+        for (i,(id,icon,label)) in SECTIONS.into_iter().enumerate(){
+            let button=nav.row(43.19+42.*i as f32,40.);
+            f.hit(id,button,Role::Button,true,label);
+            let on=ui.section==id;
+            if on{heading=label;}
+            if on || f.hover==id{f.fill(button,9.,if on{p.sel}else{p.raise});}
+            f.icon(button.col(12.,16.),icon,16.,if on{p.accent_strong}else{p.muted});
+            f.text(button.skip(38.),label,14.,if on{600.}else{400.},if on{p.text}else{p.soft});
+        }
+        let body=inside.skip(220.);
+        f.mark("settingsBody",body);
+        f.hit("panelScroll",body,Role::Scroll,true,"");
+        f.clip=body;
+        let scroll=ui.scroll.get("panelScroll").copied().unwrap_or(0.);
+        let b=body.inset(32.,24.).offset(0.,-scroll);
+        f.text(b.row(8.,28.),heading,22.,700.,p.text);
+        let mut y=54.;
+        let c=ui.config();
+        match ui.section.as_str(){
+            "setLook"=>{
+                let lang=f.setting(b.row(y,56.),257.,"Язык","«Авто» — как в Windows",false).inset(0.,1.);
+                f.mark("uiLang",lang);
+                f.segments(lang,&[("lang:auto","Авто · Auto"),("lang:ru","Русский"),("lang:en","English")],&format!("lang:{}",ui.prefs.lang),&[97.,79.,69.]);
+                y+=56.;
+                f.theme_choices(b.row(y,114.2),&THEMES[..3]);
+                y+=132.2;
+                let ambient=b.row(y,40.);
+                f.hit("ambientToggle",ambient,Role::Button,true,"Живой фон и подсветка плеера");
+                let toggle=ambient.at(0.,1.,36.,20.);
+                f.mark("ambientToggle",toggle);
+                f.fill(toggle,10.,if ui.prefs.ambient{p.accent}else{p.edge_strong});
+                f.fill(toggle.at(if ui.prefs.ambient{18.}else{2.},2.,16.,16.),8.,rgb(0xffffff));
+                f.text(ambient.skip(48.).row(0.,20.),"Живой фон и подсветка плеера",14.,600.,p.text);
+                f.text(ambient.skip(48.).row(23.,17.),"Фон темы двигается под музыку, вокруг плеера — продолжение картинки",12.,400.,p.muted);
+                y+=58.58;
+                let more=ui.expand.contains("moreLookSummary");
+                f.summary("moreLookSummary",b.row(y,41.),"Ещё оформление",more);
+                y+=41.;
+                if more{
+                    f.text(b.row(y+5.,20.),"Другие темы",13.,600.,p.muted);
+                    f.theme_choices(b.row(y+30.,240.),&THEMES[3..]);
+                    y+=282.;
+                    f.text(b.row(y,20.),"Шрифт",13.,600.,p.muted);
+                    let width=(b.w-20.)/3.;
+                    for (i,(font,name)) in FONTS.into_iter().enumerate(){
+                        let row=b.at((i%3) as f32*(width+10.),y+28.+(i/3) as f32*56.,width,48.);
+                        let key=format!("font:{font}");
+                        f.hit(&key,row,Role::Button,true,name);
+                        let on=ui.prefs.font==font;
+                        f.plate(row,10.,if on{p.accent_soft}else{p.bg},1.,if on{p.accent}else{p.edge});
+                        f.text(row.col(10.,35.),"Аа",17.,600.,p.accent_strong);
+                        f.text(row.skip(46.),name,13.,500.,p.soft);
+                    }
+                    y+=206.;
+                    let scale=f.setting(b.row(y,58.),220.,"Размер текста","Меняется только текст — кнопки и окно остаются прежними",false);
+                    f.segments(scale,&[("scale:0.9","А"),("scale:1","А"),("scale:1.1","А"),("scale:1.2","А")],&format!("scale:{}",ui.prefs.scale),&[]);
+                    y+=58.;
+                }
+            },
+            "setApp"=>{
+                let closes=c["closeToTray"]==false;
+                let row=f.setting(b.row(y,56.),220.,"Крестик окна",if closes{"Программа закроется вместе с эфиром"}else{"Эфир продолжится, значок будет у часов"},false);
+                f.segments(row.inset(0.,1.),&[("closeActiontray","Прячет в трей"),("closeActionexit","Закрывает")],if closes{"closeActionexit"}else{"closeActiontray"},&[116.,94.]);
+                y+=56.;
+                let version=string(&ui.status["appVersion"],env!("CARGO_PKG_VERSION"));
+                let row=f.setting(b.row(y,57.),125.,"Обновления",&format!("Установлена {version}"),true);
+                f.button("checkUpdate",row.inset(0.,2.),"refresh","Проверить",Button::Normal,true,"");
+                y+=75.;
+                let more=ui.expand.contains("appAdvancedSummary");
+                f.summary("appAdvancedSummary",b.row(y,41.),"Дополнительно",more);
+                y+=41.;
+                if more{
+                    y+=4.;
+                    let mode=string(&c["encoderMode"],"auto");
+                    let gpu=string(&ui.status["performance"]["gpuLabel"],"Видеокарты не нашлось — считает процессор");
+                    let row=f.setting(b.row(y,56.),265.,"Кто кодирует видео",if mode=="cpu"{"Процессор: нагрузка выше, видеокарта свободна для игры"}else{gpu},false);
+                    f.segments(row.inset(0.,1.),&[("encoderModeauto","Авто"),("encoderModegpu","Видеокарта"),("encoderModecpu","Процессор")],&format!("encoderMode{mode}"),&[55.,102.,96.]);
+                    y+=56.;
+                    let row=f.setting(b.row(y,74.),238.,"Куда уводить звук при «Не слышать у себя»","Выход, который никто не слушает: звук идёт в эфир, а не в наушники",true);
+                    f.select("muteDevice",row.left(190.),string(&c["muteDevice"],"Авто"),true);
+                    f.button("refreshOutputs",row.end(40.),"refresh","",Button::Normal,true,"Обновить список");
+                    y+=74.;
+                    f.text(b.row(y,34.),"Нет подходящего выхода? Поставьте бесплатный VB-CABLE и обновите список.",12.,400.,p.muted);
+                    y+=34.;
+                    let row=f.setting(b.row(y,57.),111.,"Журнал","Поможет разобраться, если что-то пошло не так",true);
+                    f.button("showLogs",row.inset(0.,2.),"log","Открыть",Button::Normal,true,"");
+                    y+=57.;
+                    let port=ui.status["port"].as_u64().unwrap_or(4717);
+                    let row=f.setting(b.row(y,74.),260.,"Порт программы",&format!("Сейчас {port}. Менять нужно редко: от порта считаются и быстрые ссылки"),true);
+                    self.inputs.entry("portInput".into()).or_insert_with(||Edit::from(port.to_string())).paint(f,"portInput",row,"4717",14.);
+                    y+=74.;
+                }
+            },
+            "setDisk"=>{
+                let cache=&ui.status["cache"];
+                let row=f.setting(b.row(y,56.),260.,"Где хранить","",false);
+                f.select("cacheRoot",row,string(&cache["root"],"Авто"),true);
+                y+=56.;
+                let row=f.setting(b.row(y,58.),238.,"Сколько места занимать",&format!("Скачано {} МБ",cache["sizeMb"].as_u64().unwrap_or(0)),true);
+                let limit=cache["limitGb"].as_u64().unwrap_or(0);
+                let label=if limit==0{"Авто".into()}else{format!("{limit} ГБ")};
+                f.select("cacheLimit",row.left(190.),&label,true);
+                f.button("clearCache",row.end(40.),"trash","",Button::Normal,cache["sizeMb"].as_u64().unwrap_or(0)>0,"Очистить кеш");
+                y+=58.;
+            },
+            "setPhone"=>{
+                let lan=c["lanAccess"]==true;
+                let row=f.setting(b.row(y,73.4),260.,"Доступ с телефона","Пока пульт включён, в вашей сети можно смотреть эфир по ссылке без кода. Для управления нужен код.",false);
+                f.select("phoneAccess",row,if lan{"Включён"}else{"Выключен"},true);
+                y+=82.;
+                if lan{
+                    let card=b.row(y,194.);
+                    f.plate(card,16.,p.surface,1.,p.edge);
+                    let url=string(&ui.data["phoneUrl"],"");
+                    if !url.is_empty() && let Ok(code)=qrcode::QrCode::new(url.as_bytes()){
+                        let area=card.at(19.,19.,156.,156.);
+                        f.fill(area,12.,rgb(0xffffff));
+                        let module=136./code.width() as f32;
+                        for cy in 0..code.width(){for cx in 0..code.width(){
+                            if code[(cx,cy)]==qrcode::Color::Dark{
+                                f.fill(area.at(10.+cx as f32*module,10.+cy as f32*module,module,module),0.,rgb(0));
+                            }
+                        }}
+                    }
+                    let right=card.skip(197.).trim(18.);
+                    f.text(right.row(18.,22.),"Наведите камеру телефона на код",16.,700.,p.text);
+                    f.paragraph(right.row(46.,40.),"Пульт откроется в браузере, ставить ничего не нужно. Телефон и компьютер — в одной сети Wi-Fi.",13.,400.,20.,p.muted,false);
+                    f.button("phoneLinkCopy",right.row(89.,32.),"copy",url,Button::Plain,!url.is_empty(),"Скопировать адрес");
+                    f.text(right.row(132.,36.),&format!("и введите код {}",string(&ui.data["pin"],"--- ---")),14.,600.,p.text);
+                    f.button("phonePinNew",right.row(132.,36.).end(125.),"refresh","Новый код",Button::Normal,true,"");
+                    y+=216.;
+                }
+                f.text(b.row(y,18.),"Запомненные устройства",13.,600.,p.muted);
+                y+=12.;
+                let phones=c["pairedPhones"].as_array().map(Vec::as_slice).unwrap_or_default();
+                if phones.is_empty(){
+                    let row=b.row(y,18.);
+                    f.mark("pairedEmpty",row);
+                    f.text(row,"Пока ни одного. Устройство запомнится после первого входа по коду.",12.,400.,p.muted);
+                    y+=18.;
+                }else{
+                    y+=12.;
+                    for phone in phones{
+                        let key=string(&phone["id"],"");
+                        let row=b.row(y,40.);
+                        f.text(row.trim(84.),string(&phone["name"],"Телефон"),14.,500.,p.text);
+                        f.button(&format!("renamePhone:{key}"),row.col(row.w-80.,36.),"pencil","",Button::Plain,true,"Переименовать");
+                        f.button(&format!("removePhone:{key}"),row.end(36.),"trash","",Button::Plain,true,"Забыть");
+                        y+=46.;
+                    }
+                    f.button("phoneUnpair",b.row(y,36.).left(230.),"trash","Забыть все устройства",Button::Danger,true,"");
+                    y+=36.;
+                }
+            },
+            "setHelp"=>{
+                for (i,(title,body)) in [
+                    ("Плеер в мире — AVPro.","Ссылка работает в видеоплеере VRChat на AVPro."),
+                    ("Включите Untrusted URLs.","В VRChat: Settings → Comfort & Safety → Allow Untrusted URLs. Настройка своя у каждого аккаунта — друзьям тоже нужно включить."),
+                    ("Вставьте ссылку один раз.","Пока программа открыта, адрес не меняется: можно переключать видео и экран, resync не нужен."),
+                    ("Друзья не видят картинку?","Нажмите вверху «Только вы — исправить»: пока там так, ссылка открывается лишь на этом ПК и в вашей сети.")
+                ].iter().enumerate(){
+                    let row=b.row(y,110.);
+                    f.text(row.left(24.),&format!("{}.",i+1),14.,600.,p.muted);
+                    f.text(row.skip(24.).row(0.,22.),title,14.,700.,p.text);
+                    y+=22.+f.paragraph(row.skip(24.).row(22.,88.),body,14.,400.,22.,p.soft,false)+14.;
+                }
+            },
+            _=>{ y=self.network_settings(f,b,y); },
+        }
+        self.scroll_limits.insert("panelScroll".into(),(y+76.-body.h).max(0.));
+        let close=body.at(body.w-52.,24.,36.,36.);
+        f.button("closeSettings",close,"close","",Button::Plain,true,"Закрыть");
+    }
+
+    fn network_settings(&mut self,f:&mut Frame,b:Rect,mut y:f32)->f32{
+        let p=f.palette;
+        let ui=&self.ui;
+        let c=ui.config();
+        let servers=c["servers"].as_array().map(Vec::as_slice).unwrap_or_default();
+        f.text(b.row(y,18.2),"Свой сервер",13.,600.,p.muted);
+        y+=32.19;
+        let list=b.row(y,70.28*servers.len().max(1) as f32);
+        f.mark("serverList",list);
+        if servers.is_empty(){
+            f.dashed(list,12.,rgba(0),p.edge_strong);
+            f.center(list,"Серверов пока нет",13.,400.,p.muted);
+        }
+        for (i,s) in servers.iter().enumerate(){
+            let id=string(&s["id"],"");
+            let row=list.row(70.28*i as f32,64.);
+            f.hit(&format!("server:{id}"),row,Role::Button,!ui.running(),"Выбрать сервер");
+            f.plate(row,10.,p.surface,1.,if c["activeServerId"]==id{p.accent}else{p.edge});
+            f.text(row.skip(12.).trim(92.).row(10.,20.),string(&s["name"],"Сервер"),14.,600.,p.text);
+            f.text(row.skip(12.).trim(92.).row(34.,18.),string(&s["host"],""),12.,400.,p.muted);
+            f.button(&format!("editServer:{id}"),row.col(row.w-82.,36.).square(36.),"pencil","",Button::Plain,true,"Изменить");
+            f.button(&format!("removeServer:{id}"),row.end(44.).square(36.),"trash","",Button::Plain,!ui.running(),"Удалить");
+        }
+        y+=list.h+10.;
+        f.button("addServerToggle",b.row(y,36.).left(165.),"plus","Добавить сервер",Button::Normal,!ui.running(),"");
+        y+=46.;
+        if ui.expand.contains("addServerToggle"){
+            let deploy=ui.data["deploy"]==true;
+            f.segments(b.row(y,38.),&[("attach","Уже настроен"),("deploy","Настроить с нуля")],if deploy{"deploy"}else{"attach"},&[]);
+            y+=46.;
+            for (id,label) in [("serverHost","Адрес"),("serverName","Название"),if deploy{("serverPassword","Пароль root")}else{("serverKey","Ключ")}]{
+                let row=b.row(y,40.);
+                f.text(row.left(164.),label,14.,500.,p.text);
+                let field=self.inputs.entry(id.into()).or_default();
+                field.secret=matches!(id,"serverPassword"|"serverKey");
+                field.paint(f,id,row.skip(164.),"",14.);
+                y+=48.;
+            }
+            f.button("addServerCancel",b.row(y,36.).end(268.).left(116.),"","Отмена",Button::Normal,true,"");
+            f.button("addServerSubmit",b.row(y,36.).end(144.),"",if deploy{"Настроить"}else{"Подключить"},Button::Primary,!ui.busy,"");
+            y+=46.;
+        }
+        f.mark("serverHint",b.row(y,18.));
+        f.text(b.row(y,18.),"Есть свой VPS — подключите его, и ссылка перестанет меняться.",12.,400.,p.muted);
+        y+=46.;
+        let advanced=ui.expand.contains("serverAdvancedSummary");
+        f.summary("serverAdvancedSummary",b.row(y,41.),"Дополнительно",advanced);
+        y+=53.;
+        if advanced{
+            let row=f.setting(b.row(y,56.),92.,"Скорость до сервера",string(&ui.data["serverSpeedHint"],"Ещё не мерили"),false);
+            f.button("serverSpeedTest",row.inset(0.,2.),"","Замерить",Button::Normal,!servers.is_empty()&&!ui.running(),"");
+            y+=56.;
+            let row=f.setting(b.row(y,56.),260.,"Сетевая карта","Авто · при сбое попробует напрямую, мимо VPN",true);
+            f.select("remoteAdapter",row,if c["routeAuto"]==true{"Авто"}else{string(&c["remoteBindName"],"Как в системе")},!ui.running());
+            y+=66.;
+        }
+        f.text(b.row(y,18.),"В вашей сети",13.,600.,p.muted);
+        let row=f.setting(b.row(y+36.,91.),260.,"Доступ по RTSP","Все устройства в сети смогут смотреть без PIN. Для интернета нужен белый IP.",false);
+        f.hit("directAccess",row,Role::Button,true,"Доступ по RTSP");
+        let control=row.left(14.).square(14.);
+        f.plate(control,2.,p.surface,1.,p.muted);
+        if c["directAccess"]==true{f.icon(control,"check",14.,p.accent);}
+        y+=148.56;
+        let advanced=ui.expand.contains("netAdvancedSummary");
+        f.summary("netAdvancedSummary",b.row(y,41.),"Дополнительно",advanced);
+        y+=41.;
+        if advanced{
+            y+=8.;
+            f.text(b.row(y,18.),"Быстрая ссылка",13.,600.,p.muted);
+            y+=26.;
+            let row=f.setting(b.row(y,74.),299.,"Сервис","В «Авто» программа берёт самый быстрый из работающих",false);
+            f.select("tunnelProviderSelect",row.left(190.),match c["tunnelProvider"].as_str(){
+                Some("cloudflare")=>"Cloudflare",Some("pinggy")=>"Pinggy — ссылка на час",Some("serveo")=>"Serveo",_=>"Авто — самый быстрый"
+            },!ui.running());
+            f.button("testTunnels",row.end(101.).inset(0.,2.),"","Проверить",Button::Normal,!ui.running(),"");
+            y+=88.;
+            f.text(b.row(y,18.),"Выход в интернет из вашей сети",13.,600.,p.muted);
+            y+=26.;
+            let row=f.setting(b.row(y,56.),260.,"Белый IP","",false);
+            self.inputs.entry("whiteIp".into()).or_insert_with(||Edit::from(string(&c["whiteIp"],"").into())).paint(f,"whiteIp",row,"",14.);
+            y+=56.;
+        }
+        y
+    }
+}

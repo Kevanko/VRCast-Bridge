@@ -1,0 +1,274 @@
+use crate::{
+    Bridge, edit::Edit, geometry::{Layout,Rect,rect}, model::{elapsed,string},
+    painting::{Button,Frame,Role,gradient,mix},
+};
+use gpui::{TextAlign,rgba};
+use serde_json::Value;
+
+pub const AUDIO:[(&str,&str,&str);5]=[
+    ("process","Звук выбранного окна","Звук выбранного окна и его дочерних процессов."),
+    ("system","Всё, что слышно в Windows","Устройство вывода Windows по умолчанию."),
+    ("output","Отдельный выход звука","Колонки, наушники или HDMI-звук нужного монитора."),
+    ("device","Микрофон","Микрофон или виртуальный вход."),
+    ("none","Без звука","Эфир без звука."),
+];
+
+impl Frame {
+    pub fn summary(&mut self,id:&str,r:Rect,text:&str,open:bool){
+        let p=self.palette;
+        self.fill(r.row(0.,1.),0.,p.edge);
+        self.hit(id,r.row(1.,r.h-1.),Role::Button,true,text);
+        self.text(r.skip(3.),text,13.,600.,if self.hover==id{p.text}else{p.soft});
+        let i=r.end(22.);
+        self.icon(i,if open{"minus"}else{"chevron"},14.,p.muted);
+    }
+    pub fn slider(&mut self,id:&str,r:Rect,value:f32,buffered:f32,enabled:bool,tip:&str){
+        self.hit(id,r,Role::Slider,enabled,tip);
+        let p=self.palette;
+        let bar=r.centered(r.w,4.);
+        self.fill(bar,2.,p.edge);
+        if buffered>value {self.fill(bar.left(r.w*buffered.clamp(0.,1.)),2.,mix(p.edge,p.text,0.3));}
+        let width=(r.w-14.)*value.clamp(0.,1.);
+        self.fill(bar.left(width+7.),2.,p.accent);
+        let handle=r.col(width,14.).square(14.);
+        self.shadow(handle,7.,1.,4.,0.,rgba(0x00000080));
+        self.fill(handle,7.,if enabled {p.text}else{p.muted});
+    }
+    pub fn select(&mut self,id:&str,r:Rect,title:&str,enabled:bool){
+        let p=self.palette;
+        self.hit(id,r,Role::Button,enabled,title);
+        self.field_bg(r,10.,self.hover==id,self.focus==id);
+        self.text(r.skip(13.).trim(32.),title,14.,400.,if enabled{p.text}else{p.muted});
+        self.icon(r.end(34.),"chevron",14.,p.muted);
+    }
+    pub fn switch(&mut self,id:&str,r:Rect,checked:bool,enabled:bool,title:&str,desc:&str){
+        let p=self.palette;
+        self.hit(id,r,Role::Button,enabled,title);
+        let text=r.trim(64.);
+        let top=r.cy()-if desc.is_empty(){10.}else{21.};
+        self.text(rect(text.x,top,text.w,20.),title,14.,600.,p.text);
+        if !desc.is_empty(){self.paragraph(rect(text.x,top+24.,text.w,r.h-20.),desc,12.,400.,17.4,p.muted,false);}
+        let b=r.end(42.).centered(42.,24.);
+        self.fill(b,12.,if checked {p.accent}else{p.edge_strong});
+        self.fill(b.at(if checked{21.}else{3.},3.,18.,18.),9.,if enabled{p.text}else{p.faint});
+    }
+}
+
+impl Bridge{
+    pub fn capture_labels(&self)->(String,&'static str){
+        let c=self.ui.config();
+        let title=match c["captureMode"].as_str(){
+            Some("window")=>self.source_for("windows","handle",&c["captureWindowHandle"]).map_or_else(
+                ||"Окно не выбрано".into(),|item|format!("Окно «{}»",string(&item["title"],""))),
+            Some("region")=>format!("Область {}×{}",c["regionWidth"],c["regionHeight"]),
+            Some("desktop")=>"Все мониторы".into(),
+            _=>self.source_for("monitors","id",&c["captureMonitorId"]).map_or_else(
+                ||"Автовыбор основного".into(),|item|format!("{} · {}×{}",string(&item["name"],""),item["width"],item["height"])),
+        };
+        let sub=AUDIO.iter().find(|row|c["audioMode"]==row.0).unwrap_or(&AUDIO[1]).1;
+        (title,sub)
+    }
+    fn source_for(&self,group:&str,key:&str,id:&Value)->Option<&Value>{
+        if id.is_null() || id=="" {return None;}
+        self.ui.sources[group].as_array()?.iter().find(|v|v[key]==*id)
+    }
+    pub fn screen_controls(&mut self,f:&mut Frame,r:Rect){
+        let p=f.palette;
+        let cfg=self.ui.config();
+        let mode=string(&cfg["captureMode"],"monitor");
+        let audio=string(&cfg["audioMode"],"system");
+        let old=f.clip;
+        f.clip=old.intersect(r);
+        f.hit("screenScroll",r,Role::Scroll,true,"");
+        let scroll=self.ui.scroll.get("screenScroll").copied().unwrap_or(0.);
+        let b=r.inset(20.,0.).offset(0.,-scroll);
+        let mut y=0.;
+        let extra=self.ui.expand.contains("captureMoreSummary");
+        for (i,pair) in [[("monitor","Весь экран"),("window","Окно")],[("region","Область"),("desktop","Все мониторы")]].iter().enumerate(){
+            if i==1{
+                f.mark("captureMore",b.row(y,37.));
+                f.summary("captureMoreSummary",b.row(y,37.),"Ещё",extra);
+                y+=if extra{43.}else{53.};
+                if !extra{break;}
+            }
+            f.mark(if i==0{"captureCards"}else{"captureMoreCards"},b.row(y,64.));
+            for (j,(value,label)) in pair.iter().enumerate(){
+                let card=b.at((b.w+8.)/2.*j as f32,y,(b.w-8.)/2.,64.);
+                let selected=mode==*value;
+                let id=format!("capture:{value}");
+                f.hit(&id,card,Role::Button,true,label);
+                f.plate(card,12.,if selected{p.accent_soft}else{p.surface},1.,if selected{p.accent_line}else{p.edge});
+                f.center(card,label,14.,600.,if selected{p.text}else{p.soft});
+            }
+            y+=84.;
+        }
+        let (monitor,_)=self.capture_labels();
+        if mode=="monitor"{
+            f.mark("monitorFields",b.row(y,64.));
+            f.text(b.row(y,16.),"Какой монитор",13.,600.,p.soft);
+            f.select("monitorSource",b.row(y+24.,40.),&monitor,true);
+            y+=80.;
+        }
+        if mode=="window"||audio=="process"{
+            f.mark("windowFields",b.row(y,64.));
+            let value=self.source_for("windows","handle",&cfg["captureWindowHandle"]).map_or("Выберите окно",|row|string(&row["title"],"Выберите окно"));
+            f.text(b.row(y,16.),"Окно",13.,600.,p.soft);
+            f.select("windowPickerButton",b.row(y+24.,40.).trim(48.),value,true);
+            f.button("refreshSources",b.row(y+24.,40.).end(40.),"refresh","",Button::Normal,true,"Обновить список окон");
+            y+=80.;
+        }
+        if mode=="region"{
+            f.button("selectRegion",b.row(y,36.),"target","Выделить область мышью",Button::Normal,true,"");
+            let cell=(b.w-18.)/4.;
+            for (i,(id,name)) in [("regionX","X"),("regionY","Y"),("regionWidth","Ш"),("regionHeight","В")].iter().enumerate(){
+                let cell=b.at(i as f32*(cell+6.),y+46.,cell,60.);
+                f.text(cell.row(0.,16.),name,12.,500.,p.muted);
+                self.inputs.entry(id.to_string()).or_insert_with(||Edit::from(cfg[id.to_owned()].to_string())).paint(f,id,cell.row(20.,40.),"",13.);
+            }
+            y+=122.;
+        }
+        f.text(b.row(y,16.),"Звук в эфире",13.,600.,p.soft);
+        y+=24.;
+        let extra=self.ui.expand.contains("audioMoreSummary");
+        let cards=b.row(y,if extra{219.}else{111.});
+        f.mark("audioCards",cards);
+        f.plate(cards,12.,p.surface,1.,p.edge);
+        y+=1.;
+        for (i,(value,label,_)) in AUDIO.iter().enumerate(){
+            if i==2{
+                f.mark("audioMore",b.row(y,37.).inset(1.,0.));
+                f.summary("audioMoreSummary",b.row(y,37.).inset(1.,0.),"Ещё",extra);
+                y+=37.;
+                if !extra{break;}
+            }
+            let row=b.row(y,36.).inset(1.,0.);
+            let id=format!("audio:{value}");
+            f.hit(&id,row,Role::Button,true,label);
+            if f.hover==id{f.fill(row,8.,p.raise);}
+            let radio=row.col(12.,16.).square(16.);
+            f.border(radio,8.,1.,if audio==*value{p.accent_strong}else{p.edge_strong});
+            if audio==*value{f.fill(radio.square(8.),4.,p.accent);}
+            f.text(row.skip(38.),label,13.,500.,p.soft);
+            y+=36.;
+        }
+        y+=9.;
+        f.mark("audioHelp",b.row(y,18.));
+        f.text(b.row(y,18.),AUDIO.iter().find(|v|v.0==audio).unwrap_or(&AUDIO[1]).2,12.,400.,p.muted);
+        y+=34.;
+        if audio=="device"||audio=="output"{
+            let (id,caption,value)=if audio=="output"{
+                ("audioOutput","Какой выход",self.source_for("audioOutputs","id",&cfg["audioOutputId"]).map_or("Выберите выход",|row|string(&row["name"],"")))
+            }else{("audioDevice","Какой микрофон",string(&cfg["captureAudioDevice"],"Выберите вход"))};
+            f.text(b.row(y,16.),caption,13.,600.,p.soft);
+            f.select(id,b.row(y+24.,40.),value,true);
+            y+=80.;
+        }
+        let volume=(cfg["captureVolume"].as_f64().unwrap_or(1.5)*100.).round();
+        f.text(b.row(y,16.),"Громкость в эфире",13.,500.,p.soft);
+        f.label(b.row(y,16.),&format!("{volume}%"),"JetBrains Mono",12.,500.,p.muted,TextAlign::Right);
+        f.slider("captureVolume",b.row(y+26.,14.),volume as f32/600.,0.,audio!="none","Громкость в эфире");
+        y+=60.;
+        if audio=="process"{
+            f.text(b.row(y,16.),"У вас в наушниках",13.,500.,p.soft);
+            let current=cfg["localAppVolume"].as_f64().unwrap_or(1.);
+            for (i,v) in [100,35,15,5].iter().enumerate(){
+                let width=b.w/4.;
+                f.button(&format!("localAppVolume:{v}"),b.at(i as f32*width,y+22.,width-2.,32.),"",&format!("{v}%"),
+                    if (current*100.).round()==*v as f64{Button::Primary}else{Button::Normal},true,"");
+            }
+            f.switch("muteLocalApp",b.row(y+66.,90.),cfg["muteLocalApp"]==true,true,"Не слышать приложение у себя","Звук приложения уходит в программу и не идёт в наушники");
+            y+=164.;
+        }
+        self.scroll_limits.insert("screenScroll".into(),(y-r.h+24.).max(0.));
+        f.clip=old;
+        if self.ui.status["activeKind"]=="screen"{
+            let area=r.row(r.h-64.,64.);
+            f.fill(area,0.,p.side);
+            f.button("applyCapture",area.inset(20.,14.),"","Применить в показе",Button::Primary,!self.ui.busy,"");
+        }
+    }
+
+    pub fn queue_rows(&mut self,f:&mut Frame,r:Rect){
+        let p=f.palette;
+        let old=f.clip;
+        f.clip=old.intersect(r);
+        f.hit("queueScroll",r,Role::Scroll,true,"");
+        let queue=self.ui.queue();
+        let length=queue.len();
+        let limit=(length as f32*64.+20.-r.h).max(0.);
+        self.scroll_limits.insert("queueScroll".into(),limit);
+        let scroll=self.ui.scroll.get("queueScroll").copied().unwrap_or(0.).min(limit);
+        let first=(scroll/64.) as usize;
+        let count=(r.h/64.).ceil() as usize+2;
+        for (i,item) in queue.iter().enumerate().skip(first).take(count){
+            let id=string(&item["id"],"");
+            let name=string(&item["title"],string(&item["url"],"Видео"));
+            let row=r.inset(12.,0.).row(12.+i as f32*64.-scroll,60.);
+            let playing=self.ui.status["currentId"]==id;
+            let selected=self.ui.selected==id;
+            let key=format!("item:{id}");
+            let hot=f.hover.ends_with(&format!(":{id}"));
+            f.hit(&key,row,Role::Row,true,name);
+            if playing || selected{f.plate(row,12.,p.accent_soft,1.,p.accent_line);}
+            else if hot{f.fill(row,12.,p.surface);}
+            let index=row.col(8.,16.);
+            if hot{
+                let grip=format!("grip:{id}");
+                f.hit(&grip,index,Role::Row,true,"Переместить");
+                f.icon(index,"grip",14.,p.muted);
+            }else if playing{
+                for (j,base) in [8.,14.,6.].iter().enumerate(){
+                    let t=(self.started.elapsed().as_secs_f32()+j as f32*0.3)/0.9;
+                    let h=base*(0.45+0.55*(t%2.-1.).abs());
+                    f.fill(index.at(1.5+j as f32*5.,37.-h,3.,h),1.5,p.live);
+                }
+            }else{f.label(index,&(i+1).to_string(),"JetBrains Mono",12.,500.,p.faint,TextAlign::Center);}
+            let art=row.at(36.,12.,64.,36.);
+            f.fill(art,6.,gradient(p.raise,p.sel));
+            f.icon(art,if hot{"play"}else{"note"},16.,p.accent_strong);
+            let title=row.skip(112.).trim(40.);
+            f.text(title.row(11.,18.),name,14.,if playing{600.}else{500.},p.text);
+            let caption=if playing{"В эфире".into()}else if selected{"Выбрано".into()}
+                else if item["duration"].as_f64().unwrap_or(0.)>0.{elapsed(item["duration"].as_f64().unwrap())}
+                else{string(&item["source"],"Видео").to_owned()};
+            f.text(title.row(33.,16.),&caption,12.,400.,if playing{p.live_text}else if selected{p.accent_strong}else{p.muted});
+            f.button(&format!("remove:{id}"),row.end(40.).square(32.),"close","",Button::Plain,true,"Убрать из очереди");
+        }
+        f.clip=old;
+    }
+
+    pub fn transport(&self,f:&mut Frame,r:Rect,l:Layout){
+        let p=f.palette;
+        let s=&self.ui.status;
+        let pos=s["progress"]["elapsed"].as_f64().unwrap_or(0.);
+        let duration=s["progress"]["duration"].as_f64().unwrap_or(0.);
+        let seek=r.row(0.,16.);
+        f.label(seek.left(52.),&elapsed(pos),"JetBrains Mono",13.,500.,p.text,TextAlign::Left);
+        f.label(seek.end(52.),&elapsed(duration),"JetBrains Mono",13.,500.,p.soft,TextAlign::Right);
+        f.slider("seekBar",seek.inset(64.,1.),(pos/duration.max(1.)) as f32,s["progress"]["buffered"].as_f64().unwrap_or(0.) as f32,
+            duration>0. && s["playback"]["busy"]!=true,"Перемотка");
+        let row=r.row(if l.short{26.}else{30.},44.);
+        f.button("previousTrack",row.left(40.).square(40.),"prev","",Button::Plain,true,"Предыдущее");
+        let play=row.col(44.,44.);
+        f.plate(play,12.,p.accent_soft,1.,p.accent_line);
+        let paused=s["playback"]["paused"]==true;
+        f.hit("togglePause",play,Role::Button,!self.ui.busy,if paused{"Продолжить"}else{"Пауза"});
+        f.icon(play,if paused{"play"}else{"pause"},20.,p.accent_strong);
+        f.button("nextTrack",row.col(92.,40.).square(40.),"next","",Button::Plain,true,"Следующее");
+        let width=if l.narrow{0.}else if l.window.w<=1320.{164.}else{200.};
+        let chips=row.trim(width).end(110.).inset(0.,4.);
+        f.button("speedSelect",chips.left(58.),"",&format!("{}×",s["config"]["playbackSpeed"].as_f64().unwrap_or(1.)),Button::Normal,true,"Скорость");
+        f.button("loopSelect",chips.end(44.),"repeat","",Button::Normal,true,"Повтор");
+        if let Some(i)=self.ui.queue().iter().position(|q|q["id"]==s["currentId"])
+            && let Some(next)=self.ui.queue().get(i+1){
+            let title=row.skip(150.).trim(width+124.);
+            f.text(title.row(1.,17.),"Дальше",13.,400.,p.soft);
+            f.text(title.row(20.,20.),string(&next["title"],"Видео"),14.,500.,p.text);
+        }
+        if !l.narrow{
+            let volume=row.end(width).skip(if width>170.{40.}else{28.});
+            f.icon(volume.left(18.),"sound",18.,p.accent_strong);
+            f.slider("mediaVolume",volume.skip(30.).inset(0.,15.),s["config"]["mediaVolume"].as_f64().unwrap_or(1.) as f32/4.,0.,true,"Громкость в эфире");
+        }
+    }
+}

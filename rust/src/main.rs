@@ -1,20 +1,97 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod artwork;
+mod edit;
+mod events;
 mod geometry;
+mod media_ui;
+mod menus;
 mod painting;
+mod secondary;
+mod settings;
+mod shell;
+#[cfg(feature="qa")]
+mod probe;
 
 use gpui::{
-    App, Bounds, Context, QuitMode, TitlebarOptions, Window, WindowBounds, WindowOptions,
-    div, prelude::*, px, size,
+    App, Bounds, Context, ElementInputHandler, FocusHandle, MouseButton, QuitMode, RenderImage,
+    ShapedLine, TitlebarOptions, Window, WindowBounds, WindowOptions, canvas, div, prelude::*, px, size,
 };
+use std::{collections::BTreeMap, sync::Arc, time::Instant};
+use serde_json::{Value,json};
+use vrcast_bridge::model::{self,Panel,Ui};
+use painting::{Hit,Role};
 
-struct Bridge;
+struct Bridge {
+    ui:Ui,
+    handle:FocusHandle,
+    hits:Vec<Hit>,
+    inputs:BTreeMap<String,edit::Edit>,
+    edit_line:Option<(geometry::Rect,ShapedLine)>,
+    scroll_limits:BTreeMap<String,f32>,
+    preview:Option<Arc<RenderImage>>,
+    started:Instant,
+    commands:Option<async_channel::Sender<(String,String,Value)>>,
+    #[cfg(feature="qa")]
+    probe:Option<probe::Probe>,
+}
+
+impl Bridge {
+    fn new(window:&mut Window,cx:&mut Context<Self>)->Self{
+        let handle=cx.focus_handle();
+        window.focus(&handle,cx);
+        let mut bridge=Self{
+            ui:Ui::default(),handle,hits:vec![],inputs:BTreeMap::new(),edit_line:None,
+            scroll_limits:BTreeMap::new(),preview:None,started:Instant::now(),
+            commands:None,
+            #[cfg(feature="qa")]
+            probe:None,
+        };
+        bridge.ui.on_status(json!({"config":{},"queue":[],"running":false}));
+        #[cfg(feature="qa")]
+        if std::env::args().any(|arg|arg=="--visual-probe"){
+            bridge.probe=Some(probe::Probe::new());
+            bridge.next_case(window,cx);
+        }
+        bridge
+    }
+}
 
 impl Render for Bridge {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let theme = artwork::theme("midnight");
-        div().size_full().bg(theme.bg).text_color(theme.text)
+    fn render(&mut self, window:&mut Window, cx:&mut Context<Self>) -> impl IntoElement {
+        let ms=self.ui.panel_elapsed();
+        if self.ui.closing && (ms>=140. || cx.reduce_motion()){self.ui.open(Panel::None);}
+        let animate=self.ui.panel!=Panel::None && ms<if self.ui.closing{140.}else if self.ui.panel.dialog(){180.}else{140.};
+        if window.is_visible() && self.ui.animation_ms.is_none() && !cx.reduce_motion()
+            && (animate || self.ui.running() && window.is_window_active()){
+            window.request_animation_frame();
+        }
+        let mut frame=self.compose(window);
+        self.hits=std::mem::take(&mut frame.hits);
+        self.edit_line=frame.edit_line.take();
+        let cursor=self.hits.iter().rev().find(|h|h.id==self.ui.hover && h.enabled)
+            .map_or(gpui::CursorStyle::Arrow,|h|match h.role{
+                Role::Input=>gpui::CursorStyle::IBeam,
+                Role::Button|Role::Slider|Role::Row=>gpui::CursorStyle::PointingHand,
+                _=>gpui::CursorStyle::Arrow,
+            });
+        let input=self.edit_line.as_ref().map(|(r,_)|(r.bounds(),self.handle.clone(),cx.entity()));
+        #[cfg(feature="qa")]
+        self.probe_frame(&frame,window,cx);
+        div().size_full().track_focus(&self.handle).cursor(cursor)
+            .on_mouse_move(cx.listener(Self::mouse_move))
+            .on_mouse_down(MouseButton::Left,cx.listener(Self::mouse_down))
+            .on_mouse_up(MouseButton::Left,cx.listener(Self::mouse_up))
+            .on_mouse_up_out(MouseButton::Left,cx.listener(Self::mouse_up))
+            .on_scroll_wheel(cx.listener(Self::scroll))
+            .on_key_down(cx.listener(Self::key_down))
+            .on_drop(cx.listener(Self::files_dropped))
+            .child(canvas(|_,_,_|(),move |_,_,window,cx|{
+                if let Some((r,focus,entity))=input{
+                    window.handle_input(&focus,ElementInputHandler::new(r,entity),cx);
+                }
+                frame.paint(window,cx);
+            }).size_full())
     }
 }
 
@@ -40,7 +117,7 @@ fn main() -> anyhow::Result<()> {
                     }),
                     ..Default::default()
                 },
-                |_, cx| cx.new(|_| Bridge),
+                |window, cx| cx.new(|cx| Bridge::new(window,cx)),
             );
             cx.spawn(async move |cx| match opening.await {
                 Ok(_) => cx.update(|cx| cx.activate(true)),
