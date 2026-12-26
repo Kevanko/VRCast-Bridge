@@ -433,7 +433,7 @@ impl Service{
         let old=bind_address(self.port(),lan_enabled(&current));
         let running=self.engine().status()["running"]==true;
         if running{
-            for key in ["port","outputMode","activeServerId","tunnelProvider","deliveryAuto","routeAuto","remoteBindAddress","directAccess"]{
+            for key in ["port","outputMode","activeServerId","tunnelProvider","deliveryAuto","directAccess"]{
                 ensure!(patch.get(key).is_none_or(|v|current[key]==*v),"Сначала остановите показ.");
             }
         }

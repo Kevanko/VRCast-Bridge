@@ -12,6 +12,43 @@ const THEMES: &[&str] = &[
     "midnight", "minimal", "minimal-light", "stage", "terminal", "matrix", "night", "broadcast", "projector",
 ];
 
+#[derive(Debug, PartialEq)]
+pub struct LegacyAppearance {
+    pub theme: String,
+    pub lang: String,
+    pub font: String,
+    pub scale: f32,
+}
+
+fn choice<'a>(value: &'a Value, allowed: &[&str], default: &'a str) -> &'a str {
+    value.as_str().filter(|s| allowed.contains(s)).unwrap_or(default)
+}
+
+/// Bootstrap a first native window from only the four persisted UI choices.
+/// Never inspect or export WebView browser data. The service remains the
+/// authority if a very large or temporarily unavailable profile is skipped.
+pub fn legacy_appearance(data: &Path) -> Option<LegacyAppearance> {
+    #[derive(serde::Deserialize, Default)]
+    #[serde(default, rename_all = "camelCase")]
+    struct AppearanceFields {
+        theme: Value,
+        ui_lang: Value,
+        ui_font: Value,
+        ui_scale: Value,
+    }
+
+    let bytes = super::storage::profile_hint(&data.join("config.json"), 256 * 1024)?;
+    let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes);
+    if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') { return None; }
+    let fields = serde_json::from_slice::<AppearanceFields>(bytes).ok()?;
+    Some(LegacyAppearance {
+        theme: choice(&fields.theme, THEMES, "midnight").to_owned(),
+        lang: choice(&fields.ui_lang, LANGUAGES, "auto").to_owned(),
+        font: choice(&fields.ui_font, FONTS, "").to_owned(),
+        scale: ui_scale(&fields.ui_scale).and_then(|n| n.as_f64()).unwrap_or(1.) as f32,
+    })
+}
+
 pub(super) fn defaults() -> Value {
     let mut defaults = json!({
         "outputMode": "local", "servers": [], "activeServerId": "", "quality": "720p", "fps": 60,
@@ -252,9 +289,7 @@ pub(super) fn public(config: &Value) -> Value {
     for (field, allowed, default) in [
         ("uiLang", LANGUAGES, "auto"), ("uiFont", FONTS, ""), ("theme", THEMES, "midnight"),
     ] {
-        if !view[field].as_str().is_some_and(|s| allowed.contains(&s)) {
-            view[field] = json!(default);
-        }
+        view[field] = json!(choice(&config[field], allowed, default));
     }
     view["uiScale"] = ui_scale(&config["uiScale"]).unwrap_or_else(|| json!(1));
     view["deliveryAuto"] = config["deliveryAuto"].clone();

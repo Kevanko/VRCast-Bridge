@@ -82,6 +82,12 @@ pub fn preferences(data:&Path)->Preferences{
                 defaults.bounds=Some(bounds);
                 defaults.maximized=maximized;
             }
+            if let Some(appearance)=vrcast_bridge::library::legacy_appearance(data){
+                defaults.theme=appearance.theme;
+                defaults.font=appearance.font;
+                defaults.scale=appearance.scale;
+                defaults.lang=appearance.lang;
+            }
             defaults
         });
     if let Some([x,y,w,h])=prefs.bounds

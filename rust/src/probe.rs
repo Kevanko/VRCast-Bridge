@@ -19,6 +19,8 @@ pub fn require_disposable_profile()->anyhow::Result<()>{
 pub struct Probe{
     requests:async_channel::Receiver<Value>,
     pending:Option<(String,u32,u32,u8)>,
+    renders:u64,
+    pub updates:u64,
 }
 impl Probe{
     pub fn new()->Self{
@@ -29,7 +31,7 @@ impl Probe{
                 if tx.send_blocking(cmd).is_err(){break;}
             }
         });
-        Self{requests:rx,pending:None}
+        Self{requests:rx,pending:None,renders:0,updates:0}
     }
 }
 impl Bridge{
@@ -78,6 +80,7 @@ impl Bridge{
 
     pub fn probe_frame(&mut self,frame:&Frame,w:&mut Window,cx:&mut Context<Self>){
         let Some(probe)=self.probe.as_mut()else{return};
+        probe.renders+=1;
         let Some((stem,width,height,attempt))=probe.pending.take()else{return};
         if attempt<1 || (attempt<12 && (frame.window.w!=width as f32 || frame.window.h!=height as f32)){
             probe.pending=Some((stem,width,height,attempt+1));
@@ -87,6 +90,7 @@ impl Bridge{
         let marks:std::collections::BTreeMap<_,_>=frame.marks.iter().map(|(k,r)|(k,[r.x,r.y,r.w,r.h])).collect();
         let s=&self.ui.status;
         let info=json!({"running":self.ui.running(),"ready":self.ui.ready(),"busy":self.ui.busy,
+            "renders":probe.renders,"updates":probe.updates,"software":self.software,
             "queue":self.ui.queue().len(),"frame":self.preview.is_some(),"preview":self.ui.prefs.preview,
             "hasLocal":!self.ui.local_preview.is_empty(),"paused":s["playback"]["paused"],
             "track":self.ui.data["tracks"]["audioTrack"],"subtitles":self.ui.data["tracks"]["subtitle"]["kind"],

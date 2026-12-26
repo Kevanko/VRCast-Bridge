@@ -2,7 +2,7 @@
 //! Only individual short opaque markers and the standard probe are served.
 //! No application, player, media pipeline, profile or control router exists.
 use super::{Air, Event, Options, Pool, Provider, Reach, Settings, Task, ms, secs};
-use crate::delivery::{Tools, limited_body, speed};
+use crate::delivery::{PLAYER, Tools, limited_body, provider::transport_category, speed};
 use anyhow::{Context, Result, anyhow, ensure};
 use axum::{
     Router, body::Body, extract::State, http::{HeaderMap, HeaderValue, Method, Request, StatusCode},
@@ -29,6 +29,9 @@ struct Markers {
     values: [String; ROUNDS],
     seen: AtomicU16,
     requests: AtomicUsize,
+    blocked: AtomicUsize,
+    malformed: AtomicUsize,
+    probes: AtomicUsize,
     stop: CancellationToken,
 }
 
@@ -37,6 +40,7 @@ impl Markers {
         Arc::new(Self {
             key: random(), values: std::array::from_fn(|_| random()),
             seen: AtomicU16::new(0), requests: AtomicUsize::new(0),
+            blocked: AtomicUsize::new(0), malformed: AtomicUsize::new(0), probes: AtomicUsize::new(0),
             stop: CancellationToken::new(),
         })
     }
@@ -47,7 +51,7 @@ impl Markers {
         key.set_sensitive(true);
         headers.insert(HEADER, key);
         Ok(Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
-            .default_headers(headers).timeout(secs(5)).user_agent("VRCast-Bridge/CI").build()?)
+            .default_headers(headers).timeout(secs(5)).user_agent(PLAYER).build()?)
     }
 
     fn marker(&self, path: &str) -> Option<String> {
@@ -66,11 +70,16 @@ async fn serve(State(state): State<Arc<Markers>>, request: Request<Body>) -> Res
         state.stop.cancel();
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     }
+    if !request.headers().get(HEADER).is_some_and(|v| v.as_bytes() == state.key.as_bytes()) {
+        state.blocked.fetch_add(1, Ordering::Relaxed);
+        return StatusCode::NOT_FOUND.into_response();
+    }
     if request.method() == Method::GET && request.uri().query().is_none()
-        && request.headers().get(HEADER).is_some_and(|v| v.as_bytes() == state.key.as_bytes())
         && let Some(message) = state.marker(request.uri().path()) {
+        if request.uri().path() == "/stream/ping" { state.probes.fetch_add(1, Ordering::Relaxed); }
         return ([("cache-control", "no-store")], message).into_response();
     }
+    state.malformed.fetch_add(1, Ordering::Relaxed);
     StatusCode::NOT_FOUND.into_response()
 }
 
@@ -115,7 +124,7 @@ fn allowed(base: &str) -> bool {
 async fn receive(client: &Client, url: &str, viewer: usize, n: usize, expected: &[u8]) -> Result<u128> {
     let start = Instant::now();
     let response = client.get(format!("{url}/marker/{viewer}/{n}")).send().await
-        .map_err(|_| anyhow!("marker transport error"))?;
+        .map_err(|e| anyhow!("marker transport failure={}", transport_category(&e)))?;
     ensure!(response.status() == 200, "marker HTTP {}", response.status().as_u16());
     let body = limited_body(response, 64).await.map_err(|_| anyhow!("truncated marker"))?;
     ensure!(body == expected, "marker does not match guest origin");
@@ -124,17 +133,21 @@ async fn receive(client: &Client, url: &str, viewer: usize, n: usize, expected: 
 
 async fn exchange(pool: &mut Pool, rx: &mut mpsc::Receiver<Event>, state: &Markers) -> Result<()> {
     let started = Instant::now();
+    println!("CF-START stage=launch");
     pool.boot();
     ensure!(pool.slots.len() == 1 && pool.slots.contains_key(&Provider::Cloudflare), "wrong provider");
     while pool.status.provider.is_none() {
         let event = rx.recv().await.context("connector closed")?;
         if let Event::Failed(_, _, failure) = &event {
+            let stage = if failure.startup { "registration" } else { "verification" };
+            println!("CF-STOP stage={stage} elapsed_ms={}", started.elapsed().as_millis());
             return Err(anyhow!("connector not ready: {}", failure.message));
         }
         pool.handle(event);
         pool.tick();
     }
     let open = started.elapsed().as_millis();
+    println!("CF-START stage=verified elapsed_ms={open}");
     ensure!(pool.status.provider == Some(Provider::Cloudflare) && pool.status.bind.is_none()
         && allowed(&pool.status.base), "unexpected connector address");
     let url = &pool.status.base;
@@ -182,6 +195,10 @@ async fn cloudflare_two_viewers() -> Result<()> {
     let mut pool = Pool::new(opts, settings, Air::default(), tx);
     let result = timeout(secs(105), exchange(&mut pool, &mut rx, &state)).await;
     state.stop.cancel();
+    println!("CF-ORIGIN requests={} authorized_ping={} blocked={} malformed={} markers={} overall_timeout={}",
+        state.requests.load(Ordering::Relaxed), state.probes.load(Ordering::Relaxed),
+        state.blocked.load(Ordering::Relaxed), state.malformed.load(Ordering::Relaxed),
+        state.seen.load(Ordering::Relaxed).count_ones(), result.is_err());
     if let Some(mut task) = pool.slots.get_mut(&Provider::Cloudflare).and_then(|s| s.process.take()) {
         timeout(secs(5), &mut task.0).await.context("connector cleanup timeout")??;
     }

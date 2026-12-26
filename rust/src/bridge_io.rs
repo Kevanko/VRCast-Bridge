@@ -149,6 +149,8 @@ impl Bridge{
         let first=old.is_none();
         if first{self.ui.data["startupError"]=Value::Null;}
         if old.is_some_and(|q|Arc::ptr_eq(q,&update.queue)) && update.state==self.ui.status{return;}
+        #[cfg(feature="qa")]
+        if let Some(probe)=self.probe.as_mut(){probe.updates+=1;}
         let old_phone=self.ui.config()["lanAccess"]==true;
         let old_port=self.ui.status["port"].as_u64();
         let running=self.ui.running();

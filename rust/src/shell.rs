@@ -2,7 +2,7 @@ use crate::{
     Bridge, geometry::{Layout,Rect,rect,ease_in_out}, model::{Panel,Tab,string},
     painting::{Button,Frame,Role,mix},
 };
-use gpui::{TextAlign,Window,rgb,rgba};
+use gpui::{Context,TextAlign,Window,rgb,rgba};
 
 const HINT:&str="Без этого плеер в мире не откроет ссылку. Настройка своя у каждого аккаунта";
 
@@ -33,7 +33,7 @@ impl Bridge {
         f
     }
 
-    pub fn compose(&mut self,window:&Window)->Frame{
+    pub fn compose(&mut self,window:&Window,cx:&mut Context<Self>)->Frame{
         let ui=&self.ui;
         let mut f=Frame::new(window,&ui.prefs.theme,&ui.prefs.font,ui.prefs.scale);
         f.english=crate::language::english(&ui.prefs.lang);
@@ -41,7 +41,8 @@ impl Bridge {
         let (w,h)=(f.window.w,f.window.h);
         let mut l=Layout::new(w,h,0.);
         let deck_height=if ui.first() && !ui.prefs.hide_hint{
-            let width=l.toolbar.w-if l.short{277.}else{285.};
+            let pad=if f.theme=="stage"{10.}else if l.short{34.}else{42.};
+            let width=l.toolbar.w-124.-pad-help_width(&f);
             let lines=f.wrapped(HINT,width,12.,400.).len() as f32;
             (24.+lines*16.).max(44.)+if l.short{26.}else{34.}
         }else if ui.tab==Tab::Screen{
@@ -68,16 +69,24 @@ impl Bridge {
         f.fill(l.side.left(1.),0.,edge);
         f.fill(l.footer,0.,bar);
         f.fill(l.footer.row(0.,1.),0.,edge);
+        let user_scale=f.scale;
+        f.scale=user_scale.min(1.);
         self.topbar(&mut f,l);
         self.toolbar(&mut f,l);
+        f.scale=user_scale;
+        if f.midnight() && (self.ui.running() || self.preview.is_some()){
+            self.ambient.monitor_light(&mut f,l.player,cx);
+        }
         self.monitor(&mut f,l);
         self.deck(&mut f,l);
         self.sidebar(&mut f,l);
+        f.scale=user_scale.min(1.);
         let logs_width=if f.english || f.scale!=1.{46.+f.measure("Журнал",12.,500.)}else{89.};
         let logs=rect(l.footer.right()-logs_width-12.,l.footer.cy()-12.5,logs_width,26.);
         f.hit("showLogsBar",logs,Role::Button,true,"Журнал");
         if f.hover=="showLogsBar" && !f.midnight(){f.fill(logs,8.,p.raise);}
         f.symbol_text(logs,"log",16.,"Журнал",12.,500.,p.muted,p.muted);
+        f.scale=user_scale;
         self.overlay(&mut f,l);
         if self.ui.notification.is_none() && self.ui.pressed.is_empty() && window.is_window_active()
             && self.ui.hover_since.is_some_and(|start|start.elapsed().as_millis()>=550)
@@ -240,7 +249,6 @@ impl Bridge {
         let r=l.player;
         let ui=&self.ui;
         let idle=!ui.running() && self.preview.is_none();
-        if f.midnight() && !idle{f.shadow(r,16.,40.,120.,-40.,rgba(0x6a3cff73));}
         f.fill(r,16.,match (f.midnight(),idle){
             (true,true)=>rgba(0x02030a73),(true,false)=>rgb(0x010207),
             (false,true)=>p.bg,(false,false)=>rgb(0),
@@ -396,7 +404,8 @@ impl Bridge {
         let tile=r.left(44.).square(44.);
         f.fill(tile,10.,p.raise);
         f.icon(tile,if screen{"display"}else{"link"},20.,p.accent_strong);
-        let copy=r.skip(60.).trim(if screen{314.}else{183.});
+        let help=help_width(f);
+        let copy=r.skip(60.).trim(if screen{314.}else{help+64.});
         if screen{
             let (title,sub)=self.capture_labels();
             f.mark("deck-copy",copy.centered(copy.w,40.));
@@ -410,18 +419,21 @@ impl Bridge {
             f.mark("deck-copy",text);
             f.text(text.row(0.,20.),"В VRChat включите Untrusted URLs",15.,600.,p.text);
             f.paragraph(text.row(24.,16.*lines),HINT,12.,400.,16.,p.muted,false);
-            f.button("untrustedHelp",r.col(r.w-167.,119.).centered(119.,36.),"","Как включить",Button::Normal,true,"");
+            f.button("untrustedHelp",r.col(r.w-48.-help,help).centered(help,36.),"","Как включить",Button::Normal,true,"");
             f.button("untrustedClose",r.end(32.).square(32.),"close","",Button::Plain,true,"Больше не показывать");
         }
     }
 
     fn sidebar(&mut self,f:&mut Frame,l:Layout){
         let p=f.palette;
+        let user_scale=f.scale;
+        f.scale=user_scale.min(1.);
         let panel=l.side.skip(1.);
         let head=panel.row(0.,l.side_head);
         if self.ui.tab==Tab::Screen{
             f.mark("screenPanel",panel);
             f.text(head.inset(20.,0.),"Что показывать",18.,700.,p.text);
+            f.scale=user_scale;
             self.screen_controls(f,panel.row(head.h,panel.h-head.h));
             return;
         }
@@ -444,6 +456,7 @@ impl Bridge {
         if !self.ui.first(){
             let pick_width=if f.english || f.scale!=1.{46.+f.measure("Файлы",13.,500.)}else{90.};
             f.button("pickLocal",head.trim(12.).end(pick_width).centered(pick_width,32.),"folder-plus","Файлы",Button::Plain,true,"Выбрать файлы — или просто перетащите их в окно");
+            f.scale=user_scale;
             let row=list.row(0.,40.).inset(20.,0.);
             f.mark("addForm",row);
             let add_width=if f.english || f.scale!=1.{34.+f.measure("Добавить",14.,500.)}else{100.};
@@ -451,6 +464,7 @@ impl Bridge {
             f.button("addButton",row.end(add_width),"","Добавить",Button::Normal,true,"");
             list=list.row(57.,list.h-57.);
         }
+        f.scale=user_scale;
         f.mark("queueList",list);
         if self.ui.queue().is_empty(){
             let r=list.inset(20.,20.);
@@ -464,6 +478,11 @@ impl Bridge {
             self.queue_rows(f,list);
         }
     }
+}
+
+fn help_width(f:&Frame)->f32{
+    if !f.english && f.font=="Golos Text" && f.scale==1.{119.}
+    else{30.+f.measure("Как включить",13.,500.)}
 }
 
 // Show one actionable diagnosis, preserving the release's order. A backlog

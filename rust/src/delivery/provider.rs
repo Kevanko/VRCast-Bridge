@@ -101,16 +101,33 @@ fn drain(mut source: impl AsyncRead + Unpin + Send + 'static, tx: mpsc::Sender<V
     }))
 }
 
-async fn registered(provider: Provider, mut rx: mpsc::Receiver<Vec<u8>>, allow_fallback: bool) -> Result<String, Error> {
+async fn registered(
+    provider: Provider, mut rx: mpsc::Receiver<Vec<u8>>, allow_fallback: bool,
+    mut observe: impl FnMut(&'static str),
+) -> Result<String, Error> {
     let mut buffer = vec![];
     let mut registered = provider != Provider::Cloudflare;
+    let mut requested = false;
     let mut address = None;
     while let Some(chunk) = rx.recv().await {
         buffer.extend_from_slice(&chunk);
         if buffer.len() > 16384 { buffer.drain(..buffer.len() - 16384); }
         let text = String::from_utf8_lossy(&buffer);
-        if address.is_none() { address = provider.url(&text); }
-        if !registered && text.to_ascii_lowercase().contains("registered tunnel connection") { registered = true; }
+        if !registered {
+            let state = text.to_ascii_lowercase();
+            if !requested && state.contains("requesting new quick tunnel") {
+                requested = true;
+                observe("requested");
+            }
+            if state.contains("registered tunnel connection") {
+                registered = true;
+                observe("registered");
+            }
+        }
+        if address.is_none() {
+            address = provider.url(&text);
+            if address.is_some() { observe("https"); }
+        }
         if registered && let Some(base) = address { return Ok(base); }
         if !registered && allow_fallback && edge_failure(&text) {
             return Err(Error::route("Нет связи с узлом Cloudflare"));
@@ -165,7 +182,13 @@ pub(super) async fn launch(opts: &Options, provider: Provider, bind: Route, quic
         drain(child.stdout.take().ok_or_else(|| Error::open("Туннель не отвечает"))?, tx.clone()),
         drain(child.stderr.take().ok_or_else(|| Error::open("Туннель не отвечает"))?, tx),
     ];
-    let result = timeout(Duration::from_secs(25), registered(provider, rx, fallback)).await
+    let result = timeout(Duration::from_secs(25), registered(provider, rx, fallback, |_stage| {
+        #[cfg(all(test, target_os = "linux"))]
+        if opts.marker_stop.is_some() {
+            let protocol = if quic { "quic" } else { "http2" };
+            println!("CF-START protocol={protocol} stage={_stage}");
+        }
+    })).await
         .unwrap_or_else(|_| Err(Error::route("Сервис не выдал адрес за 25 с")));
     let base = match result {
         Ok(url) => url,
@@ -177,19 +200,63 @@ pub(super) async fn launch(opts: &Options, provider: Provider, bind: Route, quic
     Ok(Session { child, base, metrics_port, _streams: streams, _bridge: bridge })
 }
 
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn transport_category(error: &reqwest::Error) -> &'static str {
+    // Never return the error text. Both the top-level error and its causes
+    // can include the complete public URL, network addresses or headers.
+    if error.is_timeout() { return if error.is_connect() { "connect_timeout" } else { "request_timeout" }; }
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        let detail = cause.to_string().to_ascii_lowercase();
+        if ["dns error", "failed to lookup", "name or service not known", "temporary failure in name"]
+            .iter().any(|needle| detail.contains(needle)) { return "dns"; }
+        if ["certificate", "tls", "handshake", "invalid peer"]
+            .iter().any(|needle| detail.contains(needle)) { return "tls"; }
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            use std::io::ErrorKind;
+            match io.kind() {
+                ErrorKind::ConnectionRefused => return "refused",
+                ErrorKind::ConnectionReset => return "reset",
+                ErrorKind::NetworkUnreachable | ErrorKind::HostUnreachable => return "unreachable",
+                ErrorKind::TimedOut => return "io_timeout",
+                _ => {}
+            }
+        }
+        source = cause.source();
+    }
+    if error.is_connect() { "connect" } else if error.is_body() { "body" } else { "transport" }
+}
+
 pub(super) async fn verify(opts: &Options, session: &mut Session) -> Result<(), Error> {
     let until = tokio::time::Instant::now() + Duration::from_secs(40);
+    #[cfg(all(test, target_os = "linux"))]
+    let mut attempt = 0u8;
     loop {
+        #[cfg(all(test, target_os = "linux"))]
+        { attempt += 1; }
         tokio::select! {
             _ = session.child.wait() => return Err(Error {
                 message:"Процесс туннеля отключился во время проверки", retry:true, startup:false }),
             _ = tokio::time::sleep_until(until) => return Err(Error {
                 message:"Ссылка не открылась за 40 с", retry:true, startup:false }),
-            result = media::ping(&opts.client, &session.base, session.metrics_port) => {
+            result = media::check_ping(&opts.client, &session.base, session.metrics_port, true, |_step, _result| {
+                #[cfg(all(test, target_os = "linux"))]
+                if opts.marker_stop.is_some() {
+                    match _result {
+                        Ok(status) => println!("CF-PING attempt={attempt} step={_step} http={status}"),
+                        Err(error) => println!("CF-PING attempt={attempt} step={_step} failure={}", transport_category(error)),
+                    }
+                }
+            }) => {
                 if result.is_ok() { return Ok(()); }
+                #[cfg(all(test, target_os = "linux"))]
+                if opts.marker_stop.is_some() && result.as_ref().is_err_and(|e|
+                    matches!(e.message.as_str(), "неверный ответ сервиса" | "вместо потока пришла страница-заглушка")) {
+                    println!("CF-PING attempt={attempt} failure=unexpected_body");
+                }
             }
         }
-        sleep(Duration::from_secs(2)).await;
+        sleep(Duration::from_secs(2).min(until.saturating_duration_since(tokio::time::Instant::now()))).await;
     }
 }
 
@@ -200,15 +267,17 @@ mod tests {
     #[tokio::test]
     async fn cloudflare_requires_service_domain_and_registration_not_just_any_url() {
         let (tx, rx) = mpsc::channel(4);
-        tx.send(b"https://example.invalid https://bad.trycloudflare.com.other\n".to_vec()).await.unwrap();
+        tx.send(b"Requesting new quick Tunnel on https://example.invalid https://bad.trycloudflare.com.other\n".to_vec()).await.unwrap();
         tx.send(b"https://correct.tryclo".to_vec()).await.unwrap();
         tx.send(b"udflare.com /\n Registered tunnel connection\n".to_vec()).await.unwrap();
         drop(tx);
-        assert_eq!(registered(Provider::Cloudflare, rx, true).await.unwrap(), "https://correct.trycloudflare.com");
+        let mut events = vec![];
+        assert_eq!(registered(Provider::Cloudflare, rx, true, |e| events.push(e)).await.unwrap(), "https://correct.trycloudflare.com");
+        assert_eq!(events, vec!["requested", "registered", "https"]);
         let (tx, rx) = mpsc::channel(2);
         tx.send(b"https://not-yet.trycloudflare.com\n".to_vec()).await.unwrap();
         drop(tx);
-        assert!(registered(Provider::Cloudflare, rx, true).await.is_err());
+        assert!(registered(Provider::Cloudflare, rx, true, |_| {}).await.is_err());
     }
 
     #[test]

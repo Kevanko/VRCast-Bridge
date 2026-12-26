@@ -98,7 +98,7 @@ impl Render for Bridge {
         self.watch_tracks();
         let mut frame=if self.setup.is_some(){self.setup_frame(window)}
             else if waiting{self.startup_frame(window,cx.reduce_motion())}
-            else{self.compose(window)};
+            else{self.compose(window,cx)};
         self.visible_pictures(std::mem::take(&mut frame.pictures),cx);
         self.hits=std::mem::take(&mut frame.hits);
         self.edit_line=frame.edit_line.take();

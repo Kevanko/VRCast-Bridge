@@ -293,7 +293,7 @@ impl Bridge{
             f.button("serverSpeedTest",row.inset(0.,2.),"","Замерить",Button::Normal,!servers.is_empty()&&!ui.running(),"");
             y+=56.;
             let row=f.setting(b.row(y,56.),260.,"Сетевая карта","Авто · при сбое попробует напрямую, мимо VPN",true);
-            f.select("remoteAdapter",row,if c["routeAuto"]==true{"Авто"}else{string(&c["remoteBindName"],"Как в системе")},!ui.running());
+            f.select("remoteAdapter",row,if c["routeAuto"]==true{"Авто"}else{string(&c["remoteBindName"],"Как в системе")},true);
             y+=66.;
         }
         f.text(b.row(y,18.),"В вашей сети",13.,600.,p.muted);

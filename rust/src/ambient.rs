@@ -9,6 +9,7 @@ use std::{sync::Arc,time::{Duration,Instant}};
 pub struct Ambient{
     wallpaper:Option<Arc<RenderImage>>,
     glow:Option<Arc<RenderImage>>,
+    monitor_shadow:Option<(u32,u32,Arc<RenderImage>)>,
     cached:Option<(String,u32,u32,u64)>,
     pending:bool,
     last:Option<Instant>,
@@ -41,6 +42,10 @@ impl Bridge{
             && self.ui.animation_ms.is_none();
         let glow=animate && reflected_light(theme) && self.preview.is_some();
         let a=&mut self.ambient;
+        if (theme!="midnight" || (!self.ui.running() && self.preview.is_none()))
+            && let Some((_,_,shadow))=a.monitor_shadow.take(){
+            cx.drop_image(shadow,None);
+        }
         let moving=animate && (alive(theme)||glow);
         let now=Instant::now();
         if moving{
@@ -96,6 +101,23 @@ impl Bridge{
 }
 
 impl Ambient{
+    pub fn monitor_light(&mut self,f:&mut Frame,r:Rect,cx:&mut Context<Bridge>){
+        let w=r.w.max(1.).round() as u32;
+        let h=r.h.max(1.).round() as u32;
+        if self.monitor_shadow.as_ref().is_none_or(|(x,y,_)|(*x,*y)!=(w,h)){
+            let texture=render(shadow_map(w as f32,h as f32));
+            if let Some((_,_,shadow))=self.monitor_shadow.replace((w,h,texture)){
+                cx.drop_image(shadow,None);
+            }
+        }
+        if let Some((_,_,texture))=&self.monitor_shadow{
+            let old=f.clip;
+            f.clip=f.clip.intersect(rect(0.,0.,r.right()+24.,f.window.h));
+            f.stretch(r.inset(-160.,-160.).offset(0.,40.),texture.clone());
+            f.clip=old;
+        }
+    }
+
     pub fn paint(&self,f:&mut Frame,player:Rect){
         let seconds=self.elapsed.as_secs_f32();
         if let Some(img)=&self.wallpaper{f.image(f.window,0.,img.clone(),true);}
@@ -116,6 +138,33 @@ impl Ambient{
 
 fn render(image:image::RgbaImage)->Arc<RenderImage>{
     Arc::new(RenderImage::new(vec![image::Frame::new(image)]))
+}
+
+// The 120px CSS blur has a 60px standard deviation. Cache the convolution
+// of the inset rectangle instead of running a drop-shadow shader over the
+// full client on every seek-bar tick, including on software D3D.
+fn shadow_map(width:f32,height:f32)->image::RgbaImage{
+    let (w,h)=(width+320.,height+320.);
+    let scale=160./w.max(h);
+    let (nx,ny)=((w*scale).round().max(1.) as u32,(h*scale).round().max(1.) as u32);
+    let kernel=|span:f32,pixels:u32|{
+        let sigma=60.;
+        let cdf=|x:f32|{
+            let z=x/(std::f32::consts::SQRT_2*sigma);
+            let v=1.-(-z*z*(4./std::f32::consts::PI+0.147*z*z)/(1.+0.147*z*z)).exp();
+            0.5+0.5*z.signum()*v.max(0.).sqrt()
+        };
+        (0..pixels).map(|i|{
+            let x=(i as f32+0.5)*span/pixels as f32;
+            (cdf(x-200.)-cdf(x-(span-200.))).max(0.)
+        }).collect::<Vec<_>>()
+    };
+    let horizontal=kernel(w,nx);
+    let vertical=kernel(h,ny);
+    image::RgbaImage::from_fn(nx,ny,|x,y|{
+        let a=horizontal[x as usize]*vertical[y as usize]*0.45;
+        image::Rgba([255,60,106,(a*255.+0.5) as u8])
+    })
 }
 
 fn reflection(image:&RenderImage)->Option<Arc<RenderImage>>{
@@ -375,6 +424,16 @@ fn rain(f:&mut Frame,seconds:f32,energy:f32,player:Rect){
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn monitor_blur_has_bounded_cost_and_falls_off(){
+        let map=shadow_map(960.,540.);
+        let at=|x,y|map.get_pixel(x,y)[3];
+        assert_eq!(map.width(),160);
+        assert_eq!(at(0,0),0);
+        assert!(at(80,54)>100);
+        assert!(at(22,54)<at(28,54));
+        assert_eq!(at(24,54),at(135,54));
+    }
     #[test]
     fn small_texture_and_constant_preservation(){
         let mut solid=vec![rgba(0x101010ff);15];

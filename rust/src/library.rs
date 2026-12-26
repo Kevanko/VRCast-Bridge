@@ -19,6 +19,7 @@ mod workers;
 mod tests;
 
 pub use download::{prepare_tools, tools_status};
+pub use config::{LegacyAppearance, legacy_appearance};
 pub use storage::{default_data_dir, default_tools_dir, legacy_window};
 
 use anyhow::{Context, Result, bail, ensure};

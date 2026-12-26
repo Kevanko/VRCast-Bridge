@@ -42,15 +42,29 @@ impl Failure {
 }
 
 pub(super) async fn ping(client: &Client, base: &str, metrics_port: Option<u16>) -> Result<(), Failure> {
-    if let Some(port) = metrics_port
-        && let Ok(response) = client.get(format!("http://127.0.0.1:{port}/ready"))
-            .timeout(Duration::from_secs(2)).send().await
-        && response.status() == 503 {
-        return Err(Failure::status(503));
+    check_ping(client, base, metrics_port, false, |_, _| {}).await
+}
+
+/// A quick tunnel can accept a real player while its local readiness
+/// endpoint is still catching up. Keep the 0.62.x fast 503 signal for a
+/// running watchdog, but always require the actual public response at boot.
+pub(super) async fn check_ping(
+    client: &Client, base: &str, metrics_port: Option<u16>, starting: bool,
+    mut observe: impl FnMut(&'static str, Result<u16, &reqwest::Error>),
+) -> Result<(), Failure> {
+    if let Some(port) = metrics_port {
+        let metrics = client.get(format!("http://127.0.0.1:{port}/ready"))
+            .timeout(Duration::from_secs(2)).send().await;
+        observe("ready", metrics.as_ref().map(|r| r.status().as_u16()));
+        if !starting && metrics.is_ok_and(|response| response.status() == 503) {
+            return Err(Failure::status(503));
+        }
     }
     let response = client.get(format!("{base}/stream/ping"))
         .header("cache-control", "no-cache")
-        .timeout(Duration::from_secs(6)).send().await.map_err(Failure::network)?;
+        .timeout(Duration::from_secs(6)).send().await;
+    observe("public", response.as_ref().map(|r| r.status().as_u16()));
+    let response = response.map_err(Failure::network)?;
     if response.status() != 200 { return Err(Failure::status(response.status().as_u16())); }
     let body = limited_body(response, 1024).await.map_err(|_| Failure::new("неверный ответ сервиса", true))?;
     if std::str::from_utf8(&body).is_ok_and(|s| s.trim() == "vrcast") { Ok(()) }
@@ -323,6 +337,29 @@ mod tests {
         assert_eq!(b.kbps, 720);
         b.observe(720, 940, Some(1.0), 75200, false);
         assert_eq!(b.kbps, 600);
+    }
+
+    #[tokio::test]
+    async fn stale_readiness_cannot_hide_a_real_public_response_or_accept_a_placeholder() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new()
+            .route("/ready", get(|| async { axum::http::StatusCode::SERVICE_UNAVAILABLE }))
+            .route("/stream/ping", get(|| async { "vrcast" }))
+            .route("/bad/stream/ping", get(|| async { "<html>" }));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{addr}");
+        let mut steps = Vec::new();
+        let port = Some(addr.port());
+        let reply = check_ping(&client, &base, port, true, |step, code| {
+            steps.push((step, code.unwrap()));
+        }).await;
+        assert!(reply.is_ok());
+        assert_eq!(steps, [("ready", 503), ("public", 200)]);
+        assert!(check_ping(&client, &format!("{base}/bad"), port, true, |_, _| {}).await.is_err());
+        assert!(ping(&client, &base, port).await.is_err());
+        server.abort();
     }
 
     #[tokio::test]

@@ -63,6 +63,12 @@ impl Source {
         }
     }
 
+    pub fn file_duration(&self) -> Option<f64> {
+        let Self::Queue {media,..}=self else { return None; };
+        let path=media["combinedUrl"].as_str()?;
+        if Path::new(path).is_absolute() { self.duration() } else { None }
+    }
+
     pub fn position(&self) -> f64 {
         match self { Self::Queue { position, .. } => *position, Self::Screen(_) => 0. }
     }
@@ -99,6 +105,8 @@ pub(super) struct Producer {
     pub control: Option<Control>,
     pub visibility: Visibility,
     pub published: bool,
+    pub handoff: Option<Instant>,
+    pub tempo: f64,
     pub delta: i64,
     task: JoinHandle<()>,
 }
@@ -109,6 +117,7 @@ impl Producer {
         // files without a second realtime clock or an unbounded Vec of frames.
         let (sender, receiver) = mpsc::channel(20);
         let profile = setup.profile;
+        let tempo = super::profile::speed(&setup.settings);
         let copy = source.clone();
         let task = tokio::spawn(async move {
             if let Err(error) = process(setup, copy, &sender).await {
@@ -116,7 +125,7 @@ impl Producer {
             }
         });
         Self { source, profile, receiver, opened: Instant::now(), control: None,
-            visibility: Visibility::Visible, published: false, delta: 0, task }
+            visibility: Visibility::Visible, published: false, handoff: None, tempo, delta: 0, task }
     }
 }
 

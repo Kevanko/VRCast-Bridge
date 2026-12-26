@@ -127,8 +127,11 @@ class Live(Desktop):
         self.wait('active window', lambda f, s: s['active'])
 
     def measure(self, seconds):
+        begin = self.frame()['state']
         self.process.cpu_percent()
         time.sleep(seconds)
+        cpu = self.process.cpu_percent()
+        self.paint_stats(begin,seconds,'idle')
         children = self.process.children(recursive=True)
         media = []
         for p in children:
@@ -139,7 +142,14 @@ class Live(Desktop):
                 pass
         assert not media, 'idle encoder or decoder'
         print('desktop idle (debug)', 'D3D' if WINDOWS else 'Vulkan', 'RSS_MiB', round(self.process.memory_info().rss / 1048576, 2),
-              'single_core_pct', self.process.cpu_percent(), 'child_count', len(children), flush=True)
+              'single_core_pct', cpu, 'child_count', len(children), flush=True)
+
+    def paint_stats(self,begin,seconds,label):
+        end = self.frame()['state']
+        # A probe always requests two presents. Count other frames separately.
+        n = max(0,end['renders']-begin['renders']-2)
+        print('RENDER',label,'seconds',seconds,'software',end['software'],'draws',n,
+              'updates',end['updates']-begin['updates'],'fps',round(n/seconds,2),flush=True)
 
 
 def run():
@@ -182,6 +192,7 @@ def run():
         app.click('previewToggle')
         app.click('item:')
         app.wait('private file ready', lambda f, s: s['hasLocal'] and s['frame'] and s['paused'] and not s['running'])
+        assert not {'previousTrack','nextTrack','loopSelect','speedSelect'} & app.frame()['rects'].keys()
         # 0.62.6 automatically selects the best matching file on first import.
         app.wait('audio and automatic sidecar', lambda f,s: 'trackAudio' in f['rects']
                  and 'trackSubtitle' in f['rects'] and s['subtitles']=='external')
@@ -208,6 +219,9 @@ def run():
         viewer = build_opener(ProxyHandler({}))
         with viewer.open(f'http://127.0.0.1:{port}/stream/live.m3u8',timeout=5) as response:
             assert b'.ts' in response.read(65000)
+        begin = app.frame()['state']
+        time.sleep(6)
+        app.paint_stats(begin,6,'live')
         app.click('togglePause')
         app.wait('on-air pause', lambda f, s: s['paused'] and s['running'])
         app.click('trackAudio')

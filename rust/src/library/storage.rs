@@ -37,16 +37,22 @@ pub fn default_data_dir() -> PathBuf {
     base.unwrap_or_else(|| PathBuf::from(".")).join("VRCastBridge")
 }
 
+/// Read a small first-paint hint without triggering recovery, migration or a
+/// write. The full profile is opened separately by the background service.
+pub(super) fn profile_hint(path: &Path, limit: u64) -> Option<Vec<u8>> {
+    let meta = path.symlink_metadata().ok()?;
+    if !meta.is_file() || redirected(&meta) || meta.len() > limit { return None; }
+    let mut raw = Vec::with_capacity(meta.len() as usize);
+    File::open(path).ok()?.take(limit + 1).read_to_end(&mut raw).ok()?;
+    (raw.len() as u64 <= limit).then_some(raw)
+}
+
 /// Read the previous WinForms launcher's restore bounds. The caller checks
 /// visibility against current monitors and prefers existing native geometry.
 /// Leave the original file untouched so a rollback reopens the old window.
 pub fn legacy_window(data: &Path) -> Option<([f32; 4], bool)> {
-    let path = data.join("window.txt");
-    let meta = path.symlink_metadata().ok()?;
-    if !meta.is_file() || redirected(&meta) || meta.len() > 128 { return None; }
-    let mut raw = String::new();
-    File::open(path).ok()?.take(129).read_to_string(&mut raw).ok()?;
-    if raw.len() > 128 { return None; }
+    let bytes = profile_hint(&data.join("window.txt"), 128)?;
+    let raw = std::str::from_utf8(&bytes).ok()?;
     let mut fields = raw.trim_start_matches('\u{feff}').split(',').map(str::trim);
     let mut rect = [0i32; 4];
     for n in &mut rect { *n = fields.next()?.parse().ok()?; }

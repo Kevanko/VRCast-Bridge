@@ -32,6 +32,38 @@ async fn call(lib: &Library, method: &str, path: &str, body: Value) -> Value {
 }
 
 #[test]
+fn legacy_first_paint_matches_the_service_without_repairing_or_migrating_files() {
+    let dir = fixture();
+    let path = dir.path().join("config.json");
+    assert_eq!(legacy_appearance(dir.path()), None);
+    for bad in ["{", "[]", "true", r#"{"uiLang":"en""#] {
+        fs::write(&path, bad).unwrap();
+        assert_eq!(legacy_appearance(dir.path()), None);
+        assert_eq!(fs::read_to_string(&path).unwrap(), bad);
+    }
+    let large = format!(r#"{{"unknown":"{}","theme":"matrix"}}"#, "x".repeat(256 * 1024));
+    fs::write(&path, large).unwrap();
+    assert_eq!(legacy_appearance(dir.path()), None);
+    let original = format!("\u{feff} {}", json!({
+        "theme":"projector", "uiLang":"en", "uiFont":"mono", "uiScale":"1.2",
+        "pairedPhones":[{"hash":"synthetic"}], "accessPin":"0014", "extra":{"theme":"night"}
+    }));
+    fs::write(&path, &original).unwrap();
+    let prefs = legacy_appearance(dir.path()).unwrap();
+    assert_eq!(prefs.theme, "projector");
+    assert_eq!(prefs.lang, "en");
+    assert_eq!(prefs.font, "mono");
+    assert_eq!(prefs.scale, 1.2_f32);
+    assert!(!dir.path().join("recovery").exists());
+    let config = &open(&dir).status_summary()["config"];
+    assert_eq!(config["theme"], prefs.theme);
+    assert_eq!(config["uiLang"], prefs.lang);
+    assert_eq!(config["uiFont"], prefs.font);
+    assert_eq!(config["uiScale"].as_f64().unwrap() as f32, prefs.scale);
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+}
+
+#[test]
 fn legacy_launcher_geometry_is_read_only_and_bounded() {
     let dir = fixture();
     let file = dir.path().join("window.txt");

@@ -320,22 +320,26 @@ impl Bridge{
         f.slider("seekBar",seek.inset(64.,1.),(pos/duration.max(1.)) as f32,s["progress"]["buffered"].as_f64().unwrap_or(0.) as f32,
             duration>0. && s["playback"]["busy"]!=true,"Перемотка");
         let row=r.row(if l.short{26.}else{30.},44.);
-        f.button("previousTrack",row.left(40.).square(40.),"prev","",Button::Plain,true,"Предыдущее");
+        if self.ui.running(){
+            f.button("previousTrack",row.left(40.).square(40.),"prev","",Button::Plain,true,"Предыдущее");
+            f.button("nextTrack",row.col(92.,40.).square(40.),"next","",Button::Plain,true,"Следующее");
+        }
         let play=row.col(44.,44.);
         f.plate(play,12.,p.accent_soft,1.,p.accent_line);
         let paused=s["playback"]["paused"]==true;
         f.hit("togglePause",play,Role::Button,!self.ui.busy,if paused{"Продолжить"}else{"Пауза"});
         f.icon(play,if paused{"play"}else{"pause"},20.,p.accent_strong);
-        f.button("nextTrack",row.col(92.,40.).square(40.),"next","",Button::Plain,true,"Следующее");
         let compact=l.window.w<=1320.;
         let gap=if compact{14.}else{20.};
         let width=if l.narrow{0.}else if compact{150.+gap}else{180.+gap};
-        let label=format!("{}×",s["config"]["playbackSpeed"].as_f64().unwrap_or(1.));
+        if self.ui.running(){
+        let label=format!("{}×",s["playback"]["speed"].as_f64().or_else(||s["config"]["playbackSpeed"].as_f64()).unwrap_or(1.));
         let speed_width=(label.chars().count() as f32*7.8*f.scale+22.).max(44.);
         let chips=row.trim(width).end(speed_width+44.).inset(0.,4.);
         let speed=chips.left(speed_width);
         let repeat=chips.end(36.);
-        let loop_on=s["config"]["loopMode"].as_str().is_some_and(|mode|mode!="once");
+        let loop_mode=string(&s["playback"]["loopMode"],string(&s["config"]["loopMode"],"once"));
+        let loop_on=loop_mode!="once";
         f.hit("speedSelect",speed,Role::Button,true,"Скорость");
         f.border(speed,8.,1.,if f.hover=="speedSelect"{p.edge_strong}else{p.edge});
         f.label(speed,&label,"JetBrains Mono",13.,500.,p.soft,TextAlign::Center);
@@ -343,14 +347,16 @@ impl Bridge{
         if loop_on{f.plate(repeat,8.,p.accent_soft,1.,p.accent_line);}
         else{f.border(repeat,8.,1.,if f.hover=="loopSelect"{p.edge_strong}else{p.edge});}
         f.icon(repeat,"repeat",18.,if loop_on{p.accent_strong}else{p.soft});
-        let active=if self.ui.running(){string(&s["currentId"],"")}else{&self.ui.local_preview};
+        let active=string(&s["currentId"],"");
         if let Some(i)=self.ui.queue().iter().position(|q|q["id"]==active)
-            && let Some(next)=self.ui.queue().get(i+1){
+            && let Some(next)=self.ui.queue().get(i+1).or_else(||if loop_mode=="all"{self.ui.queue().first()}else{None})
+            && next["id"]!=active{
             let title=row.skip(132.+gap).trim(width+chips.w+gap);
             let title=title.centered(title.w,39.);
             f.mark("nowNext",title);
             f.text(title.row(0.,17.),"Дальше",13.,400.,p.soft.opacity(0.8));
             f.verbatim(title.row(19.,20.),string(&next["title"],"Видео"),f.font,14.,500.,p.text,TextAlign::Left);
+        }
         }
         if !l.narrow{
             let area=row.end(width-gap);

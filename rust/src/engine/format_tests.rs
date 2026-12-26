@@ -115,6 +115,72 @@ impl Case {
     }
 }
 
+/// Monotonic PTS are insufficient here. An encoder that starts at the old
+/// playback position will repeat a portion of the picture and soundtrack.
+/// Decode markers from the complete outgoing TS through three replacements.
+async fn switches(tools:&Tools,file:&Path) -> Result<()> {
+    let mut sandbox=Sandbox::start(tools,480,30).await?;
+    let engine=&sandbox.engine;
+    let media=json!({"combinedUrl":file,"cached":true,"duration":6.,"hasAudio":true,"hasVideo":true});
+    let sidecar=file.with_extension("srt");
+    fs::write(&sidecar,"1\n00:00:01,000 --> 00:00:05,000\nVRCast\n\n")?;
+    let mut marked=media.clone();
+    marked["subtitle"]=json!({"kind":"external","path":sidecar});
+    let mut frames=engine.subscribe_transport();
+    engine.play("clock".into(),media.clone(),0.).await?;
+    let mut raw=Vec::new();
+    let mut edits=0;
+    let mut switches=0;
+    let mut previous=None;
+    let start=Instant::now();
+    loop {
+        let bytes=timeout(Duration::from_secs(2),frames.recv()).await??;
+        let status=engine.status();
+        ensure!(status["stream"]["error"]=="","switch failed: {}",status["stream"]["error"]);
+        if status["running"]==false { break; }
+        let unit=transport::elementary(&bytes).context("invalid TS during replacement")?;
+        let ready=status["playback"]["busy"]==false;
+        if raw.is_empty() && (!unit.key || !ready) { continue; }
+        if unit.video && let Some(last)=previous.replace(unit.pts) {
+            ensure!(unit.pts-last==transport::TICKS/30,"video PTS jump of {} ticks",unit.pts-last);
+        }
+        raw.extend_from_slice(&bytes);
+        ensure!(start.elapsed()<Duration::from_secs(10) && raw.len()<10*1024*1024,"unbounded playback");
+        if !ready { continue; }
+        if edits>switches {
+            ensure!(status["performance"]["outputProfile"]["bitrateKbps"]==2100,"bitrate change was lost");
+            switches=edits;
+        }
+        let t=status["progress"]["elapsed"].as_f64().context("missing clock")?;
+        match edits {
+            0 if t>=1.55 => {
+                sandbox.config["videoBitrate"]=json!(2100);
+                engine.configure(sandbox.config.clone()).await?;
+            }
+            1 if t>=2.55 => engine.replace_tracks("clock".into(),marked.clone()).await?,
+            2 if t>=3.55 => engine.replace_tracks("clock".into(),media.clone()).await?,
+            _ => continue,
+        }
+        ensure!(engine.status()["playback"]["busy"]==true,"replacement not scheduled");
+        edits+=1;
+    }
+    sandbox.close().await?;
+    ensure!(switches==3,"only {switches} source replacements applied");
+    let mut cmd=tools.ffmpeg();
+    cmd.args(ffmpeg::base()).args(["-loglevel","info","-nostats","-threads","1","-f","mpegts","-i","pipe:0"]);
+    detectors(&mut cmd);
+    let decoded=ffmpeg::collect(cmd,Some(&raw),15).await?;
+    ensure!(decoded.status.success(),"handoff decoder failed");
+    let (flashes,tones)=markers(&decoded.stderr);
+    let error=|list:&[f64]|list.windows(2).map(|p|(p[1]-p[0]-1.).abs()*1000.).fold(0.,f64::max);
+    let skew=flashes.iter().zip(&tones).map(|(v,a)|(a-v).abs()*1000.).fold(0.,f64::max);
+    println!("HANDOFF edits={switches} flashes_s={flashes:.3?} tones_s={tones:.3?} video_delta_ms={:.2} audio_delta_ms={:.2} peak_av_ms={skew:.2}",
+        error(&flashes),error(&tones));
+    ensure!(flashes.len()==6 && tones.len()==6,"missing or repeated handoff marker");
+    ensure!(error(&flashes)<67. && error(&tones)<67. && skew<80.,"handoff repeated or skipped content");
+    Ok(())
+}
+
 pub(crate) async fn check() -> Result<()> {
     let dir=tempfile::tempdir()?;
     let tools=Tools{data:dir.path().to_path_buf(),directory:dir.path().join("tools")};
@@ -145,5 +211,5 @@ pub(crate) async fn check() -> Result<()> {
         }
     }
     ensure!(failures.is_empty(),"format matrix failures: {failures:?}");
-    Ok(())
+    switches(&tools,&file).await
 }
