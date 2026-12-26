@@ -26,7 +26,7 @@ pub(super) fn verify(path: &Path, file: &File) -> Result<()> {
     };
 
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-    let action = GUID::from_u128(0x00aac56b_cd44_11d0_8cc2_00c04fc295ee);
+    let mut action = GUID::from_u128(0x00aac56b_cd44_11d0_8cc2_00c04fc295ee);
     let mut info = WINTRUST_FILE_INFO {
         cbStruct: size_of::<WINTRUST_FILE_INFO>() as u32,
         pcwszFilePath: wide.as_ptr(), hFile: file.as_raw_handle(), pgKnownSubject: null_mut(),
@@ -43,7 +43,7 @@ pub(super) fn verify(path: &Path, file: &File) -> Result<()> {
     // SAFETY: all data backing the policy remains live for VERIFY through
     // CLOSE. Provider-owned pointers are borrowed and consumed before CLOSE.
     let (result, matches) = unsafe {
-        let code = WinVerifyTrust(-1isize as _, &action, (&mut data as *mut WINTRUST_DATA).cast());
+        let code = WinVerifyTrust(-1isize as _, &mut action, (&mut data as *mut WINTRUST_DATA).cast());
         let pinned = (|| {
             if data.hWVTStateData.is_null() { return false; }
             let provider = WTHelperProvDataFromStateData(data.hWVTStateData);
@@ -59,7 +59,7 @@ pub(super) fn verify(path: &Path, file: &File) -> Result<()> {
         })();
         if !data.hWVTStateData.is_null() {
             data.dwStateAction = 2; // WTD_STATEACTION_CLOSE
-            WinVerifyTrust(-1isize as _, &action, (&mut data as *mut WINTRUST_DATA).cast());
+            WinVerifyTrust(-1isize as _, &mut action, (&mut data as *mut WINTRUST_DATA).cast());
         }
         (code, pinned)
     };

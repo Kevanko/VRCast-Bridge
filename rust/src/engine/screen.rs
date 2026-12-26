@@ -99,13 +99,21 @@ pub(super) enum Visibility {
 
 pub(super) async fn visibility(settings: &Value) -> Result<Visibility> {
     if mode(settings) != "window" { return Ok(Visibility::Visible); }
-    let handle = id(settings, "captureWindowHandle").context("Выберите окно.")?.to_string();
-    let windows = sources::windows().await?;
-    Ok(match windows.iter().find(|row| row["handle"] == handle) {
-        None => Visibility::Missing,
-        Some(row) if row["minimized"] == true => Visibility::Minimized,
-        Some(_) => Visibility::Visible,
-    })
+    let handle = id(settings, "captureWindowHandle").context("Выберите окно.")?;
+    let pid = id(settings,"audioProcessId");
+    #[cfg(windows)]
+    { Ok(sources::window_state(handle,pid)) }
+    #[cfg(not(windows))]
+    {
+        let windows = sources::windows().await?;
+        let handle = handle.to_string();
+        Ok(match windows.iter().find(|row| row["handle"] == handle) {
+            None => Visibility::Missing,
+            Some(row) if pid.is_some() && pid != id(row,"id") => Visibility::Missing,
+            Some(row) if row["minimized"] == true => Visibility::Minimized,
+            Some(_) => Visibility::Visible,
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -126,6 +134,25 @@ impl Rect {
             });
         }
         let monitors = sources::monitors().await?;
+        Self::for_monitors(config,&monitors)
+    }
+
+    fn for_monitors(config: &Value, monitors: &[Value]) -> Result<Self> {
+        if mode(config) == "desktop" {
+            ensure!(!monitors.is_empty(), "Система не вернула список мониторов.");
+            let (mut left, mut top) = (i32::MAX, i32::MAX);
+            let (mut right, mut bottom) = (i32::MIN, i32::MIN);
+            for display in monitors {
+                let x = number(&display["x"],0.) as i32;
+                let y = number(&display["y"],0.) as i32;
+                left = left.min(x);
+                top = top.min(y);
+                right = right.max(x.saturating_add(number(&display["width"],0.) as i32));
+                bottom = bottom.max(y.saturating_add(number(&display["height"],0.) as i32));
+            }
+            ensure!(right > left && bottom > top, "Пустая область рабочего стола.");
+            return Ok(Self { x:left, y:top, width:right.abs_diff(left), height:bottom.abs_diff(top) });
+        }
         let requested = setting(config, "captureMonitorId", "");
         let selected = if requested.is_empty() || requested == "desktop" {
             monitors.iter().find(|m| m["primary"] == true).or(monitors.first())
@@ -190,25 +217,13 @@ struct Input {
 }
 
 #[cfg(windows)]
-async fn gpu_output(tools: &Tools, rect: Rect) -> Option<u32> {
-    // Desktop Duplication reports the output index, not its desktop offset.
-    // Only select by size when unambiguous. Avoid capturing another monitor.
-    let all = sources::monitors().await.ok()?;
-    if all.iter().filter(|m| m["width"] == rect.width && m["height"] == rect.height).count() != 1 {
-        return None;
-    }
-    let expected = format!("{}x{}", rect.width, rect.height);
-    for index in 0..all.len().min(4) {
-        let mut cmd = tools.ffmpeg();
-        cmd.args(["-hide_banner", "-f", "lavfi", "-i", &format!("ddagrab=output_idx={index}:framerate=10"),
-            "-frames:v", "1", "-f", "null", "-"]);
-        let result = timeout(Duration::from_millis(2000), ffmpeg::collect(cmd, None, 3)).await.ok()?;
-        if let Ok(o) = result
-            && o.status.success()
-            && String::from_utf8_lossy(&o.stderr).lines().any(|line| line.contains("Video:") && line.contains(&expected))
-        { return Some(index as u32); }
-    }
-    None
+async fn gpu_output(tools: &Tools, rect: Rect, name: &str) -> Option<u32> {
+    let mut cmd = command(tools.path("VRCast.WindowCapture"));
+    cmd.args(["--monitor-index","--x",&rect.x.to_string(),"--y",&rect.y.to_string(),
+        "--width",&rect.width.to_string(),"--height",&rect.height.to_string(),"--device",name]);
+    let result = ffmpeg::collect(cmd,None,2).await.ok()?;
+    if !result.status.success() { return None; }
+    std::str::from_utf8(&result.stdout).ok()?.trim().parse::<u32>().ok().filter(|idx| *idx < 32)
 }
 
 async fn video(_tools: &Tools, settings: &Value, p: Profile) -> Result<Input> {
@@ -229,9 +244,12 @@ async fn video(_tools: &Tools, settings: &Value, p: Profile) -> Result<Input> {
         if mode(settings) == "window" {
             let width = p.width().to_string();
             let height = p.height.to_string();
-            let helper = command(_tools.path("VRCast.WindowCapture"))
-                .args(["--hwnd", &handle.to_string(), "--width", &width, "--height", &height, "--fps", &fps])
-                .stdin(Stdio::piped()).stderr(Stdio::null()).spawn().context("Не найден компонент захвата окна.")?;
+            let mut helper = command(_tools.path("VRCast.WindowCapture"));
+            helper.args(["--hwnd", &handle.to_string(), "--width", &width, "--height", &height, "--fps", &fps]);
+            if let Some(pid) = id(settings,"audioProcessId") {
+                helper.arg("--owner-pid").arg(pid.to_string());
+            }
+            let helper = helper.stdin(Stdio::piped()).stderr(Stdio::null()).spawn().context("Не найден компонент захвата окна.")?;
             input.stdin = Some(input.guards.pipe(helper)?);
             push(&mut input.args, &["-f", "rawvideo", "-pixel_format", "nv12", "-video_size", &format!("{width}x{height}"),
                 "-framerate", &fps, "-i", "pipe:0"]);
@@ -239,7 +257,7 @@ async fn video(_tools: &Tools, settings: &Value, p: Profile) -> Result<Input> {
         } else {
             let rect = Rect::select(settings).await?;
             if mode(settings) == "monitor" && p.encoder != Encoder::Cpu
-                && let Some(index) = gpu_output(_tools, rect).await
+                && let Some(index) = gpu_output(_tools, rect, setting(settings,"captureMonitorId","")).await
             {
                 push(&mut input.args, &["-f", "lavfi", "-i", &format!("ddagrab=output_idx={index}:framerate={fps}")]);
                 input.filter = format!("hwdownload,format=bgra,{}", p.scale());
@@ -351,6 +369,20 @@ mod windows_audio;
 mod tests {
     use serde_json::json;
     use super::*;
+
+    #[test]
+    fn desktop_spans_all_displays_and_missing_display_never_changes_the_selection() {
+        let displays = [
+            json!({"id":"left","x":-1920,"y":-80,"width":1920,"height":1080}),
+            json!({"id":"right","x":0,"y":0,"width":1920,"height":1080,"primary":true}),
+        ];
+        let all = Rect::for_monitors(&json!({"captureMode":"desktop"}),&displays).unwrap();
+        assert_eq!((all.x,all.y,all.width,all.height),(-1920,-80,3840,1160));
+        let selected = json!({"captureMode":"monitor","captureMonitorId":"left"});
+        let only = Rect::for_monitors(&selected,&displays).unwrap();
+        assert_eq!((only.x,only.y,only.width,only.height),(-1920,-80,1920,1080));
+        assert!(Rect::for_monitors(&selected,&displays[1..]).is_err());
+    }
 
     #[test]
     fn incomplete_capture_settings_never_fall_back_to_desktop_or_default_audio() {

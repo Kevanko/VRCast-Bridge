@@ -16,6 +16,11 @@ pub(super) async fn windows() -> Result<Vec<Value>> {
     Ok(list)
 }
 
+#[cfg(windows)]
+pub(super) fn window_state(handle: u64, pid: Option<u64>) -> super::screen::Visibility {
+    platform::window_state(handle,pid)
+}
+
 pub(super) async fn list(tools: &Tools) -> Result<Value> {
     let (windows, monitors, audio) = tokio::join!(windows(), monitors(), platform::audio(tools));
     let (sources, sinks) = audio;
@@ -36,8 +41,9 @@ mod platform {
         },
         System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW},
         UI::WindowsAndMessaging::{
-            EnumWindows, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-            GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+            EnumWindows, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowDisplayAffinity,
+            GetWindowThreadProcessId, GetWindowLongW, GWL_EXSTYLE, IsIconic, IsWindowVisible,
+            WS_EX_TOOLWINDOW, WS_EX_APPWINDOW,
         },
     };
 
@@ -85,15 +91,37 @@ mod platform {
         }
     }
 
+    pub fn window_state(handle: u64, expected_pid: Option<u64>) -> super::super::screen::Visibility {
+        use super::super::screen::Visibility;
+        let window = handle as HWND;
+        let mut pid = 0;
+        let mut affinity = 0;
+        let mut cloaked = 0_u32;
+        // SAFETY: HWND is a borrowed identifier. All queries are synchronous.
+        // Monitoring one source never walks every process or reads its title.
+        unsafe {
+            if GetWindowThreadProcessId(window, &mut pid) == 0
+                || expected_pid.is_some_and(|expected| expected != u64::from(pid))
+                || (GetWindowDisplayAffinity(window,&mut affinity) != 0 && affinity != 0)
+            { return Visibility::Missing; }
+            if IsIconic(window) != 0 { return Visibility::Minimized; }
+            let style = GetWindowLongW(window,GWL_EXSTYLE) as u32;
+            if style & WS_EX_TOOLWINDOW != 0 && style & WS_EX_APPWINDOW == 0 {
+                return Visibility::Missing;
+            }
+            DwmGetWindowAttribute(window, DWMWA_CLOAKED as u32, ptr::addr_of_mut!(cloaked).cast::<c_void>(), 4);
+            if IsWindowVisible(window) == 0 || cloaked != 0 { return Visibility::Missing; }
+        }
+        Visibility::Visible
+    }
+
     unsafe extern "system" fn window_callback(window: HWND, data: LPARAM) -> i32 {
         // SAFETY: Win32 supplies the window handle. Every out pointer belongs
         // to the current callback and every API is checked before use.
         unsafe {
-            let minimized = IsIconic(window) != 0;
-            if !minimized && IsWindowVisible(window) == 0 { return 1; }
-            let mut cloaked: u32 = 0;
-            DwmGetWindowAttribute(window, DWMWA_CLOAKED as u32, ptr::addr_of_mut!(cloaked).cast::<c_void>(), 4);
-            if !minimized && cloaked != 0 { return 1; }
+            let state = window_state(window as u64,None);
+            if state == super::super::screen::Visibility::Missing { return 1; }
+            let minimized = state == super::super::screen::Visibility::Minimized;
             let len = GetWindowTextLengthW(window).clamp(0, 4095);
             if len == 0 { return 1; }
             let mut title = vec![0; len as usize + 1];
@@ -112,7 +140,7 @@ mod platform {
                 "dwm" | "csrss" | "winlogon" | "textinputhost" | "shellexperiencehost" | "searchhost") { return 1; }
             let list = &mut *(data as *mut Vec<Value>);
             list.push(json!({
-                "id":pid,"handle":(window as usize).to_string(),"title":title,"process":process,
+                "id":pid,"pid":pid,"handle":(window as usize).to_string(),"title":title,"process":process,
                 "minimized":minimized,"x":rect.left,"y":rect.top,"width":width,"height":height,"icon":""
             }));
         }
@@ -222,7 +250,7 @@ mod platform {
             let pid = prop(id, atoms._NET_WM_PID).and_then(|p| p.value32()?.next()).unwrap_or_default();
             let process = fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_else(|_| name(AtomEnum::WM_CLASS.into()));
             list.push(json!({
-                "id":pid,"handle":id.to_string(),"process":process.trim().rsplit('\0').next().unwrap_or_default(),
+                "id":pid,"pid":pid,"handle":id.to_string(),"process":process.trim().rsplit('\0').next().unwrap_or_default(),
                 "title":title,"minimized":hidden,"x":origin.dst_x,"y":origin.dst_y,
                 "width":rect.width,"height":rect.height,"icon":""
             }));

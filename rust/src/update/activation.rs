@@ -42,7 +42,7 @@ fn pointer(root: &Path, file: &str) -> Option<String> {
     version(text).map(|v| v.to_string())
 }
 
-fn current(root: &Path) -> Option<String> { pointer(root, "current.txt") }
+pub(super) fn current(root: &Path) -> Option<String> { pointer(root, "current.txt") }
 
 fn commit(install: &Install) -> Result<()> {
     let root = &install.root;
@@ -84,7 +84,7 @@ fn launch(app: &Verified) -> Result<Child> {
     Ok(cmd.spawn()?)
 }
 
-fn run(root: &Path, app: Verified, fallback: Option<Verified>) -> Result<()> {
+pub(super) fn run(root: &Path, app: Verified, fallback: Option<Verified>) -> Result<()> {
     let pending = current(root).as_deref() != Some(&app.id.version);
     let mut child = match launch(&app) {
         Ok(child) => child,
@@ -149,8 +149,9 @@ fn bootstrap(root: &Path, exe: &Path) -> Result<()> {
 
 pub(super) fn startup() -> Result<bool> {
     let switch = env::args_os().nth(1).is_some_and(|s| s == SWITCH);
+    let silent = env::args_os().skip(1).any(|s| s == "--install");
     if !enabled() {
-        ensure!(!switch, "Самообновление отключено.");
+        ensure!(!switch && !silent, "Установка отключена в этой сборке.");
         return Ok(false);
     }
     let exe = env::current_exe()?;
@@ -167,6 +168,11 @@ pub(super) fn startup() -> Result<bool> {
     let root = exe.parent().context("Нет папки программы.")?;
     if named && root.join("vrcast.installed").is_file() {
         bootstrap(root, &exe)?;
+        return Ok(true);
+    }
+    if silent {
+        let target = super::setup()?.context("Папка установки не выбрана.")?;
+        super::install(target.folder, true, true, |_, _| {})?;
         return Ok(true);
     }
     Ok(false)

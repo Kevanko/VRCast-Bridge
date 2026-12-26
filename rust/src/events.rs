@@ -259,6 +259,7 @@ impl Bridge{
     }
     fn dismiss(&mut self){
         if self.ui.panel==Panel::Select{self.close_select();return;}
+        if self.ui.panel==Panel::Server{self.close_server();return;}
         if self.ui.panel==Panel::Add{self.ui.data["adding"]=false.into();}
         self.clear_phone();
         for id in ["serverKey","serverPassword","renameField"]{self.inputs.remove(id);}
@@ -270,7 +271,7 @@ impl Bridge{
             self.ui.notice("Ссылка скопирована",false);
         }
     }
-    fn confirm(&mut self,action:&str,title:&str,detail:&str,label:&str){
+    pub fn confirm(&mut self,action:&str,title:&str,detail:&str,label:&str){
         self.ui.data["confirm"]=json!({"action":action,"title":title,"detail":detail,"ok":label});
         self.ui.open(Panel::Confirm);
     }
@@ -303,6 +304,9 @@ impl Bridge{
         }
         let (prefix,key)=id.split_once(':').unwrap_or(("",id));
         match id{
+            "addConfirm"|"addSingle"=>self.submit_add(id=="addSingle"),
+            "animeEpisode"|"animeTeam"=>self.open_select(id),
+            "serverDialogClose"|"serverPermanent"|"serverNewLink"|"serverForget"|"serverWipe"|"saveServer"|"revealServerKey"|"copyServerKey"=>self.server_action(id,cx),
             "outside"|"closeSettings"|"closeLogs"|"confirmCancel"|"addDialogClose"=>self.dismiss(),
             "updateLater"=>{self.ui.prefs.snooze_until=chrono::Utc::now().timestamp()+86400;self.dismiss();}
             "updateSkip"=>{self.ui.prefs.skip_version=string(&self.ui.status["update"]["version"],"").to_owned();self.dismiss();}
@@ -412,6 +416,8 @@ impl Bridge{
                 self.open_select(id);
             },
             _=>match prefix{
+                "scope"=>self.ui.data["choice"]["scope"]=key.into(),
+                "animeQ"=>self.ui.data["choice"]["quality"]=json!(key.parse::<u64>().unwrap_or(720)),
                 "theme"=>{self.ui.prefs.theme=key.into();self.configure(json!({"theme":key}),cx);}
                 "lang"=>{self.ui.prefs.lang=key.into();self.configure(json!({"uiLang":key}),cx);}
                 "font"=>{self.ui.prefs.font=key.into();self.configure(json!({"uiFont":key}),cx);}
@@ -442,7 +448,7 @@ impl Bridge{
                 "audio"=>self.configure(json!({"audioMode":key}),cx),
                 "localAppVolume"=>self.configure(json!({"localAppVolume":key.parse::<f64>().unwrap_or(100.)/100.}),cx),
                 "server"=>self.configure(json!({"activeServerId":key,"outputMode":"remote"}),cx),
-                "editServer"=>{self.ui.data["server"]=json!(key);self.ui.open(Panel::Server);}
+                "editServer"=>self.edit_server(key),
                 "removeServer"=>self.confirm(id,"Убрать сервер из списка?","Настройка на сервере сохранится.","Убрать"),
                 "option"=>self.selected_option(key,cx),
                 _=>{}

@@ -2,6 +2,7 @@
 
 mod artwork;
 mod desktop;
+mod dialogs;
 mod bridge_io;
 mod edit;
 mod events;

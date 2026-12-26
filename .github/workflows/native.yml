@@ -234,11 +234,28 @@ jobs:
         run: VRCAST_NO_GPU=0 xvfb-run -a -s '-screen 0 1280x720x24' cargo test --locked --lib engine::tests::desktop::x11_capture_pipeline -- --ignored --nocapture
       - name: Local synthetic Windows surface
         if: runner.os == 'Windows'
+        id: windows-surface
         run: |
           cargo build --locked --release --manifest-path ../capture-helper/Cargo.toml
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $env:VRCAST_CAPTURE_HELPER=(Resolve-Path -LiteralPath '../capture-helper/target/release/vrcast-window-capture.exe').Path
           cargo test --locked --lib engine::tests::desktop::windows_capture_pipeline -- --ignored --nocapture
+      - name: Capture the disposable window to HLS on Windows
+        if: steps.windows-surface.outcome == 'success'
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'native-ffmpeg.zip'
+          $url = 'https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-26-12-40/ffmpeg-N-130956-g65a7c554fe-win64-gpl.zip'
+          Invoke-WebRequest -Uri $url -OutFile $zip -MaximumRetryCount 3
+          if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne '08ce3754a89c717da68ac1e74020b7655f2f0b612378745e800f9fd4f60c29f7') { throw 'Unexpected FFmpeg archive' }
+          $dest = Join-Path $env:RUNNER_TEMP 'native-ffmpeg'
+          Expand-Archive -LiteralPath $zip -DestinationPath $dest
+          $bin = (Get-ChildItem -LiteralPath $dest -Recurse -Filter ffmpeg.exe -File | Select-Object -First 1).DirectoryName
+          if (!$bin) { throw 'No FFmpeg executable' }
+          $env:PATH = "$bin;$env:PATH"
+          $env:VRCAST_CAPTURE_HELPER = (Resolve-Path -LiteralPath '../capture-helper/target/release/vrcast-window-capture.exe').Path
+          $env:VRCAST_NO_GPU = '0'
+          cargo test --locked --lib engine::tests::desktop::windows_ffmpeg_pipeline -- --ignored --nocapture
       - name: Provision isolated desktop and release reference
         if: always() && runner.os == 'Linux' && steps.desktop.outcome == 'success'
         id: display

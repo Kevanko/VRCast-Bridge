@@ -173,6 +173,10 @@ impl Bridge{
 
     fn reply(&mut self,reply:Reply,cx:&mut Context<Self>){
         let path=reply.path.as_str();
+        if path.strip_prefix("/api/servers/").is_some_and(|s|s.contains('/')){
+            self.finish_server(path,reply.result,cx);
+            return;
+        }
         if path.starts_with("/api/start/"){self.ui.busy=false;}
         if let Some(rev)=reply.revision{self.ui.acknowledge(rev);}
         let result=match reply.result{
@@ -222,15 +226,13 @@ impl Bridge{
             "/api/pair/clear"=>self.ui.notice("Все устройства забыты",false),
             "/api/queue/inspect"=>{
                 if result["kind"]=="anime"{
-                    self.ui.data["inspect"]=result;
-                    self.ui.open(Panel::Add);
+                    self.begin_add(result);
                 }else{
                     self.request("POST","/api/queue",json!({"url":self.ui.data["addUrl"]}));
                 }
             }
             "/api/queue" if result["ask"].is_object()=>{
-                self.ui.data["inspect"]=result["ask"].clone();
-                self.ui.open(Panel::Add);
+                self.begin_add(result["ask"].clone());
             }
             "/api/queue"|"/api/queue/local"|"/native/import" if !result["added"].is_null()=>{
                 self.ui.data["adding"]=false.into();

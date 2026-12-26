@@ -749,9 +749,11 @@ fn previous_profile(mode: &str, language: &str, scale: &str, font: &str, theme: 
     for (i, id) in ids.iter().enumerate() {
         let mut item = row(i);
         item["extraField"] = json!("private-extension");
-        let doc = json!({"id":id,"name":["Основная","Экран и видео","Плейлист №2 🎥"][i],
+        let name = ["Основная","Экран и видео","Плейлист №2 🎥"][i];
+        let mode = ["one","all","once"][i];
+        let doc = json!({"id":id,"name":name,
             "createdAt":"2026-01-02T03:04:05.000Z","updatedAt":"2026-10-25T02:11:35.000Z",
-            "loopMode":["one","all","once"][i],"items":[item, row(5+i)],"customField":"retained"});
+            "loopMode":mode,"items":[item, row(5+i)],"customField":"retained"});
         profile(&dir, &format!("collections/{id}.json"), doc);
     }
     for file in ["WebView2/preferences", "logs/launcher.log", "uploads/0123abcd-movie.mp4",

@@ -17,7 +17,9 @@ use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
-use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsIconic, IsWindow};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetWindowDisplayAffinity, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+};
 
 fn argument(name: &str) -> Option<String> {
     let args: Vec<String> = std::env::args().collect();
@@ -63,7 +65,57 @@ fn capture_device(software_only: bool) -> Result<(ID3D11Device, ID3D11DeviceCont
     create(D3D_DRIVER_TYPE_WARP)
 }
 
+// Match the exact desktop coordinates on the default D3D11 adapter used by
+// ddagrab. This query never duplicates an output or reads a desktop texture.
+fn monitor_index() -> Result<Option<u32>> {
+    let number = |name| argument(name).and_then(|v| v.parse::<i32>().ok());
+    let (Some(x), Some(y), Some(width), Some(height)) =
+        (number("--x"), number("--y"), number("--width"), number("--height"))
+    else { return Ok(None); };
+    if width <= 0 || height <= 0 { return Ok(None); }
+    let name = argument("--device").unwrap_or_default();
+    let (device, _, software) = capture_device(false)?;
+    if software { return Ok(None); }
+    let dxgi: IDXGIDevice = device.cast()?;
+    // SAFETY: all interfaces are kept alive by their owning COM references.
+    let adapter = unsafe { dxgi.GetAdapter()? };
+    let mut matched = None;
+    for index in 0..32_u32 {
+        let Ok(output) = (unsafe { adapter.EnumOutputs(index) }) else { break; };
+        let Ok(desc) = (unsafe { output.GetDesc() }) else { continue; };
+        if !desc.AttachedToDesktop.as_bool() { continue; }
+        let rect = desc.DesktopCoordinates;
+        if rect.left != x || rect.top != y || rect.right.saturating_sub(x) != width
+            || rect.bottom.saturating_sub(y) != height
+        { continue; }
+        let actual = String::from_utf16_lossy(&desc.DeviceName);
+        if !name.is_empty() && !actual.trim_end_matches('\0').eq_ignore_ascii_case(&name) { continue; }
+        if matched.is_some() { return Ok(None); }
+        matched = Some(index);
+    }
+    Ok(matched)
+}
+
+fn selectable(hwnd: HWND, expected_pid: Option<u32>) -> bool {
+    let mut pid = 0;
+    let mut affinity = 0;
+    // SAFETY: all window queries check the result, pointer arguments are
+    // valid for these synchronous calls. WGC enforces the final access check.
+    unsafe {
+        IsWindow(Some(hwnd)).as_bool() && IsWindowVisible(hwnd).as_bool()
+            && !IsIconic(hwnd).as_bool()
+            && GetWindowThreadProcessId(hwnd, Some(&mut pid)) != 0
+            && expected_pid.is_none_or(|p| pid == p)
+            && !(GetWindowDisplayAffinity(hwnd,&mut affinity).is_ok() && affinity != 0)
+    }
+}
+
 fn run() -> Result<()> {
+    if std::env::args().any(|value| value == "--monitor-index") {
+        if let Some(index) = monitor_index()? { println!("{index}"); }
+        else { println!("none"); }
+        return Ok(());
+    }
     let hwnd_value = argument("--hwnd").and_then(|v| v.parse::<isize>().ok()).filter(|v| *v != 0)
         .ok_or_else(|| windows::core::Error::new(windows::core::HRESULT(0x80070057u32 as i32), "Не указан HWND"))?;
     let hwnd = HWND(hwnd_value as *mut _);
@@ -100,6 +152,10 @@ fn run() -> Result<()> {
             }
             thread::sleep(Duration::from_millis(400));
         }
+    }
+    let expected_pid = argument("--owner-pid").and_then(|v| v.parse::<u32>().ok());
+    if !selectable(hwnd, expected_pid) {
+        return Err(windows::core::Error::new(windows::core::HRESULT(0x80070005u32 as i32), "Окно недоступно для захвата"));
     }
     unsafe { RoInitialize(RO_INIT_MULTITHREADED)?; }
     let output_width = output_dimension(argument("--width").and_then(|v| v.parse().ok()).unwrap_or(1280));
@@ -187,6 +243,7 @@ fn run() -> Result<()> {
             let существует = unsafe { IsWindow(Some(hwnd)).as_bool() };
             let свёрнуто = существует && unsafe { IsIconic(hwnd).as_bool() };
             let состояние = if !существует { "gone" } else if свёрнуто { "minimized" } else { "visible" };
+            if !свёрнуто && !selectable(hwnd, expected_pid) { break; }
             if состояние != последнее_состояние {
                 последнее_состояние = состояние;
                 eprintln!("state={состояние}");

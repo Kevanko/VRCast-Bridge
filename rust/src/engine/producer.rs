@@ -120,7 +120,8 @@ async fn classify(mut stderr: impl AsyncRead + Unpin) -> (String, bool) {
         if n == 0 { break; }
         let line = String::from_utf8_lossy(&buffer[..n]).to_ascii_lowercase();
         if ["nvenc", "h264_amf", "h264_qsv", "cuda_error", "cannot load nvcuda", "device lost",
-            "device creation failed", "failed to initialise vaapi", "no capable devices"].iter().any(|key| line.contains(key))
+            "device creation failed", "failed to initialise vaapi", "no capable devices", "ddagrab",
+            "desktop duplication", "d3d11va"].iter().any(|key| line.contains(key))
         {
             gpu = true;
             reason = "Видеокарта не запустила кодировщик.";

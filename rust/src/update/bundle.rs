@@ -295,7 +295,7 @@ pub(super) fn installed(root: &Path, number: &str) -> Result<Verified> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     fn field(blob: &mut Vec<u8>, value: &str) {
@@ -303,7 +303,7 @@ mod tests {
         blob.extend_from_slice(value.as_bytes());
     }
 
-    fn pack(number: &str, names: &[&str]) -> Vec<u8> {
+    pub(in crate::update) fn pack(number: &str, names: &[&str]) -> Vec<u8> {
         let mut blob = b"VRCGPUI1".to_vec();
         field(&mut blob, number);
         blob.extend_from_slice(&(names.len() as u16).to_le_bytes());
@@ -330,7 +330,7 @@ mod tests {
 
     // Only tests of the section parser and extraction use unsigned synthetic
     // bytes. Neither production entry point nor these tests execute a fixture.
-    fn synthetic(data: &[u8]) -> Result<Image> {
+    pub(in crate::update) fn synthetic(data: &[u8]) -> Result<Image> {
         let mut file = tempfile::tempfile()?;
         file.write_all(data)?;
         let (id, parts) = Image::inspect(&mut file, data.len() as u64)?;

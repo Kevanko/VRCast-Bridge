@@ -88,8 +88,9 @@ mod win {
                     DestroyWindow(hwnd);
                 }
             });
-            let hwnd = receive.recv_timeout(Duration::from_secs(5))?;
-            Ok(Self { alive, task: Some(task), hwnd })
+            let mut pattern = Self { alive, task:Some(task), hwnd:String::new() };
+            pattern.hwnd = receive.recv_timeout(Duration::from_secs(5))?;
+            Ok(pattern)
         }
     }
 
@@ -151,6 +152,70 @@ async fn windows_capture_pipeline() -> Result<()> {
     println!("WINDOW visible test rectangle={}x{}", state["width"], state["height"]);
     win::read(&path,&pattern.hwnd,true).await?;
     win::read(&path,&pattern.hwnd,false).await?;
+    Ok(())
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "GitHub-hosted Windows VM, own window, FFmpeg and no live audio"]
+async fn windows_ffmpeg_pipeline() -> Result<()> {
+    isolated_runner()?;
+    ensure!(std::env::var("VRCAST_NO_GPU").as_deref() == Ok("0"));
+    let dir = tempfile::tempdir()?;
+    let helper = std::path::PathBuf::from(std::env::var_os("VRCAST_CAPTURE_HELPER").context("helper path")?);
+    ensure!(helper.is_file());
+    let tools = dir.path().join("tools");
+    std::fs::create_dir(&tools)?;
+    std::fs::copy(&helper,tools.join("VRCast.WindowCapture.exe"))?;
+    // This metadata call deliberately names an impossible device and never
+    // initiates desktop duplication, even when a GPU is available.
+    let mut metadata = ffmpeg::command(&helper);
+    metadata.args(["--monitor-index","--x","-200000","--y","-200000","--width","640",
+        "--height","360","--device","vrcast-no-such-device"]);
+    let answer = ffmpeg::collect(metadata,None,6).await?;
+    ensure!(answer.status.success() && String::from_utf8_lossy(&answer.stdout).trim() == "none");
+    let pattern = win::Pattern::new()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let mut config = settings(listener.local_addr()?.port());
+    config["captureMode"] = json!("window");
+    config["captureWindowHandle"] = json!(&pattern.hwnd);
+    config["audioProcessId"] = json!(std::process::id());
+    ensure!(config["audioMode"] == "none" && config["encoderMode"] == "cpu");
+    let engine = Engine::new(dir.path().to_path_buf(),tools,config.clone())?;
+    sleep(Duration::from_millis(300)).await;
+    let image = engine.capture_preview().await?;
+    let preview = image::load_from_memory(&image)?.into_rgb8();
+    let (w,h) = preview.dimensions();
+    ensure!(preview.get_pixel(w*7/8,h/2)[0].saturating_sub(preview.get_pixel(w/8,h/2)[0]) > 120,
+        "Expected synthetic black/white capture preview");
+    engine.preview_options(true,false);
+    engine.screen().await?;
+    wait_for(&engine,"Windows window broadcast",12,|v| v["running"] == true && v["activeKind"] == "screen"
+        && v["playback"]["busy"] == false && v["stream"]["ready"] == true).await?;
+    let mut changes = 0;
+    let mut last = None;
+    let started = Instant::now();
+    while changes < 4 && started.elapsed() < Duration::from_secs(10) {
+        if let Some((w,h,bytes)) = engine.preview_frame() {
+            let offset = (h / 2 * w * 4) as usize;
+            let line = &bytes[offset..offset + w as usize * 4];
+            let left = line[(w/8*4) as usize];
+            let right = line[(w*7/8*4) as usize];
+            if right.saturating_sub(left) > 120 {
+                let split = line.chunks_exact(4).position(|v| v[0] > 120);
+                if split != last { changes += 1; last = split; }
+            }
+        }
+        sleep(Duration::from_millis(75)).await;
+    }
+    ensure!(changes == 4, "No moving test pattern in the decoded GPUI monitor");
+    engine.stop().await?;
+    config["audioProcessId"] = json!(std::process::id().saturating_add(1));
+    engine.configure(config).await?;
+    ensure!(engine.capture_preview().await.is_err(), "A different process reused the selected HWND");
+    engine.shutdown().await?;
+    drop(pattern);
+    println!("WINDOW FFmpeg WGC -> H264/AAC -> HLS and GPUI, private preview {w}x{h}, changes={changes}, wrong PID rejected");
     Ok(())
 }
 

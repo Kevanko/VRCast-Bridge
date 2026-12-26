@@ -3,8 +3,11 @@
 mod activation;
 mod bundle;
 mod download;
+mod install;
 mod release;
 mod trust;
+
+pub use install::{Setup, install, setup};
 
 use anyhow::{Result, bail, ensure};
 use release::Candidate;

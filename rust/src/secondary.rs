@@ -11,6 +11,18 @@ impl Bridge{
         let mut add=|name:&str,patch:Value|choices.push(json!({"label":name,"patch":patch}));
         let list=|key:&str|self.ui.sources[key].as_array().map(Vec::as_slice).unwrap_or_default();
         match id{
+            "animeEpisode"=>{
+                for episode in self.ui.data["inspect"]["episodes"].as_array().into_iter().flatten(){
+                    let name=string(&episode["name"],"");
+                    let label=format!("{}{}{}",string(&episode["number"],""),if name.is_empty(){""}else{". "},name);
+                    add(&label,json!({"episode":episode["id"]}));
+                }
+            }
+            "animeTeam"=>{
+                for team in self.ui.data["inspect"]["teams"].as_array().into_iter().flatten(){
+                    add(&crate::dialogs::team_label(team),json!({"team":team["id"],"translation":team["translation"]}));
+                }
+            }
             "phoneAccess"=>for (text,val) in [("Выключен",false),("Включён",true)]{add(text,json!({"lanAccess":val}));},
             "cacheLimit"=>for limit in [0,1,2,4,8,16]{
                 let text=if limit==0{"Авто".into()}else{format!("{limit} ГБ")};
@@ -54,31 +66,44 @@ impl Bridge{
             },
             _=>return,
         }
-        let parent=if self.ui.panel==Panel::Settings{"settings"}else{"main"};
+        let parent=match self.ui.panel{Panel::Settings=>"settings",Panel::Add=>"add",_=>"main"};
         self.ui.data["select"]=json!({"id":id,"options":choices,"parent":parent,"x":anchor.x,"y":anchor.y,"w":anchor.w,"h":anchor.h});
         self.ui.scroll.remove("selectScroll");
         self.ui.open(Panel::Select);
     }
     pub fn close_select(&mut self){
-        let settings=self.ui.data["select"]["parent"]=="settings";
-        self.ui.open(if settings{Panel::Settings}else{Panel::None});
+        let parent=match string(&self.ui.data["select"]["parent"],""){
+            "settings"=>Panel::Settings,"add"=>Panel::Add,_=>Panel::None,
+        };
+        self.ui.open(parent);
         self.ui.panel_since=None;
         self.ui.data["select"]=Value::Null;
     }
     pub fn selected_option(&mut self,key:&str,cx:&mut Context<Self>){
         let Ok(i)=key.parse::<usize>()else{return};
         let value=self.ui.data["select"]["options"][i]["patch"].clone();
-        if value.is_object(){self.configure(value,cx);}
+        if self.ui.data["select"]["parent"]=="add"{
+            if let Some(fields)=value.as_object(){
+                for (name,val) in fields{self.ui.data["choice"][name]=val.clone();}
+            }
+        }else if value.is_object(){self.configure(value,cx);}
         self.close_select();
     }
 
     pub fn secondary(&mut self,f:&mut Frame,l:Layout){
         let p=f.palette;
         let panel=self.ui.panel;
+        match panel{
+            Panel::Add=>return self.add_dialog(f,l),
+            Panel::Confirm=>return self.confirm_dialog(f,l),
+            Panel::Update=>return self.update_dialog(f,l),
+            Panel::Server=>return self.server_dialog(f,l),
+            _=>{}
+        }
         if panel==Panel::Select{
-            if self.ui.data["select"]["parent"]=="settings"{
+            if self.ui.data["select"]["parent"]=="settings" || self.ui.data["select"]["parent"]=="add"{
                 let stamp=self.ui.panel_since.take();
-                self.settings(f);
+                if self.ui.data["select"]["parent"]=="add"{self.add_dialog(f,l);}else{self.settings(f);}
                 self.ui.panel_since=stamp;
                 f.transform=crate::painting::Transition::rest();
                 f.clip=l.window;
