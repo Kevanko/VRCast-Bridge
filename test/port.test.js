@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { mkdtemp, rm } from 'node:fs/promises';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -30,7 +30,15 @@ test('смена порта в настройках действует сраз�
     assert.equal(refused.status, 400, 'занятый порт не принимается');
     assert.equal((await get(first, '/api/status?logs=0')).status, 200, 'старый порт продолжает работать');
 
-    assert.equal((await post(first, '/api/config', { port: second })).status, 200);
+    const raced = createServer();
+    try {
+      assert.equal((await post(first, '/api/config', { port: second + 2 })).status, 200);
+      await new Promise((resolve, reject) => raced.once('error', reject).listen(second + 2, '127.0.0.1', resolve));
+      assert.ok(await waitFor(async () => JSON.parse(readFileSync(join(dir, 'VRCastBridge', 'config.json'), 'utf8')).port === first));
+      assert.equal((await get(first, '/api/status?logs=0')).status, 200, 'после гонки восстановлен прежний порт');
+    } finally { raced.close(); }
+
+    assert.equal((await post(first, '/api/config', { port: second })).status, 200, 'после отката настройки можно сохранить снова');
     assert.ok(await waitFor(async () => (await get(second, '/api/status?logs=0')).status === 200), 'новый порт отвечает');
     const state = await (await get(second, '/api/status?logs=0')).json();
     assert.equal(state.port, second);

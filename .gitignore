@@ -35,3 +35,4 @@ desktop/node_modules/
 
 # Пакеты Linux (electron-builder)
 desktop/dist/
+dist/

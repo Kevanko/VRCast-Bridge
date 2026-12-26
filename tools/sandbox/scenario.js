@@ -159,8 +159,8 @@ try {
 } catch (ошибка) { шаг('минута эфира без просадок', false, String(ошибка.message).slice(0, 120)); }
 
 // 9. Журналы забираем на общую папку
-const данные = join(process.env.LOCALAPPDATA, 'VRCastBridge');
-for (const имя of ['vrcast.log', 'launcher.log', 'crash.log', 'vrcast-errors.log']) {
+const данные = join(process.env.LOCALAPPDATA, 'VRCastBridge', 'logs');
+for (const имя of ['vrcast.log', 'launcher.log', 'crash.log', 'vrcast-debug.log', 'layout.log']) {
   try { if (existsSync(join(данные, имя))) copyFileSync(join(данные, имя), join(ОБЩАЯ, `sandbox-${имя}`)); } catch {}
 }
 

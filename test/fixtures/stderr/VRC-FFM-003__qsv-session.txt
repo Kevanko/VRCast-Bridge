@@ -1,0 +1,2 @@
+[h264_qsv @ 000001c8d4a15280] Error creating a MFX session: -9.
+[h264_qsv @ 000001c8d4a15280] Error initializing an MFX session: -9.

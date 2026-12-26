@@ -1,0 +1,2 @@
+ERROR: [youtube] abc123: Video unavailable. The uploader has not made this video available in your country
+ERROR: [youtube] abc123: This video is not available in your country

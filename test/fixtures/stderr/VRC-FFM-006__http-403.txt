@@ -1,0 +1,3 @@
+[https @ 000001d2a8f3e940] HTTP error 403 Forbidden
+[in#0 @ 000001d2a8f2c2c0] Error opening input: Server returned 403 Forbidden (access denied)
+Error opening input file https://rr3---sn-x.googlevideo.com/videoplayback.

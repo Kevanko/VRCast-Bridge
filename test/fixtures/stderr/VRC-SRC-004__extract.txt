@@ -1,0 +1,1 @@
+ERROR: [youtube] abc123: Unable to extract initial player response; please report this issue on https://github.com/yt-dlp/yt-dlp/issues

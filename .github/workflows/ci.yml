@@ -70,7 +70,8 @@ jobs:
         working-directory: desktop
         run: |
           npm ci
-          npx electron-builder --linux AppImage deb --x64 --publish never -c.extraMetadata.version="${GITHUB_REF_NAME#v}"
+          node ../tools/bump-version.mjs --check
+          npx electron-builder --linux AppImage deb --x64 --publish never
       - name: Собранный AppImage запускается и отдаёт окно
         run: |
           app=$(ls desktop/dist/*.AppImage)
@@ -128,15 +129,25 @@ jobs:
           copy audio-helper\bin\publish\VRCast.AudioCapture.exe tools\
           cargo build --release --manifest-path capture-helper/Cargo.toml
           copy capture-helper\target\release\vrcast-window-capture.exe tools\VRCast.WindowCapture.exe
-          powershell -ExecutionPolicy Bypass -File tools/sign.ps1
+          powershell -ExecutionPolicy Bypass -File tools/sign.ps1 -TargetSet Helpers
+          if ($LASTEXITCODE -ne 0) { throw "Helper signing failed" }
       - name: Программа
         run: |
           dotnet publish launcher/VRCastBridge.Launcher.csproj -c Release -o launcher/bin/publish
+          powershell -ExecutionPolicy Bypass -File tools/sign.ps1 -TargetSet Launcher
+          if ($LASTEXITCODE -ne 0) { throw "Signing failed" }
           copy "launcher\bin\publish\VRCast Bridge.exe" "VRCast Bridge.exe"
-          powershell -ExecutionPolicy Bypass -File tools/sign.ps1
       - run: npm ci
       - name: Проверка автообновления на собранном EXE
+        env:
+          VRCAST_TEST_SIGNED_INSTALLER: ${{ github.workspace }}\VRCast Bridge.exe
         run: node --test test/release.test.js
+      # Переход со старой раскладки (runtime в данных) на app/tools/runtime и откат —
+      # на том самом EXE, который уйдёт в релиз, во временных папках.
+      - name: Проверка перехода раскладки на собранном EXE
+        env:
+          VRCAST_TEST_INSTALLER: ${{ github.workspace }}\VRCast Bridge.exe
+        run: node --test test/migration.test.js
       - uses: actions/download-artifact@v4
         with: { name: linux-packages, path: linux }
       - name: Релиз

@@ -1,0 +1,3 @@
+[h264_nvenc @ 000001f3a2b4c500] OpenEncodeSessionEx failed: out of memory (10): (no details)
+[h264_nvenc @ 000001f3a2b4c500] No capable devices found
+[vost#0:0/h264_nvenc @ 000001f3a2b3d800] Error while opening encoder - maybe incorrect parameters such as bit_rate, rate, width or height.

@@ -1,0 +1,2 @@
+[AMF @ 0000024f1c2a3b80] Failed to initialize AMF: AMF_DIRECTX_FAILED
+[vost#0:0/h264_amf @ 0000024f1c2a0ec0] Error while opening encoder

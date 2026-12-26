@@ -1,17 +1,49 @@
 #!/usr/bin/env bash
 # vrcast [start|stop|status|log|install] — запуск VRCast Bridge; без аргументов открывает окно приложения.
 root="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
-conf="${XDG_DATA_HOME:-$HOME/.local/share}/VRCastBridge/config.json"
-saved="$(grep -o '"port": *[0-9]*' "$conf" 2>/dev/null | grep -o '[0-9]*$')"
-port="${VRCAST_PORT:-${saved:-4717}}"
+data="${VRCAST_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/VRCastBridge}"
+logfile="$data/logs/vrcast.log"
+electron="$root/desktop/node_modules/electron/dist/electron"
+# Разбираем только поле верхнего уровня. В конфиге есть и порты серверов.
+run_node() {
+  if command -v node >/dev/null 2>&1; then node "$@"
+  elif [ -x "$electron" ]; then ELECTRON_RUN_AS_NODE=1 "$electron" "$@"
+  else echo "Нужен Node.js или установленная оболочка VRCast." >&2; return 1
+  fi
+}
+case "${1:-start}" in
+  install) (cd "$root/desktop" && npm install); exit $? ;;
+  log) exec tail -f "$logfile" ;;
+esac
+port="$(run_node -e '
+  const valid = p => Number.isInteger(p) && p >= 1024 && p <= 65400;
+  let port = 4717;
+  if (process.env.VRCAST_PORT) {
+    port = Number(process.env.VRCAST_PORT);
+    if (!valid(port)) { console.error("VRCAST_PORT должен быть от 1024 до 65400."); process.exit(1); }
+  } else {
+    try {
+      const saved = Number(JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")).port);
+      if (valid(saved)) port = saved;
+    } catch {}
+  }
+  console.log(port);
+' "$data/config.json")" || exit 1
 url="http://127.0.0.1:$port"
-logfile="${XDG_DATA_HOME:-$HOME/.local/share}/VRCastBridge/vrcast.log"
-up() { curl -fs -o /dev/null --max-time 1 "$url/api/status"; }
+up() {
+  curl --noproxy '*' -fs --max-time 2 "$url/api/status?logs=0" | run_node -e '
+    try {
+      const s = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+      if (typeof s.appVersion === "string" && s.appVersion.trim() && s.port === Number(process.argv[1]) &&
+          typeof s.running === "boolean" && s.config && typeof s.config === "object") process.exit(0);
+    } catch {}
+    process.exit(1);
+  ' "$port"
+}
 
 case "${1:-start}" in
-  install) (cd "$root/desktop" && npm install) ;;
   start)
-    electron="$root/desktop/node_modules/electron/dist/electron"
+    mkdir -p "$(dirname "$logfile")" || exit 1
     if [ -x "$electron" ]; then
       # Оболочка сама поднимает сервер, трей и окно; повторный запуск лишь показывает окно.
       nohup "$electron" --no-sandbox "$root/desktop" >>"$logfile.shell" 2>&1 &
@@ -21,7 +53,6 @@ case "${1:-start}" in
     echo "Оболочка не установлена (vrcast install) — открываю в Chrome."
     command -v node >/dev/null || { echo "Нужен Node.js 20+" >&2; exit 1; }
     if ! up; then
-      mkdir -p "$(dirname "$logfile")"
       (cd "$root" && nohup node src/server.js >>"$logfile.stdout" 2>&1 &)
       for _ in $(seq 50); do up && break; sleep 0.2; done
       up || { echo "Сервер не запустился, смотрите $logfile.stdout" >&2; exit 1; }
@@ -30,13 +61,15 @@ case "${1:-start}" in
     # Окно приложения без вкладок и адресной строки; нет Chromium — обычный браузер.
     for browser in google-chrome google-chrome-stable chromium chromium-browser; do
       if command -v "$browser" >/dev/null; then
-        nohup "$browser" --app="$url" --user-data-dir="${XDG_DATA_HOME:-$HOME/.local/share}/VRCastBridge/window" >/dev/null 2>&1 &
+        nohup "$browser" --app="$url" --user-data-dir="$data/window" >/dev/null 2>&1 &
         exit 0
       fi
     done
     command -v xdg-open >/dev/null && xdg-open "$url" >/dev/null 2>&1 ;;
-  stop) curl -fs -XPOST -H "Content-Type: application/json" -d "{}" "$url/api/shutdown" >/dev/null; pkill -f "desktop/node_modules/electron/dist/electron" ; pkill -f "node src/server.js" && echo "Остановлен" || echo "Не запущен" ;;
+  stop)
+    up || { echo "VRCast Bridge не найден на порту $port"; exit 1; }
+    curl --noproxy '*' -fs --max-time 4 -XPOST -H "Content-Type: application/json" -d "{}" "$url/api/shutdown" >/dev/null || exit 1
+    echo "VRCast Bridge завершает работу" ;;
   status) up && echo "Работает: $url" || { echo "Не запущен"; exit 1; } ;;
-  log) tail -f "$logfile" ;;
   *) echo "Использование: vrcast [start|stop|status|log|install]" >&2; exit 2 ;;
 esac

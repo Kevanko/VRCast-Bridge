@@ -4,11 +4,14 @@
 //  · добавление по ссылкам и быстрая ссылка без своего сервера — с сетью.
 // Сетевые проверки идут только с VRCAST_TEST_NETWORK=1, свежий FFmpeg — с
 // VRCAST_TEST_FFMPEG_DIR=<папка с ffmpeg.exe>. Иначе они пропускаются.
+// Подписанный кандидат — VRCAST_TEST_SIGNED_INSTALLER. Для миграции достаточно
+// неподписанного VRCAST_TEST_INSTALLER, для автообновления нужен именно релиз.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createServer as createHttpServer } from 'node:http';
-import { createReadStream, existsSync, statSync } from 'node:fs';
+import { createReadStream, existsSync, readFileSync, statSync } from 'node:fs';
+import { X509Certificate } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, delimiter } from 'node:path';
@@ -72,10 +75,29 @@ async function подставнойРелиз(файл, версия = '99.0.0')
   return { api: `http://127.0.0.1:${сервер.address().port}/latest`, закрыть: () => сервер.close() };
 }
 
-const ПОДПИСАННЫЙ = join(ROOT, 'VRCast Bridge.exe');
+const ПОДПИСАННЫЙ = process.env.VRCAST_TEST_SIGNED_INSTALLER;
+
+test('подпись релиза: сервер и лаунчер закрепляют один сертификат проекта', () => {
+  const cert = new X509Certificate(readFileSync(join(ROOT, 'launcher/assets/vrcast-code-signing.cer')));
+  const server = readFileSync(join(ROOT, 'src/server.js'), 'utf8');
+  const launcher = readFileSync(join(ROOT, 'launcher/ExecutableTrust.cs'), 'utf8');
+  assert.equal(server.match(/const ОТПЕЧАТОК\s*=\s*'([0-9A-F]+)'/)?.[1], cert.fingerprint.replaceAll(':', ''));
+  assert.equal(launcher.match(/const string Publisher\s*=\s*"([0-9A-F]+)"/)?.[1], cert.fingerprint256.replaceAll(':', ''));
+});
+
+function проверитьВерсиюУстановщика() {
+  assert.ok(ПОДПИСАННЫЙ && existsSync(ПОДПИСАННЫЙ), 'VRCAST_TEST_SIGNED_INSTALLER должен указывать на собранный EXE');
+  const { version } = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'));
+  const info = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+    '(Get-Item -LiteralPath $env:VRCAST_TEST_SIGNED_INSTALLER -ErrorAction Stop).VersionInfo.FileVersion'],
+  { windowsHide: true, timeout: 15000, encoding: 'utf8' });
+  assert.equal(info.status, 0, info.error?.message || 'Не удалось прочитать версию EXE');
+  assert.equal(info.stdout.trim(), version + '.0', 'Версия EXE для проверки автообновления отличается от package.json');
+}
 
 test('обновление: старая версия находит новую, скачивает, проверяет подпись и готова к установке',
-  { skip: !existsSync(ПОДПИСАННЫЙ) && 'нет собранного VRCast Bridge.exe', timeout: 180000 }, async () => {
+  { skip: ПОДПИСАННЫЙ === undefined && 'задайте VRCAST_TEST_SIGNED_INSTALLER для проверки подписанного релиза', timeout: 180000 }, async () => {
+    проверитьВерсиюУстановщика();
     const релиз = await подставнойРелиз(ПОДПИСАННЫЙ);
     const временная = await mkdtemp(join(tmpdir(), 'vrcast-exe-'));
     const s = await запуститьСервер({ VRCAST_TEST_VERSION: '0.1.0', VRCAST_UPDATE_API: релиз.api, VRCAST_EXE: join(временная, 'VRCast Bridge.exe') });

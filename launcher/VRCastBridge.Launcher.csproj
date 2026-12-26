@@ -7,9 +7,9 @@
     <Nullable>enable</Nullable>
     <AssemblyName>VRCast Bridge</AssemblyName>
     <RootNamespace>VRCastBridge.Launcher</RootNamespace>
-    <Version>0.61.6</Version>
-    <FileVersion>0.61.6.0</FileVersion>
-    <AssemblyVersion>0.61.6.0</AssemblyVersion>
+    <Version>0.62.2</Version>
+    <FileVersion>0.62.2.0</FileVersion>
+    <AssemblyVersion>0.62.2.0</AssemblyVersion>
     <PublishSingleFile>true</PublishSingleFile>
     <SelfContained>true</SelfContained>
     <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
@@ -29,10 +29,19 @@
     <!-- Файлы программы — по маске: новый модуль или страница попадают в EXE сами. -->
     <EmbeddedResource Include="..\src\**\*.js" LogicalName="VRCast.Payload.file/src/%(RecursiveDir)%(Filename)%(Extension)" />
     <EmbeddedResource Include="..\public\**\*" LogicalName="VRCast.Payload.file/public/%(RecursiveDir)%(Filename)%(Extension)" />
+    <!-- package.json нужен: он объявляет "type": "module", без него Node не знает, что src — ES-модули. -->
+    <EmbeddedResource Include="..\package.json" LogicalName="VRCast.Payload.file/package.json" />
     <EmbeddedResource Include="..\server\install.sh" LogicalName="VRCast.Payload.file/server/install.sh" />
     <EmbeddedResource Include="..\tools\VRCast.AudioCapture.exe" LogicalName="VRCast.Payload.AudioCapture.exe" />
     <EmbeddedResource Include="..\tools\VRCast.WindowCapture.exe" LogicalName="VRCast.Payload.WindowCapture.exe" />
     <EmbeddedResource Include="..\tools\plink.exe" LogicalName="VRCast.Payload.Plink.exe" />
     <EmbeddedResource Include="assets\vrcast-icon.ico" LogicalName="VRCast.Payload.icon.ico" />
   </ItemGroup>
+  <!-- WebView2 добавляет обе оболочки. Лаунчер на WinForms, а лишняя WPF-сборка
+       подтягивает несовместимую версию WindowsBase при публикации. -->
+  <Target Name="RemoveUnusedWebViewWpf" BeforeTargets="ResolveAssemblyReferences" Condition="'$(UseWPF)' != 'true'">
+    <ItemGroup>
+      <Reference Remove="@(Reference)" Condition="'%(Reference.Filename)' == 'Microsoft.Web.WebView2.Wpf'" />
+    </ItemGroup>
+  </Target>
 </Project>

@@ -9,7 +9,7 @@ html{background:var(--bg)}
 body{margin:0;min-height:100vh;color:var(--text);background:var(--bg);font:calc(16px * var(--font-boost,1))/1.45 var(--body);padding-bottom:calc(76px + env(safe-area-inset-bottom))}
 .ic{width:20px;height:20px;flex:none;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
 
-header{position:sticky;top:0;z-index:5;display:flex;justify-content:space-between;align-items:center;gap:12px;padding:12px 16px;padding-top:calc(12px + env(safe-area-inset-top));background:color-mix(in srgb,var(--bg) 82%,transparent);-webkit-backdrop-filter:blur(18px);backdrop-filter:blur(18px);border-bottom:1px solid var(--edge)}
+header{position:sticky;top:0;z-index:5;display:flex;justify-content:space-between;align-items:center;gap:12px;padding:12px 16px;padding-top:calc(12px + env(safe-area-inset-top));background:var(--bg);border-bottom:1px solid var(--edge)}
 .device{font:700 15px/1.2 var(--display);letter-spacing:-.01em;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 /* Единственный признак эфира на экране: точка и слово в шапке. */
 .pill{display:inline-flex;align-items:center;gap:7px;flex:none;padding:5px 11px;border-radius:99px;border:1px solid var(--edge);color:var(--muted);font-size:13px;font-weight:500}
@@ -72,7 +72,7 @@ label select{display:block;width:100%;margin-top:6px}
 #links .muted{margin-top:16px}
 .link{word-break:break-all;margin:6px 0 8px;padding:12px;border-radius:12px;background:var(--raise);border:1px solid var(--edge);font:13px/1.5 var(--mono);color:var(--soft)}
 
-nav{position:fixed;left:0;right:0;bottom:0;display:flex;background:color-mix(in srgb,var(--bg) 86%,transparent);-webkit-backdrop-filter:blur(18px);backdrop-filter:blur(18px);border-top:1px solid var(--edge);padding-bottom:env(safe-area-inset-bottom)}
+nav{position:fixed;left:0;right:0;bottom:0;display:flex;background:var(--bg);border-top:1px solid var(--edge);padding-bottom:env(safe-area-inset-bottom)}
 nav button{flex:1;flex-direction:column;gap:4px;border:0;border-radius:0;background:none;padding:9px 4px 10px;color:var(--faint);font-size:12px;font-weight:500}
 nav button .ic{width:22px;height:22px}
 nav button.on{color:var(--text)}
@@ -90,7 +90,7 @@ nav button.on .ic{color:var(--accent-strong)}
 :root[data-theme="midnight"] :is(.play,.primary){color:#fff;border-color:transparent;background:linear-gradient(180deg,#9b74ff,#7444f5);box-shadow:inset 0 1px 0 rgba(255,255,255,.28),inset 0 0 0 1px rgba(210,195,255,.35),0 12px 32px -8px rgba(138,92,255,.75)}
 :root[data-theme="midnight"] .cover{border:0;box-shadow:0 0 0 1px rgba(196,212,255,.08),0 30px 70px -30px rgba(106,60,255,.6)}
 :root[data-theme="midnight"] :is(h1,.device){text-shadow:0 0 18px rgba(200,190,255,.35)}
-:root[data-theme="midnight"] :is(button:not(.play):not(.primary),select,input){border-color:transparent;background-color:rgba(158,172,255,.05);box-shadow:var(--hair)}
+:root[data-theme="midnight"] :is(button:not(.play):not(.primary),select,input:not([type=range])){border-color:transparent;background-color:rgba(158,172,255,.05);box-shadow:var(--hair)}
 :root[data-theme="midnight"] nav button{box-shadow:none;background:none}
 :root[data-theme="midnight"] .round{background:transparent}
 

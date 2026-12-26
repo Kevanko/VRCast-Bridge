@@ -1,0 +1,3 @@
+Unknown encoder 'libx265_foo'
+[vost#0:0 @ 0000019a7f3d0240] Error selecting an encoder
+Error opening output file pipe:1.

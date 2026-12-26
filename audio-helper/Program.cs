@@ -9,7 +9,7 @@ using NAudio.Wave.SampleProviders;
 // давал ~95% реального времени (таймер Windows тикает реже 20мс) — звук заикался
 // и глох; (2) чисто событийная запись молчала при тишине источника — ffmpeg
 // вечно ждал первые байты и эфир вообще не стартовал.
-const int sampleRate = 48000;
+const int sampleRate = PcmClock.SampleRate;
 // Сообщения в stderr сервер читает как UTF-8.
 Console.OutputEncoding = System.Text.Encoding.UTF8;
 
@@ -75,12 +75,15 @@ string? ValueAfter(string option)
 }
 
 var shutdown = new CancellationTokenSource();
-SessionMuter? localSession = null;
 AudioControl.StreamGain = float.TryParse(ValueAfter("--stream-gain"), System.Globalization.NumberStyles.Float,
-    System.Globalization.CultureInfo.InvariantCulture, out var initialGain) ? Math.Clamp(initialGain, 0f, 6f) : 1f;
+    System.Globalization.CultureInfo.InvariantCulture, out var initialGain) && float.IsFinite(initialGain) ? Math.Clamp(initialGain, 0f, 6f) : 1f;
 var requestedLocalLevel = float.TryParse(ValueAfter("--local-volume"), System.Globalization.NumberStyles.Float,
-    System.Globalization.CultureInfo.InvariantCulture, out var initialLocal) ? Math.Clamp(initialLocal, 0.02f, 1f) : 1f;
+    System.Globalization.CultureInfo.InvariantCulture, out var initialLocal) && float.IsFinite(initialLocal) ? Math.Clamp(initialLocal, 0.02f, 1f) : 1f;
 var requestedLocalMute = args.Contains("--local-mute", StringComparer.OrdinalIgnoreCase);
+var silence = args.Contains("--silence", StringComparer.OrdinalIgnoreCase);
+var captureProcess = uint.TryParse(ValueAfter("--pid"), out var processId) && processId > 0;
+using var localSession = !silence && captureProcess && args.Contains("--local-volume", StringComparer.OrdinalIgnoreCase)
+    ? new SessionMuter(processId, requestedLocalLevel, requestedLocalMute, ValueAfter("--route-device")) : null;
 
 // stdin — не только сигнал завершения, но и канал горячих настроек. Так
 // громкость эфира и локальное приглушение меняются без остановки WASAPI и без
@@ -96,37 +99,33 @@ _ = Task.Run(async () =>
             if (parts.Length != 2) continue;
             if (parts[0].Equals("stream-gain", StringComparison.OrdinalIgnoreCase)
                 && float.TryParse(parts[1], System.Globalization.NumberStyles.Float,
-                    System.Globalization.CultureInfo.InvariantCulture, out var gain))
+                    System.Globalization.CultureInfo.InvariantCulture, out var gain) && float.IsFinite(gain))
                 AudioControl.StreamGain = Math.Clamp(gain, 0f, 6f);
             else if (parts[0].Equals("local-volume", StringComparison.OrdinalIgnoreCase)
                 && float.TryParse(parts[1], System.Globalization.NumberStyles.Float,
-                    System.Globalization.CultureInfo.InvariantCulture, out var level))
-                localSession?.Update(Math.Clamp(level, 0.02f, 1f), localSession.Muted);
+                    System.Globalization.CultureInfo.InvariantCulture, out var level) && float.IsFinite(level))
+                localSession?.Update(level: Math.Clamp(level, 0.02f, 1f));
             else if (parts[0].Equals("local-mute", StringComparison.OrdinalIgnoreCase))
-                localSession?.Update(localSession.Level, parts[1] is "1" or "true" or "on");
+                localSession?.Update(mute: parts[1] is "1" or "true" or "on");
         }
     }
     catch { }
     shutdown.Cancel();
 });
 
-var pidText = ValueAfter("--pid");
-if (args.Contains("--silence", StringComparer.OrdinalIgnoreCase))
+if (silence)
 {
     var silenceOutput = Console.OpenStandardOutput();
-    var zeros = new byte[sampleRate * 4 / 2];
-    var silenceClock = System.Diagnostics.Stopwatch.StartNew();
-    long silenceFrames = 0;
+    var zeros = new byte[PcmClock.BlockBytes];
+    var silenceClock = new PcmClock();
     try
     {
         using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(20));
         while (await timer.WaitForNextTickAsync(shutdown.Token))
         {
-            var expected = (long)(silenceClock.Elapsed.TotalSeconds * sampleRate);
-            var due = Math.Min(sampleRate / 2, expected - silenceFrames);
-            if (due <= 0) continue;
-            await silenceOutput.WriteAsync(zeros.AsMemory(0, checked((int)due * 4)), shutdown.Token);
-            silenceFrames += due;
+            if (!silenceClock.TryGetBytes(out var bytes)) break;
+            if (bytes == 0) continue;
+            await silenceClock.WriteAsync(silenceOutput, zeros.AsMemory(0, bytes), shutdown.Token);
         }
     }
     catch (IOException) { }
@@ -134,13 +133,8 @@ if (args.Contains("--silence", StringComparer.OrdinalIgnoreCase))
     return;
 }
 
-if (uint.TryParse(pidText, out var processId) && processId > 0)
+if (captureProcess)
 {
-    // Захват процесса идёт ПОСЛЕ громкости сессии Windows. Приглушение у себя
-    // SessionMuter делает уровнем, а потерю в эфире компенсирует усилением.
-    using var localMute = args.Contains("--local-volume", StringComparer.OrdinalIgnoreCase)
-        ? new SessionMuter(processId, requestedLocalLevel, requestedLocalMute, ValueAfter("--route-device")) : null;
-    localSession = localMute;
     try { await ProcessLoopback.RunAsync(processId, Console.OpenStandardOutput(), shutdown.Token); }
     // Не Environment.Exit: он завершал процесс прямо внутри using, Dispose
     // не вызывался, и приложение оставалось тихим (или заглушённым) после сбоя.
@@ -162,9 +156,8 @@ if (string.IsNullOrWhiteSpace(deviceId))
     deviceEnumerator.RegisterEndpointNotificationCallback(watcher);
 }
 var output = Console.OpenStandardOutput();
-var outputBuffer = new byte[sampleRate * 2];
-var clock = System.Diagnostics.Stopwatch.StartNew();
-long framesWritten = 0;
+var outputBuffer = new byte[PcmClock.BlockBytes];
+var clock = new PcmClock();
 var streaming = true;
 while (streaming)
 {
@@ -172,11 +165,13 @@ while (streaming)
     WasapiLoopbackCapture capture;
     try
     {
-        selectedDevice = string.IsNullOrWhiteSpace(deviceId) ? null : deviceEnumerator.GetDevice(deviceId);
-        capture = selectedDevice is null ? new WasapiLoopbackCapture() : new WasapiLoopbackCapture(selectedDevice);
+        selectedDevice = string.IsNullOrWhiteSpace(deviceId)
+            ? deviceEnumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia) : deviceEnumerator.GetDevice(deviceId);
+        capture = new WasapiLoopbackCapture(selectedDevice);
     }
     catch (Exception error)
     {
+        selectedDevice?.Dispose();
         Console.Error.WriteLine($"Loopback device unavailable: {error.Message}");
         break;
     }
@@ -188,7 +183,7 @@ while (streaming)
     };
     ISampleProvider samples = buffer.ToSampleProvider();
     if (samples.WaveFormat.Channels == 1) samples = new MonoToStereoSampleProvider(samples);
-    else if (samples.WaveFormat.Channels > 2) samples = new MultiplexingSampleProvider(new[] { samples }, 2);
+    else if (samples.WaveFormat.Channels > 2) samples = new StereoSampleProvider(samples, selectedDevice);
     if (samples.WaveFormat.SampleRate != sampleRate) samples = new WdlResamplingSampleProvider(samples, sampleRate);
     samples = new DynamicGainSampleProvider(samples);
     var pcm = new SampleToWaveProvider16(samples);
@@ -200,13 +195,10 @@ while (streaming)
         while (await timer.WaitForNextTickAsync(shutdown.Token))
         {
             if (Interlocked.Exchange(ref defaultChanged, 0) == 1) { deviceSwap = true; break; }
-            var expected = (long)(clock.Elapsed.TotalSeconds * sampleRate);
-            var due = expected - framesWritten;
-            if (due <= 0) continue;
-            if (due > sampleRate / 2) { framesWritten = expected - sampleRate / 2; due = sampleRate / 2; }
-            var bytes = (int)(due * 4);
+            if (!clock.TryGetBytes(out var bytes)) break;
+            if (bytes == 0) continue;
             var read = pcm.Read(outputBuffer, 0, bytes);
-            if (read > 0) { await output.WriteAsync(outputBuffer.AsMemory(0, read)); framesWritten += read / 4; }
+            if (read > 0) await clock.WriteAsync(output, outputBuffer.AsMemory(0, read), shutdown.Token);
         }
     }
     catch (IOException) { streaming = false; }
@@ -220,6 +212,39 @@ while (streaming)
     await Task.Delay(250);
 }
 if (watcher is not null) deviceEnumerator.UnregisterEndpointNotificationCallback(watcher);
+
+// FFmpeg получает PCM без меток времени и считает время по числу принятых
+// кадров. Пропущенные тики отрабатываем постепенно, без очереди из блоков.
+internal sealed class PcmClock
+{
+    internal const int SampleRate = 48000;
+    private const int FrameBytes = 4; // 2 канала PCM16
+    internal const int BlockBytes = SampleRate * 80 / 1000 * FrameBytes;
+    private readonly System.Diagnostics.Stopwatch _clock = System.Diagnostics.Stopwatch.StartNew();
+    private long _framesWritten;
+
+    internal bool TryGetBytes(out int bytes)
+    {
+        var due = (long)(_clock.Elapsed.TotalSeconds * SampleRate) - _framesWritten;
+        // После сна не пытаемся протолкнуть в пайп минуты тишины. Сервер
+        // по коду ошибки перезапускает захват, заново синхронизируя обе дорожки.
+        if (due > 5 * SampleRate)
+        {
+            Console.Error.WriteLine($"Audio clock discontinuity: {due * 1000 / SampleRate} ms, restarting capture");
+            Environment.ExitCode = 1;
+            bytes = 0;
+            return false;
+        }
+        bytes = (int)Math.Clamp(due, 0, BlockBytes / FrameBytes) * FrameBytes;
+        return true;
+    }
+
+    internal async ValueTask WriteAsync(Stream output, ReadOnlyMemory<byte> block, CancellationToken token)
+    {
+        await output.WriteAsync(block, token);
+        _framesWritten += block.Length / FrameBytes;
+    }
+}
 
 internal sealed class DeviceWatcher(Action onDefaultChanged) : NAudio.CoreAudioApi.Interfaces.IMMNotificationClient
 {
@@ -270,8 +295,7 @@ internal static class ProcessLoopback
     {
         // Виртуальное process-loopback устройство не обязано отдавать IEEE
         // float: на части Windows Initialize формально успешен, но пакеты затем
-        // приходят как вечная тишина. Официальный Microsoft sample запрашивает
-        // обычный PCM16 — используем тот же совместимый формат.
+        // приходят как вечная тишина. Захватываем PCM32, отдаём PCM16.
         var format = new WaveFormatEx { FormatTag = 1, Channels = 2, SamplesPerSec = 48000, AvgBytesPerSec = 384000, BlockAlign = 8, BitsPerSample = 32, ExtraSize = 0 };
         var formatPointer = Marshal.AllocHGlobal(Marshal.SizeOf<WaveFormatEx>());
         Marshal.StructureToPtr(format, formatPointer, false);
@@ -292,9 +316,8 @@ internal static class ProcessLoopback
                 // в звуковом тракте пауза сборщика мусора слышна сразу.
                 byte[] packet = new byte[32768];
                 byte[] pcm16 = new byte[16384];
-                var outputBlock = new byte[48000 * 2];
-                var clock = System.Diagnostics.Stopwatch.StartNew();
-                long framesWritten = 0;
+                var outputBlock = new byte[PcmClock.BlockBytes];
+                var clock = new PcmClock();
                 using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(10));
                 while (await timer.WaitForNextTickAsync(token))
                 {
@@ -311,25 +334,16 @@ internal static class ProcessLoopback
                         // звучит на −60 дБ, и в 16 битах от сигнала остались бы
                         // единицы разрядов. В 32 битах усиление обратно чистое,
                         // а в 16 бит переводим уже на полной громкости.
-                        var gain = AudioControl.StreamGain / AudioControl.LocalLevel / 65536f;
-                        for (int from = 0, to = 0; from < нужноБайт; from += 4, to += 2)
-                        {
-                            var value = Math.Clamp((int)MathF.Round(BitConverter.ToInt32(packet, from) * gain), short.MinValue, short.MaxValue);
-                            pcm16[to] = (byte)(value & 0xFF);
-                            pcm16[to + 1] = (byte)((value >> 8) & 0xFF);
-                        }
+                        AudioControl.Pcm.Convert(MemoryMarshal.Cast<byte, int>(packet.AsSpan(0, нужноБайт)),
+                            MemoryMarshal.Cast<byte, short>(pcm16), AudioControl.StreamGain);
                         ring.Write(pcm16.AsSpan(0, нужноБайт / 2));
                         Marshal.ThrowExceptionForHR(capture.GetNextPacketSize(out frames));
                     }
-                    var expected = (long)(clock.Elapsed.TotalSeconds * 48000);
-                    var due = expected - framesWritten;
-                    if (due <= 0) continue;
-                    if (due > 24000) { framesWritten = expected - 24000; due = 24000; }
-                    var blockBytes = (int)(due * 4);
+                    if (!clock.TryGetBytes(out var blockBytes)) break;
+                    if (blockBytes == 0) continue;
                     Array.Clear(outputBlock, 0, blockBytes);
                     ring.Read(outputBlock.AsSpan(0, blockBytes));
-                    await output.WriteAsync(outputBlock.AsMemory(0, blockBytes));
-                    framesWritten += due;
+                    await clock.WriteAsync(output, outputBlock.AsMemory(0, blockBytes), token);
                 }
             }
             catch (IOException) { }
@@ -423,9 +437,39 @@ internal sealed class PcmRingBuffer
 internal static class AudioControl
 {
     internal static volatile float StreamGain = 1f;
-    // Во сколько раз приложение приглушено у пользователя: захват идёт после
-    // этого регулятора, и в эфире потерю возвращаем усилением.
-    internal static volatile float LocalLevel = 1f;
+    internal static readonly ProcessPcm Pcm = new();
+}
+
+internal sealed class StereoSampleProvider(ISampleProvider source, MMDevice device) : ISampleProvider
+{
+    private readonly int _channels = source.WaveFormat.Channels;
+    private readonly StereoMix _mix = new(source.WaveFormat.Channels, ChannelMask(device));
+    private float[] _input = [];
+    public WaveFormat WaveFormat { get; } = WaveFormat.CreateIeeeFloatWaveFormat(source.WaveFormat.SampleRate, 2);
+
+    private static uint ChannelMask(MMDevice device)
+    {
+        try
+        {
+            using var client = device.AudioClient;
+            if (client.MixFormat is not WaveFormatExtensible format) return 0;
+            // NAudio 2.3 не публикует dwChannelMask как свойство. Читаем один
+            // раз из fmt после размера блока (4), WAVEFORMATEX (18) и validBits (2).
+            using var stream = new MemoryStream();
+            using var writer = new BinaryWriter(stream);
+            format.Serialize(writer);
+            return BitConverter.ToUInt32(stream.GetBuffer(), 24);
+        }
+        catch { return 0; }
+    }
+
+    public int Read(float[] buffer, int offset, int count)
+    {
+        var needed = checked(count / 2 * _channels);
+        if (_input.Length < needed) _input = new float[needed];
+        var read = source.Read(_input, 0, needed);
+        return _mix.Mix(_input.AsSpan(0, read), buffer.AsSpan(offset, count));
+    }
 }
 
 internal sealed class DynamicGainSampleProvider(ISampleProvider source) : ISampleProvider
@@ -448,6 +492,7 @@ internal sealed class DynamicGainSampleProvider(ISampleProvider source) : ISampl
 // новые (браузеры и плееры часто выводят звук из дочерних процессов).
 internal sealed class SessionMuter : IDisposable
 {
+    private readonly object _sync = new();
     private readonly uint _processId;
     private readonly string _processName;
     private float _level;
@@ -467,8 +512,6 @@ internal sealed class SessionMuter : IDisposable
     private readonly string? _silentDevice;
     private readonly HashSet<uint> _routed = new();
 
-    internal float Level => _level;
-    internal bool Muted => _mute;
     // Захват процесса идёт ПОСЛЕ регулятора громкости сессии (проверено: 10% у
     // себя = −20 дБ в эфире, мьют = тишина в эфире). Поэтому «не слышать у себя»
     // — это не мьют, а минимальная громкость, которую помощник компенсирует
@@ -485,8 +528,7 @@ internal sealed class SessionMuter : IDisposable
         _processId = processId;
         _level = level;
         _mute = mute;
-        AudioControl.LocalLevel = Effective;
-        try { _processName = System.Diagnostics.Process.GetProcessById((int)processId).ProcessName; }
+        try { using var process = System.Diagnostics.Process.GetProcessById((int)processId); _processName = process.ProcessName; }
         catch { _processName = string.Empty; }
         // Выход, выбранный в настройках, — если он сейчас подключён; иначе
         // рекомендованный беззвучный.
@@ -494,16 +536,19 @@ internal sealed class SessionMuter : IDisposable
         Console.Error.WriteLine(_silentDevice is null
             ? "Беззвучного виртуального выхода нет — «не слышать у себя» приглушает до −60 дБ"
             : "«Не слышать у себя»: звук приложения уводится на беззвучный виртуальный выход");
-        Apply();
-        _watch = new Timer(_ => Apply(), null, 1000, 1000);
+        Update();
+        _watch = new Timer(_ => Update(), null, 1000, 1000);
     }
 
-    internal void Update(float level, bool mute)
+    internal void Update(float? level = null, bool? mute = null)
     {
-        _level = level;
-        _mute = mute;
-        AudioControl.LocalLevel = Effective;
-        Apply();
+        lock (_sync)
+        {
+            if (_disposed) return;
+            if (level.HasValue) _level = level.Value;
+            if (mute.HasValue) _mute = mute.Value;
+            Apply();
+        }
     }
 
     private void Apply()
@@ -519,7 +564,11 @@ internal sealed class SessionMuter : IDisposable
         float? фактическая = null;
         try
         {
-            if (!_mute) Unroute();
+            if (!_mute && _routed.Count > 0)
+            {
+                AudioControl.Pcm.SetLevel(1f);
+                Unroute();
+            }
             foreach (var device in _enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active))
             {
                 using (device)
@@ -538,40 +587,35 @@ internal sealed class SessionMuter : IDisposable
                             // упадёт между этими шагами, звук вернётся при следующем запуске.
                             // Раньше было наоборот, и увод, совпавший с закрытием,
                             // оставлял приложение (Spotify) без звука навсегда.
-                            if (_disposed) return;
-                            AppRouting.RememberPending(_processName);
-                            if (AppRouting.Set(sessionPid, _silentDevice))
-                            {
-                                bool поздно;
-                                lock (_muted) { поздно = _disposed; if (!поздно) _routed.Add(sessionPid); }
-                                if (поздно) { AppRouting.Set(sessionPid, null); return; }
-                            }
+                            AudioControl.Pcm.SetLevel(1f);
+                            if (AppRouting.RememberPending(_processName) && AppRouting.Set(sessionPid, _silentDevice))
+                                _routed.Add(sessionPid);
                             else
                             {
                                 _routingBroken = true;
-                                AudioControl.LocalLevel = Effective;
                                 Console.Error.WriteLine("Увести звук приложения не вышло — приглушаю до −60 дБ");
                             }
                         }
                         var volume = session.SimpleAudioVolume;
                         var mute = volume.Mute;
-                        if (!mute && Math.Abs(volume.Volume - Effective) < 0.001f) { фактическая ??= volume.Volume; continue; }
-                        lock (_muted)
+                        var before = volume.Volume;
+                        if (mute || Math.Abs(before - Effective) > 0.00001f)
                         {
-                            if (_disposed) return;
                             var ключ = session.GetSessionInstanceIdentifier ?? $"{session.GetProcessID}";
-                            if (!_muted.ContainsKey(ключ)) _muted[ключ] = (volume, volume.Volume, mute);
-                            // Настоящий мьют глушит и захват — снимаем его всегда.
-                            volume.Mute = false;
+                            _muted.TryAdd(ключ, (volume, before, mute));
+                            // До снятия мьюта или повышения громкости в Windows
+                            // отключаем усиление захвата. Вернём после проверки.
+                            AudioControl.Pcm.SetLevel(1f);
                             volume.Volume = Effective;
-                            фактическая ??= volume.Volume;
+                            if (mute) volume.Mute = false;
                         }
+                        фактическая = Math.Max(фактическая ?? 0f, volume.Volume);
                     }
                 }
             }
         }
-        catch { }
-        if (фактическая is { } уровень && !_disposed) AudioControl.LocalLevel = Math.Max(0.001f, уровень);
+        catch { фактическая = null; }
+        AudioControl.Pcm.SetLevel(фактическая is > 0f ? фактическая.Value : 1f);
     }
 
     // Имя процесса по его номеру запоминаем: раньше это спрашивалось у Windows
@@ -588,7 +632,7 @@ internal sealed class SessionMuter : IDisposable
             if (string.IsNullOrEmpty(_processName)) return false;
             if (!_names.TryGetValue(pid, out var имя))
             {
-                try { имя = System.Diagnostics.Process.GetProcessById((int)pid).ProcessName; }
+                try { using var process = System.Diagnostics.Process.GetProcessById((int)pid); имя = process.ProcessName; }
                 catch { имя = string.Empty; }
                 _names[pid] = имя;
             }
@@ -599,27 +643,29 @@ internal sealed class SessionMuter : IDisposable
 
     private void Unroute()
     {
-        uint[] pids;
-        lock (_muted) { pids = _routed.ToArray(); _routed.Clear(); }
-        foreach (var pid in pids) AppRouting.Set(pid, null);
-        if (pids.Length > 0) AppRouting.ForgetPending(_processName);
+        foreach (var pid in _routed.ToArray())
+            if (AppRouting.Set(pid, null)) _routed.Remove(pid);
+        if (_routed.Count == 0) AppRouting.ForgetPending(_processName);
     }
 
     public void Dispose()
     {
-        _watch.Dispose();
-        Unroute();
-        lock (_muted)
+        lock (_sync)
         {
+            if (_disposed) return;
             _disposed = true;
+            _watch.Dispose();
+            AudioControl.Pcm.SetLevel(1f);
+            if (_routed.Count > 0) Unroute();
             foreach (var (volume, level, mute) in _muted.Values)
             {
+                if (mute) try { volume.Mute = true; } catch { }
                 try { volume.Volume = level; } catch { }
-                try { volume.Mute = mute; } catch { }
+                if (!mute) try { volume.Mute = false; } catch { }
             }
             _muted.Clear();
+            _enumerator.Dispose();
         }
-        _enumerator.Dispose();
     }
 }
 
@@ -630,38 +676,46 @@ internal sealed class SessionMuter : IDisposable
 // в файл и возвращаются при следующем запуске, если помощник убили.
 internal static class AppRouting
 {
-    private static IntPtr _factory;
     private static readonly string PendingFile = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "VRCastBridge", "routed-apps.txt");
+        Environment.GetEnvironmentVariable("VRCAST_DATA_DIR") is { Length: > 0 } custom ? custom :
+        Path.Combine(Environment.GetEnvironmentVariable("LOCALAPPDATA") ?? Environment.CurrentDirectory, "VRCastBridge"),
+        "routed-apps.txt");
 
     internal static unsafe bool Set(uint pid, string? deviceId)
     {
+        if (pid == 0 || !OperatingSystem.IsWindowsVersionAtLeast(10, 0, 17134)) return false;
+        // Запрашиваем конкретный IID в вызывающем потоке. Не переиспользуем
+        // указатель COM из потока таймера в другом потоке или после Dispose.
+        IntPtr factory = IntPtr.Zero, hName = IntPtr.Zero, hDevice = IntPtr.Zero;
         try
         {
-            if (_factory == IntPtr.Zero)
-            {
-                const string name = "Windows.Media.Internal.AudioPolicyConfig";
-                WindowsCreateString(name, name.Length, out var hName);
-                var iid = Environment.OSVersion.Version.Build >= 21390
-                    ? new Guid("ab3d4648-e242-459f-b02f-541c70306324") : new Guid("2a59116d-6c4f-45e0-a74f-707e3fef9258");
-                var hr = RoGetActivationFactory(hName, ref iid, out _factory);
-                WindowsDeleteString(hName);
-                if (hr != 0) { _factory = IntPtr.Zero; return false; }
-            }
+            const string name = "Windows.Media.Internal.AudioPolicyConfig";
+            if (WindowsCreateString(name, name.Length, out hName) != 0) return false;
+            var iid = OperatingSystem.IsWindowsVersionAtLeast(10, 0, 21390)
+                ? new Guid("ab3d4648-e242-459f-b02f-541c70306324") : new Guid("2a59116d-6c4f-45e0-a74f-707e3fef9258");
+            if (RoGetActivationFactory(hName, ref iid, out factory) != 0 || factory == IntPtr.Zero) return false;
             var full = string.IsNullOrEmpty(deviceId) ? "" : @"\\?\SWD#MMDEVAPI#" + deviceId + "#{e6327cad-dcec-4949-ae8a-991e976a79d2}";
-            var hDevice = IntPtr.Zero;
-            if (full.Length > 0) WindowsCreateString(full, full.Length, out hDevice);
-            try
+            if (full.Length > 0 && WindowsCreateString(full, full.Length, out hDevice) != 0) return false;
+            // IInspectable (6 методов) + 19 до SetPersistedDefaultAudioEndpoint.
+            var table = *(IntPtr**)factory;
+            if (table == null || table[25] == IntPtr.Zero) return false;
+            var set = (delegate* unmanaged[Stdcall]<IntPtr, uint, int, int, IntPtr, int>)table[25];
+            var console = set(factory, pid, 0, 0, hDevice);
+            var multimedia = set(factory, pid, 0, 1, hDevice);
+            if (hDevice != IntPtr.Zero && (console == 0) != (multimedia == 0))
             {
-                // IInspectable (6 методов) + 19 до SetPersistedDefaultAudioEndpoint.
-                var set = (delegate* unmanaged[Stdcall]<IntPtr, uint, int, int, IntPtr, int>)(*(IntPtr**)_factory)[25];
-                var console = set(_factory, pid, 0, 0, hDevice);
-                var multimedia = set(_factory, pid, 0, 1, hDevice);
-                return console == 0 && multimedia == 0;
+                // При частичном успехе возвращаем изменённую роль.
+                set(factory, pid, 0, console == 0 ? 0 : 1, IntPtr.Zero);
             }
-            finally { if (hDevice != IntPtr.Zero) WindowsDeleteString(hDevice); }
+            return console == 0 && multimedia == 0;
         }
         catch { return false; }
+        finally
+        {
+            if (factory != IntPtr.Zero) Marshal.Release(factory);
+            if (hDevice != IntPtr.Zero) WindowsDeleteString(hDevice);
+            if (hName != IntPtr.Zero) WindowsDeleteString(hName);
+        }
     }
 
     // Только выход, который заведомо никто не слушает. «Virtual» в имени не
@@ -694,14 +748,17 @@ internal static class AppRouting
         return null;
     }
 
-    internal static void RememberPending(string processName)
+    internal static bool RememberPending(string processName)
     {
+        if (string.IsNullOrWhiteSpace(processName)) return false;
         try
         {
+            Directory.CreateDirectory(Path.GetDirectoryName(PendingFile)!);
             var names = File.Exists(PendingFile) ? File.ReadAllLines(PendingFile).ToHashSet() : new HashSet<string>();
             if (names.Add(processName)) File.WriteAllLines(PendingFile, names);
+            return true;
         }
-        catch { }
+        catch { return false; }
     }
 
     internal static void ForgetPending(string processName)
@@ -729,7 +786,8 @@ internal static class AppRouting
                 // Снять выбор Windows даёт только процессу со звуковой сессией
                 // (у браузера это аудиосервис), поэтому пробуем все.
                 var снято = false;
-                foreach (var process in any) снято |= Set((uint)process.Id, null);
+                foreach (var process in any)
+                    using (process) снято |= Set((uint)process.Id, null);
                 if (снято) ForgetPending(name);
             }
         }

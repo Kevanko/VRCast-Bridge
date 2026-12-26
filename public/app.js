@@ -17,7 +17,7 @@ function взять(key){ try{ return localStorage.getItem(key); }catch{ return 
 function положить(key,value){ запасноеХранилище.set(key,String(value)); try{ localStorage.setItem(key,String(value)); }catch{} }
 // Предпросмотр по умолчанию выключен: декодирование эфира в окне стоит больше,
 // чем само кодирование. Включается кнопкой с глазом и запоминается.
-const ui = { previewOn: взять('previewOn')==='1', windowHidden: false, source: 'queue', output: 'local', status: null, sources: { windows: [], monitors: [], audioDevices: [], audioOutputs: [] }, hls: null, previewUrl: '', progressAt: 0, seeking: false, seekPending: false, seekDraft: 0, seekRevision: 0, previewBusy: false, previewTimer: null, speedPendingUntil: 0, loopPendingUntil: 0, liveApplyTimer: null, queueSignature: '', unitySelectedId: '' };
+const ui = { previewOn: взять('previewOn')==='1', windowHidden: false, source: 'queue', output: 'local', status: null, sources: { windows: [], monitors: [], audioDevices: [], audioOutputs: [] }, hls: null, previewUrl: '', progressAt: 0, seeking: false, seekPending: false, seekDraft: 0, seekRevision: 0, previewBusy: false, previewTimer: null, speedPendingUntil: 0, loopPendingUntil: 0, queueSignature: '', tracks: new Map(), tracksVersion: 0, tracksBusy: false, tracksFocus: '', dropTargetId: '', check: null, checkRun: 0, untrustedClosed: взять('untrustedHint')==='1' };
 
 async function api(path, options = {}) {
   // Один короткий повтор при обрыве связи: программа может на секунду уйти в
@@ -54,7 +54,7 @@ function currentItem(state) { return state.queue.find(item => item.id === state.
 
 function progressPosition(state = ui.status) {
   if (!state?.progress) return 0;
-  const extra = state.running && !state.playback?.paused && state.activeKind === 'queue' ? (Date.now() - ui.progressAt) / 1000 * (state.playback.speed || 1) : 0;
+  const extra = state.running && !state.playback?.paused && !state.playback?.busy && state.activeKind === 'queue' ? (Date.now() - ui.progressAt) / 1000 * (state.playback.speed || 1) : 0;
   return Math.min(Number(state.progress.duration) || Number.MAX_SAFE_INTEGER, Number(state.progress.elapsed || 0) + extra);
 }
 
@@ -72,7 +72,7 @@ function renderProgress() {
     return;
   }
   if (!state?.progress || state.activeKind !== 'queue') {
-    setText($('#elapsedTime'),'0:00'); setText($('#totalTime'),state?.activeKind==='screen'&&state.running?'':'0:00');
+    setText($('#elapsedTime'),'0:00'); setText($('#totalTime'),'');
     if (!ui.seeking&&!ui.seekPending) paintSeek(0);
     paintBuffered(0);
     return;
@@ -97,20 +97,14 @@ function paintSeek(percent) {
 }
 
 function renderNowPlaying(state) {
-  const item=currentItem(state), cover=$('#nowCover');
-  if (item) {
-    // Под названием — что дальше: так видно, куда уйдёт «Следующее», не глядя в очередь.
-    const номер=state.queue.findIndex(entry=>entry.id===item.id), следующий=state.queue[номер+1]||(state.playback?.loopMode==='all'?state.queue[0]:null);
-    setText($('#nowTitle'),item.title); setText($('#nowSource'),следующий&&следующий.id!==item.id?`Дальше: ${следующий.title}`:item.local?'Файл с компьютера':'Медиа по ссылке');
-    // Запасной значок лежит рядом скрытым. Раньше его разметку вставляли прямо
-    // в onerror, её кавычки рвали атрибут, и под обложкой торчал текст «'))">».
-    setHtml(cover,item.thumbnail?`<img src="${escapeHtml(item.thumbnail)}" alt="" onerror="this.nextElementSibling.hidden=false;this.remove()"><span hidden>${icon('note')}</span>`:`<span>${icon('note')}</span>`);
-  } else if (state.running && state.activeKind==='screen') {
-    setText($('#nowTitle'),captureLabel()); setText($('#nowSource'),audioLabel()); setHtml(cover,`<span>${icon('display')}</span>`);
-  } else if (ui.localPreviewId) {
-    const локальный=state.queue.find(entry=>entry.id===ui.localPreviewId);
-    setText($('#nowTitle'),локальный?.title||'Предпросмотр'); setText($('#nowSource'),'Смотрите у себя — в эфир не идёт'); setHtml(cover,`<span>${icon('eye')}</span>`);
-  } else { setText($('#nowTitle'),'Эфир не запущен'); setText($('#nowSource'),state.queue.length?'Нажмите трек справа или «Начать эфир»':'Добавьте видео справа'); setHtml(cover,`<span>${icon('note')}</span>`); }
+  // Название играющего уже подсвечено в очереди — второй раз его не пишем.
+  // В плеере остаётся только то, чего в списке не видно сразу: что дальше.
+  const item=currentItem(state), играет=Boolean(item&&state.running&&state.activeKind==='queue');
+  let следующий=null;
+  if (играет) { const номер=state.queue.findIndex(entry=>entry.id===item.id); следующий=state.queue[номер+1]||(state.playback?.loopMode==='all'?state.queue[0]:null); }
+  const есть=Boolean(следующий&&следующий.id!==item?.id);
+  setHidden($('#nowNext'),!есть); setHidden($('#nowSpacer'),есть);
+  if (есть) setText($('#nowTitle'),следующий.title);
   // Иконка паузы: в эфире — по состоянию плеера, в локальном предпросмотре — по video.
   setHtml($('#togglePause'),icon((ui.localPreviewId&&!state.running)?($('#streamPreview').paused?'play':'pause'):state.running&&state.activeKind==='queue'&&!state.playback?.paused?'pause':'play'));
   if(Date.now()>ui.speedPendingUntil)paintSpeed(state.playback?.speed||1);
@@ -137,9 +131,13 @@ function paintSpeed(value){const button=$('#speedSelect');if(button.dataset.valu
 function paintLoop(mode){const button=$('#loopSelect');const step=LOOP_STEPS.find(item=>item[0]===mode)||LOOP_STEPS[0];
   if(button.dataset.value!==step[0])button.dataset.value=step[0];setHtml(button,icon(step[1]));button.classList.toggle('on',step[0]!=='once');setTitle(button,step[2]);}
 
-function monitorPlaceholder(title, text, name = 'broadcast') {
+// Пустой кадр: одно предложение и, если есть что сделать, одно действие.
+function monitorPlaceholder(title, text, name = 'broadcast', action = '') {
   setText($('#monitorPlaceholderTitle'),title); setText($('#monitorPlaceholderText'),text); setHtml($('#monitorPlaceholderIcon'),icon(name));
+  setHidden($('#monitorPlaceholderText'),!text);
+  setHidden($('#monitorPlaceholderAction'),!action); if(action)setText($('#monitorPlaceholderAction'),action);
 }
+$('#monitorPlaceholderAction').addEventListener('click',()=>{ if(!ui.previewOn)$('#previewToggle').click(); });
 
 // Декодирование 1080p60 в окне программы стоит около полутора ядер — больше,
 // чем всё кодирование эфира. Поэтому предпросмотр выключается, а на свёрнутом
@@ -174,14 +172,14 @@ function stopPreview() {
 const ЛОКАЛЬНО_ИГРАЕТСЯ=/\.(mp4|webm|m4v|m4a|mp3|aac|ogg|opus|wav)$/i;
 
 // Локальный предпросмотр: трек играет прямо в браузере, без эфира. Так видео
-// можно посмотреть и подготовить, а трансляция начнётся только по «Начать эфир».
+// можно посмотреть и подготовить, а показ начнётся только по «Показать в VRChat».
 function показатьЛокальныйПредпросмотр(id){
   const item=(ui.status?.queue||[]).find(x=>x.id===id);
   if(!item)return;
   ui.localNote=null;
   if(!item.local||item.unavailable||!ЛОКАЛЬНО_ИГРАЕТСЯ.test(item.sourceUrl||'')){
     if(ui.localPreviewId)очиститьЛокальныйПредпросмотр();
-    ui.localNote=[item.title,'Смотреть можно в эфире — нажмите «Начать эфир видео»','broadcast'];
+    ui.localNote=[item.title,'Смотреть можно после запуска — нажмите «Показать в VRChat»','broadcast'];
     if(ui.status)render(ui.status);
     return;
   }
@@ -189,7 +187,7 @@ function показатьЛокальныйПредпросмотр(id){
   // настройке, а выключатель потом оставлял на экране последний кадр.
   if(!previewAllowed()){
     if(ui.localPreviewId)очиститьЛокальныйПредпросмотр();
-    ui.localNote=[item.title,'Предпросмотр выключен — включите кнопкой с глазом внизу','eye-off'];
+    ui.localNote=[item.title,'Предпросмотр выключен','eye-off','Включить'];
     if(ui.status)render(ui.status);
     return;
   }
@@ -205,7 +203,7 @@ function показатьЛокальныйПредпросмотр(id){
     // и подсказку: смотреть можно только в эфире.
     if(ui.localPreviewId!==id)return;
     очиститьЛокальныйПредпросмотр();
-    ui.localNote=[item.title,'Смотреть можно в эфире — нажмите «Начать эфир видео»','broadcast'];
+    ui.localNote=[item.title,'Смотреть можно после запуска — нажмите «Показать в VRChat»','broadcast'];
     if(ui.status)render(ui.status);
   });
   if(ui.status)render(ui.status);
@@ -243,19 +241,19 @@ function paintMonitorPlaceholder(state) {
   const monitor=$('#monitor');
   // Пауза ради экономии — как в Discord: говорим честно, а не «ничего не выбрано».
   if (ui.previewOn&&(ui.windowHidden||ui.windowBlurred)&&!monitor.classList.contains('previewing')) {
-    monitorPlaceholder('Предпросмотр на паузе',state.running?'Эфир идёт как обычно — картинка вернётся, когда откроете окно':'Окно не в фокусе — так не тратится процессор','eye-off');
+    monitorPlaceholder('Предпросмотр на паузе',state.running?'Показ идёт — картинка вернётся, когда откроете окно':'Окно не в фокусе — так не тратится процессор','eye-off');
     return;
   }
   if (monitor.classList.contains('window-paused')||monitor.classList.contains('source-preview')) return;
   if (state.running) {
-    if (!ui.previewOn) monitorPlaceholder('Картинка выключена','Эфир идёт, окно не тратит процессор','eye-off');
-    else monitorPlaceholder('Эфир идёт','Картинка появится через пару секунд','broadcast');
+    if (!ui.previewOn) monitorPlaceholder('Показ идёт','Картинка в окне выключена — так не тратится процессор','eye-off','Включить');
+    else monitorPlaceholder('Показ идёт','Картинка появится через пару секунд','broadcast');
     return;
   }
   if (ui.localPreviewId) return;
   if (ui.source==='queue' && ui.localNote) return monitorPlaceholder(...ui.localNote);
-  if (!ui.previewOn) return monitorPlaceholder('Предпросмотр выключен','Так окно не тратит процессор. Включить — кнопка с глазом внизу','eye-off');
-  monitorPlaceholder('Ничего не выбрано',ui.source==='queue'?'Нажмите трек в списке — он откроется здесь без эфира':'Выберите экран или окно справа','broadcast');
+  if (ui.source==='screen') return ui.previewOn?monitorPlaceholder('Выберите экран или окно','','display'):monitorPlaceholder('Предпросмотр выключен','Так окно не тратит процессор','eye-off','Включить');
+  monitorPlaceholder(state.queue.length?'Выберите видео':'Добавьте видео',state.queue.length?'Нажмите на ролик справа':'','broadcast');
 }
 
 function startPreview(state) {
@@ -308,7 +306,11 @@ function renderStorage(state){
     select.value=cache.root||'';
   }
   const лимит=cache.limitGb?`${cache.limitGb} ГБ`:'авто';
-  setText($('#cacheSize'),`Занято ${cache.sizeMb||0} МБ из ${лимит}`);
+  // «Занято 0 МБ» ничего не говорит — строка появляется, когда есть что считать.
+  const занято=Number(cache.sizeMb)||0;
+  setHidden($('#cacheInfo'),!занято);
+  setText($('#cacheSize'),занято?`Занято ${занято} МБ из ${лимит}`:'');
+  setDisabled($('#clearCache'),!занято);
   if(document.activeElement!==$('#cacheLimit'))$('#cacheLimit').value=String(cache.limitGb||0);
   const free=state.disk?.freeMb;
   const всего=state.disk?.totalMb;
@@ -319,7 +321,7 @@ function renderStorage(state){
   // и конец пути, целиком — во всплывающей подсказке.
   const путь=String(cache.path||''), части=путь.split(/[\\/]/).filter(Boolean);
   const коротко=части.length>3?[части[0],'…',...части.slice(-2)].join('\\'):путь;
-  setText($('#cacheHint'),путь?`${коротко}${место}`:'');
+  setText($('#cacheHint'),путь&&занято?`${коротко}${место}`:'');
   setTitle($('#cacheHint'),путь);
 }
 
@@ -367,6 +369,8 @@ function заполнитьСсылку(строкаId, подписьId, url){
 }
 function renderLocalOutput(state){
   const d=state.rtsp?.direct||{};
+  const direct=$('#directAccess');
+  if(!direct.disabled)direct.checked=Boolean(state.config.directAccess||state.config.whiteIp);
   заполнитьСсылку('#localLinkRow','#localLinkCaption',d.local||'');
   заполнитьСсылку('#whiteLinkRow','#whiteLinkCaption',d.white||'');
   const поле=$('#whiteIp');
@@ -382,14 +386,24 @@ function renderLocalOutput(state){
 }
 
 // Прямая ссылка — по клику копируем.
-$('#localOutput').addEventListener('click',async event=>{
+$('#setNet').addEventListener('click',async event=>{
   const кнопка=event.target.closest('.direct-copy'); if(!кнопка)return;
   const получилось=await copyText(кнопка.dataset.url||'');
   toast(получилось?'Ссылка скопирована':'Не удалось скопировать',!получилось);
 });
+$('#directAccess').addEventListener('change',async event=>{
+  const control=event.currentTarget, directAccess=control.checked;
+  control.disabled=true;
+  try{
+    const state=await saveConfig(directAccess?{directAccess}:{directAccess,whiteIp:''});
+    render(state);
+    if(directAccess&&state.running)toast('Прямая ссылка заработает после остановки эфира.');
+  }catch(error){control.checked=!directAccess; toast(error.message,true);}
+  finally{control.disabled=false;}
+});
 // Белый IP: сохраняем, как только человек закончил вводить.
 $('#whiteIp').addEventListener('change',async()=>{
-  try{ render(await saveConfig(false)); toast($('#whiteIp').value.trim()?'Белый IP сохранён':'Белый IP убран'); }
+  try{ render(await saveConfig({whiteIp:$('#whiteIp').value.trim()})); toast($('#whiteIp').value.trim()?'Белый IP сохранён':'Белый IP убран'); }
   catch(error){ toast(error.message,true); }
 });
 
@@ -530,46 +544,8 @@ $('#serverWipe').addEventListener('click',async()=>{
 });
 serverDialog.addEventListener('close',()=>{ $('#serverWipe').textContent='Снести с машины…'; $('#wipeConfirm').hidden=true; });
 
-// Каждый сохранённый список — строка со своими кнопками. Раньше был выпадающий
-// список и общая кнопка «Сохранить»: выбрал список, чтобы открыть, нажал
-// «Сохранить» — и он молча перезаписался текущей очередью (так пропал список
-// на 170+ клипов). Теперь всё, что стирает, называется прямо и переспрашивает.
-function renderTemplates(state) {
-  const templates=state.templates||[];
-  const текущий=state.currentTemplate;
-  // Во время переименования строку не перерисовываем — иначе поле ввода пропадёт.
-  if($('#templateList').querySelector('.t-name input'))return;
-  const html=templates.length?templates.map(item=>{const открыт=текущий?.id===item.id;return `<div class="template-row${открыт?' current':''}" data-template="${escapeHtml(item.id)}">`
-    +`<span class="t-cover">${item.cover?`<img src="${escapeHtml(item.cover)}" alt="" loading="lazy" decoding="async" onerror="this.remove()">`:''}${icon('log')}</span>`
-    +`<span class="t-name"><span class="t-title"><b translate="no" title="${escapeHtml(item.name)}">${escapeHtml(item.name)}</b><button class="icon-btn t-rename" type="button" data-t="rename" title="Переименовать" aria-label="Переименовать список">${icon('pencil')}</button></span><small>${штук(Number(item.count)||0,['ролик','ролика','роликов'])}${открыт?(текущий.dirty?' · открыт, есть изменения':' · открыт'):''}</small></span>`
-    +`<span class="t-actions">${открыт?`<button class="btn small" type="button" disabled title="Этот список уже открыт в очереди">${icon('check')}Открыто</button>`:`<button class="btn small primary" type="button" data-t="open" title="Заменить текущую очередь этим списком">${icon('play')}Открыть</button>`}`
-    +`<button class="btn small" type="button" data-t="append" title="Добавить ролики списка в конец текущей очереди">${icon('plus')}В конец</button>`
-    +`<button class="btn small" type="button" data-t="update" title="Заменить содержимое этого списка текущей очередью">${icon('refresh')}Перезаписать</button>`
-    +`<button class="icon-btn t-delete" type="button" data-t="delete" title="Удалить список" aria-label="Удалить список">${icon('trash')}</button></span></div>`;}).join('')
-    :'<p class="template-empty">Пока пусто. Соберите очередь и сохраните её ниже — потом откроете одним нажатием.</p>';
-  setHtml($('#templateList'),html);
-  setText($('#templateCount'),String(templates.length));
-  // Пустой список — один: если он уже есть, кнопка подсказывает, какой открыть.
-  const пустой=templates.find(item=>!Number(item.count));
-  setDisabled($('#newEmptyTemplate'),Boolean(пустой));
-  setTitle($('#newEmptyTemplate'),пустой?`Пустой список уже есть — «${пустой.name}»`:'Начать новый список с чистой очереди');
-  setDisabled($('#saveTemplate'),!state.queue.length);
-  // Открытый список — в заголовке очереди; кнопка внизу сохраняет в него.
-  // Открытый список — на самой кнопке списков: рядом с «Очередь» имя не помещалось.
-  setHidden($('#currentList'),true);
-  const подпись=$('#templatesButton>span:not(.count)');
-  setText(подпись,текущий?текущий.name:'Мои списки');
-  setTitle($('#templatesButton'),текущий?`Открыт список «${текущий.name}»${текущий.dirty?' — есть несохранённые изменения':''}`:'Сохранённые списки');
-  $('#templatesButton').classList.toggle('dirty',Boolean(текущий?.dirty));
-  const кнопка=$('#saveTemplateQuick');
-  setText(кнопка,текущий&&!текущий.dirty?'Сохранено':'Сохранить');
-  setTitle(кнопка,текущий?`Сохранить очередь в список «${текущий.name}»`:'Сохранить очередь как новый список');
-  setDisabled(кнопка,!state.queue.length||Boolean(текущий&&!текущий.dirty));
-}
-
 // Откуда ролик — по адресу: человеку понятнее «YouTube», чем «медиа по ссылке».
 function источник(item){
-  if(item.member)return `С устройства «${item.owner}»`;
   if(item.local)return 'Файл';
   const адрес=String(item.sourceUrl||'').toLowerCase();
   if(/youtu\.?be/.test(адрес))return 'YouTube';
@@ -580,44 +556,142 @@ function источник(item){
   if(/kodik|aniqit/.test(адрес))return 'Kodik';
   try{ return new URL(item.sourceUrl).hostname.replace(/^www\./,''); }catch{ return 'Ссылка'; }
 }
-function queueRowHtml(item,index,state,{готовые,качаются,unityВыбор,подсказкаТрека}){
+function queueRowHtml(item,index,state,{готовые,качаются,подсказкаТрека,фокус}){
   const играет=state.currentId===item.id&&state.running, смотрим=ui.localPreviewId===item.id&&!state.running;
   // Выбранный без эфира ролик — с него начнётся эфир.
   const выбран=!state.running&&ui.selectedId===item.id;
+  // Подпись — только то, что отличает ролик от остальных. «Готово» у каждого
+  // файла и «Идёт показ» рядом с эквалайзером и рамкой ничего не добавляли.
   const метка=item.unavailable?'<span class="q-bad">недоступен — пропускается</span>'
-    :играет?'<span class="q-live">В эфире</span>'
-    :выбран?'<span class="q-live">Эфир начнётся с него</span>'
+    :играет?''
+    :выбран?'<span class="q-live">Начнётся с него</span>'
     :смотрим?'<span class="q-ready">Смотрите здесь</span>'
     :качаются.has(item.id)?'<span class="q-load">Скачиваю…</span>'
-    :item.local||готовые.has(item.id)?`<span class="q-ready">${icon('check')}Готово</span>`
-    :'<span class="q-wait">В очереди</span>';
+    :найденыСубтитры(item)?`<span class="q-ready" title="${escapeHtml(найденыСубтитры(item))}">${icon('check')}${краткоСубтитры(item)}</span>`
+    :'';
   const длина=item.duration?formatTime(item.duration):'';
-  const классы=['queue-item',играет?'playing':'',выбран?'selected':'',item.unavailable?'unavailable':'',unityВыбор&&ui.unitySelectedId===item.id?'unity-selected':''].filter(Boolean).join(' ');
+  const безИсточника=Boolean(!item.unavailable&&!играет&&!выбран&&!смотрим&&!качаются.has(item.id)&&найденыСубтитры(item));
+  const классы=['queue-item',играет?'playing':'',выбран?'selected':'',item.unavailable?'unavailable':''].filter(Boolean).join(' ');
   return `<div class="${классы}" data-id="${escapeHtml(item.id)}"${item.unavailable?' data-unavailable="1"':''}>`
     +`<button type="button" class="queue-pick" title="${подсказкаТрека}">`
-    +(играет?'<span class="q-bars" aria-label="В эфире"><i></i><i></i><i></i></span>':`<span class="q-index">${index+1}</span>`)
+    +(играет?'<span class="q-bars" aria-label="Идёт показ"><i></i><i></i><i></i></span>':`<span class="q-index">${index+1}</span>`)
     +`<span class="q-grip" aria-hidden="true">${icon('grip')}</span>`
     // При наведении поверх превью — кнопка «играть»: сразу видно, что клик включит ролик.
-    +`<span class="queue-art">${item.thumbnail?`<img src="${escapeHtml(item.thumbnail)}" alt="" loading="lazy" decoding="async" onerror="this.remove()">`:icon('note')}${длина?`<span class="q-dur">${длина}</span>`:''}${играет?'':`<span class="q-play">${icon('play')}</span>`}</span>`
-    +`<span class="queue-title"><b translate="no" title="${escapeHtml(item.title)}">${escapeHtml(item.title)}</b><small><span>${escapeHtml(источник(item))}</span><i></i>${метка}</small></span></button>`
-    +`<button type="button" class="remove-item" aria-label="Убрать из очереди" title="Убрать из очереди">${icon('close')}</button></div>`;
+    +`<span class="queue-art">${icon('note')}${item.thumbnail?`<img src="${escapeHtml(item.thumbnail)}" alt="" loading="lazy" decoding="async" onerror="this.remove()">`:''}${длина?`<span class="q-dur">${длина}</span>`:''}${играет?'':`<span class="q-play">${icon('play')}</span>`}</span>`
+    +`<span class="queue-title"><b translate="no" title="${escapeHtml(item.title)}">${escapeHtml(item.title)}</b><small>${безИсточника?'':`<span>${escapeHtml(источник(item))}</span>`}${метка&&!безИсточника?'<i></i>':''}${метка}</small></span></button>`
+    +`<button type="button" class="remove-item" aria-label="Убрать из очереди" title="Убрать из очереди">${icon('close')}</button>${item.id===фокус?панельДорожек(item):''}</div>`;
 }
 // Пустая очередь — приглашение, а не пустота: куда перетащить и что можно вставить.
 function queueEmptyHtml(){
-  return `<div class="queue-empty"><div class="deck-icon">${icon('folder-plus')}</div><div><b>Перетащите видео сюда</b><br><small>или вставьте ссылку выше — ролик, плейлист или аниме-сайт</small></div>`
-    +`<button class="btn" type="button" data-pick-local>Выбрать файлы</button><div class="source-chips"><span>YouTube</span><span>VK Видео</span><span>Rutube</span><span title="Плейлист, альбом или скопированные треки — звук берётся с YouTube">Spotify</span><span>Файлы</span></div></div>`;
+  return `<div class="queue-empty"><div class="deck-icon">${icon('note')}</div><small>Ролики из ссылок и файлов встанут сюда по порядку</small></div>`;
 }
 
-// Часы эфира в шапке тикают раз в секунду, только пока идёт эфир и окно видно.
-function paintLiveClock(){
-  if(!ui.liveSince)return;
-  setText($('#liveClock'),formatTime((Date.now()-ui.liveSince)/1000));
+// ─── Дорожки: звук, субтитры, размер ───────────────────────────────────────────
+// Для выбранного или играющего ролика список дорожек приходит с сервера
+// (GET /api/queue/:id/tracks); тот же ответ говорит, нашлись ли субтитры рядом с файлом.
+const ЯЗЫКИ={ru:['Русский','Русские'],en:['Английский','Английские'],ja:['Японский','Японские'],uk:['Украинский','Украинские'],de:['Немецкий','Немецкие'],fr:['Французский','Французские'],es:['Испанский','Испанские'],zh:['Китайский','Китайские'],ko:['Корейский','Корейские'],it:['Итальянский','Итальянские']};
+const ПСЕВДОНИМЫ={rus:'ru',russian:'ru','ru-ru':'ru',eng:'en',english:'en',jpn:'ja',jap:'ja',ukr:'uk',deu:'de',ger:'de',fra:'fr',fre:'fr',spa:'es',zho:'zh',chi:'zh',kor:'ko',ita:'it'};
+function языкДорожки(lang){const код=String(lang||'').toLowerCase();return ЯЗЫКИ[ПСЕВДОНИМЫ[код]||код.slice(0,2)]||null;}
+// В строке очереди места мало — там короткая подпись; полная («Русские субтитры найдены») — в панели дорожек.
+function краткоСубтитры(item){
+  const внешние=ui.tracks.get(item.id)?.external||[];
+  if(!внешние.length)return '';
+  const язык=языкДорожки(внешние[0].lang);
+  return язык?`Есть ${язык[1].toLowerCase()} субтитры`:'Есть субтитры';
 }
-function scheduleLiveClock(state){
-  const нужно=Boolean(state?.running&&!ui.windowHidden);
-  if(нужно&&!ui.liveClockTimer)ui.liveClockTimer=setInterval(paintLiveClock,1000);
-  else if(!нужно&&ui.liveClockTimer){clearInterval(ui.liveClockTimer);ui.liveClockTimer=null;}
+function найденыСубтитры(item){
+  const внешние=ui.tracks.get(item.id)?.external||[];
+  if(!внешние.length)return '';
+  const язык=языкДорожки(внешние[0].lang);
+  return язык?`${язык[1]} субтитры найдены`:'Субтитры найдены';
 }
+const имяФайла=path=>String(path||'').split(/[\\/]/).pop();
+const тот_же_путь=(a,b)=>String(a||'').replace(/\\/g,'/').toLowerCase()===String(b||'').replace(/\\/g,'/').toLowerCase();
+function названиеДорожки(track,index,запасное){
+  const язык=языкДорожки(track.lang);
+  const части=[язык?язык[0]:track.lang?track.lang.toUpperCase():`${запасное} ${index+1}`,track.title,track.codec?String(track.codec).toUpperCase():''].filter(Boolean);
+  return `${index+1}. ${части.join(' · ')}`;
+}
+function панельДорожек(item){
+  const info=ui.tracks.get(item.id); if(!info)return '';
+  const audio=info.audio||[], встроенные=info.subtitles||[], внешние=info.external||[], выбор=info.subtitle;
+  if(!item.local&&audio.length<2&&!встроенные.length&&!внешние.length&&!выбор)return '';
+  let текущий='off', свой='';
+  if(выбор?.kind==='external'){const i=внешние.findIndex(e=>тот_же_путь(e.path,выбор.path));текущий=i>=0?`ext:${i}`:'own';if(i<0)свой=`<option value="own" selected>Свой файл · ${escapeHtml(имяФайла(выбор.path))}</option>`;}
+  else if(выбор?.kind==='embedded')текущий=`emb:${встроенные.findIndex(t=>t.index===выбор.index)}`;
+  const варианты=[`<option value="off"${текущий==='off'?' selected':''}>Выключены</option>`,
+    ...внешние.map((e,i)=>`<option value="ext:${i}"${текущий===`ext:${i}`?' selected':''}>${escapeHtml(`${e.lang&&языкДорожки(e.lang)?языкДорожки(e.lang)[1]+' · ':''}${e.name}`)}</option>`),
+    ...встроенные.map((t,i)=>`<option value="emb:${i}"${текущий===`emb:${i}`?' selected':''}>${escapeHtml(`Встроенные · ${названиеДорожки(t,i,'Дорожка')}${t.bitmap?' (картинкой)':''}`)}</option>`),свой].join('');
+  const строки=[];
+  if(audio.length>1)строки.push(`<label class="trk"><span>Звук</span><select data-trk="audio" aria-label="Звуковая дорожка">${audio.map((t,i)=>`<option value="${i}"${i===(info.audioTrack||0)?' selected':''}>${escapeHtml(названиеДорожки(t,i,'Дорожка'))}</option>`).join('')}</select></label>`);
+  if(встроенные.length||внешние.length||выбор||item.local)строки.push(`<label class="trk"><span>Субтитры</span><select data-trk="sub" aria-label="Субтитры">${варианты}</select></label>`);
+  if(выбор)строки.push(`<div class="trk"><span>Размер</span><div class="seg" role="radiogroup" aria-label="Размер субтитров">${[['small','Мелкие'],['normal','Обычные'],['large','Крупные']].map(([v,t])=>`<button type="button" role="radio" aria-checked="${v===(info.subStyle||'normal')}" data-substyle="${v}">${t}</button>`).join('')}</div></div>`);
+  const найдено=найденыСубтитры(item);
+  if(найдено&&!выбор)строки.push(`<p class="trk-note found">${icon('check')}<span>${найдено}</span><button type="button" class="link" data-trk-on="ext:0">Включить</button></p>`);
+  else if(найдено&&выбор?.kind==='external')строки.push(`<p class="trk-note found">${icon('check')}<span>${найдено}</span><em>включены</em></p>`);
+  else if(!найдено&&!встроенные.length&&!выбор&&item.local)строки.push(`<p class="trk-note">Перетащите .srt, .ass или .vtt на ролик — субтитры привяжутся к нему.</p>`);
+  return строки.length?`<div class="track-card">${строки.join('')}</div>`:'';
+}
+function фокусДорожек(state){return state.running&&state.activeKind==='queue'?state.currentId:(ui.selectedId||'');}
+async function загрузитьДорожки(id){
+  try{ui.tracks.set(id,await api(`/api/queue/${encodeURIComponent(id)}/tracks`));}
+  catch{ui.tracks.set(id,{audio:[],subtitles:[],external:[]});}
+  ui.tracksVersion++;
+}
+// Сначала выбранный ролик, потом остальные файлы по одному: ffprobe тяжёл, а «найдены субтитры» нужно видеть у всех.
+async function подтянутьДорожки(state,фокус){
+  const есть=new Set(state.queue.map(item=>item.id));
+  for(const id of [...ui.tracks.keys()])if(!есть.has(id)){ui.tracks.delete(id);ui.tracksVersion++;}
+  if(ui.tracksFocus!==фокус){ui.tracksFocus=фокус;if(фокус&&ui.tracks.has(фокус)&&!ui.tracksBusy){ui.tracks.delete(фокус);}}
+  if(ui.tracksBusy)return;
+  const нужные=[фокус,...state.queue.filter(item=>item.local&&!item.unavailable).map(item=>item.id)].filter((id,i,all)=>id&&all.indexOf(id)===i&&есть.has(id)&&!ui.tracks.has(id)).slice(0,24);
+  if(!нужные.length)return;
+  ui.tracksBusy=true;
+  try{for(const id of нужные){if(!ui.status?.queue.some(item=>item.id===id))continue;await загрузитьДорожки(id);if(ui.status)render(ui.status);}}
+  finally{ui.tracksBusy=false;}
+}
+async function отправитьДорожки(id,тело,сообщение){
+  try{
+    ui.tracks.set(id,await api(`/api/queue/${encodeURIComponent(id)}/tracks`,{method:'POST',body:JSON.stringify(тело)}));
+    ui.tracksVersion++; if(ui.status)render(ui.status); toast(сообщение);
+  }catch(error){toast(error.message,true);if(ui.status){ui.tracksVersion++;render(ui.status);}}
+}
+async function привязатьСубтитры(path,цель){
+  const state=ui.status, id=(state?.queue||[]).some(item=>item.id===цель)?цель:фокусДорожек(state||{queue:[]});
+  if(!id)return toast('Сначала выберите ролик в очереди, потом бросьте субтитры на него',true);
+  ui.selectedId=state?.running?ui.selectedId:id;
+  await отправитьДорожки(id,{subtitle:{kind:'external',path}},`Субтитры подключены: ${имяФайла(path)}`);
+}
+$('#queueList').addEventListener('change',event=>{
+  const select=event.target.closest('select[data-trk]'); if(!select)return;
+  const id=select.closest('.queue-item')?.dataset.id, info=ui.tracks.get(id); if(!id||!info)return;
+  if(select.dataset.trk==='audio')return отправитьДорожки(id,{audioTrack:Number(select.value)},'Звук переключён');
+  const value=select.value;
+  if(value==='own')return;
+  const subtitle=value==='off'?null:value.startsWith('ext:')?{kind:'external',path:info.external[Number(value.slice(4))]?.path}:{kind:'embedded',index:Number(value.slice(4))};
+  отправитьДорожки(id,{subtitle},value==='off'?'Субтитры выключены':'Субтитры включены');
+});
+// Файл субтитров, брошенный на ролик, привязывается именно к нему: запоминаем, над чем он завис.
+addEventListener('dragover',event=>{
+  if(![...(event.dataTransfer?.types||[])].includes('Files'))return;
+  const строка=event.target.closest?.('.queue-item'), id=строка?.dataset.id||'';
+  if(id!==ui.dropTargetId){$$('.queue-item.drop-target').forEach(node=>node.classList.remove('drop-target'));ui.dropTargetId=id;строка?.classList.add('drop-target');}
+  $('#queueList').classList.add('dropping');
+},true);
+for(const имя of ['drop','dragend'])addEventListener(имя,()=>{$('#queueList').classList.remove('dropping');setTimeout(()=>$$('.queue-item.drop-target').forEach(node=>node.classList.remove('drop-target')),400);},true);
+addEventListener('dragleave',event=>{if(!event.relatedTarget)$('#queueList').classList.remove('dropping');},true);
+
+// ─── Пустой экран ──────────────────────────────────────────────────────────────
+$('#heroForm').addEventListener('submit',event=>{event.preventDefault();добавитьПоАдресу($('#heroUrl'),event.submitter);});
+$('#tileFile').addEventListener('click',()=>{window.location.href='vrcast://pick-media';});
+$('#tileScreen').addEventListener('click',()=>chooseSource('screen'));
+$('#untrustedClose').addEventListener('click',()=>{ui.untrustedClosed=true;положить('untrustedHint','1');if(ui.status)paintStage(ui.status);});
+// Ссылку можно просто вставить: Ctrl+V в любом месте окна, кроме полей ввода.
+document.addEventListener('paste',event=>{
+  if(event.target.closest?.('input,textarea,select,[contenteditable]'))return;
+  const текст=(event.clipboardData?.getData('text')||'').trim();
+  if(/^https?:\/\/\S+$/i.test(текст)){event.preventDefault();$('#mediaUrl').value=текст;добавитьПоАдресу($('#mediaUrl'),$('#addButton'));}
+});
 
 // Метки на кадре: красное «ЭФИР» — то, что видят в VRChat; жёлтое
 // «ПРЕДПРОСМОТР» — источник, который ещё не в эфире.
@@ -658,38 +732,56 @@ $('#testTunnels').addEventListener('click',async()=>{try{render(await api('/api/
 // Карты мимо VPN с интернетом — выбор; VPN и карты без сети (VirtualBox,
 // Hyper-V, WSL) видны серыми, выбрать их нельзя. Выбор помнится по имени карты.
 const картаЖива=к=>к.online&&!к.vpn;
-function paintAdapters(state){
+function paintAdapters(state,force=false){
   const select=$('#remoteAdapter'), выбрана=state.network?.chosen||'', имя=state.config.remoteBindName||'';
   const карты=(state.network?.adapters||[]).map(к=>({name:к.name,address:к.address,vpn:к.vpn,online:к.online||к.address===выбрана}))
     .sort((a,b)=>картаЖива(b)-картаЖива(a));
-  const подпись=JSON.stringify([карты,выбрана,имя]);
-  if(select.dataset.sig===подпись||document.activeElement===select)return;
+  const auto=state.config.routeAuto, bound=карты.find(к=>к.address===state.network?.bound);
+  setText($('#adapterHint'),auto?(bound?`Авто · через ${bound.name}`:'Авто · при сбое попробует напрямую, мимо VPN')
+    :имя?(выбрана?'Свой сервер и туннели через выбранную карту':'Карта отключена · как в системе'):'Только системный маршрут, включая VPN');
+  const подпись=JSON.stringify([карты,выбрана,имя,auto]);
+  if(!force&&(select.dataset.sig===подпись||document.activeElement===select||ui.savingAdapter))return;
   select.dataset.sig=подпись;
   const пропала=имя&&!выбрана;
-  select.innerHTML=`<option value="">Как в системе</option>`+карты.map(к=>`<option value="${escapeHtml(к.address)}"${картаЖива(к)?'':' disabled'}>${escapeHtml(к.name)} · ${escapeHtml(к.address)}${к.vpn?' · VPN':!к.online?' · без интернета':''}</option>`).join('')
+  select.innerHTML=`<option value="__auto">Авто</option><option value="">Как в системе</option>`+карты.map(к=>`<option value="${escapeHtml(к.address)}"${картаЖива(к)?'':' disabled'}>${escapeHtml(к.name)} · ${escapeHtml(к.address)}${к.vpn?' · VPN':!к.online?' · без интернета':''}</option>`).join('')
     +(пропала?`<option value="__gone" disabled>${escapeHtml(имя)} · сейчас не подключена</option>`:'');
-  select.value=выбрана||(пропала?'__gone':'');
+  select.value=выбрана||(пропала?'__gone':auto?'__auto':'');
 }
-$('#remoteAdapter').addEventListener('change',async event=>{
-  try{render(await api('/api/config',{method:'POST',body:JSON.stringify({remoteBindAddress:event.target.value})}));toast(event.target.value?'Поток пойдёт через выбранную карту':'Поток пойдёт как решит система');}
+$('#remoteAdapter').addEventListener('blur',()=>{if(ui.status)paintAdapters(ui.status);});
+$('#remoteAdapter').addEventListener('change',event=>saveAdapter(event.target.value));
+async function saveAdapter(value,message){
+  if(ui.savingAdapter)return;
+  ui.savingAdapter=true;
+  $('#goLive').disabled=true;
+  $('#remoteAdapter').disabled=true;
+  try{
+    const state=await api('/api/config',{method:'POST',body:JSON.stringify({remoteBindAddress:value})});
+    render(state);
+    if(value&&value!=='__auto'&&state.network?.chosen!==value)return toast('Карта недоступна. Проверьте подключение.',true);
+    toast(message||(value==='__auto'?'Автовыбор маршрута включён':value?'Поток пойдёт через выбранную карту':'Поток пойдёт как решит система'));
+  }
   catch(error){toast(error.message,true);}
-});
+  finally{
+    ui.savingAdapter=false;
+    $('#remoteAdapter').disabled=false;
+    // При отказе подпись списка не меняется, а пользователь уже сменил выбор.
+    if(ui.status){paintAdapters(ui.status,true);render(ui.status);}
+  }
+}
 // «Через VPN» — кнопка в одно касание: выбирает карту с интернетом мимо VPN
 // (самую быструю по отклику). Нет такой — открываем выбор карты.
 async function кМимоVpn(){
   const карта=(ui.status?.network?.adapters||[]).filter(картаЖива).sort((a,b)=>(a.rttMs||1e9)-(b.rttMs||1e9))[0];
   if(!карта){
     открытьНастройки('setNet');
+    $('#serverAdvanced').open=true;
     const select=$('#remoteAdapter');
     select.classList.remove('flash'); void select.offsetWidth; select.classList.add('flash');
     select.focus();
     return toast('Не нашёл карту с интернетом мимо VPN — выберите вручную',true);
   }
-  try{render(await api('/api/config',{method:'POST',body:JSON.stringify({remoteBindAddress:карта.address})}));toast(`Поток и ссылки пойдут мимо VPN — через «${карта.name}»`);}
-  catch(error){toast(error.message,true);}
+  await saveAdapter(карта.address,`Поток и ссылки пойдут мимо VPN — через «${карта.name}»`);
 }
-$('#netInfo').addEventListener('click',()=>{ if($('#netInfo').classList.contains('warn'))кМимоVpn(); });
-$('#netInfo').addEventListener('keydown',event=>{ if((event.key==='Enter'||event.key===' ')&&$('#netInfo').classList.contains('warn')){ event.preventDefault(); кМимоVpn(); } });
 function paintServerSpeed(state){
   const замер=state.performance?.remoteSpeedTest, кбит=Number(state.performance?.remoteCapacityKbps)||0, кнопка=$('#serverSpeedTest');
   кнопка.disabled=Boolean(замер?.running||state.running||!state.config.activeServerId);
@@ -701,44 +793,58 @@ function paintServerSpeed(state){
     :'Ещё не мерили');
 }
 $('#serverSpeedTest').addEventListener('click',async()=>{try{render(await api('/api/servers/speedtest',{method:'POST'}));}catch(error){toast(error.message,true);}});
-function paintNetInfo(state){
-  const наружу=state.config.outputMode!=='local', perf=state.performance||{};
-  const мбит=state.config.outputMode==='remote'?Number(perf.remoteCapacityKbps)/1000:Number(state.tunnel?.metrics?.throughputMbps)||0;
-  // «Через VPN» — только если так и есть: при правиле DIRECT поток идёт мимо,
-  // хотя адаптер VPN в системе остаётся.
-  const маршрут=state.network?.route||'';
-  const vpn=наружу&&маршрут!=='direct'?state.network?.vpn:'';
-  const части=[];
-  const замер=perf.remoteSpeedTest;
-  if(замер?.running)части.push('меряю канал…');
-  else if(наружу&&мбит>0)части.push(`канал ~${мбит.toLocaleString('ru-RU',{maximumFractionDigits:1})} Мбит/с`);
-  // Про VPN пишем только когда поток реально идёт через него.
-  if(маршрут==='vpn'&&vpn)части.push(`через VPN (${vpn})`);
-  setHidden($('#netInfo'),!части.length); setHidden($('#netSep'),!части.length);
-  setText($('#netInfo'),части.length?части.join(' · '):'');
-  $('#netInfo').classList.toggle('warn',маршрут==='vpn');
-  $('#netInfo').tabIndex=маршрут==='vpn'?0:-1;
-  $('#netInfo').setAttribute('role',маршрут==='vpn'?'button':'status');
-  paintServerSpeed(state);
-  setTitle($('#netInfo'),маршрут==='vpn'?`Поток идёт через VPN «${vpn}» и упирается в его скорость. Нажмите, чтобы выбрать сетевую карту мимо VPN.`:маршрут==='direct'?'Поток идёт напрямую: правило VPN пускает его мимо прокси':vpn?`Включён VPN «${vpn}». Как идёт поток, узнать не удалось — если лагает, добавьте правило DIRECT для ffmpeg.exe.`:'Сколько реально проходит до зрителей');
-}
-
-function paintMonitorTags(state){
-  const кадр=$('#monitor'), метка=$('#monitorTag'), подпись=$('#monitorBadge');
-  let текст='', класс='', пояснение='Нет эфира';
-  if(!$('#firstRun').hidden){ setHidden(метка,true); setHidden(подпись,true); return; }
+function paintNetInfo(state){ paintServerSpeed(state); }
+// Одна метка на кадре: первая из настоящих проблем. Цвет — по серьёзности,
+// нажатие — только там, где есть что сделать сразу (VPN → обход).
+function paintHealth(state,{streamReady,streamStalled,тяжело,perf,q,events,remote}){
+  const chip=$('#healthChip');
+  let проблема=null;
   if(state.running){
-    // Без меток на кадре: «идёт эфир» уже говорят строка статуса с часами и
-    // кнопка «Остановить эфир». Подпись — только если в эфире не то, что открыто.
-    пояснение=ui.source!==(state.activeKind==='screen'?'screen':'queue')?`В эфире ${state.activeKind==='screen'?'экран':'видео'}`:'';
-  } else if(кадр.classList.contains('source-preview')||кадр.classList.contains('window-paused')){
-    текст='ПРЕДПРОСМОТР'; класс='cue'; пояснение=ui.captureBadge||'Эфир не запущен';
-  } else if(ui.localPreviewId){
-    текст='ПРОСМОТР'; класс='plain'; пояснение='Только у вас — в эфир не идёт';
+    const наружу=state.config.outputMode!=='local', маршрут=state.network?.route||'', vpn=наружу&&маршрут==='vpn'?state.network?.vpn:'';
+    const ratio=Number(perf.realtimeRatio||0), туннельМбит=Number(state.tunnel?.metrics?.throughputMbps)||0;
+    const congested=events.some(e=>e.kind==='remote-congestion'&&Date.now()-e.at<15000);
+    const хвост=Number(perf.remoteBacklogSec)||0;
+    const remoteMode=state.config.outputMode==='remote';
+    if(streamStalled)проблема=['bad','Не успевает — снизьте качество'];
+    else if(remoteMode&&remote.configured&&remote.reachable===false)проблема=['bad','Сервер не отвечает'];
+    else if(remoteMode&&remote.channelRejected)проблема=['bad','Сервер принимает только постоянную ссылку'];
+    else if(state.config.outputMode==='tunnel'&&state.tunnel?.serves===false)проблема=['bad',state.tunnel.error||'Ссылка не отдаёт поток'];
+    else if(тяжело)проблема=['bad','Видеокарта не кодирует — поставьте 720p и 30 кадров'];
+    else if(congested)проблема=['warn','Свой сервер не успевал — битрейт снижен автоматически'];
+    else if(хвост>=1)проблема=['warn',`Свой сервер отстаёт на ${хвост.toFixed(1).replace('.',',')} с`];
+    else if(state.config.outputMode==='tunnel'&&туннельМбит>0&&туннельМбит<1.2)проблема=['warn',`Туннель медленный (~${туннельМбит.toLocaleString('ru-RU')} Мбит/с) — нужен свой сервер`];
+    else if(vpn)проблема=['warn',`Поток идёт через VPN (${vpn}) — нажмите, чтобы обойти`,'vpn'];
+    else if(streamReady&&ratio&&ratio<0.97)проблема=['warn',`Отстаёт на ${Math.round((1-ratio)*100)}%`];
+    else if(state.playback?.buffering)проблема=['warn','Загружаю видео'];
+    else if(!streamReady)проблема=['warn','Запускаю показ'];
+    if(проблема){
+      const подробно=[`Фризов ${q.freezes||0} на ${q.freezeSeconds||0} с всего`,events.length?`Последнее: ${events[events.length-1].detail}`:''].filter(Boolean).join('\n');
+      setTitle(chip,`${проблема[1]}\n${подробно}`);
+    }
   }
-  setHidden(метка,!текст); setHidden(подпись,!пояснение);
+  setHidden(chip,!проблема);
+  if(!проблема)return;
+  setClass(chip,`tag-chip soft health-chip ${проблема[0]}${проблема[2]?' action':''}`);
+  chip.dataset.fix=проблема[2]||'';
+  setText($('#healthChipText'),проблема[1]);
+}
+$('#healthChip').addEventListener('click',()=>{ if($('#healthChip').dataset.fix==='vpn')кМимоVpn(); });
+
+// Метка на кадре — только там, где без неё легко ошибиться: что на экране не то,
+// что видят в VRChat. «Идёт показ» кадр говорит рамкой, «Показ не идёт» — пустотой.
+function paintMonitorTags(state){
+  const кадр=$('#monitor'), метка=$('#monitorTag');
+  let текст='', класс='';
+  if(!$('#firstRun').hidden){ setHidden(метка,true); return; }
+  if(state.running){
+    if(ui.source!==(state.activeKind==='screen'?'screen':'queue')){ текст=`В эфире ${state.activeKind==='screen'?'экран':'видео'}`; класс='plain'; }
+  } else if(кадр.classList.contains('source-preview')||кадр.classList.contains('window-paused')){
+    текст='Не в показе'; класс='cue';
+  } else if(ui.localPreviewId){
+    текст='Только у вас'; класс='plain';
+  }
+  setHidden(метка,!текст);
   if(текст){ setText(метка,текст); setClass(метка,`tag-chip ${класс}`); }
-  setText(подпись,пояснение);
 }
 
 // Кнопка под настройками экрана: начать эфир, переключить его на экран или
@@ -747,11 +853,12 @@ function paintMonitorTags(state){
 // а запасная HLS-ссылка работает и без MediaMTX. Ждать надо туннель и свой сервер.
 const ссылкаНеГотова=state=>state.config?.outputMode!=='local'&&!state.delivery?.ready;
 function paintApply(state){
+  // Старт — одна главная кнопка в панели над кадром. Здесь только «применить»:
+  // она появляется, пока экран уже в показе и настройки источника поменялись.
   const экранВЭфире=state.running&&state.activeKind==='screen';
-  setText($('#applyCapture'),экранВЭфире?'Применить в эфире':state.running?'Вещать экран':'Показать в эфире');
-  setDisabled($('#applyCapture'),(экранВЭфире&&!ui.captureDirty)||(!state.running&&ссылкаНеГотова(state)));
-  const [вид,текст]=экранВЭфире?(ui.captureDirty?['dirty','Изменения ещё не в эфире']:['live','Экран в эфире — изменения применятся по кнопке'])
-    :state.running?['','Сейчас в эфире видео — эфир не прервётся']:['','Эфир не запущен — кнопка его начнёт'];
+  setHidden($('#panelApply'),!экранВЭфире);
+  setDisabled($('#applyCapture'),!ui.captureDirty||ui.startRequest||ui.stopping);
+  const [вид,текст]=ui.captureDirty?['dirty','Изменения ещё не в показе']:['live','Экран в показе — изменения применятся по кнопке'];
   setClass($('#applyHint'),`apply-hint ${вид}`); setText($('#applyHintText'),текст);
 }
 
@@ -759,8 +866,12 @@ function paintApply(state){
 function paintStage(state){
   const первый=ui.source==='queue'&&!state.running&&!ui.localPreviewId&&!state.queue.length;
   setHidden($('#firstRun'),!первый); $('#monitor').classList.toggle('first',первый);
-  setHidden($('#playerUi'),ui.source!=='queue'||первый);
-  setHidden($('#hintDeck'),!первый);
+  // Панель плеера нужна, только когда есть что крутить: идёт видео или открыт
+  // локальный просмотр. Без этого — ряд нулей и неактивных кнопок.
+  const транспорт=ui.source==='queue'&&!первый&&((state.running&&state.activeKind==='queue')||Boolean(ui.localPreviewId&&!state.running));
+  setHidden($('#playerUi'),!транспорт);
+  $('#queuePanel').classList.toggle('first-empty',первый);
+  setHidden($('#hintDeck'),!первый||ui.untrustedClosed);
   setHidden($('#screenDeck'),ui.source!=='screen');
   if(ui.source==='screen'){
     const режим=$('#captureMode').value;
@@ -775,100 +886,37 @@ function render(state) {
   // Любая отрисовка не из опроса (ответ на нажатие) сбрасывает сравнение:
   // следующий опрос обязан перерисовать, даже если совпал с прошлым опросом.
   ui.lastPollText='';
-  ui.status=state; ui.progressAt=Date.now(); paintPairedList(); синхронТемы(state.config?.theme); const ready=state.tools.ffmpeg&&state.tools.ytdlp;
+  ui.status=state; ui.progressAt=Date.now(); paintPairedList(); синхронТемы(state.config?.theme); const ready=state.tools.ffmpeg;
   if(ui.seekPending&&!state.playback?.busy&&Number(state.playback?.revision)>=ui.seekRevision)ui.seekPending=false;
   const streamReady=Boolean(state.stream?.ready), streamStalled=state.stream?.state==='stalled';
   // Связь с ядром пропала — старое «В эфире»/«Готово» было бы враньём.
   const нетСвязи=ui.pollFails>=2;
-  const вид=нетСвязи||state.disk?.low||streamStalled?'error':state.running?'live':ready?'ready':'';
-  setClass($('#stateDot'),`state-dot ${вид}`);
-  setClass($('#statusPill'),`status-pill ${вид}`);
-  // Таймер эфира: сколько уже вещаем. Считаем от момента, когда окно увидело
-  // запуск, — точности до секунды тут достаточно.
-  if(state.running&&!ui.liveSince)ui.liveSince=Date.now();
-  if(!state.running)ui.liveSince=0;
-  setHidden($('#liveClock'),!(state.running&&!нетСвязи));
-  paintLiveClock();
-  // Раньше при любом недостающем инструменте писалось «Нужен FFmpeg» — даже
-  // когда FFmpeg на месте, а не хватает yt-dlp, и пока всё это само качается.
   const качаюИнструменты=Object.values(state.toolDownloads||{}).some(item=>item.state==='work');
-  setText($('#systemState'),нетСвязи?'Нет связи':state.disk?.low?`Мало места на диске · ${Math.max(0,Math.round(state.disk.freeMb/1024*10)/10)} ГБ`:state.playback?.buffering?'Загружаю видео':streamStalled?'Не успевает':state.running&&streamReady?'В эфире':state.running?'Запускаю…':streamReady?'Готово':ready?'Готов к эфиру':качаюИнструменты?'Докачиваю инструменты':!state.tools.ffmpeg?'Нужен FFmpeg':'Нужен yt-dlp');
-  const tunnelMode=state.config.outputMode==='tunnel', tunnelReady=tunnelMode&&state.tunnel?.ready, tunnelStarting=tunnelMode&&state.tunnel?.state==='starting';
-  const tunnelServes=tunnelMode&&state.tunnel?.serves===true, tunnelVerifying=tunnelMode&&state.tunnel?.verifying, tunnelBroken=tunnelMode&&state.tunnel?.serves===false;
-  const unityMode=$('#playerMode').value==='unity', unity=state.compatibility?.unity||{};
-  if(!ui.unitySelectedId||!state.queue.some(item=>item.id===ui.unitySelectedId))ui.unitySelectedId=unity.queue?.itemId||state.currentId||state.queue[0]?.id||'';
-  const storedUnitySource=ui.source==='screen'?unity.capture||{}:unity.queue||{};
-  // «Выбран другой трек» — только если какой-то трек уже собран. Раньше это
-  // писалось при первом же входе в режим Unity, когда не собрано ничего.
-  const unitySource=ui.source==='queue'&&ui.unitySelectedId&&storedUnitySource.itemId&&storedUnitySource.itemId!==ui.unitySelectedId
-    ?{...storedUnitySource,available:false,url:'',stale:true}:storedUnitySource;
-  let shownUrl='', hint='', linkText='', linkGood=false, linkError=false;
-  if(unityMode){shownUrl=unitySource.available?unitySource.url:'';hint=unitySource.scope==='local'&&tunnelMode?'Эта ссылка работает только у вас. Друзьям — плеер AVPro.':ui.source==='screen'?'Unity получит готовую запись, а не прямой эфир.':unitySource.stale?'Трек изменился — подготовьте заново.':'Unity играет один трек — выберите его в списке.';linkText=unitySource.available?(ui.source==='screen'?'Клип готов':'Трек готов'):unitySource.state==='building'||unitySource.state==='recording'||unitySource.state==='finalizing'?'Готовлю файл…':'Файл не готов';linkGood=Boolean(unitySource.available);linkError=unitySource.state==='error';}
-  else if(state.config.outputMode==='remote'){
-    const remote=state.rtsp?.remote||{};
+  // Шапка молчит, пока всё в порядке: «Готово» и «Идёт показ» уже говорят кнопка,
+  // рамка кадра и пилюля доставки. Здесь — только то, из-за чего показ не пойдёт.
+  const проблемаШапки=нетСвязи?'Нет связи':state.disk?.low?`Мало места на диске · ${Math.max(0,Math.round(state.disk.freeMb/1024*10)/10)} ГБ`
+    :!ready&&!качаюИнструменты?'Нужен FFmpeg':'';
+  setHidden($('#statusPill'),!проблемаШапки); setClass($('#statusPill'),'status-pill error'); setClass($('#stateDot'),'state-dot error');
+  setText($('#systemState'),проблемаШапки); setTitle($('#statusPill'),проблемаШапки); $('#statusPill').setAttribute('aria-label',проблемаШапки||'');
+  const tunnelMode=state.config.outputMode==='tunnel', tunnelReady=tunnelMode&&state.tunnel?.ready;
+  const tunnelBroken=tunnelMode&&state.tunnel?.serves===false;
+  const remote=state.rtsp?.remote||{};
+  let shownUrl='', linkError=false;
+  if(state.config.outputMode==='remote'){
     shownUrl=remote.configured?remote.url:'';
-    hint=remote.channelRejected?'Сервер принимает только постоянную ссылку: «···» у сервера → «Постоянная ссылка».'
-      :remote.reachable===false?'Сервер не отвечает. Проверьте, что машина включена.':'';
-    // «Подключаюсь…» — только когда эфир реально идёт и ждём канал. Просто
-    // выбрали живой сервер и не вещаем — это «Сервер на связи», а не вечное
-    // подключение. Не отвечает — честная ошибка, а не зелёная лампа.
-    linkText=!remote.configured?'Выберите сервер'
-      :remote.reachable===false?'Сервер не отвечает'
-      :remote.channelRejected?'Нужна постоянная ссылка'
-      :remote.live?'Через ваш сервер'
-      :state.running?'Подключаюсь…'
-      // «На связи» — только когда проверка действительно ответила; пока ответа
-      // нет, раньше здесь тоже писалось «на связи», даже для мёртвого адреса.
-      :remote.reachable===true?'Сервер на связи':'Проверяю сервер…';
-    linkGood=Boolean(remote.live);
     linkError=Boolean(remote.configured&&(remote.reachable===false||remote.channelRejected||(!remote.live&&state.running)));
   }
   else {
-    // «Готово» теперь означает, что канал реально отвечает плееру, а не что
-    // запущен процесс: раньше надпись загоралась за секунды до того, как
-    // ссылку можно было вставить, и в VRChat она молча не открывалась.
-    const rtspLive=!tunnelMode&&Boolean(state.linkReady);
     shownUrl=tunnelReady?state.tunnel.url:tunnelMode?'':state.playbackUrl;
-    hint=rtspLive?'':'В мире выберите плеер AVPro и разрешите Untrusted URLs.';
-    // Бесплатный туннель не тянет тяжёлый поток — это и есть причина рывков у друзей.
-    if(tunnelMode){const heavy=ui.source==='screen'?(state.config.quality==='1080p'||Number(state.config.fps)>30):(state.config.mediaQuality==='1080p'||Number(state.config.mediaFps)>30);
-      if(heavy&&!(Number(state.tunnel?.metrics?.throughputMbps)>=7.7))hint+=' Этот туннель медленный — эфир пойдёт в 720p и 30 кадров.';
-      // Адрес выдаётся на один сеанс. Кто вставил его раньше — смотрит, а кто
-      // зайдёт после перезапуска, получит нерабочую ссылку и будет думать,
-      // что сломалась программа. Про это надо предупреждать заранее.
-      hint+=' Адрес сменится при следующем запуске.';}
-    // Если ссылка проверена и не отдаёт поток (Pinggy-заглушка, блок сети) —
-    // показываем причину прямо здесь, а не ложное «готово».
-    if(tunnelBroken&&state.tunnel?.error)hint=state.tunnel.error;
-    linkText=streamStalled?'Поток отстаёт'
-      :rtspLive?'Готово'
-      :tunnelBroken?'Ссылка не отдаёт поток'
-      :tunnelServes?`Готово · ${state.tunnel.provider}`
-      :tunnelVerifying?`Проверяю ссылку · ${state.tunnel.provider||''}`
-      :tunnelStarting?'Получаю ссылку…'
-      :'Канал поднимается…';
-    linkGood=(tunnelMode?tunnelServes:rtspLive);
     linkError=streamStalled||state.tunnel?.state==='error'||tunnelBroken;
   }
-  setText($('#playbackUrl'),shownUrl||(linkError?'Ссылка пока недоступна':'Подготовка ссылки…')); setText($('#trustHint'),hint);
+  paintLinkChanged(state,tunnelMode&&tunnelReady?shownUrl:'');
+  setText($('#playbackUrl'),shownUrl||(linkError?'Ссылка пока недоступна':'Подготовка ссылки…'));
   paintNetInfo(state); paintAdapters(state); paintTunnelSpeeds(state);
   document.documentElement.classList.toggle('on-air',Boolean(state.running));
+  обновитьЭффекты();
   setDisabled($('#copyUrl'),!shownUrl);
-  const linkState=$('#linkState'); setClass(linkState,`link-state ${linkGood?'public':linkError?'error':''}`); setText(linkState.querySelector('span'),linkText);
-  // Транспорт имеет смысл только для RTSP-ссылки
-  setHidden($('#unityTools'),!unityMode);
-  if(unityMode){
-    const storedQueueTask=unity.queue||{}, queueTask=ui.unitySelectedId&&storedQueueTask.itemId&&storedQueueTask.itemId!==ui.unitySelectedId?{...storedQueueTask,available:false,stale:true}:storedQueueTask, captureTask=unity.capture||{}, task=ui.source==='screen'?captureTask:queueTask;
-    const progress=ui.source==='screen'?(task.state==='ready'?1:task.state==='recording'||task.state==='finalizing'?Math.min(.95,(Number(task.elapsed)||0)/60):0):Number(task.progress)||0;
-    setText($('#unityTaskText'),task.stale?'Выбран другой трек — подготовьте его':task.message||(ui.source==='screen'?'Запись ещё не создана':'Трек ещё не подготовлен'));
-    setText($('#unityTaskPercent'),task.state==='recording'?formatTime(task.elapsed):task.state==='finalizing'?'…':`${Math.round(progress*100)}%`);
-    const ширина=`${Math.round(progress*100)}%`; if($('#unityTaskBar').style.width!==ширина)$('#unityTaskBar').style.width=ширина;
-    setHidden($('#prepareUnityQueue'),ui.source!=='queue'); setDisabled($('#prepareUnityQueue'),queueTask.state==='building'||state.running||!state.queue.length);
-    setText($('#prepareUnityQueue'),queueTask.state==='building'?'Подготовка трека…':queueTask.available&&!queueTask.stale?'Подготовить этот трек заново':'Подготовить выбранный трек');
-    setHidden($('#recordUnityCapture'),ui.source!=='screen'); setDisabled($('#recordUnityCapture'),captureTask.state==='finalizing'||(captureTask.state!=='recording'&&state.activeKind!=='screen'));
-    setText($('#recordUnityCapture'),captureTask.state==='recording'?'Завершить запись и создать MP4':captureTask.state==='finalizing'?'Завершаю MP4…':'Записать Unity-клип из эфира');
-  }
-  setText($('#appVersion'),state.appVersion||'');
+  paintDelivery(state); paintParserWarn(state);
   const update=state.update||{};
   const качается=Object.values(state.toolDownloads||{}).find(item=>item.state==='work');
   setHidden($('#toolProgress'),!качается);
@@ -885,94 +933,29 @@ function render(state) {
   setHidden($('#updateButton'),!update.available);
   if(update.available)setText($('#updateButton'),update.installing?(update.ready?`Устанавливаю ${update.version}…`:`Скачиваю ${update.version} — ${Number(update.percent)||0}%`):`Обновить до ${update.version}`);
   setDisabled($('#updateButton'),Boolean(update.installing));
-  setText($('#encoderLabel'),state.performance?.encoder||'неизвестно');
   const реж=state.performance?.encoderMode||'auto', гпу=state.performance?.gpuLabel||'';
   setText($('#encoderNote'),
     реж==='cpu'?'Процессор: нагрузка выше, видеокарта свободна для игры'
-    :реж==='gpu'?(гпу?`Сейчас: ${гпу}`:'Видеокарты не нашлось — считает процессор')
     :(гпу?`Сейчас: ${гпу}`:'Видеокарты не нашлось — считает процессор'));
   const слабый=state.performance&&state.performance.hardware===false;
-  const тяжело=слабый&&(ui.source==='screen'?(state.config.quality==='1080p'||Number(state.config.fps)>30):(state.config.mediaQuality==='1080p'||Number(state.config.mediaFps)>30));
-  const ratio=Number(state.performance?.realtimeRatio||0);
+  const profile=state.running?state.performance?.outputProfile:state.performance?.desiredProfile;
+  const тяжело=слабый&&(profile?.quality==='1080p'||Number(profile?.fps)>30);
   const perf=state.performance||{}, q=perf.quality||{}, events=perf.events||[];
-  // liveLatencySec — дрейф внутренних часов кодировщика, а не задержка у
-  // зрителя. Для туннеля показываем измеренный через внешний URL возраст края.
-  const drift=Number(perf.liveLatencySec||0);
-  const audienceLatency=Number(state.tunnel?.metrics?.audienceLatencySec);
-  const hasAudienceLatency=state.config.outputMode==='tunnel'&&Number.isFinite(audienceLatency)&&audienceLatency>=0;
-  // У зрителя — диапазон: от края плейлиста до его начала (плеер VRChat
-  // на Windows часто стартует ближе к началу окна).
-  const задержкаДо=Number(state.tunnel?.metrics?.audienceLatencyMaxSec);
-  const задержкаТекст=`${Math.round(audienceLatency)}–${Math.round(Number.isFinite(задержкаДо)?задержкаДо:audienceLatency)} с`;
-  const congested=events.some(e=>e.kind==='remote-congestion'&&Date.now()-e.at<15000);
-  let health=тяжело?'видеокарта не кодирует — поставьте 720p и 30 кадров':streamReady?(ratio&&ratio<0.97?`отстаёт на ${Math.round((1-ratio)*100)}%`:'идёт вовремя'):streamStalled?'не успевает — снизьте качество':'набирает буфер';
-  // Бесплатный туннель на 0,5–1 Мбит/с поток не тянет, как ни настраивай, —
-  // говорим об этом прямо, а не «набирает буфер».
-  const туннельМбит=Number(state.tunnel?.metrics?.throughputMbps)||0;
-  const туннельМедленный=state.config.outputMode==='tunnel'&&туннельМбит>0&&туннельМбит<1.2;
-  if(туннельМедленный)health=`туннель медленный (~${туннельМбит.toLocaleString('ru-RU')} Мбит/с) — у зрителей будут паузы, нужен свой сервер`;
-  else if(congested)health='свой сервер не успевал — битрейт снижен автоматически';
-  // Хвост до своего сервера — это задержка, которую видит зритель в VRChat.
-  // Раньше здесь горело «идёт вовремя», хотя зрители отставали на секунды.
-  else if(Number(perf.remoteBacklogSec)>=1)health=`свой сервер отстаёт на ${Number(perf.remoteBacklogSec).toFixed(1).replace('.',',')} с`;
-  else if(state.running&&streamReady){
-    if(hasAudienceLatency)health+=` · у зрителя ≈ ${задержкаТекст}`;
-    else if(drift>0.3)health+=` · дрейф ${drift.toFixed(1)}с`;
-    if(q.freezes>0)health+=` · фризов ${q.freezes}`;
-    if(q.driftCorrections>0)health+=` · синхр. ${q.driftCorrections}`;
-  }
-  const last=events[events.length-1];
-  // Первая буква заглавная — в строке состояния это самостоятельная фраза.
-  setText($('#streamHealth'),`Поток ${health}`.replace(/^Поток (видеокарта|свой)/,(m,x)=>x[0].toUpperCase()+x.slice(1)));
-  const здоровье=streamStalled||congested||тяжело?'bad':!streamReady?'warn':ratio&&ratio<0.97?'warn':'ok';
-  setClass($('#healthDot'),`dot ${здоровье}`);
-  // Метка на кадре — только в эфире: без эфира о потоке говорить нечего.
-  // «Поток вовремя» уже пишет строка статуса — на кадре только то, что важно:
-  // проблемы и задержка у зрителей быстрой ссылки.
-  setHidden($('#healthChip'),!state.running||(здоровье==='ok'&&!hasAudienceLatency&&!(drift>0.3)));
-  if(state.running){
-    setClass($('#healthChip'),`tag-chip soft health-chip ${здоровье==='ok'?'':здоровье}`);
-    setText($('#healthChipText'),здоровье==='ok'?(hasAudienceLatency?`У зрителя ≈ ${задержкаТекст}`:drift>0.3?`Дрейф ${drift.toFixed(1).replace('.',',')} с`:'Поток вовремя'):здоровье==='warn'?'Набирает буфер':'Не успевает');
-  }
-  setTitle($('#streamHealth'),state.running
-    ?`${hasAudienceLatency?`Задержка у зрителей публичной ссылки ≈ ${задержкаТекст} (зависит от их плеера)`:`Дрейф кодировщика ${drift.toFixed(1)}с (пик ${Number(perf.maxLiveLatencySec||0).toFixed(1)}с)`}\nФризов ${q.freezes||0} на ${q.freezeSeconds||0}с всего\nСинхронизаций часов ${q.driftCorrections||0}${last?`\nПоследнее: ${last.detail}${last.position!=null?` (${last.title||'трек'} на ${last.position}с)`:''}`:''}`
-    :'');
-  setText($('#queueCount'),state.queue.length);
-  const всегоСекунд=state.queue.reduce((sum,item)=>sum+(Number(item.duration)||0),0);
-  // Общая длительность — коротко, по-человечески: «10 ч 42 мин», а не
-  // «10:42:17»: длинное время переносилось на три строки в подвале очереди.
-  const часы=Math.floor(всегоСекунд/3600), минуты=Math.round((всегоСекунд%3600)/60);
-  const всего=всегоСекунд?(часы?`${часы} ч${минуты?` ${минуты} мин`:''}`:`${Math.max(1,минуты)} мин`):'';
-  // Пока длительность серий ещё считается, сумма неполная — говорим об этом, а не занижаем.
-  const безДлины=state.queue.filter(item=>!item.live&&!(Number(item.duration)>0)).length;
-  const итог=безДлины?(всего?`≥ ${всего}`:'считаю время'):всего;
-  setHtml($('#queueSummary'),`${штук(state.queue.length,['видео','видео','видео'])}${итог?` · <b>${итог}</b>`:''}`);
-  setTitle($('#queueSummary'),(всегоСекунд?`Всего ${formatTime(всегоСекунд)}`:'')+(безДлины?` — длительность ещё считается у ${безДлины}`:''));
-  setHidden($('#pickLocal'),!state.queue.length);
-  setDisabled($('#clearQueue'),!state.queue.length);
+  // Метка на кадре — только когда что-то не так. Каждая строка ниже — измеренное
+  // или настоящее состояние из /api/status; «всё хорошо» не пишем нигде:
+  // об этом говорят красная рамка кадра и кнопка «Остановить показ».
+  paintHealth(state,{streamReady,streamStalled,тяжело,perf,q,events,remote});
+  paintCollections(state);
   // Журнал в сотню строк переписываем, только пока его окно открыто: иначе
   // это самая тяжёлая запись в DOM на каждом опросе, и её никто не видит.
-  if($('#logDialog').open)paintLogs(state);
+  if($('#logDialog').open)paintLogs();
   syncConfigControls(state);
-  // Показания выхода всегда на виду: что уходит в эфир, какая чёткость и
-  // сколько кадров. Раньше это было спрятано под шестерёнкой, и автопонижение
-  // качества человек замечал только в журнале.
-  const выход=state.running?(state.activeKind==='screen'?'screen':'queue'):(ui.source==='screen'?'screen':'queue');
-  // Через бесплатный туннель уходит не больше 720p/30 — показываем то, что
-  // реально получат зрители, а не выбранное в настройках.
-  // Быстрый туннель (замер от ~7,7 Мбит/с) пропускает выбранное как есть.
-  const туннель=state.config.outputMode==='tunnel'&&!(Number(state.tunnel?.metrics?.throughputMbps)>=7.7);
-  let чёткость=выход==='screen'?state.config.quality:state.config.mediaQuality;
-  let кадры=выход==='screen'?state.config.fps:state.config.mediaFps;
-  if(туннель&&чёткость==='1080p')чёткость='720p';
-  if(туннель&&Number(кадры)>30)кадры=30;
-  const битрейт=Number(state.config.videoBitrate)||0;
-  setText($('#qualityLabel'),`${чёткость} · ${кадры} к/с${perf.pendingProfile?' · со следующего запуска':''}`);
-  // В подписи — уровень и сколько реально уходит (с учётом автоснижения).
-  const уровень=$('#videoBitrate').selectedOptions[0]?.dataset.short||'Авто';
-  const битрейты=[perf.remoteBudgetKbps,perf.desiredProfile?.bitrateKbps].map(Number).filter(n=>n>0), реально=битрейты.length?Math.min(...битрейты):0;
-  setText($('#bitrateLabel'),реально?`${уровень} · ${(реально/1000).toLocaleString('ru-RU',{maximumFractionDigits:1})} Мбит/с`:уровень);
-  setTitle($('#playerSettings'),`Что уходит в эфир: ${чёткость}, ${кадры} кадров, ${битрейт?`${битрейт} Кбит/с`:'поток авто'}`);
+  const qualityInfo=window.vrcastQuality.status(state);
+  setText($('#qualityLabel'),qualityInfo.label);
+  setText($('#qualityStatus'),qualityInfo.caption);
+  setText($('#qualityNotice'),qualityInfo.notice);
+  setHidden($('#qualityNotice'),!qualityInfo.notice);
+  setTitle($('#playerSettings'),[qualityInfo.caption,qualityInfo.notice].filter(Boolean).join('\n'));
   const monitor=$('#monitor');
   // Транспорт (перемотка, пауза, скорость) нужен только когда идёт живое
   // видео. На предпросмотре источника и при остановленном эфире управлять
@@ -983,17 +966,15 @@ function render(state) {
   monitor.classList.toggle('tally-live',Boolean(state.running&&streamReady));
   monitor.classList.toggle('tally-cue',Boolean(state.running&&!streamReady));
   const list=$('#queueList');
-  const unityВыбор=$('#playerMode').value==='unity';
-  const подсказкаТрека=unityВыбор?'Выбрать для подготовки Unity':state.running?'Включить этот трек в эфире':'Посмотреть здесь, без эфира';
+  const подсказкаТрека=state.running?'Включить этот трек в эфире':'Посмотреть здесь, без эфира';
   const готовые=new Set(state.cache?.readyIds||[]), качаются=new Set(state.cache?.downloading||[]);
   // Выбранный ролик удалили — выбор снимается.
   if(ui.selectedId&&!state.queue.some(item=>item.id===ui.selectedId))ui.selectedId='';
-  const queueSignature=JSON.stringify([state.currentId,state.running,ui.localPreviewId,ui.unitySelectedId,ui.selectedId,подсказкаТрека,[...качаются],[...готовые],state.queue.map(item=>[item.id,item.title,item.thumbnail,item.duration,item.unavailable,item.local])]);
-  if(!ui.dragging&&queueSignature!==ui.queueSignature){ui.queueSignature=queueSignature;list.innerHTML=state.queue.length?state.queue.map((item,index)=>queueRowHtml(item,index,state,{готовые,качаются,unityВыбор,подсказкаТрека})).join(''):queueEmptyHtml();}
-  const screenSource=ui.source==='screen';
-  setHidden($('#menuMediaQuality'),screenSource); setHidden($('#menuMediaFps'),screenSource);
-  setHidden($('#menuScreenQuality'),!screenSource); setHidden($('#menuScreenFps'),!screenSource);
-  renderNowPlaying(state); renderProgress(); renderTemplates(state); renderServers(state); renderLocalOutput(state); renderStorage(state); startPreview(state); paintMonitorPlaceholder(state);
+  const фокус=фокусДорожек(state);
+  подтянутьДорожки(state,фокус);
+  const queueSignature=JSON.stringify([state.currentId,state.running,ui.localPreviewId,ui.selectedId,подсказкаТрека,[...качаются],[...готовые],ui.tracksVersion,фокус,state.queue.map(item=>[item.id,item.title,item.thumbnail,item.duration,item.unavailable,item.local])]);
+  if(!ui.dragging&&queueSignature!==ui.queueSignature){ui.queueSignature=queueSignature;list.innerHTML=state.queue.length?state.queue.map((item,index)=>queueRowHtml(item,index,state,{готовые,качаются,подсказкаТрека,фокус})).join(''):queueEmptyHtml();}
+  renderNowPlaying(state); renderProgress(); renderServers(state); renderLocalOutput(state); renderStorage(state); startPreview(state); paintMonitorPlaceholder(state);
   // Пуск и остановка — отдельная явная кнопка, и её название прямо говорит,
   // что именно начнётся или прекратится. Раньше кнопка пуска была спрятана
   // всегда, и запустить эфир экрана можно было только через «Показать экран
@@ -1006,67 +987,120 @@ function render(state) {
   const чужойЭфир=state.running&&state.activeKind!==(экран?'screen':'queue');
   setHidden($('#goLive'),state.running&&!чужойЭфир);
   $('#goLive').classList.toggle('switch',чужойЭфир);
-  setText($('#goLiveLabel'),чужойЭфир?(экран?'Вещать экран':'Вещать видео'):'Начать эфир');
+  setText($('#goLiveLabel'),чужойЭфир?(экран?'Показать экран':'Показать видео'):!state.running&&ссылкаНеГотова(state)?'Готовлю ссылку…':'Показать в VRChat');
   // Пустая очередь — пускать нечего; кнопка честно неактивна, а не падает с ошибкой.
-  setDisabled($('#goLive'),(!экран&&!state.running&&!state.queue.length)||(!state.running&&ссылкаНеГотова(state)));
+  setDisabled($('#goLive'),ui.savingDelivery||ui.savingAdapter||ui.savingProvider||ui.startRequest||ui.stopping||(!экран&&!state.queue.length)||(!state.running&&ссылкаНеГотова(state)));
   setTitle($('#goLive'),чужойЭфир?'Эфир не прервётся: зрители сразу увидят новый источник':ссылкаНеГотова(state)?(state.delivery?.error||'Ссылка ещё готовится — дождитесь готовности'):'');
   setHidden($('#stopLive'),!state.running);
-  setText($('#stopLive'),'Остановить эфир');
+  setText($('#stopLive').querySelector('span'),'Остановить показ');
   paintApply(state);
   // Режим ссылки во время эфира не меняем: зрители, вставившие адрес, остались бы без картинки.
-  $$('#audienceMenu [data-output]').forEach(node=>setDisabled(node,state.running));
-  setText($('#audienceMenu .menu-caption'),state.running?'Во время эфира не меняется — сначала остановите эфир':'Кто сможет открыть ссылку');
-  schedulePlaybackClock(); scheduleLiveClock(state); paintStage(state); paintMonitorTags(state);
+  $$('#audienceMenu [data-output]').forEach(node=>setDisabled(node,state.running||ui.savingDelivery||ui.startRequest));
+  setText($('#audienceCaption'),state.running?'Во время показа не меняется — сначала остановите показ':'Выбрать способ вручную');
+  chooseOutput(state.config.outputMode||'local');
+  paintCheck();
+    schedulePlaybackClock(); paintStage(state); paintMonitorTags(state);
   // Эфир закончился, а открыта вкладка «Экран» — возвращаем живой кадр
   // источника. Раньше после остановки там оставалась пустая заглушка.
   if(ui.wasRunning&&!state.running&&ui.source==='screen')refreshCapturePreview(false).catch(()=>{});
   ui.wasRunning=state.running;
 }
 
-function paintLogs(state=ui.status) {
-  // Обычный опрос приходит без журнала — тогда ничего не трогаем.
-  if(!Array.isArray(state?.logs))return;
-  setText($('#logs'),state.logs.join('\n')||'Журнал пуст');
+// Окно «Журнал»: записи берём из /api/logs (уровень «Важное» по умолчанию). Строка с
+// кодом проблемы получает плашку «Что случилось / Что делать» из каталога диагностики.
+const logUi={level:'important',sig:'',busy:false};
+async function paintLogs(){
+  if(!$('#logDialog').open||logUi.busy)return;
+  logUi.busy=true;
+  try{
+    const lang=window.vrcastLang?.current==='en'?'en':'ru';
+    const data=await (await fetch('/api/logs?level='+logUi.level+'&lang='+lang,{cache:'no-store'})).json();
+    const sig=JSON.stringify(data.entries.map(e=>[e.time,e.event,e.count]))+lang;
+    if(sig===logUi.sig)return;
+    logUi.sig=sig;
+    const box=$('#logs'), bottom=box.scrollTop+box.clientHeight>=box.scrollHeight-24;
+    box.replaceChildren();
+    if(!data.entries.length){box.textContent=logUi.level==='important'?'Ничего важного: проблем и предупреждений нет.':'Журнал пуст';return;}
+    for(const e of data.entries){
+      const row=document.createElement('div'); row.className='log-row '+e.level;
+      row.textContent=e.time+'  '+e.component+'  '+e.message+(e.count>1?'  ×'+e.count:'')+(e.code?'  ['+e.code+']':'');
+      box.appendChild(row);
+      const p=e.code&&data.problems[e.code];
+      if(p){
+        const card=document.createElement('div'); card.className='log-help';
+        const t=document.createElement('b'); t.textContent=p.title;
+        const c=document.createElement('p'); c.textContent=p.cause;
+        const f=document.createElement('p'); f.textContent=p.fix;
+        card.append(t,c,f); box.appendChild(card);
+      }
+    }
+    if(bottom)box.scrollTop=box.scrollHeight;
+  }catch{}
+  finally{logUi.busy=false;}
 }
 
-// Настройки качества могут поменяться и без нас — автопонижение, другая
-// вкладка. Меню показывало то, что было при запуске окна, и врало. Сверяем
-// со статусом, но не в те полторы секунды, пока человек сам что-то жмёт.
+// Выбор на телефоне тоже обновляет меню. До ответа на сохранение у
+// редактируемых полей приоритет перед пришедшим с сервера состоянием.
 function syncConfigControls(state) {
-  if (Date.now()<ui.configEditUntil) return;
-  const c=state.config||{};
-  const значения={quality:c.quality,fps:c.fps,mediaQuality:c.mediaQuality,mediaFps:c.mediaFps,videoBitrate:c.videoBitrate??0,encoderMode:c.encoderMode||'auto',tunnelProviderSelect:c.tunnelProvider||'auto',closeAction:c.closeToTray===false?'exit':'tray',phoneAccess:c.lanAccess?'on':'off'};
+  const c=state.config||{}, editing=Date.now()<ui.configEditUntil;
+  syncQualityControls(c);
+  for(const key of ['mediaVolume','captureVolume']){
+    const field=$('#'+key);
+    if(c[key]==null||field.dataset.editing)continue;
+    const value=String(Math.round(c[key]*100));
+    if(field.value!==value){field.value=value;paintVolume(field,$('#'+key+'Value'));}
+  }
+  syncSelects({localAppVolume:c.localAppVolume});
+  const mute=$('#muteLocalApp');
+  if(mute.checked!==Boolean(c.muteLocalApp)||ui.muteDevice!==c.muteDevice){
+    mute.checked=Boolean(c.muteLocalApp);
+    ui.muteDevice=c.muteDevice;
+    if(ui.sourcesLoaded)paintMuteDevices();
+  }
+  if(editing)return;
+  if(!ui.savingProvider)syncSelects({tunnelProviderSelect:c.tunnelProvider||'auto'});
+  syncSelects({closeAction:c.closeToTray===false?'exit':'tray'});
+  if(!$('#phoneAccess').disabled)syncSelects({phoneAccess:c.lanAccess?'on':'off'});
+  setHidden($('#phoneCard'),!c.lanAccess);
+}
+function syncQualityControls(config) {
+  const selected=qualitySaver.draft?{...config,...qualitySaver.draft}:config;
+  const fields=window.vrcastQuality.settings(selected);
+  syncSelects({...fields,encoderMode:selected.encoderMode||'auto'});
+  paintPresets(presetOf(fields));
+}
+function syncSelects(значения) {
   for (const [id,value] of Object.entries(значения)) {
     if (value===undefined||value===null) continue;
     const select=document.getElementById(id);
     if (!select||select.value===String(value)||![...select.options].some(option=>option.value===String(value))) continue;
     select.value=String(value); paintSegments(select);
+    if(id==='closeAction')paintCloseNote();
   }
 }
 
 function chooseSource(source) {
   ui.source=source;
-  $$('.nav-item').forEach(button=>{const on=button.dataset.tab===source;button.classList.toggle('active',on);button.setAttribute('aria-selected',String(on));});
+  $$('.nav-item').forEach(button=>{const on=button.dataset.tab===source;button.classList.toggle('active',on);button.setAttribute('aria-selected',String(on));button.tabIndex=on?0:-1;});
   $('#queuePanel').hidden=source!=='queue'; $('#screenPanel').hidden=source!=='screen';
   if(source!=='screen'&&!ui.status?.running)$('#monitor').classList.remove('source-preview','window-paused');
   if (source==='screen'){refreshWindows().catch(()=>{});if(!ui.status?.running)refreshCapturePreview().catch(()=>{});}
   if(ui.status)render(ui.status);
 }
-// Кто откроет ссылку. Рисуем пункт меню и подпись на кнопке в шапке.
-const АУДИТОРИЯ={local:['display','Только я'],tunnel:['globe','Все в мире'],remote:['server','Свой сервер']};
+// Кто откроет ссылку. Здесь только ручной выбор из «Дополнительно»; обычный путь —
+// авто-выбор доставки на сервере, его состояние рисует paintDelivery.
 function chooseOutput(output) {
   ui.output=output;
-  $$('#audienceMenu [data-output]').forEach(button=>button.setAttribute('aria-checked',String(button.dataset.output===output)));
-  const [значок,подпись]=АУДИТОРИЯ[output]||АУДИТОРИЯ.local;
-  $('#audienceIcon').setAttribute('href',`#i-${значок}`); setText($('#audienceLabel'),подпись);
+  for(const button of $$('#audienceMenu [data-output]')){const on=String(button.dataset.output===output);if(button.getAttribute('aria-checked')!==on)button.setAttribute('aria-checked',on);}
 }
 // auto=false — при загрузке настроек: сохранённый режим звука не трогаем.
 // Раньше при каждом открытии программы с захватом окна звук молча менялся с
 // «Всё, что слышно в Windows» на «звук окна», а подпись оставалась от прежнего.
-function chooseCaptureMode(mode, auto=true) { for(const card of $$('#captureCards [data-capture]'))card.setAttribute('aria-checked',String(card.dataset.capture===mode)); $('#monitorFields').hidden=mode!=='monitor'; $('#windowFields').hidden=mode!=='window'&&$('#audioMode').value!=='process'; $('#regionFields').hidden=mode!=='region'; if(auto&&mode==='window'&&$('#audioMode').value==='system'){$('#audioMode').value='process';chooseAudioMode('process');} }
+function chooseCaptureMode(mode, auto=true) { for(const card of $$('[data-capture]'))card.setAttribute('aria-checked',String(card.dataset.capture===mode)); if(mode==='region'||mode==='desktop')$('#captureMore').open=true; $('#monitorFields').hidden=mode!=='monitor'; $('#windowFields').hidden=mode!=='window'&&$('#audioMode').value!=='process'; $('#regionFields').hidden=mode!=='region'; if(auto&&mode==='window'&&$('#audioMode').value==='system'){$('#audioMode').value='process';chooseAudioMode('process');} }
 function chooseAudioMode(mode) {
   // Звук процесса привязан к выбранному окну — селектор окна нужен даже при захвате монитора/области.
   for(const card of $$('#audioCards [data-audio]'))card.setAttribute('aria-checked',String(card.dataset.audio===mode));
+  if(['output','device','none'].includes(mode))$('#audioMore').open=true;
   $('#windowFields').hidden=$('#captureMode').value!=='window'&&mode!=='process';
   if(mode==='process')refreshWindows().catch(()=>{});
   $('#audioOutputFields').hidden=mode!=='output'; $('#audioDeviceFields').hidden=mode!=='device'; $('#localVolumeFields').hidden=mode!=='process';
@@ -1078,8 +1112,8 @@ function audioLabel() { return $('#audioMode').selectedOptions[0]?.textContent||
 // Список окон рисуем сами: в обычный выпадающий список картинку не положить, а
 // без значка два десятка одинаковых заголовков глазом не разобрать.
 function windowRowHtml(item, selected) {
-  return `<button type="button" role="option" aria-selected="${item.handle===selected}" class="app-row${item.handle===selected?' on':''}" data-handle="${item.handle}" data-pid="${item.id}">`
-    + (item.icon?`<img src="${item.icon}" alt="">`:'<i class="app-row-blank"></i>')
+  return `<button type="button" role="option" aria-selected="${item.handle===selected}" class="app-row${item.handle===selected?' on':''}" data-handle="${escapeHtml(item.handle)}" data-pid="${escapeHtml(item.id)}">`
+    + (item.icon?`<img src="${escapeHtml(item.icon)}" alt="">`:'<i class="app-row-blank"></i>')
     + `<span><b>${escapeHtml(item.title)}</b><small>${escapeHtml(item.process)}${item.minimized?' · свёрнуто':''}</small></span></button>`;
 }
 
@@ -1128,12 +1162,22 @@ function fillSelect(select, items, value, placeholder, mapper) {
   select.innerHTML=`<option value="">${placeholder}</option>`+items.map(mapper).join(''); if(value&&[...select.options].some(option=>option.value===String(value)))select.value=String(value);
 }
 async function loadCaptureSources() {
-  const saved={...(ui.status?.config||{})}, currentWindow=$('#windowSource').value, currentMonitor=$('#monitorSource').value, currentOutput=$('#audioOutput').value, currentDevice=$('#audioDevice').value; ui.sources=await api('/api/capture-sources');
-  if(currentWindow)saved.captureWindowHandle=currentWindow;if(currentMonitor)saved.captureMonitorId=currentMonitor;if(currentOutput)saved.audioOutputId=currentOutput;if(currentDevice)saved.captureAudioDevice=currentDevice;
-  fillSelect($('#monitorSource'),ui.sources.monitors,saved.captureMonitorId,'Автовыбор основного',item=>`<option value="${escapeHtml(item.id)}">${escapeHtml(item.name)} · ${item.width}×${item.height}</option>`);
-  fillWindowPicker(ui.sources.windows,saved.captureWindowHandle);
-  fillSelect($('#audioOutput'),ui.sources.audioOutputs,saved.audioOutputId,'Выберите выход',item=>`<option value="${escapeHtml(item.id)}">${escapeHtml(item.name)}</option>`);
-  fillSelect($('#audioDevice'),ui.sources.audioDevices,saved.captureAudioDevice,'Выберите вход',name=>`<option value="${escapeHtml(name)}">${escapeHtml(name)}</option>`);
+  const revision=ui.sourcesRevision=(ui.sourcesRevision||0)+1;
+  const sources=await api('/api/capture-sources');
+  if(revision<ui.lastSourcesRevision)return;
+  ui.lastSourcesRevision=revision;
+  // Список окон обновляется и отдельно. Берём самый свежий успешный ответ.
+  if(revision<ui.lastWindowsRevision)sources.windows=ui.sources.windows;
+  else ui.lastWindowsRevision=revision;
+  ui.sources=sources;
+  // За время запроса пользователь мог выбрать другое окно или вернуть
+  // монитор в «Авто» (пустая строка). Сохранённое нужно только при загрузке.
+  const saved=ui.status?.config||{};
+  const current=(selector,fallback)=>$(selector).value||(!ui.sourcesLoaded&&fallback)||'';
+  fillSelect($('#monitorSource'),sources.monitors,current('#monitorSource',saved.captureMonitorId),'Автовыбор основного',item=>`<option value="${escapeHtml(item.id)}">${escapeHtml(item.name)} · ${item.width}×${item.height}</option>`);
+  fillWindowPicker(sources.windows,current('#windowSource',saved.captureWindowHandle));
+  fillSelect($('#audioOutput'),sources.audioOutputs,current('#audioOutput',saved.audioOutputId),'Выберите выход',item=>`<option value="${escapeHtml(item.id)}">${escapeHtml(item.name)}</option>`);
+  fillSelect($('#audioDevice'),sources.audioDevices,current('#audioDevice',saved.captureAudioDevice),'Выберите вход',name=>`<option value="${escapeHtml(name)}">${escapeHtml(name)}</option>`);
   ui.sourcesLoaded=true;
   paintMuteDevices();
 }
@@ -1160,12 +1204,15 @@ function paintMuteDevices(){
   setHidden($('#muteSetupNote'),!загружено||Boolean(цель));
   setText($('#muteDeviceNote'),цель?`Сейчас: ${цель.name}. Звук приложения уходит туда и в программу, а не в наушники`:'Подходящего выхода нет — установите VB-CABLE или выберите другой выход');
 }
-$('#openMuteSettings').addEventListener('click',()=>открытьНастройки('setStream'));
+$('#openMuteSettings').addEventListener('click',()=>{ открытьНастройки('setApp'); $('#appAdvanced').open=true; $('#muteDevice').focus(); });
 $('#refreshOutputs').addEventListener('click',()=>loadCaptureSources().then(()=>toast('Список выходов обновлён')).catch(error=>toast(error.message,true)));
-$('#muteDevice').addEventListener('change',async()=>{try{const live=ui.status?.activeKind==='screen';render(await saveConfig(live));paintMuteDevices();toast('Выход сохранён');}catch(error){toast(error.message,true);}});
+$('#muteDevice').addEventListener('change',async()=>{try{const live=ui.status?.activeKind==='screen';render(await saveConfig({muteDevice:$('#muteDevice').value},live));paintMuteDevices();toast('Выход сохранён');}catch(error){toast(error.message,true);}});
 
 async function refreshWindows() {
+  const revision=ui.sourcesRevision=(ui.sourcesRevision||0)+1;
   const windows=await api('/api/windows');
+  if(revision<ui.lastWindowsRevision)return;
+  ui.lastWindowsRevision=revision;
   // Выбор читаем ПОСЛЕ ответа, а не до: запрос идёт через PowerShell 1–2 с, и
   // за это время загрузка источников успевала выставить сохранённое окно. Старое
   // (пустое) значение его затирало — при режиме «звук окна» выбранное окно
@@ -1175,6 +1222,9 @@ async function refreshWindows() {
   fillWindowPicker(windows,selected);
 }
 
+// Черновик захвата нужен только для снимка и явного запуска экрана.
+// Остальные настройки отправляют своё поле, даже если пульт изменил
+// громкость или скорость после последнего опроса на ПК.
 function configPayload() {
   // Пока списки окон и устройств не загрузились (PowerShell, пара секунд после
   // открытия), поля пустые. Раньше пустота уходила на сервер и затирала
@@ -1184,9 +1234,19 @@ function configPayload() {
   const handle=$('#windowSource').value||(ждём?saved.captureWindowHandle||'':'');
   const selectedWindow=ui.sources.windows.find(item=>item.handle===handle);
   const processId=selectedWindow?selectedWindow.id:(ждём&&handle===saved.captureWindowHandle?saved.audioProcessId||'':'');
-  return { outputMode:ui.output,activeServerId:ui.status?.config?.activeServerId||'',quality:$('#quality').value,fps:Number($('#fps').value),mediaQuality:$('#mediaQuality').value,mediaFps:Number($('#mediaFps').value),videoBitrate:Number($('#videoBitrate').value),encoderMode:$('#encoderMode').value,captureMode:$('#captureMode').value,captureMonitorId:ждём?saved.captureMonitorId||'':$('#monitorSource').value,captureWindowHandle:handle,regionX:Number($('#regionX').value),regionY:Number($('#regionY').value),regionWidth:Number($('#regionWidth').value),regionHeight:Number($('#regionHeight').value),audioMode:$('#audioMode').value,audioOutputId:ждём?saved.audioOutputId||'':$('#audioOutput').value,audioProcessId:processId,captureAudioDevice:ждём?saved.captureAudioDevice||'':$('#audioDevice').value,localAppVolume:Number($('#localAppVolume').value),muteLocalApp:$('#muteLocalApp').checked,muteDevice:ui.sourcesLoaded?$('#muteDevice').value:(ui.status?.config?.muteDevice||''),loopMode:$('#loopSelect').dataset.value,playbackSpeed:Number($('#speedSelect').dataset.value),captureVolume:Number($('#captureVolume').value)/100,mediaVolume:Number($('#mediaVolume').value)/100,whiteIp:$('#whiteIp').value.trim(),tunnelProvider:$('#tunnelProviderSelect').value,closeToTray:$('#closeAction').value!=='exit',lanAccess:$('#phoneAccess').value==='on',port:Number($('#portInput').value)||undefined };
+  const payload={
+    captureMode:$('#captureMode').value, captureMonitorId:ждём?saved.captureMonitorId||'':$('#monitorSource').value,
+    captureWindowHandle:handle, regionX:Number($('#regionX').value), regionY:Number($('#regionY').value),
+    regionWidth:Number($('#regionWidth').value), regionHeight:Number($('#regionHeight').value),
+    audioMode:$('#audioMode').value, audioOutputId:ждём?saved.audioOutputId||'':$('#audioOutput').value,
+    audioProcessId:processId, captureAudioDevice:ждём?saved.captureAudioDevice||'':$('#audioDevice').value,
+  };
+  return Object.fromEntries(Object.entries(payload).filter(([key,value])=>value!==saved[key]));
 }
-async function saveConfig(applyLive = false) { return api('/api/config',{method:'POST',body:JSON.stringify({...configPayload(),applyLive})}); }
+async function saveConfig(patch, applyLive = false) {
+  if(!Object.keys(patch).length)return ui.status;
+  return api('/api/config',{method:'POST',body:JSON.stringify({...patch,applyLive})});
+}
 
 function selectedRect() {
   const mode=$('#captureMode').value;
@@ -1204,13 +1264,13 @@ async function refreshCapturePreview(save = true, force = false) {
   if (ui.previewBusy) { if (save) ui.previewAgain=true; return; }
   ui.previewBusy=true; const номер=ui.captureRequest||0;
   try {
-    if(save)await saveConfig(); const result=await api('/api/capture-preview',{method:'POST'}); const monitor=$('#monitor');
+    if(save)await saveConfig(configPayload()); const result=await api('/api/capture-preview',{method:'POST'}); const monitor=$('#monitor');
     if(ui.source!=='screen'||ui.status?.running||номер!==(ui.captureRequest||0))return;
     monitor.classList.toggle('window-paused',Boolean(result.minimized||result.unavailable));
     if(result.minimized){monitor.classList.remove('source-preview');monitorPlaceholder('Окно свёрнуто','В эфире заглушка, звук продолжает идти','minus');}
     else if(result.unavailable){monitor.classList.remove('source-preview');monitorPlaceholder('Окно недоступно','Откройте приложение или обновите список','alert');}
     else{$('#capturePreview').src=`${result.url}&cache=${Date.now()}`;monitor.classList.add('source-preview');}
-    ui.captureBadge=result.minimized?'Окно свёрнуто':result.unavailable?'Окно не найдено':'Эфир не запущен';
+    ui.captureBadge=result.minimized?'Окно свёрнуто':result.unavailable?'Окно не найдено':'Показ не идёт';
     if(ui.status)paintMonitorTags(ui.status);
     scheduleCaptureFrames();
   } catch(error){
@@ -1224,24 +1284,41 @@ async function refreshCapturePreview(save = true, force = false) {
 function highlightSelected() { const rect=selectedRect(); if(!rect?.width||!rect?.height)return toast('Сначала выберите источник',true); window.location.href=`vrcast://highlight?x=${rect.x}&y=${rect.y}&width=${rect.width}&height=${rect.height}`; }
 
 $$('.nav-item').forEach(button=>button.addEventListener('click',()=>chooseSource(button.dataset.tab)));
-// Режим выхода: рисуем сразу, но верим только ответу сервера. Не сохранилось —
-// кнопка возвращается к тому, что стоит на сервере; ответ на прошлое нажатие,
-// пришедший после нового, отбрасываем, чтобы он не перебил свежий выбор.
-$$('#audienceMenu [data-output]').forEach(button=>button.addEventListener('click',async()=>{
-  openAudienceMenu(false);
-  // «Свой сервер» без единого сервера — сразу туда, где его добавляют.
-  if(button.dataset.output==='remote'&&!(ui.status?.config?.servers||[]).length){ открытьНастройки('setNet'); открытьДобавление(true); return; }
-  const номер=ui.outputRequest=(ui.outputRequest||0)+1;
-  chooseOutput(button.dataset.output);
-  try{
-    const state=await saveConfig(false);
-    if(номер!==ui.outputRequest)return;
-    render(state);
-    if(state.config?.outputMode&&state.config.outputMode!==ui.output)chooseOutput(state.config.outputMode);
-  }catch(error){
-    if(номер===ui.outputRequest&&ui.status?.config?.outputMode)chooseOutput(ui.status.config.outputMode);
-    toast(error.message,true);
+$('.tabs[role="tablist"]').addEventListener('keydown',event=>{
+  if(event.altKey||event.ctrlKey||event.metaKey)return;
+  const tabs=[...$$('.nav-item')], i=tabs.indexOf(event.target);
+  if(i<0)return;
+  const next={ArrowLeft:(i+tabs.length-1)%tabs.length,ArrowRight:(i+1)%tabs.length,Home:0,End:tabs.length-1}[event.key];
+  if(next===undefined)return;
+  event.preventDefault();
+  if(next!==i){tabs[next].click(); tabs[next].focus();}
+});
+// Пока меняем адрес, старый маршрут больше нельзя использовать для старта.
+async function saveDelivery(mode) {
+  if(ui.savingDelivery || ui.startRequest || ui.status?.running)return;
+  ui.savingDelivery=true;
+  $('#goLive').disabled=true;
+  $('#deliveryFix').disabled=true;
+  for(const button of $$('#audienceMenu [data-output]'))button.disabled=true;
+  if(mode)chooseOutput(mode);
+  let state;
+  try {
+    if(mode){
+      state=await api('/api/config',{method:'POST',body:JSON.stringify({outputMode:mode,deliveryAuto:false})});
+    }else{
+      await api('/api/delivery/auto',{method:'POST',body:JSON.stringify({auto:true})});
+      state=await api('/api/status?logs=0');
+      toast('Включаю ссылку для друзей');
+    }
+  }catch(error){ toast(error.message,true); }
+  finally{
+    ui.savingDelivery=false;
+    if(state||ui.status)render(state||ui.status);
   }
+}
+$$('#audienceMenu [data-output]').forEach(button=>button.addEventListener('click',()=>{
+  if(button.dataset.output==='remote'&&!(ui.status?.config?.servers||[]).length){ togglePopover('deliveryMenu',false); открытьНастройки('setNet'); открытьДобавление(true); return; }
+  saveDelivery(button.dataset.output);
 }));
 $('#captureMode').addEventListener('change',event=>{
   chooseCaptureMode(event.target.value);
@@ -1256,8 +1333,8 @@ $('#captureMode').addEventListener('change',event=>{
   refreshCapturePreview().catch(error=>toast(error.message,true));
 });
 $('#audioMode').addEventListener('change',event=>chooseAudioMode(event.target.value));
-$('#localAppVolume').addEventListener('change',async()=>{try{const live=ui.status?.activeKind==='screen';render(await saveConfig(live));toast(live?'Громкость изменена, в эфире прежняя':'Сохранено');}catch(error){toast(error.message,true);}});
-$('#muteLocalApp').addEventListener('change',async()=>{try{const live=ui.status?.activeKind==='screen';render(await saveConfig(live));toast($('#muteLocalApp').checked?'У вас звук выключен, в эфире остался':'Звук приложения у вас возвращён');}catch(error){toast(error.message,true);}});
+$('#localAppVolume').addEventListener('change',async()=>{try{const live=ui.status?.activeKind==='screen';render(await saveConfig({localAppVolume:Number($('#localAppVolume').value)},live));toast(live?'Громкость изменена, в эфире прежняя':'Сохранено');}catch(error){toast(error.message,true);}});
+$('#muteLocalApp').addEventListener('change',async()=>{try{const live=ui.status?.activeKind==='screen';render(await saveConfig({muteLocalApp:$('#muteLocalApp').checked},live));toast($('#muteLocalApp').checked?'У вас звук выключен, в эфире остался':'Звук приложения у вас возвращён');}catch(error){toast(error.message,true);}});
 $('#monitorSource').addEventListener('change',()=>refreshCapturePreview().catch(error=>toast(error.message,true)));
 $('#windowSource').addEventListener('change',()=>refreshCapturePreview().catch(error=>toast(error.message,true)));
 
@@ -1269,22 +1346,25 @@ $('#refreshPreview').addEventListener('click',()=>{
 // Координаты области, введённые руками, тоже должны сразу попадать в кадр.
 for(const id of ['#regionX','#regionY','#regionWidth','#regionHeight'])$(id).addEventListener('change',()=>refreshCapturePreview().catch(error=>toast(error.message,true))); $('#highlightSource').addEventListener('click',highlightSelected);
 $('#applyCapture').addEventListener('click',async()=>{
-  const button=$('#applyCapture');
-  // Эфир экрана не идёт — кнопка делает то же, что «Начать эфир» / «Вещать экран».
-  if(!(ui.status?.running&&ui.status.activeKind==='screen'))return начатьЭфир();
-  button.disabled=true;
-  try{await saveConfig();$('#monitor').classList.remove('source-preview','window-paused');ui.captureDirty=false;render(await api('/api/start/screen',{method:'POST'}));toast('Изменения в эфире');}
-  catch(error){toast(error.message,true);}finally{if(ui.status)paintApply(ui.status);}
+  if(ui.source!=='screen'||!ui.status?.running||ui.status.activeKind!=='screen'||!ui.captureDirty)return;
+  if(await начатьЭфир())toast('Изменения применены в показе');
 });
 // Карточки режима и звука — это те же select, только нажимать удобнее.
-$('#captureCards').addEventListener('click',event=>{const card=event.target.closest('[data-capture]');if(!card||card.dataset.capture===$('#captureMode').value)return;$('#captureMode').value=card.dataset.capture;$('#captureMode').dispatchEvent(new Event('change'));});
+for(const box of $$('#captureCards,#captureMoreCards'))box.addEventListener('click',event=>{const card=event.target.closest('[data-capture]');if(!card||card.dataset.capture===$('#captureMode').value)return;$('#captureMode').value=card.dataset.capture;$('#captureMode').dispatchEvent(new Event('change'));});
 $('#audioCards').addEventListener('click',event=>{const card=event.target.closest('[data-audio]');if(!card||card.dataset.audio===$('#audioMode').value)return;$('#audioMode').value=card.dataset.audio;$('#audioMode').dispatchEvent(new Event('change'));});
 // Что-то поменяли в источнике, пока экран в эфире, — честно говорим, что это ещё не в эфире.
 for(const id of ['#captureMode','#monitorSource','#windowSource','#regionX','#regionY','#regionWidth','#regionHeight','#audioMode','#audioOutput','#audioDevice'])
-  $(id).addEventListener('change',()=>{ ui.captureDirty=true; if(ui.status){ paintApply(ui.status); paintStage(ui.status); } });
+  $(id).addEventListener('change',()=>{ ui.captureDirty=true; ui.captureRevision=(ui.captureRevision||0)+1; if(ui.status){ paintApply(ui.status); paintStage(ui.status); } });
 $('#selectRegion').addEventListener('click',()=>{window.location.href='vrcast://select-region';}); $('#pickLocal').addEventListener('click',()=>{window.location.href='vrcast://pick-media';});
 window.applySelectedRegion=region=>{$('#regionX').value=region.x;$('#regionY').value=region.y;$('#regionWidth').value=region.width;$('#regionHeight').value=region.height;refreshCapturePreview().catch(()=>{});toast(`Выбрано ${region.width}×${region.height}`);};
-window.addLocalFiles=async paths=>{try{const result=await api('/api/queue/local',{method:'POST',body:JSON.stringify({paths})});render(result.status);toast(`Добавлено: ${result.added.length}`);}catch(error){toast(error.message,true);}};
+const ЭТО_СУБТИТРЫ=/\.(srt|ass|ssa|vtt)$/i;
+window.addLocalFiles=async paths=>{
+  const субтитры=paths.filter(item=>ЭТО_СУБТИТРЫ.test(item)), файлы=paths.filter(item=>!ЭТО_СУБТИТРЫ.test(item));
+  const цель=ui.dropTargetId; ui.dropTargetId=''; $$('.queue-item.drop-target').forEach(node=>node.classList.remove('drop-target'));
+  if(субтитры.length)await привязатьСубтитры(субтитры[0],цель);
+  if(!файлы.length)return;
+  try{const result=await api('/api/queue/local',{method:'POST',body:JSON.stringify({paths:файлы})});render(result.status);toast(`Добавлено: ${result.added.length}`);}catch(error){toast(error.message,true);}
+};
 
 // Окно выбора при добавлении. Возвращает нажатое действие (или null) и то,
 // что выбрано внутри. Кнопки: [значение, подпись, класс].
@@ -1354,7 +1434,14 @@ async function добавитьСсылку(url){
   return result;
 }
 
-$('#addForm').addEventListener('submit',async event=>{event.preventDefault();const button=$('#addButton');button.disabled=true;button.textContent='…';try{const result=await добавитьСсылку($('#mediaUrl').value.trim());if(result){$('#mediaUrl').value='';render(result.status);toast(`Добавлено: ${result.added.length}`);}}catch(error){toast(error.message,true);}finally{button.disabled=false;button.textContent='Добавить';}});
+async function добавитьПоАдресу(поле,кнопка){
+  const url=поле.value.trim(); if(!url)return;
+  const подпись=кнопка?.textContent; if(кнопка){кнопка.disabled=true;кнопка.textContent='…';}
+  try{const result=await добавитьСсылку(url);if(result){поле.value='';render(result.status);toast(`Добавлено: ${result.added.length}`);}}
+  catch(error){toast(error.message,true);}
+  finally{if(кнопка){кнопка.disabled=false;кнопка.textContent=подпись;}}
+}
+$('#addForm').addEventListener('submit',event=>{event.preventDefault();добавитьПоАдресу($('#mediaUrl'),$('#addButton'));});
 // Перетаскивание в очереди: схватил — строка едет за курсором, соседние
 // плавно расступаются; отпустил — встаёт на место и порядок уходит на сервер.
 // Пока тянем, список не перерисовывается из статуса, иначе строка «выпадет».
@@ -1362,13 +1449,19 @@ let тяга=null;
 $('#queueList').addEventListener('pointerdown',event=>{
   if(event.button!==0||тяга)return;
   const row=event.target.closest('.queue-item');
-  if(!row||event.target.closest('.remove-item')||(ui.status?.queue?.length||0)<2)return;
+  if(!row||event.target.closest('.remove-item,.track-card')||(ui.status?.queue?.length||0)<2)return;
   тяга={row,startY:event.clientY,y:event.clientY,started:false};
 });
 function тянуть(){
   const list=$('#queueList'), т=тяга;
   const сдвиг=т.y-т.startY+(list.scrollTop-т.scroll);
-  т.to=Math.max(0,Math.min(т.rows.length-1,т.from+Math.round(сдвиг/т.step)));
+  // Высоты соседних строк различаются при открытой карточке дорожек.
+  const шаг=Math.sign(сдвиг);
+  т.to=т.from;
+  for(let путь=Math.abs(сдвиг), i=т.from+шаг;шаг&&i>=0&&i<т.rows.length;i+=шаг){
+    if(путь<т.sizes[i]/2)break;
+    т.to=i; путь-=т.sizes[i];
+  }
   т.row.style.transform=`translateY(${сдвиг}px)`;
   т.rows.forEach((r,i)=>{if(r===т.row)return;
     const место=т.from<i&&i<=т.to?-т.step:т.to<=i&&i<т.from?т.step:0;
@@ -1380,10 +1473,13 @@ addEventListener('pointermove',event=>{
   if(!тяга.started){
     if(Math.abs(тяга.y-тяга.startY)<6)return;
     const list=$('#queueList');
-    тяга.started=true; ui.dragging=true;
+    тяга.started=true; ui.dragging=true; list.classList.add('sorting');
     тяга.rows=[...list.querySelectorAll('.queue-item')]; тяга.from=тяга.to=тяга.rows.indexOf(тяга.row);
-    тяга.step=тяга.row.offsetHeight+(parseFloat(getComputedStyle(list).rowGap)||0); тяга.scroll=list.scrollTop;
-    list.classList.add('sorting'); тяга.row.classList.add('dragging');
+    if(тяга.from<0){тяга=null;ui.dragging=false;list.classList.remove('sorting');return;}
+    const gap=parseFloat(getComputedStyle(list).rowGap)||0;
+    тяга.sizes=тяга.rows.map(row=>row.offsetHeight+gap);
+    тяга.step=тяга.sizes[тяга.from]; тяга.scroll=list.scrollTop;
+    тяга.row.classList.add('dragging');
     // У краёв списка прокручиваем сами — иначе длинную очередь не протащить.
     тяга.timer=setInterval(()=>{if(!тяга?.started)return;const край=list.getBoundingClientRect();
       const d=тяга.y<край.top+40?-10:тяга.y>край.bottom-40?10:0;if(d){list.scrollTop+=d;тянуть();}},16);
@@ -1414,9 +1510,13 @@ $('#queueList').addEventListener('click',async event=>{
   if(event.target.closest('[data-pick-local]')){ window.location.href='vrcast://pick-media'; return; }
   const row=event.target.closest('.queue-item'); if(!row)return;
   const id=row.dataset.id;
+  const включить=event.target.closest('[data-trk-on]');
+  if(включить){const info=ui.tracks.get(id),файл=info?.external?.[Number(включить.dataset.trkOn.slice(4))];if(файл)отправитьДорожки(id,{subtitle:{kind:'external',path:файл.path}},'Субтитры включены');return;}
+  const размер=event.target.closest('[data-substyle]');
+  if(размер){отправитьДорожки(id,{subStyle:размер.dataset.substyle},'Размер субтитров изменён');return;}
+  if(event.target.closest('.track-card'))return;
   try{
     if(event.target.closest('.remove-item')){ if(id===ui.localPreviewId)очиститьЛокальныйПредпросмотр(); ui.localNote=null; render(await api(`/api/queue/${encodeURIComponent(id)}`,{method:'DELETE'})); return; }
-    if($('#playerMode').value==='unity'){ ui.unitySelectedId=id; if(ui.status)render(ui.status); toast('Трек выбран — нажмите «Подготовить».'); return; }
     // Эфир идёт — переключаемся на этот трек прямо в эфире.
     if(ui.status?.running){ await playback('jump',{id}); return; }
     // Эфира нет — ролик становится выбранным (подсвечен, эфир начнётся с него)
@@ -1428,61 +1528,20 @@ $('#queueList').addEventListener('click',async event=>{
 });
 // Enter/пробел выбирают трек сами: выбор — настоящая кнопка .queue-pick рядом
 // с кнопкой удаления, а не строка-«кнопка» с вложенной кнопкой внутри.
-$('#clearQueue').addEventListener('click',async()=>{const всего=ui.status?.queue?.length||0;if(всего&&!await подтвердить(`Очистить очередь — ${штук(всего,['ролик','ролика','роликов'])}?`,'Очистить','Список опустеет целиком. Сохранённые списки и скачанные файлы останутся.'))return;try{очиститьЛокальныйПредпросмотр();ui.localNote=null;render(await api('/api/queue',{method:'DELETE'}));}catch(error){toast(error.message,true);}});
-const ролики=n=>штук(Number(n)||0,['ролик','ролика','роликов']);
-async function сохранитьСписок(id,name){render((await api('/api/templates',{method:'POST',body:JSON.stringify({id,name})})).status);}
-$('#templateSaveForm').addEventListener('submit',async event=>{
-  event.preventDefault();
-  const name=$('#templateName').value.trim(), очередь=ui.status?.queue?.length||0;
-  if(!name){$('#templateName').focus();return toast('Введите название списка',true);}
-  // Совпало имя — это перезапись чужого содержимого, её надо подтвердить.
-  const тот=ui.status?.templates?.find(item=>item.name.trim().toLowerCase()===name.toLowerCase());
-  if(тот&&!await подтвердить(`Список «${тот.name}» уже есть — перезаписать?`,'Перезаписать',`Сейчас в нём ${ролики(тот.count)}. Их заменит текущая очередь — ${ролики(очередь)}.`))return;
-  try{await сохранитьСписок(тот?.id||'',name);$('#templateName').value='';toast(тот?'Список перезаписан':'Список сохранён');}catch(error){toast(error.message,true);}
-});
-$('#newEmptyTemplate').addEventListener('click',async()=>{
-  const очередь=ui.status?.queue?.length||0;
-  if(очередь&&!ui.status?.queueSaved&&!await подтвердить('Начать новый пустой список?','Начать',`Текущая очередь (${ролики(очередь)}) нигде не сохранена и очистится. Если она нужна — сначала сохраните её как список.`))return;
-  const name=$('#templateName').value.trim()||'Новый список';
-  try{ render(await api('/api/templates/empty',{method:'POST',body:JSON.stringify({name})})); $('#templateName').value=''; toast(`Создан пустой список «${name}» — добавляйте видео`); openTemplateMenu(false); }
-  catch(error){ toast(error.message,true); }
-});
-$('#templateList').addEventListener('click',async event=>{
-  const button=event.target.closest('[data-t]'), row=event.target.closest('[data-template]'); if(!button||!row)return;
-  const список=ui.status?.templates?.find(item=>item.id===row.dataset.template); if(!список)return;
-  const очередь=ui.status?.queue?.length||0, путь=`/api/templates/${encodeURIComponent(список.id)}`;
+$('#exportQueue').addEventListener('click',async()=>{
   try{
-    if(button.dataset.t==='open'){
-      // Спрашиваем, только если текущая очередь нигде не сохранена.
-      if(очередь&&!ui.status?.queueSaved&&!await подтвердить(`Открыть «${список.name}» вместо текущей очереди?`,'Открыть',`Текущая очередь (${ролики(очередь)}) будет заменена. Если она нужна — сначала сохраните её как список.`))return;
-      render(await api(`${путь}/load`,{method:'POST',body:JSON.stringify({append:false})}));toast(`Открыт список «${список.name}»`);openTemplateMenu(false);
-    }else if(button.dataset.t==='append'){
-      render(await api(`${путь}/load`,{method:'POST',body:JSON.stringify({append:true})}));toast(`В конец очереди добавлено: ${ролики(список.count)}`);
-    }else if(button.dataset.t==='update'){
-      if(!очередь)return toast('Очередь пуста — перезаписывать нечем',true);
-      if(!await подтвердить(`Перезаписать список «${список.name}» текущей очередью?`,'Перезаписать',`Сейчас в списке ${ролики(список.count)}. Их заменит текущая очередь — ${ролики(очередь)}. Отменить это нельзя.`))return;
-      await сохранитьСписок(список.id,список.name);toast('Список перезаписан');
-    }else if(button.dataset.t==='rename'){
-      // Имя правится прямо в строке: Enter — сохранить, Esc — отменить.
-      const место=row.querySelector('.t-title'), поле=document.createElement('input');
-      поле.type='text'; поле.maxLength=80; поле.value=список.name; поле.setAttribute('aria-label','Новое название списка');
-      место.replaceWith(поле); поле.focus(); поле.select();
-      let готово=false;
-      const закончить=async сохранить=>{
-        if(готово)return; готово=true; поле.remove();
-        // Строку надо перерисовать в любом случае: setHtml сравнивает с прошлой
-        // разметкой, и без сброса название так и осталось бы вырезанным.
-        $('#templateList')._html='';
-        const имя=поле.value.trim();
-        if(сохранить&&имя&&имя!==список.name){ try{ render(await api(`${путь}/rename`,{method:'POST',body:JSON.stringify({name:имя})})); toast('Список переименован'); return; }catch(error){ toast(error.message,true); } }
-        if(ui.status)render(ui.status);
-      };
-      поле.addEventListener('keydown',e=>{ if(e.key==='Enter'){e.preventDefault();закончить(true);} if(e.key==='Escape'){e.preventDefault();e.stopPropagation();закончить(false);} });
-      поле.addEventListener('blur',()=>закончить(true));
-    }else if(button.dataset.t==='delete'){
-      if(!await подтвердить(`Удалить список «${список.name}» — ${ролики(список.count)}?`,'Удалить','Текущая очередь и скачанные ролики не изменятся.'))return;
-      render(await api(путь,{method:'DELETE'}));toast('Список удалён');
-    }
+    const response=await fetch('/api/queue/export'); if(!response.ok)throw new Error('Не удалось сохранить очередь');
+    const link=document.createElement('a'); link.href=URL.createObjectURL(await response.blob()); link.download=`vrcast-queue-${new Date().toISOString().slice(0,10)}.json`;
+    document.body.append(link); link.click(); link.remove(); setTimeout(()=>URL.revokeObjectURL(link.href),1000);
+    toast('Очередь сохранена в файл');
+  }catch(error){toast(error.message,true);}
+});
+$('#importQueue').addEventListener('click',()=>$('#importQueueFile').click());
+$('#importQueueFile').addEventListener('change',async event=>{
+  const file=event.target.files?.[0]; event.target.value=''; if(!file)return;
+  try{
+    const reply=await api('/api/queue/import',{method:'POST',body:await file.text()});
+    render(reply.status); toast(`Добавлено: ${штук(reply.added,['ролик','ролика','роликов'])}`);
   }catch(error){toast(error.message,true);}
 });
 // Форма добавления: два ясных случая вместо одной анкеты на всё.
@@ -1560,10 +1619,21 @@ async function copyText(value){
   field.remove();
   return ok;
 }
+// Адрес туннеля сменился (у быстрой ссылки новый процесс = новый адрес): друзьям
+// нужна новая ссылка. Плашка висит, пока её не скопируют или не закроют.
+function paintLinkChanged(state,url){
+  const d=state.delivery?.tunnel, changedAt=Number(d?.changedAt)||0;
+  const плашка=$('#linkChanged');
+  if(!плашка.dataset.bound){
+    плашка.dataset.bound='1';
+    $('#linkChangedCopy').addEventListener('click',async()=>{const значение=$('#playbackUrl').textContent;if(!/^https?:\/\//.test(значение))return toast('Ссылка ещё создаётся',true);const ok=await copyText(значение);toast(ok?'Ссылка скопирована':'Не удалось скопировать',!ok);if(ok){положить('linkChangedSeen',плашка.dataset.at);плашка.hidden=true;}});
+    $('#linkChangedClose').addEventListener('click',()=>{положить('linkChangedSeen',плашка.dataset.at);плашка.hidden=true;});
+  }
+  плашка.dataset.at=String(changedAt);
+  setText($('#linkChangedWhy'),d?.friendsReason||'');
+  setHidden(плашка,!(changedAt&&url&&changedAt>Number(взять('linkChangedSeen')||0)));
+}
 $('#copyUrl').addEventListener('click',async()=>{const value=$('#playbackUrl').textContent;if(!/^(https?|rtspt?):\/\//.test(value))return toast('Ссылка ещё создаётся',true);const ok=await copyText(value);toast(ok?'Ссылка скопирована':'Не удалось скопировать',!ok);});
-$('#playerMode').addEventListener('change',()=>{if(ui.status)render(ui.status);});
-$('#prepareUnityQueue').addEventListener('click',async()=>{const button=$('#prepareUnityQueue');button.disabled=true;try{render(await api('/api/unity/queue/build',{method:'POST',body:JSON.stringify({id:ui.unitySelectedId})}));toast('Подготовка выбранного трека началась');}catch(error){toast(error.message,true);}finally{if(ui.status?.compatibility?.unity?.queue?.state!=='building')button.disabled=false;}});
-$('#recordUnityCapture').addEventListener('click',async()=>{const recording=ui.status?.compatibility?.unity?.capture?.state==='recording';try{render(await api(recording?'/api/unity/capture/stop':'/api/unity/capture/start',{method:'POST'}));toast(recording?'Завершаю MP4…':'Запись Unity-клипа началась');}catch(error){toast(error.message,true);}});
 
 async function playback(action,extra={}){try{render(await api('/api/playback',{method:'POST',body:JSON.stringify({action,...extra})}));return true;}catch(error){toast(error.message,true);return false;}}
 $('#togglePause').addEventListener('click',()=>{
@@ -1572,7 +1642,7 @@ $('#togglePause').addEventListener('click',()=>{
 });
 $('#previousTrack').addEventListener('click',()=>playback('previous')); $('#nextTrack').addEventListener('click',()=>playback('next'));
 $('#cacheRoot').addEventListener('change',async()=>{
-  try{ render(await api('/api/config',{method:'POST',body:JSON.stringify({...configPayload(),cacheRoot:$('#cacheRoot').value})}));
+  try{ render(await saveConfig({cacheRoot:$('#cacheRoot').value}));
     toast('Кеш переехал, треки перекачаются на новое место'); }
   catch(error){ toast(error.message,true); }
 });
@@ -1610,6 +1680,7 @@ function возобновитьПредпросмотр(){
 function setWindowHidden(hidden) {
   if (ui.windowHidden===hidden) return;
   ui.windowHidden=hidden;
+  обновитьЭффекты();
   document.documentElement.classList.toggle('window-hidden',hidden);
   if (hidden) приостановитьПредпросмотр(); else возобновитьПредпросмотр();
   scheduleCaptureFrames();
@@ -1620,6 +1691,7 @@ document.addEventListener('visibilitychange',()=>setWindowHidden(document.hidden
 function setWindowBlurred(blurred){
   if(ui.windowBlurred===blurred)return;
   ui.windowBlurred=blurred;
+  обновитьЭффекты();
   if(blurred)приостановитьПредпросмотр(); else возобновитьПредпросмотр();
   scheduleCaptureFrames();
 }
@@ -1639,18 +1711,49 @@ $('#seekBar').addEventListener('input',event=>{ui.seeking=true;event.target._ste
 $('#seekBar').addEventListener('change',async event=>{
   if(локальноеВидео()){ const video=$('#streamPreview'); if(Number.isFinite(video.duration))video.currentTime=video.duration*Number(event.target.value)/1000; ui.seeking=false; renderProgress(); return; }
   const total=Number(ui.status?.progress?.duration)||0;ui.seekDraft=total*Number(event.target.value)/1000;ui.seeking=false;ui.seekPending=true;ui.seekRevision=Number(ui.status?.playback?.revision||0)+1;if(!await playback('seek',{position:ui.seekDraft})){ui.seekPending=false;renderProgress();}});
-function applyQualityLive(kind,что='Качество'){ui.configEditUntil=Date.now()+2500;clearTimeout(ui.liveApplyTimer);ui.liveApplyTimer=setTimeout(async()=>{try{const live=ui.status?.activeKind===kind;render(await saveConfig(live));
-  // «Качество» — среднего рода: раньше выходило «Качество применёно».
-  const о=что==='Качество';toast(live?`${что} ${о?'применено':'применён'}`:`${что} ${о?'сохранено':'сохранён'}`);}catch(error){ui.configEditUntil=0;toast(error.message,true);if(ui.status)syncConfigControls(ui.status);}},350);}
-$('#quality').addEventListener('change',()=>applyQualityLive('screen'));$('#fps').addEventListener('change',()=>applyQualityLive('screen'));
-// Битрейт применяется к тому, что идёт прямо сейчас: раньше выбор просто лежал
-// в настройках до следующего запуска, и казалось, что регулятор ничего не делает.
-$('#videoBitrate').addEventListener('change',()=>applyQualityLive(ui.status?.activeKind||'screen','Битрейт'));
-$('#encoderMode').addEventListener('change',()=>applyQualityLive(ui.status?.activeKind||'screen','Кодировщик'));
-$('#tunnelProviderSelect').addEventListener('change',async()=>{ui.configEditUntil=Date.now()+2500;try{render(await saveConfig(false));toast(ui.output==='tunnel'?'Быстрая ссылка переподключается':'Сохранено');}catch(error){ui.configEditUntil=0;toast(error.message,true);}});
-$('#mediaQuality').addEventListener('change',()=>applyQualityLive('queue'));$('#mediaFps').addEventListener('change',()=>applyQualityLive('queue'));
-// Не получилось — кнопка возвращается к тому, что на самом деле стоит на
-// сервере. Раньше она оставалась на новом значении, которого не было.
+// Битрейт отправляем отдельно и сразу в действующий эфир. Раньше любое другое
+// сохранение могло успеть отправить его без applyLive и кодер не менял режим.
+const qualitySaver=window.vrcastQuality.createSaver(
+  patch=>api('/api/config',{method:'POST',body:JSON.stringify(patch)}),
+  (state,patch,last)=>{
+    render(state);
+    // В открытом меню результат уже виден над пресетами. Тост закрывал
+    // нижние подсказки на небольших экранах.
+    if(!last||!$('#playerMenu').hidden)return;
+    const format='quality' in patch||'fps' in patch||'encoderMode' in patch;
+    if(format&&state.performance?.pendingProfile)toast('Новый формат применится при следующем запуске эфира.');
+    else if('videoBitrate' in patch&&state.performance?.bitrateLimited)toast('Битрейт снижен из-за скорости канала.');
+    else toast('Сохранено');
+  },
+  error=>{ if(ui.status)syncQualityControls(ui.status.config); toast(error.message,true); }
+);
+function chooseQuality(patch){
+  qualitySaver.edit(patch);
+  syncQualityControls(ui.status?.config||{});
+}
+for(const id of ['quality','fps','videoBitrate','encoderMode']){
+  document.getElementById(id).addEventListener('change',event=>chooseQuality({[id]:event.target.value}));
+}
+$('#tunnelProviderSelect').addEventListener('change',async event=>{
+  const select=event.currentTarget;
+  ui.savingProvider=true;
+  select.disabled=true;
+  $('#goLive').disabled=true;
+  let state;
+  try{
+    state=await api('/api/config',{method:'POST',body:JSON.stringify({tunnelProvider:select.value})});
+    toast(state.config.outputMode==='tunnel'?'Быстрая ссылка переподключается':'Сохранено');
+  }catch(error){toast(error.message,true);}
+  finally{
+    ui.savingProvider=false;
+    select.disabled=false;
+    const current=state||ui.status;
+    if(current){
+      select.value=current.config.tunnelProvider||'auto';
+      render(current);
+    }
+  }
+});
 // Скорость и повтор — выпадающий список над кнопкой: видно все варианты сразу
 // и выбирается нужный, а не перебирается по кругу.
 function открытьВыбор(кнопка,варианты,текущее,выбрать){
@@ -1677,15 +1780,29 @@ $('#speedSelect').addEventListener('click',()=>{if(ui.выбор?.кнопка==
 $('#loopSelect').addEventListener('click',()=>{if(ui.выбор?.кнопка===$('#loopSelect'))return закрытьВыбор();
   открытьВыбор($('#loopSelect'),LOOP_STEPS.map(([value,значок,подпись])=>[value,подпись,value==='once'?'repeat-off':значок]),$('#loopSelect').dataset.value||'once',async next=>{
     paintLoop(next);ui.loopPendingUntil=Date.now()+1500;const ok=await playback('loop',{mode:next});ui.loopPendingUntil=0;paintLoop(ok?next:(ui.status?.playback?.loopMode||'once'));});});
+// Tab переходит между группами. При ручном качестве может не быть
+// выбранного пресета, тогда в группу попадаем через первый вариант.
+function paintRadios(group, matches) {
+  const buttons = [...group.children];
+  const selected = buttons.find(matches);
+  const entry = selected || buttons[0];
+  for (const button of buttons) {
+    const checked = String(button === selected);
+    if (button.getAttribute('aria-checked') !== checked) button.setAttribute('aria-checked', checked);
+    const index = button === entry ? 0 : -1;
+    if (button.tabIndex !== index) button.tabIndex = index;
+  }
+}
+
 // Сегменты: один клик — одно изменение, без второго выпадающего списка
 // поверх первого. Значение продолжает жить в скрытом select, поэтому весь
 // остальной код (сохранение настроек, восстановление при запуске) не менялся.
 function paintSegments(select) {
   const box=document.querySelector(`.seg[data-for="${select.id}"]`);
   if(!box)return;
-  for(const button of box.children){const on=String(button.dataset.value===select.value);if(button.getAttribute('aria-checked')!==on)button.setAttribute('aria-checked',on);}
+  paintRadios(box,button=>button.dataset.value===select.value);
   // Пояснение выбранного варианта — одной строкой под рядом, а не у каждого.
-  if(select.id==='videoBitrate')setText($('#bitrateHint'),select.selectedOptions[0]?.dataset.hint||'');
+  if(select.id==='videoBitrate')setText($('#bitrateHint'),select.selectedOptions[0]?.dataset.hint||'В туннеле это верхний предел. Битрейт меняется во время показа.');
 }
 
 function buildSegments() {
@@ -1701,14 +1818,6 @@ function buildSegments() {
       paintSegments(select);
       select.dispatchEvent(new Event('change'));
     });
-    box.addEventListener('keydown',event=>{
-      const шаг={ArrowRight:1,ArrowDown:1,ArrowLeft:-1,ArrowUp:-1}[event.key];
-      if(!шаг)return;
-      event.preventDefault();
-      const кнопки=[...box.children];
-      const следующая=кнопки[(кнопки.indexOf(document.activeElement)+шаг+кнопки.length)%кнопки.length];
-      следующая.focus(); следующая.click();
-    });
     paintSegments(select);
   }
 }
@@ -1718,29 +1827,139 @@ function paintVolume(input, output) { const value=Number(input.value); output.va
 // отпустили ползунок. Шлём не чаще раза в 150 мс и только саму громкость.
 function живаяГромкость(отправить){
   let таймер=null, последнее=0;
-  return value=>{ clearTimeout(таймер); const ждать=Math.max(0,150-(Date.now()-последнее));
+  const изменить=value=>{ clearTimeout(таймер); const ждать=Math.max(0,150-(Date.now()-последнее));
     таймер=setTimeout(()=>{ последнее=Date.now(); отправить(value).catch(()=>{}); },ждать); };
+  изменить.cancel=()=>clearTimeout(таймер);
+  return изменить;
 }
 const громкостьРолика=живаяГромкость(value=>api('/api/playback',{method:'POST',body:JSON.stringify({action:'volume',volume:value})}));
 const громкостьЗахвата=живаяГромкость(value=>api('/api/config',{method:'POST',body:JSON.stringify({captureVolume:value,applyLive:true})}));
-$('#mediaVolume').addEventListener('input',event=>{paintVolume(event.target,$('#mediaVolumeValue'));if(ui.status?.activeKind==='queue'&&!ui.status?.playback?.paused)громкостьРолика(Number(event.target.value)/100);});
-$('#mediaVolume').addEventListener('change',async event=>{if(ui.status?.activeKind==='queue')playback('volume',{volume:Number(event.target.value)/100});else try{render(await saveConfig());}catch(error){toast(error.message,true);}});
-$('#captureVolume').addEventListener('input',event=>{paintVolume(event.target,$('#captureVolumeValue'));if(ui.status?.activeKind==='screen')громкостьЗахвата(Number(event.target.value)/100);});
-// Громкость экрана раньше только рисовалась: в настройки она попадала лишь при
-// следующем пуске, а в идущем эфире не менялась вовсе.
-$('#captureVolume').addEventListener('change',async()=>{
-  try{ const live=ui.status?.activeKind==='screen'; render(await saveConfig(live)); toast(live?'Громкость эфира изменена':'Громкость сохранена'); }
-  catch(error){ toast(error.message,true); }
-});
+for(const [key,kind,liveVolume] of [['mediaVolume','queue',громкостьРолика],['captureVolume','screen',громкостьЗахвата]]){
+  const field=$('#'+key);
+  field.addEventListener('input',()=>{
+    field.dataset.editing='1';
+    paintVolume(field,$('#'+key+'Value'));
+    if(ui.status?.activeKind===kind&&!ui.status?.playback?.paused)liveVolume(Number(field.value)/100);
+  });
+  field.addEventListener('change',async()=>{
+    liveVolume.cancel();
+    delete field.dataset.editing;
+    const live=ui.status?.activeKind===kind, value=Number(field.value)/100;
+    if(live&&kind==='queue')return playback('volume',{volume:value});
+    try{
+      render(await saveConfig({[key]:value},live));
+      if(kind==='screen')toast(live?'Громкость эфира изменена':'Громкость сохранена');
+    }catch(error){toast(error.message,true);if(ui.status)syncConfigControls(ui.status);}
+  });
+}
 
-async function начатьЭфир(){const button=$('#goLive'),карточка=$('#applyCapture');if(ui.status&&!ui.status.running&&ссылкаНеГотова(ui.status))return toast(ui.status?.delivery?.error||'Ссылка ещё готовится. Дождитесь статуса «Готово».',true);button.disabled=true;карточка.disabled=true;try{await saveConfig();const выбран=ui.selectedId||ui.localPreviewId;const тело=ui.source==='queue'&&выбран?JSON.stringify({id:выбран}):undefined;ui.selectedId='';
-  $('#monitor').classList.remove('source-preview','window-paused');
-  if(ui.source==='queue')очиститьЛокальныйПредпросмотр();
-  render(await api(`/api/start/${ui.source}`,{method:'POST',body:тело}));ui.localPreviewId='';ui.localNote=null;ui.captureDirty=false;toast(ui.output==='tunnel'?'Запускаю эфир и получаю публичную ссылку':'Эфир запускается');}catch(error){toast(error.message,true);}finally{button.disabled=false;карточка.disabled=false;if(ui.status)render(ui.status);}}
-$('#goLive').addEventListener('click',начатьЭфир);
-$('#stopLive').addEventListener('click',async()=>{try{render(await api('/api/stop',{method:'POST'}));}catch(error){toast(error.message,true);}});
+async function начатьЭфир(){
+  if(ui.savingDelivery||ui.savingAdapter||ui.savingProvider||ui.startRequest||ui.stopping)return false;
+  if(ui.status&&!ui.status.running&&ссылкаНеГотова(ui.status)){toast(ui.status?.delivery?.error||'Ссылка ещё готовится. Кнопка включится, когда она будет готова.',true);return false;}
+  const source=ui.source, выбран=ui.selectedId||ui.localPreviewId, revision=ui.captureRevision;
+  const request=ui.startRequest={cancelled:false};
+  $('#goLive').disabled=true;$('#applyCapture').disabled=true;
+  let state;
+  try{
+    if(!await qualitySaver.flush()||request.cancelled)return false;
+    if(source==='screen')await saveConfig(configPayload());
+    // Пока сохраняли параметры, могли выбрать другое видео или открыть экран.
+    // Запускать новый источник без явного нажатия нельзя.
+    if(request.cancelled)return false;
+    if(source!==ui.source||(source==='queue'?выбран!==(ui.selectedId||ui.localPreviewId):revision!==ui.captureRevision)){
+      toast('Источник изменился. Подтвердите показ ещё раз.');
+      return false;
+    }
+    const body=source==='queue'&&выбран?JSON.stringify({id:выбран}):undefined;
+    const result=await api(`/api/start/${source}`,{method:'POST',body});
+    if(request.cancelled)return false;
+    state=result;
+    $('#monitor').classList.remove('source-preview','window-paused');
+    if(ui.localPreviewId)очиститьЛокальныйПредпросмотр();
+    ui.selectedId='';ui.localNote=null;
+    if(source==='screen'&&revision===ui.captureRevision)ui.captureDirty=false;
+    return true;
+  }catch(error){toast(error.message,true);return false;}
+  finally{ui.startRequest=null;if(state||ui.status)render(state||ui.status);}
+}
+// «Показать в VRChat»: запустить показ, скопировать ссылку и сразу проверить, что она открывается.
+async function показатьВVRChat(){
+  const запускали=Boolean(ui.status?.running);
+  if(!await начатьЭфир())return;
+  const запуск=ui.checkRun=(ui.checkRun||0)+1;
+  ui.check={state:'wait',text:'Готовлю ссылку…'}; paintCheck();
+  const адрес=()=>{const value=$('#playbackUrl').textContent;return /^(https?|rtspt?):\/\//.test(value)?value:'';};
+  let попытка=false;
+  for(let i=0;i<60&&запуск===ui.checkRun;i++){
+    if(!попытка&&адрес()){
+      попытка=true;
+      const скопирована=await copyText(адрес());
+      if(запуск!==ui.checkRun)return;
+      toast(скопирована?(запускали?'Идёт показ — ссылка скопирована':'Идёт показ — ссылка скопирована, вставьте её в плеер'):'Идёт показ. Скопируйте ссылку кнопкой в шапке',!скопирована);
+    }
+    const state=ui.status;
+    if(!state?.running)return;
+    if(попытка&&state.stream?.ready&&state.linkReady)break;
+    await new Promise(resolve=>setTimeout(resolve,700));
+  }
+  if(запуск!==ui.checkRun)return;
+  await проверитьСсылку(запуск);
+}
+async function проверитьСсылку(запуск=ui.checkRun=(ui.checkRun||0)+1){
+  ui.check={state:'wait',text:'Проверяю ссылку…'}; paintCheck();
+  try{const result=await api('/api/link/check',{method:'POST'});if(запуск!==ui.checkRun)return;ui.check={state:result.ok?'ok':'bad',result};if(result.ok)toast('Ссылка проверена — открывается');}
+  catch(error){if(запуск!==ui.checkRun)return;ui.check={state:'bad',error:error.message};}
+  paintCheck();
+}
+// Чип рядом с главной кнопкой: итог проверки одной строкой, подробности и что исправить — в окошке.
+function paintCheck(){
+  const chip=$('#checkChip'), идёт=Boolean(ui.status?.running);
+  document.documentElement.dataset.check=ui.check?.state||'';
+  if(!идёт){
+    if(ui.check){ui.check=null;ui.checkRun=(ui.checkRun||0)+1;}
+    setHidden(chip,true); if(!$('#checkMenu').hidden)togglePopover('checkMenu',false); return;
+  }
+  // Результат «открывается» — тост: вечная зелёная плашка с числом советов лишняя.
+  // Остаётся только идущая проверка и провал — их нужно видеть и открыть.
+  const c=ui.check; if(c?.state!=='wait'&&c?.state!=='bad'){ setHidden(chip,true); if(!$('#checkMenu').hidden)togglePopover('checkMenu',false); return; }
+  setHidden(chip,false);
+  let вид='idle', текст='Проверить ссылку';
+  if(c?.state==='wait'){вид='wait';текст=c.text||'Проверяю ссылку…';}
+  else if(c?.state==='ok'){const советы=c.result.checks.filter(x=>!x.ok).length;вид=советы?'ok soft':'ok';текст=`Проверено: открывается${советы?` · ${штук(советы,['совет','совета','советов'])}`:''}`;}
+  else if(c?.state==='bad'){const ошибки=c.result?c.result.checks.filter(x=>!x.ok&&x.level==='error').length:1;вид='bad';текст=c.result?`Не открывается · ${штук(ошибки,['проблема','проблемы','проблем'])}`:'Проверка не удалась';}
+  setClass(chip,`check-chip ${вид}`); setText($('#checkChipText'),текст);
+  const значок=вид.startsWith('ok')?'check':вид==='bad'?'alert':вид==='wait'?'refresh':'help';
+  const use=chip.querySelector('use'); if(use.getAttribute('href')!==`#i-${значок}`)use.setAttribute('href',`#i-${значок}`);
+  setTitle(chip,текст); chip.setAttribute('aria-label',текст);
+  const список=c?.result?[...c.result.checks].sort((a,b)=>(a.ok-b.ok)||((a.level==='warn')-(b.level==='warn')))
+      .map(x=>`<li class="${x.ok?'ok':x.level==='warn'?'warn':'bad'}">${icon(x.ok?'check':'alert')}<span>${escapeHtml(x.message)}${x.fix?`<small>${escapeHtml(x.fix)}</small>`:''}</span></li>`).join('')
+    :c?.error?`<li class="bad">${icon('alert')}<span>${escapeHtml(c.error)}<small>Проверьте, что показ идёт, и нажмите «Проверить снова».</small></span></li>`
+    :`<li class="wait"><span>${c?.state==='wait'?'Проверяю…':'Проверка ещё не запускалась.'}</span></li>`;
+  setHtml($('#checkList'),список);
+  setDisabled($('#checkAgain'),c?.state==='wait');
+}
+$('#checkChip').addEventListener('click',()=>togglePopover('checkMenu'));
+$('#deliveryCheck').addEventListener('click',()=>{ togglePopover('deliveryMenu',false); проверитьСсылку(); });
+$('#checkAgain').addEventListener('click',()=>проверитьСсылку());
+$('#goLive').addEventListener('click',показатьВVRChat);
+$('#stopLive').addEventListener('click',async()=>{
+  if(ui.stopping)return;
+  ui.stopping=true;
+  if(ui.startRequest)ui.startRequest.cancelled=true;
+  ui.checkRun=(ui.checkRun||0)+1;ui.check=null;
+  let state;
+  try{state=await api('/api/stop',{method:'POST'});toast('Показ остановлен');}
+  catch(error){toast(error.message,true);}
+  finally{ui.stopping=false;if(state||ui.status)render(state||ui.status);}
+});
 $('#updateButton').addEventListener('click',()=>{const update=ui.status?.update;if(!update?.available)return;ui.offeredVersion=update.version;paintUpdateDialog(update);if(!updateDialog.open||updateDialog.classList.contains('closing'))updateDialog.showModal();});
-function открытьЖурнал(){закрытьНастройки(true);paintLogs();$('#logDialog').showModal();const журнал=$('#logs');журнал.scrollTop=журнал.scrollHeight;schedulePoll(0);}
+function открытьЖурнал(){закрытьНастройки(true);logUi.sig='';$('#logDialog').showModal();paintLogs().then(()=>{const журнал=$('#logs');журнал.scrollTop=журнал.scrollHeight;});schedulePoll(0);}
+$('#logLevel').addEventListener('click',event=>{
+  const b=event.target.closest('button[data-level]'); if(!b)return;
+  logUi.level=b.dataset.level; logUi.sig='';
+  for(const x of $('#logLevel').children)x.setAttribute('aria-checked',String(x===b));
+  paintLogs();
+});
 $('#showLogs').addEventListener('click',открытьЖурнал); $('#showLogsBar').addEventListener('click',открытьЖурнал);
 $('#untrustedHelp').addEventListener('click',()=>открытьНастройки('setHelp'));
 // «Проверить» спрашивает GitHub сейчас, а не ждёт плановой проверки.
@@ -1753,7 +1972,7 @@ $('#checkUpdate').addEventListener('click',async()=>{
   }catch(error){ toast(error.message,true); }
   finally{ кнопка.disabled=false; }
 });
-$('#openLogFolder').addEventListener('click',()=>{window.location.href='vrcast://open-folder';});
+$('#openLogFolder').addEventListener('click',async()=>{try{await api('/api/logs/open',{method:'POST'});}catch{window.location.href='vrcast://open-folder';}});
 $('#closeLogs').addEventListener('click',()=>$('#logDialog').close());
 
 // Опрос состояния подстраивается под то, что происходит. Раньше запрос шёл
@@ -1766,31 +1985,45 @@ function pollDelay() {
   const занят=s.running||$('#logDialog').open||ui.deploying||ui.seekPending
     ||s.playback?.busy||s.playback?.buffering||s.update?.installing||(s.cache?.downloading||[]).length
     ||Object.values(s.toolDownloads||{}).some(item=>item.state==='work')
-    ||['building','recording','finalizing'].includes(s.compatibility?.unity?.queue?.state)
-    ||['building','recording','finalizing'].includes(s.compatibility?.unity?.capture?.state)
     ||(s.config?.outputMode==='tunnel'&&!(s.tunnel?.serves===true||s.tunnel?.serves===false))
     ||(s.config?.outputMode==='remote'&&s.rtsp?.remote?.reachable==null)
     ||s.stream?.state==='starting';
   return занят?1000:2500;
 }
+// Часы заставки и возраст сегмента меняются постоянно. Пока нет эфира,
+// эти счётчики не показаны. Готовность потока и ошибки сравниваем всегда.
+function idleViewKey(state){
+  const {streamClock,edgeLagSec,realtimeRatio,segmentAge,...performance}=state.performance||{};
+  const {segmentCount,...stream}=state.stream||{};
+  return JSON.stringify({...state,performance,stream});
+}
 async function refresh(){
+  const previous=ui.status;
   try{
-    const response=await fetch($('#logDialog').open?'/api/status':'/api/status?logs=0',{cache:'no-store'});
+    const response=await fetch('/api/status?logs=0',{cache:'no-store'});
     if(!response.ok)throw new Error(`Ошибка ${response.status}`);
     const text=await response.text();
+    // Ответ на действие уже показан. Более старый опрос не должен его затереть.
+    if(ui.status!==previous)return;
     ui.offline=false;
     // Связь вернулась — перерисовать обязательно, даже если состояние то же:
     // на индикаторе ещё висит «Нет связи».
     if(ui.pollFails>=2)ui.lastPollText='';
     ui.pollFails=0;
-    // Ничего не поменялось — и рисовать нечего. На простое это почти каждый опрос.
-    if(text===ui.lastPollText&&ui.status)return;
     const state=JSON.parse(text);
+    const key=state.running||$('#logDialog').open?text:idleViewKey(state);
+    if(key===ui.lastPollText&&ui.status&&!$('#logDialog').open){
+      ui.status=state;
+      return;
+    }
     // Ошибка отрисовки — не обрыв связи: раньше она попадала в тот же catch,
     // и при живом сервере висело «Нет связи».
-    try{ render(state); }catch(error){ console.error(error); }
-    ui.lastPollText=text;
+    // В период редактирования syncConfigControls пропускает поля формы.
+    // После него нужен ещё один проход даже при неизменном состоянии сервера.
+    const editing=Date.now()<ui.configEditUntil;
+    try{ render(state); if(!editing)ui.lastPollText=key; }catch(error){ console.error(error); }
   }catch{
+    if(ui.status!==previous)return;
     // Одно сообщение на обрыв, а не тост на каждый опрос.
     if(ui.status&&!ui.offline){ui.offline=true;toast('Нет связи с программой — она перезапускается. Подождите пару секунд.',true);}
     // Второй провал подряд — уже не мигание: индикатор честно пишет «Нет связи»
@@ -1801,7 +2034,7 @@ async function refresh(){
 }
 function schedulePoll(delay=pollDelay()) {
   clearTimeout(ui.pollTimer);
-  ui.pollTimer=setTimeout(async()=>{ await refresh(); schedulePoll(); },delay);
+  const timer=ui.pollTimer=setTimeout(async()=>{ await refresh(); if(ui.pollTimer===timer)schedulePoll(); },delay);
 }
 // Часы и полоса перемотки идут сами между опросами, но только пока видео
 // действительно играет и окно видно.
@@ -1835,8 +2068,10 @@ $('#capturePreview').addEventListener('error',()=>{
   ui.frameTimer=setTimeout(()=>{ if(captureFramesWanted())$('#capturePreview').src=`/api/capture-preview?time=${Date.now()}`; },1000);
 });
 
-async function init(){const state=await api('/api/status');ui.output=state.config.outputMode;chooseOutput(ui.output);$('#quality').value=state.config.quality;$('#fps').value=String(state.config.fps);$('#mediaQuality').value=state.config.mediaQuality||'720p';$('#mediaFps').value=String(state.config.mediaFps||30);$('#videoBitrate').value=String(state.config.videoBitrate??0);$('#encoderMode').value=state.config.encoderMode||'auto';$('#tunnelProviderSelect').value=state.config.tunnelProvider||'auto';$('#closeAction').value=state.config.closeToTray===false?'exit':'tray';paintCloseNote();$('#phoneAccess').value=state.config.lanAccess?'on':'off';$('#portInput').value=state.config.port||state.port||4717;paintPortNote(state);$('#captureMode').value=state.config.captureMode;$('#regionX').value=state.config.regionX;$('#regionY').value=state.config.regionY;$('#regionWidth').value=state.config.regionWidth;$('#regionHeight').value=state.config.regionHeight;$('#audioMode').value=state.config.audioMode;$('#localAppVolume').value=String(state.config.localAppVolume??1);$('#muteLocalApp').checked=Boolean(state.config.muteLocalApp);paintLoop(state.config.loopMode||'once');paintSpeed(state.config.playbackSpeed||1);$('#mediaVolume').value=String(Math.round((state.config.mediaVolume??1)*100));$('#captureVolume').value=String(Math.round((state.config.captureVolume??1.5)*100));paintVolume($('#mediaVolume'),$('#mediaVolumeValue'));paintVolume($('#captureVolume'),$('#captureVolumeValue'));chooseCaptureMode(state.config.captureMode,false);chooseAudioMode(state.config.audioMode);открытьДобавление(!state.config.servers?.length);paintPreviewToggle();buildSegments();
+async function init(){const state=await api('/api/status');ui.output=state.config.outputMode;chooseOutput(ui.output);$('#tunnelProviderSelect').value=state.config.tunnelProvider||'auto';$('#closeAction').value=state.config.closeToTray===false?'exit':'tray';paintCloseNote();$('#phoneAccess').value=state.config.lanAccess?'on':'off';$('#portInput').value=state.port||state.config.port||4717;paintPortNote(state);$('#captureMode').value=state.config.captureMode;$('#regionX').value=state.config.regionX;$('#regionY').value=state.config.regionY;$('#regionWidth').value=state.config.regionWidth;$('#regionHeight').value=state.config.regionHeight;$('#audioMode').value=state.config.audioMode;$('#localAppVolume').value=String(state.config.localAppVolume??1);$('#muteLocalApp').checked=Boolean(state.config.muteLocalApp);paintLoop(state.config.loopMode||'once');paintSpeed(state.config.playbackSpeed||1);$('#mediaVolume').value=String(Math.round((state.config.mediaVolume??1)*100));$('#captureVolume').value=String(Math.round((state.config.captureVolume??1.5)*100));paintVolume($('#mediaVolume'),$('#mediaVolumeValue'));paintVolume($('#captureVolume'),$('#captureVolumeValue'));chooseCaptureMode(state.config.captureMode,false);chooseAudioMode(state.config.audioMode);открытьДобавление(false);paintPreviewToggle();buildSegments();
   ui.windowHidden=document.hidden; document.documentElement.classList.toggle('window-hidden',document.hidden);
+  if(state.config.whiteIp||(state.config.tunnelProvider||'auto')!=='auto')$('#netAdvanced').open=true;
+  if((state.config.encoderMode||'auto')!=='auto')$('#appAdvanced').open=true;
   render(state);
   // Опрос запускаем до списка источников: тот идёт через PowerShell и может
   // упасть — раньше тогда интерфейс так и оставался без обновлений.
@@ -1844,7 +2079,7 @@ async function init(){const state=await api('/api/status');ui.output=state.confi
   await loadCaptureSources().catch(error=>toast(error.message,true));
 const stall={time:0,strikes:0};
 setInterval(()=>{if(!ui.hls)return;const video=$('#streamPreview');
-  if(!ui.status?.running||ui.status?.stream?.state!=='ready'){stall.strikes=0;stall.time=video.currentTime;return;}
+  if(video.paused||video.seeking||!ui.status?.running||ui.status?.stream?.state!=='ready'){stall.strikes=0;stall.time=video.currentTime;return;}
   if(video.currentTime===stall.time){if(++stall.strikes>=3){stall.strikes=0;ui.hls.destroy();ui.hls=null;ui.previewUrl='';startPreview(ui.status);}}
   else stall.strikes=0;
   stall.time=video.currentTime;},3000);}
@@ -1872,14 +2107,16 @@ paintPreviewSound();
 // сюда приходит только «энергия» музыки раз в кадр и кадр 32×18 для подсветки
 // десять раз в секунду. Окно свёрнуто или фон выключен — ничего не считается.
 const фон=$('#ambient'), подсветка=$('#playerGlow'), кистьПодсветки=подсветка.getContext('2d',{willReadFrequently:false});
-const фонВключён=()=>взять('ambient')!=='0';
+const меньшеДвижения=matchMedia('(prefers-reduced-motion: reduce)');
+const фонВключён=()=>взять('ambient')==='1';
 function paintAmbient(){
   const вкл=фонВключён();
   фон.classList.toggle('off',!вкл);
+
   $('#ambientToggle').checked=вкл;
   if(!вкл){ подсветка.classList.remove('on'); фон.style.setProperty('--energy','0'); }
 }
-$('#ambientToggle').addEventListener('change',event=>{ положить('ambient',event.target.checked?'1':'0'); paintAmbient(); });
+$('#ambientToggle').addEventListener('change',event=>{ положить('ambient',event.target.checked?'1':'0'); paintAmbient(); обновитьЭффекты(); });
 paintAmbient();
 
 // Подсветка стоит точно за плеером и чуть шире него.
@@ -1890,98 +2127,285 @@ function поставитьПодсветку(){
 new ResizeObserver(поставитьПодсветку).observe($('#monitor'));
 поставитьПодсветку();
 
-setInterval(()=>{
-  if(!фонВключён()||document.hidden){ подсветка.classList.remove('on'); return; }
+function кадрПодсветки(){
+  if(getComputedStyle(подсветка).display==='none'){подсветка.classList.remove('on');return;}
   const картинка=$('#capturePreview');
   const источник=preview.checkVisibility?.()&&preview.readyState>=2&&preview.videoWidth?preview
     :картинка.checkVisibility?.()&&картинка.complete&&картинка.naturalWidth?картинка:null;
   if(!источник){ подсветка.classList.remove('on'); return; }
   try{ кистьПодсветки.drawImage(источник,0,0,подсветка.width,подсветка.height); подсветка.classList.add('on'); }
   catch{ подсветка.classList.remove('on'); }
-},100);
+}
 
 // Энергия музыки приходит с сервера: он сам слушает звук эфира (в WebRTC-
 // предпросмотре звука нет — AAC туда не проходит). Подписка есть, только пока
 // фон включён и окно на экране; значение — басы, 0…1, ~20 раз в секунду.
-let энергия=0, цельЭнергии=0, показано=-1, прошлыйКадр=0, поток=null;
-function подпискаЭнергии(){
-  const нужна=фонВключён()&&!document.hidden&&Boolean(ui.status?.running);
-  if(нужна&&!поток){ поток=new EventSource('/api/energy'); поток.onmessage=e=>{ цельЭнергии=Number(e.data)||0; }; }
-  else if(!нужна&&поток){ поток.close(); поток=null; цельЭнергии=0; }
+let энергия=0, цельЭнергии=0, показано=0, поток=null, таймерФона=null, кадрДождя=null;
+function обновитьЭффекты(){
+  const активны=Boolean(ui.status?.running)&&!ui.windowHidden&&!ui.windowBlurred&&!document.hidden
+    &&!меньшеДвижения.matches&&!фон.classList.contains('off');
+  фон.classList.toggle('still',!активны);
+  if(активны&&!таймерФона){
+    поток=new EventSource('/api/energy');
+    поток.onmessage=e=>{цельЭнергии=Number(e.data)||0;};
+    let подсветить=false;
+    таймерФона=setInterval(()=>{
+      тикФона();
+      подсветить=!подсветить;
+      if(подсветить)кадрПодсветки();
+      if(document.documentElement.dataset.theme==='matrix')кадрДождя?.();
+    },50);
+  } else if(!активны&&таймерФона){
+    clearInterval(таймерФона); таймерФона=null;
+    поток.close(); поток=null; энергия=цельЭнергии=показано=0;
+    фон.style.setProperty('--energy','0'); подсветка.classList.remove('on');
+  }
 }
-setInterval(подпискаЭнергии,1000);
-function тикФона(время){
-  requestAnimationFrame(тикФона);
-  if(время-прошлыйКадр<33||document.hidden)return; // ~30 раз в секунду хватает глазу
-  прошлыйКадр=время;
+меньшеДвижения.addEventListener('change',обновитьЭффекты);
+обновитьЭффекты();
+function тикФона(){
   // Огибающая, как у VU-метра: нарастает за ~0,1 с, спадает за ~1 с — фон
   // «дышит» вместе с музыкой, а не мигает на каждый удар.
   энергия+=(цельЭнергии-энергия)*(цельЭнергии>энергия?0.3:0.045);
   const округл=Math.round(энергия*100)/100;
   if(округл!==показано){ показано=округл; фон.style.setProperty('--energy',String(округл)); }
 }
-requestAnimationFrame(тикФона);
-document.addEventListener('visibilitychange',()=>{ фон.classList.toggle('still',document.hidden); подпискаЭнергии(); });
 
-// Меню настроек — как у видеосервисов: одна шестерёнка в углу кадра.
-const playerMenu=$('#playerMenu');
-function togglePlayerMenu(open){
-  const было=!playerMenu.hidden;
-  playerMenu.hidden=open===undefined?было:!open;
-  const открыто=!playerMenu.hidden;
-  $('#monitor').classList.toggle('menu-open',открыто);
-  $('#playerSettings').classList.toggle('on',открыто);
-  $('#playerSettings').setAttribute('aria-expanded',String(открыто));
-  // Закрыли — фокус возвращается на шестерёнку, а не повисает в пустоте.
-  if(было&&!открыто&&playerMenu.contains(document.activeElement))$('#playerSettings').focus();
-}
-$('#playerSettings').addEventListener('click',()=>togglePlayerMenu());
 
-// Меню «кто откроет ссылку» и «Мои списки» — такие же всплывающие окна.
-function openAudienceMenu(open){
-  const меню=$('#audienceMenu'), было=!меню.hidden;
+// Всплывающие окошки в шапке и над кадром: качество, кто видит ссылку, проверка.
+// Открытое закрывает остальные; Escape и клик снаружи закрывают все.
+const ПОПОВЕРЫ=[['playerMenu','playerSettings'],['deliveryMenu','deliveryButton'],['checkMenu','checkChip'],['collectionMenu','collectionButton']];
+function togglePopover(menuId,open){
+  const [,кнопкаId]=ПОПОВЕРЫ.find(item=>item[0]===menuId), меню=document.getElementById(menuId), кнопка=document.getElementById(кнопкаId);
+  const было=!меню.hidden;
   меню.hidden=open===undefined?было:!open;
-  $('#audienceButton').setAttribute('aria-expanded',String(!меню.hidden));
-  if(было&&меню.hidden&&меню.contains(document.activeElement))$('#audienceButton').focus();
+  const теперь=!меню.hidden;
+  if(теперь)for(const [другое] of ПОПОВЕРЫ)if(другое!==menuId&&!document.getElementById(другое).hidden)togglePopover(другое,false);
+  кнопка.setAttribute('aria-expanded',String(теперь));
+  if(menuId==='playerMenu'){$('#monitor').classList.toggle('menu-open',теперь);кнопка.classList.toggle('on',теперь);}
+  if(menuId==='collectionMenu'){кнопка.classList.toggle('on',теперь);if(теперь&&!было)открытьКоллекции();else if(!теперь)ui.collEdit='';}
+  // Закрыли — фокус возвращается на кнопку, а не повисает в пустоте.
+  if(было&&!теперь&&меню.contains(document.activeElement))кнопка.focus();
 }
-function openTemplateMenu(open){
-  const меню=$('#templateMenu'), было=!меню.hidden;
-  меню.hidden=open===undefined?было:!open;
-  $('#templatesButton').setAttribute('aria-expanded',String(!меню.hidden));
-  if(было&&меню.hidden&&меню.contains(document.activeElement))$('#templatesButton').focus();
-}
-$('#audienceButton').addEventListener('click',()=>openAudienceMenu());
-$('#templatesButton').addEventListener('click',()=>openTemplateMenu());
-$('#saveTemplateQuick').addEventListener('click',async()=>{
-  const текущий=ui.status?.currentTemplate;
-  // Список открыт — сохраняем в него (прежний вариант уходит в резервную копию).
-  if(текущий){ try{ render(await api('/api/templates/current/save',{method:'POST'})); toast(`Сохранено в «${текущий.name}»`); }catch(error){ toast(error.message,true); } return; }
-  openTemplateMenu(true);
-  $('#templateName').value=''; $('#templateName').focus();
-});
-$('#manageServers').addEventListener('click',()=>{ openAudienceMenu(false); открытьНастройки('setNet'); });
-// Путь события берём на момент клика: кнопка внутри меню могла уже исчезнуть
-// (карандаш превращается в поле ввода), и closest() по оторванному элементу
-// решал, что клик был снаружи, — меню закрывалось посреди переименования.
+$('#playerSettings').addEventListener('click',()=>togglePopover('playerMenu'));
+$('#deliveryButton').addEventListener('click',()=>togglePopover('deliveryMenu'));
+$('#collectionButton').addEventListener('click',()=>togglePopover('collectionMenu'));
+$('#manageServers').addEventListener('click',()=>{ togglePopover('deliveryMenu',false); открытьНастройки('setNet'); });
 document.addEventListener('click',event=>{
-  const внутри=ids=>event.composedPath().some(node=>ids.includes(node.id));
-  if(!внутри(['playerMenu','playerSettings']))togglePlayerMenu(false);
-  if(!внутри(['audienceMenu','audienceButton']))openAudienceMenu(false);
-  if(!внутри(['templateMenu','templatesButton']))openTemplateMenu(false);
+  const путь=event.composedPath();
+  if(путь.some(node=>node.tagName==='DIALOG'))return; // «Очистить?» поверх списка не должно закрывать сам список
+  for(const [меню,кнопка] of ПОПОВЕРЫ)if(!путь.some(node=>node.id===меню||node.id===кнопка))togglePopover(меню,false);
 });
-document.addEventListener('keydown',event=>{ if(event.key==='Escape'){ togglePlayerMenu(false); openAudienceMenu(false); openTemplateMenu(false); } });
+document.addEventListener('keydown',event=>{ if(event.key==='Escape')for(const [меню] of ПОПОВЕРЫ)togglePopover(меню,false); });
+
+
+// ─── Коллекции ─────────────────────────────────────────────────────────────────
+// Очередь живёт в коллекции; переключатель в шапке панели называет активную.
+// Всё остальное — в одном окошке: список, создание, переименование, копия,
+// удаление, папка на диске, экспорт и импорт. Список и счётчики — из /api/status
+// (state.collections), подробности (длительность) — из /api/collections.
+const РОЛИКИ=['ролик','ролика','роликов'];
+function paintCollections(state){
+  const c=state.collections, есть=Boolean(c&&Array.isArray(c.collections)&&c.collections.length);
+  setHidden($('#collectionButton').closest('.coll-anchor'),!есть); setHidden($('#queueTitle'),есть);
+  if(!есть)return;
+  const активная=c.collections.find(x=>x.id===c.active)||c.collections[0];
+  if(ui.collActive!==undefined&&ui.collActive!==активная.id){
+    // Другая коллекция — другой список: выбор и локальный просмотр прежней тут ни при чём.
+    ui.selectedId=''; ui.localNote=null; ui.queueSignature='';
+    if(ui.localPreviewId)очиститьЛокальныйПредпросмотр();
+  }
+  ui.collActive=активная.id;
+  const кнопка=$('#collectionButton');
+  setText($('#collectionName'),активная.name);
+  кнопка.classList.toggle('single',c.collections.length<2);
+  кнопка.setAttribute('aria-label',`Коллекция «${активная.name}»`);
+  setTitle(кнопка,c.collections.length<2?'Коллекции — создать ещё одну':'Сменить коллекцию');
+  const подпись=JSON.stringify([c.active,c.collections.map(x=>[x.id,x.name,x.count])]);
+  if(ui.collSig!==подпись){ ui.collSig=подпись; if(!$('#collectionMenu').hidden&&!ui.collEdit)paintCollectionList(); }
+  const подсказка=c.collections.length<2?'Например: Музыка, Фильмы':'Новая коллекция';
+  $('#collectionNewName').placeholder=window.vrcastLang?.t(подсказка)||подсказка;
+}
+function подписьКоллекции(item){
+  const длина=Number(ui.collFull?.get(item.id)?.durationSec)||0, ч=Math.floor(длина/3600), м=Math.round((длина%3600)/60);
+  const время=длина?` · ${ч?`${ч} ч${м?` ${м} мин`:''}`:`${Math.max(1,м)} мин`}`:'';
+  return `${штук(Number(item.count)||0,РОЛИКИ)}${время}`;
+}
+// Строка списка: обложка (превью первого ролика, иначе папка), название и число роликов.
+// Пустая коллекция — без «0»: просто «пусто».
+function collRowHtml(item,on,обложка){
+  const имя=escapeHtml(item.name), число=Number(item.count)||0;
+  const картинка=обложка?`<img src="${escapeHtml(обложка)}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" onerror="this.remove()">`:'';
+  return `<li class="coll-row${on?' on':''}${число?'':' empty'}" data-id="${escapeHtml(item.id)}">`
+    +`<button type="button" class="coll-pick" aria-current="${on}" title="${escapeHtml(число?подписьКоллекции(item):'пусто')}"><span class="coll-art">${icon('folder')}${картинка}</span><span class="coll-text"><b class="coll-name" translate="no" title="${имя}">${имя}</b><small class="coll-sub">${число?штук(число,РОЛИКИ):'пусто'}</small></span><span class="coll-check">${on?icon('check'):''}</span></button>`
+    +`<span class="coll-acts"><button type="button" class="icon-btn coll-act" data-act="rename" aria-label="Переименовать «${имя}»" title="Переименовать">${icon('pencil')}</button>`
+    +`<button type="button" class="icon-btn coll-act" data-act="duplicate" aria-label="Копировать «${имя}»" title="Копировать">${icon('copy')}</button>`
+    +`<button type="button" class="icon-btn coll-act" data-act="clear" aria-label="Очистить «${имя}»" title="Очистить"${число?'':' disabled'}>${icon('clear')}</button>`
+    +`<button type="button" class="icon-btn coll-act danger-icon" data-act="delete" aria-label="Удалить «${имя}»" title="Удалить">${icon('trash')}</button></span></li>`;
+}
+function paintCollectionList(){
+  const c=ui.status?.collections; if(!c)return;
+  const редактируем=ui.collEdit;
+  // Перерисовка списка не должна сбрасывать фокус: иначе после подгрузки обложек стрелки перестают работать.
+  const было=document.activeElement?.closest?.('#collectionList')?{id:document.activeElement.closest('.coll-row')?.dataset.id,act:document.activeElement.dataset?.act||''}:null;
+  const html=c.collections.map(item=>{
+    if(редактируем===item.id)return `<li class="coll-row editing" data-id="${escapeHtml(item.id)}"><form class="coll-edit"><input type="text" maxlength="60" value="${escapeHtml(item.name)}" aria-label="Новое название коллекции"><button class="icon-btn edge" type="submit" aria-label="Сохранить название" title="Сохранить">${icon('check')}</button></form></li>`;
+    return collRowHtml(item,item.id===c.active,ui.collFull?.get(item.id)?.cover);
+  }).join('');
+  setHtml($('#collectionList'),html);
+  if(было?.id&&!редактируем){ const строка=$(`#collectionList [data-id="${CSS.escape(было.id)}"]`); (строка?.querySelector(было.act?`[data-act="${было.act}"]:not(:disabled)`:'.coll-pick')||строка?.querySelector('.coll-pick'))?.focus(); }
+  if(редактируем){ const поле=$('#collectionList .coll-edit input'); if(поле&&document.activeElement!==поле){ поле.focus(); поле.select(); } }
+}
+function открытьКоллекции(){
+  paintCollectionList();
+  // Длительность — по требованию: окошко открывается сразу и без неё.
+  api('/api/collections').then(данные=>{
+    ui.collFull=new Map((данные.collections||[]).map(x=>[x.id,x]));
+    if(!$('#collectionMenu').hidden&&!ui.collEdit)paintCollectionList();
+  }).catch(()=>{});
+  ($('#collectionList .coll-pick[aria-current="true"]')||$('#collectionList .coll-pick')||$('#collectionNewName')).focus();
+}
+async function действиеКоллекции(путь,опции,сообщение){
+  // Пока прошлое действие не закончилось, повторные нажатия игнорируются: двойной щелчок не делает дважды.
+  if(ui.collBusy)return false;
+  ui.collBusy=true; $('#collectionList').setAttribute('aria-busy','true');
+  try{
+    const ответ=await api(путь,опции);
+    if(Array.isArray(ответ?.collections))ui.collFull=new Map(ответ.collections.map(x=>[x.id,x]));
+    const state=await api('/api/status?logs=0'); ui.collSig=''; render(state);
+    if(!$('#collectionMenu').hidden)paintCollectionList();
+    if(сообщение)toast(сообщение);
+    return true;
+  }catch(error){ toast(error.message,true); return false; }
+  finally{ ui.collBusy=false; $('#collectionList').removeAttribute('aria-busy'); }
+}
+$('#collectionList').addEventListener('click',async event=>{
+  const строка=event.target.closest('.coll-row'); if(!строка||event.target.closest('form'))return;
+  const id=строка.dataset.id, item=(ui.status?.collections?.collections||[]).find(x=>x.id===id); if(!item)return;
+  const действие=event.target.closest('[data-act]')?.dataset.act;
+  if(!действие){
+    if(!event.target.closest('.coll-pick'))return;
+    if(id===ui.status.collections.active){ togglePopover('collectionMenu',false); return; }
+    if(await действиеКоллекции(`/api/collections/${encodeURIComponent(id)}/activate`,{method:'POST'},`Открыта коллекция «${item.name}»`))togglePopover('collectionMenu',false);
+    return;
+  }
+  if(действие==='rename'){ ui.collEdit=id; paintCollectionList(); return; }
+  if(действие==='duplicate'){ await действиеКоллекции(`/api/collections/${encodeURIComponent(id)}/duplicate`,{method:'POST'},`Копия «${item.name}» готова`); return; }
+  if(действие==='clear'){
+    // Очищается именно эта коллекция, без переключения на неё; файлы на диске остаются.
+    if(Number(item.count)>0&&!await подтвердить(`Очистить «${item.name}» — ${штук(Number(item.count),РОЛИКИ)}?`,'Очистить','Список опустеет. Скачанные файлы останутся.'))return;
+    if(id===ui.status.collections.active){ очиститьЛокальныйПредпросмотр(); ui.localNote=null; }
+    await действиеКоллекции(`/api/collections/${encodeURIComponent(id)}/clear`,{method:'POST'},`Коллекция «${item.name}» очищена`);
+    return;
+  }
+  if(действие==='delete'){
+    const последняя=ui.status.collections.collections.length<2, число=Number(item.count)||0;
+    if((число>0||последняя)&&!await подтвердить(`Удалить коллекцию «${item.name}»?`,'Удалить',последняя?'Это последняя коллекция — вместо неё появится новая пустая.':`В ней ${штук(число,РОЛИКИ)} — список будет удалён.`))return;
+    await действиеКоллекции(`/api/collections/${encodeURIComponent(id)}`,{method:'DELETE'},`Коллекция «${item.name}» удалена`);
+  }
+});
+$('#collectionList').addEventListener('submit',async event=>{
+  event.preventDefault();
+  const строка=event.target.closest('.coll-row'), имя=строка.querySelector('input').value.trim(), id=строка.dataset.id;
+  const было=(ui.status?.collections?.collections||[]).find(x=>x.id===id)?.name;
+  ui.collEdit='';
+  if(имя&&имя!==было&&!await действиеКоллекции(`/api/collections/${encodeURIComponent(id)}`,{method:'PATCH',body:JSON.stringify({name:имя})},'Название изменено'))ui.collEdit=id;
+  paintCollectionList();
+});
+$('#collectionList').addEventListener('keydown',event=>{
+  if(event.key==='Escape'&&ui.collEdit){ event.stopPropagation(); const id=ui.collEdit; ui.collEdit=''; paintCollectionList(); $(`#collectionList [data-id="${CSS.escape(id)}"] [data-act="rename"]`)?.focus(); return; }
+  const шаг={ArrowDown:1,ArrowUp:-1}[event.key], край={Home:0,End:-1}[event.key];
+  if(!шаг&&край===undefined)return;
+  const кнопки=$$('#collectionList .coll-pick'); if(!кнопки.length)return;
+  event.preventDefault();
+  const i=кнопки.indexOf(document.activeElement);
+  кнопки[шаг?(Math.max(0,i)+шаг+кнопки.length)%кнопки.length:край<0?кнопки.length-1:0].focus();
+});
+$('#collectionNew').addEventListener('submit',async event=>{
+  event.preventDefault();
+  const поле=$('#collectionNewName'), имя=поле.value.trim();
+  if(!имя)return поле.focus();
+  if(await действиеКоллекции('/api/collections',{method:'POST',body:JSON.stringify({name:имя})},`Коллекция «${имя}» создана`)){ поле.value=''; togglePopover('collectionMenu',false); }
+});
+$('#collectionFolder').addEventListener('click',()=>действиеКоллекции('/api/collections/open-folder',{method:'POST'}));
+
+// Пресеты качества: «Авто / Экономно / Максимум» раскладываются на те же чёткость,
+// кадры и поток, что и тонкие настройки в «Дополнительно».
+const ПРЕСЕТЫ={
+  auto:{q:'720p',fps:30,b:0,hint:'720p, 30 кадров/с. Битрейт зависит от скорости канала.'},
+  eco:{q:'480p',fps:30,b:1500,hint:'480p, 30 кадров/с, 1,5 Мбит/с. Для медленного интернета.'},
+  max:{q:'1080p',fps:60,b:8000,hint:'1080p, 60 кадров/с, 8 Мбит/с. Для быстрого канала.'}};
+function presetOf({quality,fps,videoBitrate}){
+  return Object.keys(ПРЕСЕТЫ).find(key=>{const p=ПРЕСЕТЫ[key];return p.q===quality&&p.b===videoBitrate&&p.fps===fps;})||'custom';
+}
+function paintPresets(id){
+  paintRadios($('#qualityPresets'),button=>button.dataset.preset===id);
+  const hint=ПРЕСЕТЫ[id]?.hint||'Общие настройки для видео и экрана.';
+  setText($('#presetHint'),window.vrcastLang?.t(hint)??hint);
+}
+$('#qualityPresets').addEventListener('click',event=>{
+  const button=event.target.closest('[data-preset]'), p=ПРЕСЕТЫ[button?.dataset.preset]; if(!p)return;
+  chooseQuality({quality:p.q,fps:p.fps,videoBitrate:p.b});
+});
+// У каждой группы свой набор кнопок, в том числе у дополнительных тем.
+document.addEventListener('keydown',event=>{
+    const group=event.target.closest?.('[role="radiogroup"]');
+    if(!group||event.defaultPrevented)return;
+    if(event.altKey || event.ctrlKey || event.metaKey)return;
+    const step={ArrowRight:1,ArrowDown:1,ArrowLeft:-1,ArrowUp:-1}[event.key];
+    if(!step && event.key!=='Home' && event.key!=='End')return;
+    const options=[...group.querySelectorAll('button[role="radio"]')].filter(b=>
+      !b.disabled&&!b.hidden&&b.closest('[role="radiogroup"]')===group&&b.getClientRects().length);
+    const index=options.indexOf(event.target);
+    if(index<0)return;
+    event.preventDefault();
+    const next=event.key==='Home'?options[0]:event.key==='End'?options.at(-1):options[(index+step+options.length)%options.length];
+    if(next!==event.target){ next.focus(); next.click(); }
+});
+
+// Кто видит ссылку: состояние авто-доставки с сервера. Ручной выбор — в «Дополнительно».
+function paintDelivery(state){
+  const d=state.delivery||{}, quest=d.quest||{};
+  const восстановление=d.tunnel?.state==='recovering';
+  const готовится=восстановление||!d.friendsCanSee&&((d.mode!=='local'&&(d.phase==='preparing'||d.phase==='verifying'))||/^(Проверяю|Поднимаю)/.test(d.friendsReason||''));
+  const вид=d.friendsCanSee?'ok':готовится?'wait':'warn';
+  setClass($('#deliveryDot'),`state-dot ${вид}`);
+  setClass($('#deliveryButton'),`btn delivery-pill ${вид}`);
+  setText($('#deliveryLabel'),восстановление?'Восстанавливаю ссылку…':d.friendsCanSee?'Друзья видят':готовится?'Готовлю ссылку…':'Только вы — исправить');
+  setText($('#deliveryTitle'),восстановление?'Восстанавливаю ссылку для друзей':d.friendsCanSee?'Друзья видят картинку':готовится?'Готовлю ссылку для друзей':'Друзья пока не видят картинку');
+  setText($('#deliveryReason'),(!d.friendsCanSee&&d.error)||d.friendsReason||'');
+  setHidden($('#deliveryFix'),d.friendsCanSee||готовится);
+  setHidden($('#deliveryCheck'),!state.running);
+  const delay=state.running&&state.config.outputMode==='tunnel'?window.vrcastQuality.tunnelDelay(state.tunnel?.metrics):'';
+  setHidden($('#deliveryLatency'),!delay);
+  setText($('#deliveryLatency'),delay);
+  setDisabled($('#deliveryFix'),state.running||ui.savingDelivery||ui.startRequest);
+  setTitle($('#deliveryFix'),state.running?'Во время показа способ не меняется — сначала остановите показ':'');
+  setHidden($('#deliveryQuest'),!quest.available);
+  if(quest.available){
+    setText($('#questUrl'),quest.url); if($('#questCopy').dataset.url!==quest.url)$('#questCopy').dataset.url=quest.url;
+    setHidden($('#questCopy'),false);
+    setText($('#questNote'),String(quest.note||'').replace(/^Для Quest:\s*/,''));
+  }
+}
+$('#deliveryFix').addEventListener('click',()=>saveDelivery());
+$('#questCopy').addEventListener('click',async()=>{const ok=await copyText($('#questCopy').dataset.url||'');toast(ok?'Ссылка для Quest скопирована':'Не удалось скопировать — выделите её и нажмите Ctrl+C',!ok);});
+
+// Если аниме-сайт сменил ответы, говорим спокойно и заранее: добавление серий может не сработать.
+function paintParserWarn(state){
+  const p=state.parsers||{}, плохо=p.kodik?.ok===false||p.animelib?.ok===false;
+  setHidden($('#parserWarn'),!плохо);
+  if(плохо){setText($('#parserWarn'),String(p.message||'').split(/(?<=\.)\s/)[0]);setTitle($('#parserWarn'),p.message||'');}
+}
 
 // Один файл для помощи: программа открывает папку с ним — остаётся отправить.
 $('#saveReport').addEventListener('click',async()=>{
-  try{await api('/api/report',{method:'POST'});toast('Отчёт сохранён: vrcast-report.txt — отправьте этот файл');}
-  catch(error){toast(error.message,true);}
+  try{
+    const r=await api('/api/report',{method:'POST',body:JSON.stringify({lang:window.vrcastLang?.current==='en'?'en':'ru'})});
+    const ok=await copyText(r.text||'');
+    toast(ok?'Отчёт скопирован — вставьте его в чат (копия сохранена в папке журналов)':'Отчёт сохранён в папке журналов: vrcast-report.txt — отправьте этот файл',!ok);
+  }catch(error){toast(error.message,true);}
 });
-$('#copyLogs').addEventListener('click',async()=>{
-  const text=$('#logs').textContent||'';
-  const ok=await copyText(text);
-  toast(ok?'Журнал скопирован':'Не удалось скопировать',!ok);
-});
-
 
 // Обновление: окно появляется само, когда на GitHub вышла версия новее.
 // «Позже» откладывает на сутки, «Пропустить» — до следующей версии.
@@ -2017,16 +2441,22 @@ function paintUpdateDialog(update){
   setText($('#updateNow'),update.error?'Повторить':ставится?'Устанавливаю…':проверяется?'Проверяю…':качается?`Скачиваю ${процент}%`:'Обновить');
 }
 // Файл скачан и подпись сошлась — подменяет его сама оболочка программы.
-// Не справилась за 20 секунд (старая оболочка или сбой) — просим сервер
-// запустить запасной сценарий через скрипт.
+// Если оболочка не ответила, возвращаем возможность повторить установку.
 function запуститьПодмену(){
   if(ui.подменаЗапрошена)return;
   ui.подменаЗапрошена=true;
   window.location.href='vrcast://apply-update';
-  setTimeout(()=>{ api('/api/update/apply-script',{method:'POST'}).catch(()=>{}); },20000);
+  ui.таймерПодмены=setTimeout(async()=>{
+    try { render(await api('/api/update/apply-script',{method:'POST'})); }
+    catch { ui.подменаЗапрошена=false; }
+  },20000);
 }
 function offerUpdate(update){
   if(update?.swapReady)запуститьПодмену();
+  else if(ui.подменаЗапрошена){
+    clearTimeout(ui.таймерПодмены);
+    ui.подменаЗапрошена=false;
+  }
   if(!update?.available||!update.version)return;
   // Закрытое окно не перерисовываем на каждом опросе — его никто не видит.
   if(updateDialog.open)paintUpdateDialog(update);
@@ -2067,7 +2497,7 @@ async function startWebrtcPreview(url, video, monitor, key){
     rtc.addTransceiver('video',{direction:'recvonly'});
     rtc.addTransceiver('audio',{direction:'recvonly'});
     const поток=new MediaStream();
-    rtc.ontrack=event=>{ поток.addTrack(event.track); video.srcObject=поток; monitor.classList.add('previewing'); video.play().catch(()=>{}); };
+    rtc.ontrack=event=>{ if(ui.rtc!==rtc||ui.previewUrl!==key)return; поток.addTrack(event.track); video.srcObject=поток; monitor.classList.add('previewing'); video.play().catch(()=>{}); };
     rtc.onconnectionstatechange=()=>{
       // Только 'failed' — это конец. 'disconnected' WebRTC часто чинит сам за
       // пару секунд; если рвать и пересобирать предпросмотр на каждом таком
@@ -2079,7 +2509,7 @@ async function startWebrtcPreview(url, video, monitor, key){
     };
     const offer=await rtc.createOffer();
     await rtc.setLocalDescription(offer);
-    const ответ=await fetch(url,{method:'POST',headers:{'Content-Type':'application/sdp'},body:offer.sdp});
+    const ответ=await fetch(url,{method:'POST',headers:{'Content-Type':'application/sdp'},body:offer.sdp,signal:AbortSignal.timeout(6000)});
     if(!ответ.ok)throw new Error(`медиасервер ответил ${ответ.status}`);
     if(!previewAllowed()||ui.previewUrl!==key){ rtc.close(); if(ui.rtc===rtc)ui.rtc=null; return; }
     await rtc.setRemoteDescription({type:'answer',sdp:await ответ.text()});
@@ -2098,7 +2528,7 @@ async function startWebrtcPreview(url, video, monitor, key){
 // Лимит кеша: сколько места программе разрешено занимать под скачанное видео.
 $('#cacheLimit').addEventListener('change',async()=>{
   try{
-    render(await api('/api/config',{method:'POST',body:JSON.stringify({...configPayload(),cacheLimitGb:Number($('#cacheLimit').value)})}));
+    render(await saveConfig({cacheLimitGb:Number($('#cacheLimit').value)}));
     toast('Лимит сохранён');
   }catch(error){ toast(error.message,true); }
 });
@@ -2116,7 +2546,8 @@ function применитьТему(тема){
   if(тема==='night')delete document.documentElement.dataset.theme;
   else document.documentElement.dataset.theme=тема;
   document.querySelector('meta[name="theme-color"]')?.setAttribute('content',ТЕМЫ[тема]);
-  for(const кнопка of $$('[data-theme-choice]'))кнопка.setAttribute('aria-checked',String(кнопка.dataset.themeChoice===тема));
+  for(const group of $$('.theme-picker'))paintRadios(group,b=>b.dataset.themeChoice===тема);
+  if(!['midnight','minimal','minimal-light'].includes(тема))$('#moreLook').open=true;
 }
 применитьТему(document.documentElement.dataset.theme||'night');
 // «Цифровой дождь» для темы «Матрица». Холст маленький и рисуется 18 раз в
@@ -2127,7 +2558,7 @@ function применитьТему(тема){
   let колонки=[], шаг=16, таймер=0;
   const размер=()=>{ холст.width=Math.ceil(innerWidth/2); холст.height=Math.ceil(innerHeight/2); колонки=Array.from({length:Math.ceil(холст.width/(шаг/2))},()=>Math.random()*-50); };
   const кадр=()=>{
-    if(document.documentElement.dataset.theme!=='matrix'||document.hidden||document.body.classList.contains('window-hidden')||$('#ambient').classList.contains('off'))return;
+    if(!колонки.length)размер();
     ctx.fillStyle='rgba(1,10,4,.16)'; ctx.fillRect(0,0,холст.width,холст.height);
     ctx.font=`${шаг/2}px JetBrains Mono, monospace`;
     колонки.forEach((y,i)=>{
@@ -2136,23 +2567,28 @@ function применитьТему(тема){
       колонки[i]=y*шаг/2>холст.height&&Math.random()>.975?0:y+1;
     });
   };
-  addEventListener('resize',()=>{ clearTimeout(таймер); таймер=setTimeout(размер,200); });
-  размер(); setInterval(кадр,55);
+  addEventListener('resize',()=>{ if(колонки.length){clearTimeout(таймер); таймер=setTimeout(()=>{колонки=[];},200);} });
+  кадрДождя=кадр;
 })();
 
 // Тема, шрифт и размер живут в настройках программы: пульт в браузере телефона берёт их оттуда.
-function сохранитьВид(поля){ api('/api/config',{method:'POST',body:JSON.stringify(поля)}).catch(()=>{}); }
+async function сохранитьВид(поля){
+  try { await api('/api/config',{method:'POST',body:JSON.stringify(поля)}); return true; }
+  catch(error) { toast(error.message,true); return false; }
+}
 const сохранитьТему=тема=>сохранитьВид({theme:тема});
 const ШРИФТЫ=['','unbounded','exo','rubik','comfortaa','serif','lora','mono','pixel'], МАСШТАБЫ=[0.9,1,1.1,1.2];
 function применитьШрифт(шрифт){
   if(!ШРИФТЫ.includes(шрифт))шрифт='';
   if(шрифт)document.documentElement.dataset.font=шрифт; else delete document.documentElement.dataset.font;
-  for(const кнопка of $$('[data-font-choice]'))кнопка.setAttribute('aria-checked',String(кнопка.dataset.fontChoice===шрифт));
+  paintRadios($('.font-picker'),b=>b.dataset.fontChoice===шрифт);
+  if(шрифт)$('#moreLook').open=true;
 }
 function применитьМасштаб(масштаб){
   масштаб=МАСШТАБЫ.includes(Number(масштаб))?Number(масштаб):1;
   document.documentElement.style.setProperty('--ui-scale',масштаб);
-  for(const кнопка of $$('[data-scale]'))кнопка.setAttribute('aria-checked',String(Number(кнопка.dataset.scale)===масштаб));
+  if(масштаб!==1)$('#moreLook').open=true;
+  paintRadios($('#uiScale'),b=>Number(b.dataset.scale)===масштаб);
 }
 применитьШрифт(document.documentElement.dataset.font||'');
 применитьМасштаб(Number(getComputedStyle(document.documentElement).getPropertyValue('--ui-scale'))||1);
@@ -2163,14 +2599,28 @@ function синхронВида(config){
   if(масштаб!==(Number(getComputedStyle(document.documentElement).getPropertyValue('--ui-scale'))||1)){ применитьМасштаб(масштаб); положить('ui-scale',масштаб); }
 }
 // Язык: «Авто» — по Windows. Выбор хранится в окне и в настройках (для пульта телефона).
-function рисоватьЯзык(){ const выбор=window.vrcastLang?.choice||'auto'; for(const кнопка of $$('[data-lang]'))кнопка.setAttribute('aria-checked',String(кнопка.dataset.lang===выбор)); }
+function рисоватьЯзык(выбор=window.vrcastLang?.choice||'auto'){
+  paintRadios($('#uiLang'),b=>b.dataset.lang===выбор);
+}
 рисоватьЯзык();
-$('#uiLang').addEventListener('click',event=>{
+let выбранныйЯзык=null;
+$('#uiLang').addEventListener('click',async event=>{
   const кнопка=event.target.closest('[data-lang]'); if(!кнопка)return;
-  сохранитьВид({uiLang:кнопка.dataset.lang});
-  // Перезагрузка — только после того, как настройка ушла на сервер.
-  setTimeout(()=>window.vrcastLang?.set(кнопка.dataset.lang),250);
-  рисоватьЯзык();
+  const saving=выбранныйЯзык!==null;
+  выбранныйЯзык=кнопка.dataset.lang;
+  рисоватьЯзык(выбранныйЯзык);
+  if(saving)return;
+  try {
+    // Смена языка может перезагрузить страницу и потерять недавний выбор качества.
+    if(!await qualitySaver.flush())return;
+    while(true){
+      const lang=выбранныйЯзык;
+      const ok=await сохранитьВид({uiLang:lang});
+      if(lang!==выбранныйЯзык)continue;
+      if(ok)window.vrcastLang?.set(lang);
+      return;
+    }
+  } finally { выбранныйЯзык=null; рисоватьЯзык(); }
 });
 $('.font-picker').addEventListener('click',event=>{
   const кнопка=event.target.closest('[data-font-choice]'); if(!кнопка)return;
@@ -2189,18 +2639,11 @@ function синхронТемы(тема){
   // Пока выбор только что сделан и ещё летит на сервер, старый статус его не откатывает.
   if(тема!==своя&&ТЕМЫ[тема]&&Date.now()>(синхронТемы.ждать||0)){ применитьТему(тема); положить('theme',тема); }
 }
-$('.theme-picker').addEventListener('click',event=>{
+for(const picker of $$('.theme-picker'))picker.addEventListener('click',event=>{
   const кнопка=event.target.closest('[data-theme-choice]'); if(!кнопка)return;
   применитьТему(кнопка.dataset.themeChoice);
   положить('theme',кнопка.dataset.themeChoice);
   синхронТемы.ждать=Date.now()+4000; сохранитьТему(кнопка.dataset.themeChoice);
-});
-// Стрелки внутри выбора темы — как у остальных переключателей.
-$('.theme-picker').addEventListener('keydown',event=>{
-  const шаг={ArrowRight:1,ArrowDown:1,ArrowLeft:-1,ArrowUp:-1}[event.key]; if(!шаг)return;
-  event.preventDefault();
-  const кнопки=$$('[data-theme-choice]'), i=кнопки.indexOf(document.activeElement);
-  const следующая=кнопки[(i+шаг+кнопки.length)%кнопки.length]; следующая.focus(); следующая.click();
 });
 
 function paintCloseNote(){
@@ -2210,56 +2653,114 @@ function paintCloseNote(){
 }
 $('#closeAction').addEventListener('change',async()=>{
   paintCloseNote(); ui.configEditUntil=Date.now()+2500;
-  try{ render(await saveConfig(false)); toast($('#closeAction').value==='exit'?'Крестик закрывает программу':'Крестик прячет окно в трей'); }
-  catch(error){ ui.configEditUntil=0; toast(error.message,true); }
+  try{ render(await saveConfig({closeToTray:$('#closeAction').value!=='exit'})); toast($('#closeAction').value==='exit'?'Крестик закрывает программу':'Крестик прячет окно в трей'); }
+  catch(error){ ui.configEditUntil=0; if(ui.status)syncConfigControls(ui.status); toast(error.message,true); }
 });
 
 // ─── Телефон ────────────────────────────────────────────────────────────────
 // QR-код, адрес пульта и код. Доступ из сети включается сам, когда раздел
 // открыт: без привязки по коду из сети всё равно видны только имя ПК и поток.
 let phoneQrUrl='';
+function clearPhone(message){
+  if(phoneQrUrl)$('#phoneQr').innerHTML='';
+  phoneQrUrl='';
+  setText($('#phonePin'),'--- ---');
+  setText($('#phoneLink'),message);
+  $('#phoneLinkCopy').dataset.url='';
+  setDisabled($('#phoneLinkCopy'),true);
+}
 async function paintPhone(open=false){
-  if(open&&!ui.status?.config?.lanAccess){
-    $('#phoneAccess').value='on';
-    try{ render(await saveConfig(false)); }catch(error){ toast(error.message,true); return; }
-  }
   if(!settingsDialog.open||ui.settingsSection!=='setPhone')return;
   paintPairedList();
+  if(!ui.status?.config?.lanAccess){
+    ui.phoneRequest=null;
+    return clearPhone('Доступ с телефона выключен');
+  }
+  const request=ui.phoneRequest={};
+  if(open)clearPhone('Проверяю адрес…');
   try{
     const [info,pin]=await Promise.all([api('/api/lan-info'),api('/api/pair/pin')]);
+    if(request!==ui.phoneRequest||!settingsDialog.open||ui.settingsSection!=='setPhone')return;
     const address=(info.addresses||[])[0]||'';
+    if(info.lanAccess===false)return clearPhone('Доступ с телефона выключен');
+    if(!address)return clearPhone('Нет сети Wi-Fi');
     setText($('#phonePin'),`${pin.pin.slice(0,3)} ${pin.pin.slice(3)}`);
-    setText($('#phoneLink'),address?`${address}/m`:'нет сети Wi-Fi');
-    $('#phoneLinkCopy').dataset.url=address?`${address}/m`:'';
-    const url=address?`${address}/m#${pin.pin}`:'';
-    if(url&&url!==phoneQrUrl&&typeof qrcode==='function'){
+    setText($('#phoneLink'),`${address}/m`);
+    $('#phoneLinkCopy').dataset.url=`${address}/m`;
+    setDisabled($('#phoneLinkCopy'),false);
+    const url=`${address}/m#${pin.pin}`;
+    if(url!==phoneQrUrl&&typeof qrcode==='function'){
       const qr=qrcode(0,'M'); qr.addData(url); qr.make();
       $('#phoneQr').innerHTML=qr.createSvgTag({cellSize:4,margin:0,scalable:true});
       phoneQrUrl=url;
     }
-  }catch{}
+  }catch(error){
+    if(request!==ui.phoneRequest)return;
+    clearPhone('Не удалось получить адрес');
+    if(open)toast(error.message,true);
+  }finally{if(request===ui.phoneRequest)ui.phoneRequest=null;}
 }
-setInterval(()=>{ if(settingsDialog.open&&ui.settingsSection==='setPhone')paintPhone(); },4000);
+$('#phoneAccess').addEventListener('change',async event=>{
+  const control=event.currentTarget, lanAccess=control.value==='on';
+  control.disabled=true;
+  ui.phoneRequest=null;
+  try{
+    render(await saveConfig({lanAccess}));
+    await paintPhone(true);
+  }catch(error){toast(error.message,true);}
+  finally{
+    control.disabled=false;
+    control.value=ui.status?.config?.lanAccess?'on':'off';
+  }
+});
+setInterval(()=>{ if(ui.status?.config?.lanAccess&&!ui.phoneRequest&&settingsDialog.open&&ui.settingsSection==='setPhone')paintPhone(); },4000);
 function paintPairedList(){
   const phones=ui.status?.config?.pairedPhones||[], box=$('#pairedList');
   setHidden($('#pairedEmpty'),phones.length>0); setHidden($('#phoneUnpair'),phones.length<2);
-  const подпись=JSON.stringify(phones.map(p=>[p.id,p.name,(ui.status?.group?.members||[]).find(m=>m.id===p.id)?.online]));
+  const подпись=JSON.stringify(phones.map(p=>[p.id,p.name]));
   if(box.dataset.sig===подпись)return; box.dataset.sig=подпись; box.textContent='';
   for(const phone of phones){
-    const online=(ui.status?.group?.members||[]).find(entry=>entry.id===phone.id)?.online;
     const row=document.createElement('div'); row.className='paired-row';
-    const dot=document.createElement('i'); dot.className=`state-dot${online?' ready':''}`;
     const name=document.createElement('span'); name.className='paired-name'; name.textContent=phone.name; name.title=`Привязано ${new Date(phone.at).toLocaleString('ru-RU')}`;
-    const state=document.createElement('small'); state.textContent=online?'на связи':'не на связи';
     const rename=document.createElement('button'); rename.className='btn text small'; rename.type='button'; rename.textContent='Переименовать';
-    rename.addEventListener('click',async()=>{ const value=prompt('Имя устройства',phone.name); if(!value||!value.trim()) return; try{ await api('/api/pair/rename',{method:'POST',body:JSON.stringify({id:phone.id,name:value.trim()})}); render(await api('/api/status')); }catch(error){ toast(error.message,true); } });
+    rename.addEventListener('click',()=>{
+      const input=document.createElement('input');
+      input.className='paired-name'; input.maxLength=40; input.value=phone.name;
+      input.setAttribute('aria-label','Имя устройства');
+      const save=document.createElement('button'); save.type='button'; save.className=rename.className; save.textContent='Сохранить';
+      const cancel=document.createElement('button'); cancel.type='button'; cancel.className=rename.className; cancel.textContent='Отмена';
+      const close=()=>{row.replaceChildren(name,rename,remove);rename.focus();};
+      cancel.addEventListener('click',close);
+      input.addEventListener('keydown',event=>{
+        if(event.isComposing)return;
+        if(event.key==='Escape'){event.preventDefault();event.stopPropagation();if(!save.disabled)close();}
+        if(event.key==='Enter'){event.preventDefault();save.click();}
+      });
+      save.addEventListener('click',async()=>{
+        const value=input.value.trim();
+        if(!value){input.focus();return;}
+        if(value===phone.name)return close();
+        input.disabled=save.disabled=cancel.disabled=true;
+        try{
+          await api('/api/pair/rename',{method:'POST',body:JSON.stringify({id:phone.id,name:value})});
+          render(await api('/api/status'));
+          if(input.isConnected)close();
+        }catch(error){input.disabled=save.disabled=cancel.disabled=false;toast(error.message,true);input.focus();}
+      });
+      row.replaceChildren(input,save,cancel);input.focus();input.select();
+    });
     const remove=document.createElement('button'); remove.className='btn text small danger-text'; remove.type='button'; remove.textContent='Забыть';
     remove.addEventListener('click',async()=>{ try{ await api('/api/pair/remove',{method:'POST',body:JSON.stringify({id:phone.id})}); render(await api('/api/status')); toast(`«${phone.name}» больше не управляет программой`); }catch(error){ toast(error.message,true); } });
-    row.append(dot,name,state,rename,remove); box.append(row);
+    row.append(name,rename,remove); box.append(row);
   }
 }
-$('#phoneLinkCopy').addEventListener('click',()=>{ const url=$('#phoneLinkCopy').dataset.url; if(url){ navigator.clipboard?.writeText(url); toast('Адрес пульта скопирован'); } });
-$('#phonePinNew').addEventListener('click',async()=>{ try{ await api('/api/pair/pin/rotate',{method:'POST',body:'{}'}); paintPhone(); toast('Код сменился'); }catch(error){ toast(error.message,true); } });
+$('#phoneLinkCopy').addEventListener('click',async()=>{
+  const url=$('#phoneLinkCopy').dataset.url;
+  if(!url)return;
+  const ok=await copyText(url);
+  toast(ok?'Адрес пульта скопирован':'Не удалось скопировать адрес пульта',!ok);
+});
+$('#phonePinNew').addEventListener('click',async()=>{ try{ await api('/api/pair/pin/rotate',{method:'POST',body:'{}'}); clearPhone('Обновляю код…'); paintPhone(); toast('Код сменился'); }catch(error){ toast(error.message,true); } });
 $('#phoneUnpair').addEventListener('click',async()=>{ try{ await api('/api/pair/clear',{method:'POST',body:'{}'}); render(await api('/api/status')); toast('Все устройства забыты'); }catch(error){ toast(error.message,true); } });
 
 function paintPortNote(state){
@@ -2268,23 +2769,43 @@ function paintPortNote(state){
     ?`Сейчас ${running}. Переключаюсь на ${chosen}…`
     :`Сейчас ${running||4717}. Менять нужно редко: от порта считаются и быстрые ссылки`);
 }
-$('#portInput').addEventListener('change',async()=>{
-  const value=Number($('#portInput').value);
-  if(!Number.isInteger(value)||value<1024||value>65400){ toast('Порт — число от 1024 до 65400',true); $('#portInput').value=ui.status?.config?.port||ui.status?.port||4717; return; }
-  ui.configEditUntil=Date.now()+2500;
-  try{ render(await saveConfig(false)); paintPortNote(ui.status); toast('Порт изменён'); setTimeout(()=>{ location.href=`${location.protocol}//${location.hostname}:${value}/`; },900); }
-  catch(error){ ui.configEditUntil=0; toast(error.message,true); }
+$('#portInput').addEventListener('change',async event=>{
+  const input=event.currentTarget;
+  if(input.disabled)return;
+  const value=Number(input.value), previous=ui.status?.port||ui.status?.config?.port||4717;
+  if(value===previous)return;
+  input.disabled=true;
+  try{
+    if(!Number.isInteger(value)||value<1024||value>65400)throw new Error('Порт — число от 1024 до 65400');
+    // Смена порта — отдельное действие. Черновик и отклонённое значение
+    // не должны попадать в обычное сохранение настроек и запуск эфира.
+    paintPortNote(ui.status);
+    render(await api('/api/config',{method:'POST',body:JSON.stringify({port:value})}));
+    // Сервер отвечает до смены слушателя. Если другой процесс успел занять
+    // порт или он задан при запуске, программа останется на старом адресе.
+    await new Promise(resolve=>setTimeout(resolve,900));
+    const current=await fetch('/api/status?logs=0',{cache:'no-store',signal:AbortSignal.timeout(2000)})
+      .then(response=>response.ok?response.json():null).catch(()=>null);
+    if(current?.port===previous){
+      render(current);
+      throw new Error(`Порт не изменился. Программа работает на порту ${previous}.`);
+    }
+    location.href=`${location.protocol}//${location.hostname}:${value}/`;
+  }catch(error){
+    input.value=previous;
+    paintPortNote(ui.status);
+    toast(error.message,true);
+  }finally{input.disabled=false;}
 });
 
-const меньшеДвижения=matchMedia('(prefers-reduced-motion: reduce)');
+
 function открытьНастройки(раздел){
   if(!settingsDialog.open){
     settingsDialog.classList.remove('closing');
     settingsDialog.showModal();
   }
-  показатьРаздел(typeof раздел==='string'&&document.getElementById(раздел)?раздел:(ui.settingsSection||'setLook'));
-  // Фокус — на выбранную тему, а не на крестик: так Tab ведёт по порядку.
-  if(typeof раздел!=='string')settingsDialog.querySelector('[data-theme-choice][aria-checked="true"]')?.focus();
+  показатьРаздел(typeof раздел==='string'&&document.getElementById(раздел)?раздел:(ui.settingsSection||'setNet'));
+  settingsDialog.querySelector('.settings-nav [aria-current="page"]')?.focus();
 }
 // Справа виден только выбранный раздел: раньше всё шло одной лентой и терялось.
 function показатьРаздел(id){
@@ -2294,7 +2815,6 @@ function показатьРаздел(id){
   $('#settingsBody').scrollTop=0;
   if(id==='setPhone')paintPhone(true);
 }
-function paintSettingsNav(){}
 $('.settings-nav').addEventListener('click',event=>{
   const кнопка=event.target.closest('[data-section]'); if(кнопка)показатьРаздел(кнопка.dataset.section);
 });

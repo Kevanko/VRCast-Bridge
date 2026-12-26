@@ -11,9 +11,11 @@ MTX_VERSION=v1.20.1
 DIR=/opt/vrcast-relay
 KEY_FILE="$DIR/publish.key"
 PORT_FILE="$DIR/port"
+# shellcheck disable=SC2034  # адрес для справки и ручной установки
 INSTALL_URL=https://raw.githubusercontent.com/Kevanko/VRCast-Bridge/main/server/install.sh
 
-if [ -t 1 ]; then B=$'\e[1m'; D=$'\e[2m'; G=$'\e[32m'; R=$'\e[31m'; C=$'\e[36m'; Y=$'\e[33m'; N=$'\e[0m'; else B= D= G= R= C= Y= N=; fi
+# shellcheck disable=SC2034  # B и Y — набор цветов, часть не используется
+if [ -t 1 ]; then B=$'\e[1m'; D=$'\e[2m'; G=$'\e[32m'; R=$'\e[31m'; C=$'\e[36m'; Y=$'\e[33m'; N=$'\e[0m'; else B=''; D=''; G=''; R=''; C=''; Y=''; N=''; fi
 # VRCAST_MACHINE=1 — запуск из программы («Настроить с нуля»): итог одной строкой VRCAST_OK/VRCAST_ERR.
 MACHINE="${VRCAST_MACHINE:-}"
 fail() { if [ -n "$MACHINE" ]; then echo "VRCAST_ERR $*"; else echo "${R}✗ $*${N}" >&2; fi; exit 1; }
@@ -39,12 +41,8 @@ hlsVariant: mpegts
 hlsSegmentCount: 4
 hlsSegmentDuration: 1s
 hlsAlwaysRemux: no
-# Экран телефона без ПК: приложение публикует WebRTC (WHIP) на путь phone с тем же ключом.
-webrtc: yes
-webrtcAddress: :$WEBRTC_PORT
-webrtcLocalUDPAddress: :$WEBRTC_UDP
-webrtcIPsFromInterfaces: no
-webrtcAdditionalHosts: [$IP]
+# WebRTC серверу не нужен: в MediaMTX он включён по умолчанию и занимает порты.
+webrtc: no
 srt: no
 moq: no
 api: no
@@ -69,8 +67,6 @@ paths:
     - codec: MPEG4Audio
       sampleRate: 48000
       channelCount: 2
-  # Путь для экрана телефона: без заставки и без требований к кодекам.
-  phone: {}
   all_others: {}
 EOF
 }
@@ -78,7 +74,7 @@ EOF
 # VRCAST_PRINT_CONFIG=1 — только напечатать mediamtx.yml (для проверки, без установки).
 if [ -n "${VRCAST_PRINT_CONFIG:-}" ]; then
   PORT="${VRCAST_PORT:-8554}"; KEY="${VRCAST_KEY:-test-key}"; IP="${VRCAST_IP:-127.0.0.1}"
-  RTP=$(( PORT + 1 + (PORT + 1) % 2 )); HLSPORT=$(( PORT + 10 )); WEBRTC_PORT=$(( PORT + 11 )); WEBRTC_UDP=$(( PORT + 12 ))
+  RTP=$(( PORT + 1 + (PORT + 1) % 2 )); HLSPORT=$(( PORT + 10 ))
   write_config
   exit 0
 fi
@@ -86,36 +82,42 @@ fi
 [ "$(id -u)" -eq 0 ] || fail "Нужны права root: запустите через sudo."
 command -v curl >/dev/null 2>&1 || fail "Нет curl: apt install curl (или yum install curl)."
 command -v systemctl >/dev/null 2>&1 || fail "Нет systemd — нужен обычный Linux-сервер (Ubuntu, Debian, CentOS…)."
+# Обновлять вместе с MTX_VERSION. Источник — checksums.sha256 релиза MediaMTX v1.20.1.
 case "$(uname -m)" in
-  x86_64|amd64) ARCH=linux_amd64 ;;
-  aarch64|arm64) ARCH=linux_arm64 ;;
-  armv7*) ARCH=linux_armv7 ;;
+  x86_64|amd64) ARCH=linux_amd64; SHA256=81b143f55a5d23d4a8c028d52869c14ea4a59919900528698fcc97a747fd69c6 ;;
+  aarch64|arm64) ARCH=linux_arm64; SHA256=d1689f0bfefb1864e5ed3dcc8495eb2d7ec0a654f90bf3cd48980cb3bd08718a ;;
+  armv7*) ARCH=linux_armv7; SHA256=ee4dde41e04de75a237c7bb2733cf4102ca212db05efefbcbbcd1ea60bd77e33 ;;
   *) fail "Процессор не поддерживается: $(uname -m)" ;;
 esac
 
 mkdir -p "$DIR"
 PORT="${VRCAST_PORT:-$(cat "$PORT_FILE" 2>/dev/null || echo 8554)}"
-case "$PORT" in ''|*[!0-9]*) fail "Порт должен быть числом: $PORT" ;; esac
-echo "$PORT" > "$PORT_FILE"
+case "$PORT" in ''|*[!0-9]*|??????*) fail "Порт должен быть числом: $PORT" ;; esac
+PORT=$((10#$PORT))
+[ "$PORT" -ge 1 ] && [ "$PORT" -le 65525 ] || fail "Порт должен быть от 1 до 65525, с местом для HLS."
 
 if [ ! -x "$DIR/mediamtx" ] || [ "$("$DIR/mediamtx" --version 2>/dev/null)" != "$MTX_VERSION" ]; then
   step "Скачиваю MediaMTX $MTX_VERSION ($ARCH)…"
   URL="https://github.com/bluenviron/mediamtx/releases/download/$MTX_VERSION/mediamtx_${MTX_VERSION}_$ARCH.tar.gz"
-  curl -fsSL "$URL" -o /tmp/vrcast-mtx.tar.gz || fail "Не скачался MediaMTX: $URL"
+  command -v sha256sum >/dev/null 2>&1 || fail "Для проверки архива нужен sha256sum (coreutils)."
+  WORK=$(mktemp -d) || fail "Не удалось создать временную папку."
+  trap 'rm -f -- "$WORK/mtx.tar.gz" "$WORK/mediamtx"; rmdir -- "$WORK" 2>/dev/null || true' EXIT
+  curl -fsSL "$URL" -o "$WORK/mtx.tar.gz" || fail "Не скачался MediaMTX: $URL"
+  (cd "$WORK" && printf '%s  mtx.tar.gz\n' "$SHA256" | sha256sum -c - >/dev/null) || fail "Контрольная сумма MediaMTX не совпала."
+  tar xzf "$WORK/mtx.tar.gz" -C "$WORK" mediamtx || fail "Не удалось распаковать MediaMTX."
   systemctl stop vrcast-relay >/dev/null 2>&1 || true
-  tar xzf /tmp/vrcast-mtx.tar.gz -C "$DIR" mediamtx
-  rm -f /tmp/vrcast-mtx.tar.gz
+  install -m 755 "$WORK/mediamtx" "$DIR/mediamtx"
 else
   step "MediaMTX $MTX_VERSION уже стоит"
 fi
 
-[ -s "$KEY_FILE" ] || { head -c 18 /dev/urandom | base64 | tr -d '/+=' > "$KEY_FILE"; chmod 600 "$KEY_FILE"; }
+echo "$PORT" > "$PORT_FILE"
+[ -s "$KEY_FILE" ] || (umask 077; head -c 18 /dev/urandom | base64 | tr -d '/+=' > "$KEY_FILE")
+chmod 600 "$KEY_FILE"
 KEY=$(cat "$KEY_FILE")
 # MediaMTX требует чётный RTP-порт; UDP-порты держим рядом с RTSP, чтобы не лезть в чужие.
 RTP=$(( PORT + 1 + (PORT + 1) % 2 ))
 HLSPORT=$(( PORT + 10 ))
-WEBRTC_PORT=$(( PORT + 11 ))
-WEBRTC_UDP=$(( PORT + 12 ))
 IP=$(curl -fsS --max-time 6 https://api.ipify.org 2>/dev/null || hostname -I | awk '{print $1}')
 
 step "Пишу настройку и службу…"
@@ -156,8 +158,10 @@ EOF
 cat > /usr/local/bin/vrcast <<'CLI'
 #!/usr/bin/env bash
 DIR=/opt/vrcast-relay
+# shellcheck disable=SC2034  # адрес для справки и ручной установки
 INSTALL_URL=https://raw.githubusercontent.com/Kevanko/VRCast-Bridge/main/server/install.sh
-if [ -t 1 ]; then B=$'\e[1m'; D=$'\e[2m'; G=$'\e[32m'; R=$'\e[31m'; C=$'\e[36m'; Y=$'\e[33m'; N=$'\e[0m'; else B= D= G= R= C= Y= N=; fi
+# shellcheck disable=SC2034  # B и Y — набор цветов, часть не используется
+if [ -t 1 ]; then B=$'\e[1m'; D=$'\e[2m'; G=$'\e[32m'; R=$'\e[31m'; C=$'\e[36m'; Y=$'\e[33m'; N=$'\e[0m'; else B=''; D=''; G=''; R=''; C=''; Y=''; N=''; fi
 need_root() { [ "$(id -u)" -eq 0 ] || { echo "${R}Нужны права root: sudo vrcast $1${N}"; exit 1; }; }
 PORT=$(cat "$DIR/port" 2>/dev/null || echo 8554)
 ip_addr() { curl -fsS --max-time 5 https://api.ipify.org 2>/dev/null || hostname -I | awk '{print $1}'; }
@@ -178,10 +182,6 @@ card() {
   echo "  2. Вкладка «Уже настроен»: вставьте адрес и ключ, нажмите «Подключить»"
   echo "  3. Сверху выберите «Свой сервер» — ссылка для VRChat появится сама:"
   echo "     ${D}rtspt://$ip:$PORT/live${N}"
-  echo
-  echo "  ${B}Телефон без ПК${N}"
-  echo "  В приложении: «Без ПК» → адрес и ключ → «Транслировать экран». Ссылка для VRChat:"
-  echo "     ${D}rtspt://$ip:$PORT/phone${N}  ${D}(порты TCP $((PORT + 11)) и UDP $((PORT + 12)) должны быть открыты)${N}"
   echo
   echo "  ${D}Ключ никому не показывайте: с ним можно вещать на ваш сервер.${N}"
   echo "  ${D}Команды: vrcast status · key · update · restart · logs · uninstall${N}"
@@ -210,7 +210,15 @@ case "${1:-help}" in
     [ "$a" = y ] || [ "$a" = Y ] || exit 0
     systemctl disable --now vrcast-relay >/dev/null 2>&1
     rm -f /etc/systemd/system/vrcast-relay.service; systemctl daemon-reload
-    if command -v ufw >/dev/null 2>&1; then ufw delete allow "$PORT/tcp" >/dev/null 2>&1; ufw delete allow "$((PORT + 10))/tcp" >/dev/null 2>&1; ufw delete allow "$((PORT + 11))/tcp" >/dev/null 2>&1; ufw delete allow "$((PORT + 12))/udp" >/dev/null 2>&1; fi
+    if command -v ufw >/dev/null 2>&1; then
+      ufw delete allow "$PORT/tcp" >/dev/null 2>&1 || true
+      ufw delete allow "$((PORT + 10))/tcp" >/dev/null 2>&1 || true
+    fi
+    if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+      firewall-cmd --permanent --remove-port="$PORT/tcp" >/dev/null 2>&1 || true
+      firewall-cmd --permanent --remove-port="$((PORT + 10))/tcp" >/dev/null 2>&1 || true
+      firewall-cmd --reload >/dev/null 2>&1 || true
+    fi
     rm -rf "$DIR" /usr/local/bin/vrcast
     echo "${G}Удалено.${N}"
     ;;
@@ -234,14 +242,11 @@ systemctl restart vrcast-relay
 
 if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
   ufw allow "$PORT/tcp" >/dev/null 2>&1 || true; ufw allow "$HLSPORT/tcp" >/dev/null 2>&1 || true
-  ufw allow "$WEBRTC_PORT/tcp" >/dev/null 2>&1 || true; ufw allow "$WEBRTC_UDP/udp" >/dev/null 2>&1 || true
-  step "Открыл порты $PORT, $HLSPORT и $WEBRTC_PORT/$WEBRTC_UDP (экран телефона) в ufw"
+  step "Открыл порты $PORT и $HLSPORT в ufw"
 fi
 if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
   firewall-cmd --permanent --add-port="$PORT/tcp" >/dev/null 2>&1 || true
   firewall-cmd --permanent --add-port="$HLSPORT/tcp" >/dev/null 2>&1 || true
-  firewall-cmd --permanent --add-port="$WEBRTC_PORT/tcp" >/dev/null 2>&1 || true
-  firewall-cmd --permanent --add-port="$WEBRTC_UDP/udp" >/dev/null 2>&1 || true
   firewall-cmd --reload >/dev/null 2>&1 || true
   step "Открыл порты $PORT и $HLSPORT в firewalld"
 fi
@@ -257,8 +262,8 @@ if ! systemctl is-active --quiet vrcast-relay; then
 fi
 
 if [ -n "$MACHINE" ]; then
-  echo "VRCAST_OK ip=$IP port=$PORT hls=$HLSPORT key=$KEY webrtc=$WEBRTC_PORT"
+  echo "VRCAST_OK ip=$IP port=$PORT hls=$HLSPORT key=$KEY"
   exit 0
 fi
-echo "${G}✓ Готово.${N} ${D}Если у хостера есть свой файрвол в панели — откройте там TCP $PORT, TCP $WEBRTC_PORT и UDP $WEBRTC_UDP (последние два — для экрана телефона).${N}"
+echo "${G}✓ Готово.${N} ${D}Если у хостера есть свой файрвол в панели — откройте там TCP $PORT (RTSP) и TCP $HLSPORT.${N}"
 /usr/local/bin/vrcast key

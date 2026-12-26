@@ -1,0 +1,2 @@
+[h264_nvenc @ 0000020b0c6d4f40] Driver does not support the required nvenc API version. Required: 12.2 Found: 12.1
+[h264_nvenc @ 0000020b0c6d4f40] The minimum required Nvidia driver for nvenc is 551.76 or newer

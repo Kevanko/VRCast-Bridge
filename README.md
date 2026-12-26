@@ -25,8 +25,9 @@ VRCast Bridge turns what's on your PC into a single link for the AVPro player in
 
 - **Queue:** YouTube and playlists, VK, Rutube, AnimeLib and other Kodik sites, direct `.mp4` / `.m3u8` links, your own files. Spotify playlists, albums and copied tracks play via YouTube.
 - **Screen:** a monitor, a window or a region, with system or per-app sound.
-- **Friends:** a free public link (Cloudflare, Serveo) or your own server, installed with one command.
-- **Phone remote:** scan a QR code and control the stream from your phone's browser.
+- **Friends:** a free public link (Cloudflare, Serveo, Pinggy) or your own server, installed with one command.
+- **Phone remote:** scan a QR code and control the stream from your phone's browser, nothing to install.
+- **Queue file:** export the queue to a JSON file and import it back later; import adds to the end of the queue.
 
 ### Quick start
 
@@ -43,7 +44,7 @@ Then:
 
 1. Paste a link into the queue, or open **Screen**.
 2. Press **Go live**.
-3. Copy the link at the top and paste it into AVPro in the world.
+3. Copy the link at the top and paste it into AVPro in the world. The button next to it chooses who can open the link: only you, everyone via a free tunnel, or everyone via your own server.
 
 The world needs an **AVPro** player, and **Allow Untrusted URLs** must be on in your VRChat settings (it is per account).
 
@@ -59,9 +60,9 @@ It prints the address and a key. In the app: **Settings → Links and servers �
 
 ### Phone remote
 
-**Settings → Phone**, then scan the QR code with a phone on the same Wi-Fi. Only paired devices can control the app.
+**Settings → Phone**, then scan the QR code with a phone on the same Wi-Fi. The remote opens in the phone browser. Only paired devices can control the app.
 
-More: [Linux, phone and building from source](docs/LINUX-AND-PHONE.md) (in Russian), [full guide](docs/GUIDE.md).
+More: [Linux, phone remote and building from source](docs/LINUX-AND-PHONE.md) (in Russian), [full guide](docs/GUIDE.md).
 
 ## Русский
 
@@ -69,8 +70,9 @@ VRCast Bridge отдаёт то, что происходит на компьют
 
 - **Очередь:** YouTube и плейлисты, VK, Rutube, AnimeLib и другие сайты с Kodik, прямые ссылки `.mp4` и `.m3u8`, свои файлы. Плейлисты, альбомы и скопированные треки Spotify — звук берётся с YouTube.
 - **Экран:** монитор, окно или область, системный звук или звук одного приложения.
-- **Для друзей:** бесплатная публичная ссылка (Cloudflare, Serveo) или свой сервер, который ставится одной командой.
-- **Пульт с телефона:** наведите камеру на QR-код и управляйте эфиром из браузера телефона.
+- **Для друзей:** бесплатная публичная ссылка (Cloudflare, Serveo, Pinggy) или свой сервер, который ставится одной командой.
+- **Пульт с телефона:** наведите камеру на QR-код и управляйте эфиром из браузера телефона, ничего не устанавливая.
+- **Файл очереди:** очередь можно сохранить в JSON-файл и позже загрузить обратно; импорт добавляет ролики в конец очереди.
 
 ### Быстрый старт
 
@@ -87,7 +89,7 @@ chmod +x VRCast-Bridge-*.AppImage && ./VRCast-Bridge-*.AppImage
 
 1. Вставьте ссылку в очередь или откройте вкладку «Экран».
 2. Нажмите «Начать эфир».
-3. Скопируйте ссылку сверху и вставьте в AVPro в мире.
+3. Скопируйте ссылку сверху и вставьте в AVPro в мире. Кнопка рядом со ссылкой выбирает, кто сможет её открыть: только вы, все через бесплатный туннель или все через свой сервер.
 
 В мире нужен плеер **AVPro**, а в настройках VRChat включён **Allow Untrusted URLs** (это настройка аккаунта, у каждого своя).
 
@@ -105,9 +107,9 @@ curl -fsSL https://raw.githubusercontent.com/Kevanko/VRCast-Bridge/main/server/i
 
 ### Пульт с телефона
 
-«Настройки → Телефон», затем наведите камеру телефона в той же Wi-Fi на QR-код. Управлять программой могут только привязанные устройства.
+«Настройки → Телефон», затем наведите камеру телефона в той же Wi-Fi на QR-код. Пульт открывается в браузере телефона. Управлять программой могут только привязанные устройства.
 
-Подробнее: [Linux, телефон и сборка](docs/LINUX-AND-PHONE.md), [полное руководство](docs/GUIDE.md).
+Подробнее: [Linux, пульт с телефона и сборка](docs/LINUX-AND-PHONE.md), [полное руководство](docs/GUIDE.md).
 
 <div align="center">
 

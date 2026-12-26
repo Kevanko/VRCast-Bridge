@@ -1,0 +1,2 @@
+[mpegts @ 0000018c3f1a2b00] av_interleaved_write_frame(): No space left on device
+[out#0/hls @ 0000018c3f19d380] Error writing trailer: No space left on device

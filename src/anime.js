@@ -11,6 +11,8 @@
 // Выбранное качество хранится в самой ссылке серии, в «#q=720»: fetch хвост
 // после # не отправляет, а серия с ним остаётся самодостаточной записью.
 
+import { parsersMessage, runSelfCheck } from './parser-selfcheck.js';
+
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36';
 const API = 'https://api.cdnlibs.org/api';
 const ANIMELIB = /(^|\.)(animelib\.(org|me)|anilib\.me)$/i;
@@ -112,7 +114,11 @@ function выбратьПлеер(players, team, translation) {
 
 let серверыВидео = null;
 async function animelibVideoUrl(player, maxQuality) {
-  серверыВидео ||= (await api('/constants?fields[]=videoServers').catch(() => null))?.videoServers || [];
+  if (!серверыВидео?.length) {
+    const list = (await api('/constants?fields[]=videoServers').catch(() => null))?.videoServers;
+    if (!Array.isArray(list) || !list.length) throw new Error('AnimeLib не отдал адрес видео.');
+    серверыВидео = list;
+  }
   const все = [...player.video.quality].sort((a, b) => b.quality - a.quality);
   const лучшее = все.find(q => q.quality <= maxQuality) || все.at(-1);
   const сервер = серверыВидео.find(s => s.id === 'main') || серверыВидео[0];
@@ -201,3 +207,20 @@ export async function findKodikOnPage(rawUrl) {
   const найдено = html.match(/(?:https?:)?\/\/(?:kodik(?:player)?\.(?:com|info|cc|biz)|aniqit\.com)\/(?:seria|video|serial|season)\/\d+\/[0-9a-f]+\/\d+p/i);
   return найдено ? kodikUrl(найдено[0]) : null;
 }
+
+// ── Самопроверка ─────────────────────────────────────────────────────────────
+// Лёгкие запросы к API при старте: ответы AnimeLib и шифр Kodik /ftor ещё
+// той формы, на которую рассчитан разбор. Не бросает, укладывается в timeoutMs.
+export async function selfCheck({ timeoutMs = 30000 } = {}) {
+  let timer;
+  const limit = new Promise(resolve => {
+    timer = setTimeout(() => {
+      const stamp = { ok: null, checkedAt: Date.now(), error: 'Проверка не уложилась во время — сайт не ответил.' };
+      resolve({ kodik: stamp, animelib: stamp });
+    }, timeoutMs);
+  });
+  try { return await Promise.race([runSelfCheck({ api, resolveKodik: src => resolveKodik(src) }), limit]); }
+  catch (error) { const stamp = { ok: false, checkedAt: Date.now(), error: String(error.message || error) }; return { kodik: stamp, animelib: stamp }; }
+  finally { clearTimeout(timer); }
+}
+export { parsersMessage };

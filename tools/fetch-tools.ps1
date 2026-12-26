@@ -1,5 +1,5 @@
-# Downloads the third-party binaries VRCast Bridge embeds into its EXE.
-# They are not stored in the repository: they are large and belong to their authors.
+﻿# Fetches Windows utilities for local checks and the launcher build.
+# The launcher embeds Plink. The app can download the media and tunnel tools at runtime.
 # Run once before building:  powershell -ExecutionPolicy Bypass -File tools/fetch-tools.ps1
 $ErrorActionPreference = 'Stop'
 $tools = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -36,7 +36,7 @@ Get-File 'plink' 'https://the.earth.li/~sgtatham/putty/latest/w64/plink.exe' (Jo
 Get-File 'cloudflared' 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe' (Join-Path $tools 'cloudflared.exe')
 
 Write-Host ''
-Write-Host 'Done. Pinggy (the backup tunnel) is optional: put pinggy.exe next to the others if you want it.'
+Write-Host 'Done. Serveo and Pinggy use Plink on Windows. No separate tunnel client is required for either service.'
 Write-Host 'Now build the helpers and the launcher:'
 Write-Host '  dotnet publish audio-helper/VRCast.AudioCapture.csproj -c Release -o audio-helper/bin/publish'
 Write-Host '  copy audio-helper\bin\publish\VRCast.AudioCapture.exe tools\'

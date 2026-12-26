@@ -1,0 +1,2 @@
+[out#0/mp4 @ 000002a0b4c3d100] Error opening output C:\Users\Ivan\AppData\Local\VRCastBridge\media-cache\a.mp4: Permission denied
+Error opening output file C:\Users\Ivan\AppData\Local\VRCastBridge\media-cache\a.mp4.

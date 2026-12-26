@@ -14,6 +14,12 @@ export function dataBase() {
   return process.env.XDG_DATA_HOME || join(homedir(), '.local', 'share');
 }
 
+// Каталог данных пользователя (настройки, очередь, кэш). VRCAST_DATA_DIR задаёт
+// лаунчер и тесты; без него — <dataBase>/VRCastBridge, как и раньше.
+export function dataDir() {
+  return process.env.VRCAST_DATA_DIR || join(dataBase(), 'VRCastBridge');
+}
+
 // Первый исполняемый файл с таким именем в PATH или ''.
 export function which(name, pathValue = process.env.PATH || '') {
   for (const directory of pathValue.split(delimiter)) {
@@ -31,7 +37,7 @@ const ARM = arch() === 'arm64';
 // общих адресах (CI, провайдер, VPN) MediaMTX и FFmpeg не скачивались вовсе.
 // MediaMTX — закреплённая версия, та же, что ставит server/install.sh.
 const MEDIAMTX = 'https://github.com/bluenviron/mediamtx/releases/download/v1.20.1/mediamtx_v1.20.1';
-const FFMPEG = 'https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest';
+const FFMPEG = 'https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest';
 export function toolSources() {
   if (IS_WIN) return {
     'yt-dlp.exe': { label: 'загрузчик видео', url: 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe' },

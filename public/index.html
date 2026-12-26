@@ -3,14 +3,14 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <link rel="icon" type="image/svg+xml" href="/logo.svg?v=0.61.1">
+  <link rel="icon" type="image/svg+xml" href="/logo.svg?v=__V__">
   <meta name="theme-color" content="#03040a">
   <title>VRCast Bridge</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Golos+Text:wght@400;500;600;700&family=Unbounded:wght@400;500;600;700;800&family=Exo+2:wght@400;500;600;700&family=Rubik:wght@400;500;600;700&family=Comfortaa:wght@400;500;600;700&family=Lora:wght@400;500;600&family=VT323&family=Playfair+Display:wght@500;600&family=Geist:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/m/themes.css?v=0.60.0">
-  <link rel="stylesheet" href="/styles.css?v=0.60.0">
+  <link rel="stylesheet" href="/m/themes.css?v=__V__">
+  <link rel="stylesheet" href="/styles.css?v=__V__">
   <!-- Тема ставится до первой отрисовки: иначе при запуске на долю секунды
        мелькала бы палитра по умолчанию. Хранилище может быть недоступно —
        тогда просто остаётся «Ночной мир». -->
@@ -27,11 +27,12 @@
 <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.6"/><path d="M3.6 12h16.8M12 3.4c2.4 2.4 3.6 5.3 3.6 8.6s-1.2 6.2-3.6 8.6c-2.4-2.4-3.6-5.3-3.6-8.6S9.6 5.8 12 3.4z"/></symbol>
 <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8.8" y="8.8" width="11.4" height="11.4" rx="2.2"/><path d="M15.4 5.4A1.6 1.6 0 0 0 13.8 3.8H5.6A1.8 1.8 0 0 0 3.8 5.6v8.2a1.6 1.6 0 0 0 1.6 1.6"/></symbol>
 <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5.6v12.8M5.6 12h12.8"/></symbol>
+<symbol id="i-clear" viewBox="0 0 24 24"><path d="M4.4 7h11.2M4.4 12h6.6M4.4 17h6.6"/><path d="m14.6 13.6 5 5m0-5-5 5"/></symbol>
 <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4.4 6.8h15.2M9.4 6.8V4.6h5.2v2.2M6.6 6.8l.9 12.6h9l.9-12.6"/></symbol>
 <symbol id="i-close" viewBox="0 0 24 24"><path d="M6.8 6.8l10.4 10.4M17.2 6.8L6.8 17.2"/></symbol>
 <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M19.6 12a7.6 7.6 0 1 1-2.4-5.5"/><path d="M19.8 4.2v4.6h-4.6"/></symbol>
 <symbol id="i-target" viewBox="0 0 24 24"><circle cx="12" cy="12" r="6.2"/><circle cx="12" cy="12" r="1.6" fill="currentColor" stroke="none"/><path d="M12 2.6v2.8M12 18.6v2.8M2.6 12h2.8M18.6 12h2.8"/></symbol>
-<symbol id="i-grip" viewBox="0 0 24 24"><g fill="currentColor" stroke="none"><circle cx="9" cy="6" r="1.4"/><circle cx="15" cy="6" r="1.4"/><circle cx="9" cy="12" r="1.4"/><circle cx="15" cy="12" r="1.4"/><circle cx="9" cy="18" r="1.4"/><circle cx="15" cy="18" r="1.4"/></g></symbol><symbol id="i-repeat"viewBox="0 0 24 24"><path d="m17 2 4 4-4 4"/><path d="M3 11v-1a4 4 0 0 1 4-4h14"/><path d="m7 22-4-4 4-4"/><path d="M21 13v1a4 4 0 0 1-4 4H3"/></symbol><symbol id="i-repeat-off" viewBox="0 0 24 24"><path d="m17 2 4 4-4 4"/><path d="M3 11v-1a4 4 0 0 1 4-4h14"/><path d="m7 22-4-4 4-4"/><path d="M21 13v1a4 4 0 0 1-4 4H3"/><path d="M3 3l18 18"/></symbol>
+<symbol id="i-grip" viewBox="0 0 24 24"><g fill="currentColor" stroke="none"><circle cx="9" cy="6" r="1.4"/><circle cx="15" cy="6" r="1.4"/><circle cx="9" cy="12" r="1.4"/><circle cx="15" cy="12" r="1.4"/><circle cx="9" cy="18" r="1.4"/><circle cx="15" cy="18" r="1.4"/></g></symbol><symbol id="i-repeat" viewBox="0 0 24 24"><path d="m17 2 4 4-4 4"/><path d="M3 11v-1a4 4 0 0 1 4-4h14"/><path d="m7 22-4-4 4-4"/><path d="M21 13v1a4 4 0 0 1-4 4H3"/></symbol><symbol id="i-repeat-off" viewBox="0 0 24 24"><path d="m17 2 4 4-4 4"/><path d="M3 11v-1a4 4 0 0 1 4-4h14"/><path d="m7 22-4-4 4-4"/><path d="M21 13v1a4 4 0 0 1-4 4H3"/><path d="M3 3l18 18"/></symbol>
 <symbol id="i-repeat-one" viewBox="0 0 24 24"><path d="m17 2 4 4-4 4"/><path d="M3 11v-1a4 4 0 0 1 4-4h14"/><path d="m7 22-4-4 4-4"/><path d="M21 13v1a4 4 0 0 1-4 4H3"/><path d="M11 10h1v4"/></symbol>
 <symbol id="i-note" viewBox="0 0 24 24"><path d="M9.4 17.4V5.6l9-1.8v11.6"/><circle cx="6.9" cy="17.4" r="2.5"/><circle cx="15.9" cy="15.4" r="2.5"/></symbol>
 <symbol id="i-folder-plus" viewBox="0 0 24 24"><path d="M3.4 6.6a1.8 1.8 0 0 1 1.8-1.8h3.6l1.9 2.4h8.1a1.8 1.8 0 0 1 1.8 1.8v8.4a1.8 1.8 0 0 1-1.8 1.8H5.2a1.8 1.8 0 0 1-1.8-1.8z"/><path d="M12 10.6v5.2M9.4 13.2h5.2"/></symbol>
@@ -57,106 +58,128 @@
     <!-- Шапка: марка слева, ссылка для плеера по центру, состояние справа.
          Ссылка — главное, что человек делает с программой, поэтому она на виду всегда. -->
     <header class="topbar">
-      <div class="brand"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span><b>VRCast Bridge</b><em id="appVersion"></em></div>
+      <div class="brand"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span><b>VRCast Bridge</b></div>
 
       <div class="linkbar">
-        <label class="player-kind" title="Тип плеера в мире"><span class="sr">Тип плеера</span>
-          <select id="playerMode"><option value="avpro">AVPro</option><option value="unity">Unity</option></select>
-        </label>
         <div class="link-field"><svg class="ic" aria-hidden="true"><use href="#i-link"/></svg><code id="playbackUrl">Подготовка ссылки…</code></div>
-        <button class="btn ghost-edge audience" id="audienceButton" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="audienceMenu" title="Кто сможет открыть ссылку">
-          <svg class="ic" aria-hidden="true"><use id="audienceIcon" href="#i-display"/></svg><span id="audienceLabel">Только я</span><svg class="ic chev" aria-hidden="true"><use href="#i-chevron"/></svg>
-        </button>
-        <button class="btn primary" id="copyUrl" type="button"><svg class="ic" aria-hidden="true"><use href="#i-copy"/></svg><span>Скопировать</span></button>
+        <button class="icon-btn copy-link" id="copyUrl" type="button" title="Скопировать ссылку" aria-label="Скопировать ссылку"><svg class="ic" aria-hidden="true"><use href="#i-copy"/></svg></button>
+        <button class="btn delivery-pill" id="deliveryButton" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="deliveryMenu"><i class="state-dot" id="deliveryDot"></i><span id="deliveryLabel">Проверяю…</span><svg class="ic chev" aria-hidden="true"><use href="#i-chevron"/></svg></button>
 
-        <div class="menu audience-menu" id="audienceMenu" role="menu" aria-label="Кто сможет открыть ссылку" hidden>
-          <p class="menu-caption">Кто сможет открыть ссылку</p>
-          <button type="button" role="menuitemradio" aria-checked="true" data-output="local"><svg class="ic" aria-hidden="true"><use href="#i-display"/></svg><span><b>Только я</b><small>Этот ПК и ваша сеть. Для проверки — друзья в мире картинку не увидят</small></span></button>
-          <button type="button" role="menuitemradio" aria-checked="false" data-output="tunnel"><svg class="ic" aria-hidden="true"><use href="#i-globe"/></svg><span><b>Все в мире — бесплатный туннель</b><small>Резервный вариант без настройки. Скорость нестабильна, адрес меняется при запуске</small></span></button>
-          <button type="button" role="menuitemradio" aria-checked="false" data-output="remote"><svg class="ic" aria-hidden="true"><use href="#i-server"/></svg><span><b>Все в мире — свой сервер <em class="tag ok">лучше всего</em></b><small>VPS с белым IP. Постоянный адрес и минимальная задержка. Настроим по SSH</small></span></button>
-          <button class="menu-link" type="button" id="manageServers"><svg class="ic" aria-hidden="true"><use href="#i-gear"/></svg>Серверы и ссылки для своей сети</button>
+        <div class="menu delivery-menu" id="deliveryMenu" role="dialog" aria-label="Кто видит ссылку" hidden>
+          <div class="delivery-head"><b id="deliveryTitle">Проверяю…</b><p id="deliveryReason"></p><p class="delivery-latency" id="deliveryLatency" title="Оценка по плейлисту. Буфер плеера может добавить задержку." hidden></p></div>
+          <button class="btn primary wide" id="deliveryFix" type="button" hidden>Включить для друзей</button>
+          <button class="btn small wide" id="deliveryCheck" type="button" hidden><svg class="ic" aria-hidden="true"><use href="#i-check"/></svg>Проверить ссылку</button>
+          <div class="delivery-quest" id="deliveryQuest" hidden>
+            <span class="sub-title">Для Quest</span>
+            <button class="direct-copy" id="questCopy" type="button" data-url="" title="Скопировать ссылку для Quest" hidden><code id="questUrl"></code><svg class="ic" aria-hidden="true"><use href="#i-copy"/></svg></button>
+            <p class="help" id="questNote"></p>
+          </div>
+          <details class="adv" id="deliveryAdvanced">
+            <summary>Дополнительно</summary>
+            <div class="adv-body" id="audienceMenu" role="menu" aria-label="Способ доставки">
+              <p class="menu-caption" id="audienceCaption">Выбрать способ вручную</p>
+              <button type="button" role="menuitemradio" aria-checked="true" data-output="local"><svg class="ic" aria-hidden="true"><use href="#i-display"/></svg><span><b>Этот ПК</b><small>Прямая ссылка для сети включается отдельно</small></span></button>
+              <button type="button" role="menuitemradio" aria-checked="false" data-output="tunnel"><svg class="ic" aria-hidden="true"><use href="#i-globe"/></svg><span><b>Бесплатный туннель</b><small>Без настройки. Скорость нестабильна, адрес меняется при запуске</small></span></button>
+              <button type="button" role="menuitemradio" aria-checked="false" data-output="remote"><svg class="ic" aria-hidden="true"><use href="#i-server"/></svg><span><b>Свой сервер <em class="tag ok">лучше всего</em></b><small>VPS с белым IP. Постоянный адрес и минимальная задержка</small></span></button>
+              <button class="menu-link" type="button" id="manageServers"><svg class="ic" aria-hidden="true"><use href="#i-gear"/></svg>Серверы и ссылки</button>
+            </div>
+          </details>
         </div>
       </div>
 
       <div class="topbar-end">
         <span class="tool-progress" id="toolProgress" hidden></span>
         <button class="btn update-badge" id="updateButton" type="button" hidden></button>
-        <div class="status-pill" id="statusPill"><span class="state-dot" id="stateDot"></span><span id="systemState">Проверка системы</span><span class="clock" id="liveClock" hidden></span></div>
+        <div class="status-pill" id="statusPill" role="status" hidden><span class="state-dot" id="stateDot"></span><span id="systemState"></span></div>
+        <button class="btn go-live" id="goLive" type="button"><svg class="ic" aria-hidden="true"><use href="#i-broadcast"/></svg><span id="goLiveLabel">Показать в VRChat</span></button>
+        <button class="btn stop-live" id="stopLive" type="button" title="Остановить показ" aria-label="Остановить показ" hidden><i class="live-dot" aria-hidden="true"></i><span>Остановить показ</span></button>
         <button class="icon-btn edge" id="openSettings" type="button" title="Настройки" aria-label="Настройки" aria-haspopup="dialog"><svg class="ic" aria-hidden="true"><use href="#i-gear"/></svg></button>
       </div>
     </header>
+    <div class="link-changed" id="linkChanged" role="status" hidden><span><b>Ссылка для друзей обновилась — скопируйте её снова</b><small id="linkChangedWhy"></small></span><button class="btn primary small" id="linkChangedCopy" type="button">Скопировать</button><button class="icon-btn" id="linkChangedClose" type="button" title="Закрыть" aria-label="Закрыть">×</button></div>
 
     <main class="workspace">
       <section class="stage">
         <div class="toolbar">
           <div class="tabs" role="tablist" aria-label="Что вещаем">
-            <button class="nav-item active" role="tab" aria-selected="true" data-tab="queue"><svg class="ic" aria-hidden="true"><use href="#i-note"/></svg><span>Видео</span></button>
-            <button class="nav-item" role="tab" aria-selected="false" data-tab="screen"><svg class="ic" aria-hidden="true"><use href="#i-display"/></svg><span>Экран</span></button>
+            <button class="nav-item active" role="tab" aria-selected="true" id="queueTab" aria-controls="queuePanel" data-tab="queue"><svg class="ic" aria-hidden="true"><use href="#i-note"/></svg><span>Видео</span></button>
+            <button class="nav-item" role="tab" aria-selected="false" id="screenTab" aria-controls="screenPanel" data-tab="screen" tabindex="-1"><svg class="ic" aria-hidden="true"><use href="#i-display"/></svg><span>Экран</span></button>
           </div>
           <span class="grow"></span>
-          <div class="quality-anchor">
-            <button class="btn quality" id="playerSettings" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="playerMenu" title="Что уходит в эфир"><b id="qualityLabel">720p · 30 к/с</b><span id="bitrateLabel">Поток авто</span><svg class="ic chev" aria-hidden="true"><use href="#i-chevron"/></svg></button>
-            <div class="menu player-menu" id="playerMenu" role="dialog" aria-label="Что уходит в эфир" hidden>
-              <p class="menu-caption">Что уходит в эфир</p>
-              <div class="menu-row" id="menuMediaQuality"><span>Чёткость</span>
-                <div class="seg" data-for="mediaQuality" role="radiogroup" aria-label="Чёткость"></div>
-                <select id="mediaQuality" hidden><option value="480p">480p</option><option value="720p">720p</option><option value="1080p">1080p</option></select></div>
-              <div class="menu-row" id="menuMediaFps"><span>Плавность</span>
-                <div class="seg" data-for="mediaFps" role="radiogroup" aria-label="Плавность"></div>
-                <select id="mediaFps" hidden><option value="30" data-short="30">30 кадров</option><option value="60" data-short="60">60 кадров</option></select></div>
-              <div class="menu-row" id="menuScreenQuality" hidden><span>Чёткость</span>
-                <div class="seg" data-for="quality" role="radiogroup" aria-label="Чёткость"></div>
-                <select id="quality" hidden><option value="480p">480p</option><option value="720p">720p</option><option value="1080p">1080p</option></select></div>
-              <div class="menu-row" id="menuScreenFps" hidden><span>Плавность</span>
-                <div class="seg" data-for="fps" role="radiogroup" aria-label="Плавность"></div>
-                <select id="fps" hidden><option value="30" data-short="30">30 кадров</option><option value="60" data-short="60">60 кадров</option></select></div>
-              <div class="menu-row stacked"><span>Качество потока</span>
-                <div class="seg fill" data-for="videoBitrate" role="radiogroup" aria-label="Качество потока"></div>
-                <select id="videoBitrate" hidden>
-                  <option value="0" data-short="Авто" data-hint="Сам подстраивается под скорость канала">Авто</option>
-                  <option value="1500" data-short="Низкое" data-hint="1,5 Мбит/с — слабый интернет, туннели, VPN">Низкое</option>
-                  <option value="2500" data-short="Среднее" data-hint="2,5 Мбит/с — 720p без потерь почти везде">Среднее</option>
-                  <option value="4500" data-short="Высокое" data-hint="4,5 Мбит/с — свой сервер, хороший канал">Высокое</option>
-                  <option value="8000" data-short="Макс" data-hint="8 Мбит/с — своя сеть, 1080p и 60 кадров">Макс</option>
-                </select>
-                <small class="seg-hint" id="bitrateHint"></small></div>
-              <p class="menu-note" id="menuNote">Меняет только то, что видят в VRChat. Через интернет лучше 720p и 30 кадров.</p>
+          <div class="check-anchor">
+            <button class="check-chip" id="checkChip" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="checkMenu" hidden><svg class="ic" aria-hidden="true"><use href="#i-help"/></svg><span id="checkChipText"></span></button>
+            <div class="menu check-menu" id="checkMenu" role="dialog" aria-label="Проверка ссылки" hidden>
+              <p class="menu-caption" id="checkTitle">Проверка ссылки</p>
+              <ul class="check-list" id="checkList"></ul>
+              <button class="btn small" id="checkAgain" type="button"><svg class="ic" aria-hidden="true"><use href="#i-refresh"/></svg>Проверить снова</button>
             </div>
           </div>
-          <button class="btn go-live" id="goLive" type="button"><svg class="ic" aria-hidden="true"><use href="#i-broadcast"/></svg><span id="goLiveLabel">Начать эфир</span></button>
-          <button class="btn stop-live" id="stopLive" type="button" hidden><svg class="ic" aria-hidden="true"><use href="#i-stop"/></svg><span>Остановить эфир</span></button>
+          <div class="quality-anchor">
+            <button class="btn quality" id="playerSettings" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="playerMenu" title="Что уходит в эфир"><span>Качество</span><b id="qualityLabel">Авто</b><svg class="ic chev" aria-hidden="true"><use href="#i-chevron"/></svg></button>
+            <div class="menu player-menu" id="playerMenu" role="dialog" aria-label="Качество" hidden>
+              <p class="menu-caption" id="qualityStatus"></p>
+              <small class="seg-hint" id="qualityNotice" aria-live="polite" hidden></small>
+              <div class="seg fill presets" id="qualityPresets" role="radiogroup" aria-label="Качество">
+                <button type="button" role="radio" aria-checked="false" data-preset="auto">Авто</button>
+                <button type="button" role="radio" aria-checked="false" data-preset="eco">Экономно</button>
+                <button type="button" role="radio" aria-checked="false" data-preset="max">Максимум</button>
+              </div>
+              <small class="seg-hint" id="presetHint"></small>
+              <details class="adv" id="qualityAdvanced">
+                <summary>Дополнительно</summary>
+                <div class="adv-body">
+                  <div class="menu-row"><span>Разрешение</span>
+                    <div class="seg" data-for="quality" role="radiogroup" aria-label="Разрешение"></div>
+                    <select id="quality" hidden><option value="480p">480p</option><option value="720p">720p</option><option value="1080p">1080p</option></select></div>
+                  <div class="menu-row"><span>Кадров в секунду</span>
+                    <div class="seg" data-for="fps" role="radiogroup" aria-label="Кадров в секунду"></div>
+                    <select id="fps" hidden><option value="30" data-short="30">30 кадров</option><option value="60" data-short="60">60 кадров</option></select></div>
+                  <div class="menu-row stacked"><span>Битрейт видео, Мбит/с</span>
+                    <div class="seg fill" data-for="videoBitrate" role="radiogroup" aria-label="Битрейт видео, Мбит/с"></div>
+                    <select id="videoBitrate" hidden>
+                      <option value="0" data-hint="Программа подбирает битрейт по скорости канала.">Авто</option>
+                      <option value="1500">1,5</option>
+                      <option value="2500">2,5</option>
+                      <option value="4500">4,5</option>
+                      <option value="8000">8</option>
+                    </select>
+                    <small class="seg-hint" id="bitrateHint"></small></div>
+                </div>
+              </details>
+            </div>
+          </div>
         </div>
 
         <canvas class="player-glow" id="playerGlow" width="32" height="18" aria-hidden="true"></canvas>
         <div class="player" id="monitor">
           <video id="streamPreview" muted autoplay playsinline></video>
           <img id="capturePreview" alt="Предпросмотр">
-          <div class="monitor-empty" id="monitorPlaceholder"><span id="monitorPlaceholderIcon"><svg class="ic" aria-hidden="true"><use href="#i-broadcast"/></svg></span><b id="monitorPlaceholderTitle">Ничего не выбрано</b><small id="monitorPlaceholderText">Выберите видео или экран</small></div>
+          <div class="monitor-empty" id="monitorPlaceholder"><span id="monitorPlaceholderIcon"><svg class="ic" aria-hidden="true"><use href="#i-broadcast"/></svg></span><b id="monitorPlaceholderTitle">Выберите видео</b><small id="monitorPlaceholderText"></small><button class="btn small" id="monitorPlaceholderAction" type="button" hidden></button></div>
 
-          <!-- Первый запуск: три шага вместо пустого чёрного кадра. -->
+          <!-- Пусто: одна зона вместо инструкции. Вставить ссылку, бросить файл или выбрать экран. -->
           <div class="first-run" id="firstRun" hidden>
-            <div class="wordmark" aria-hidden="true">VRCast</div><div class="first-head"><h1>Три шага до экрана в VRChat</h1><p>Ссылка не меняется, пока программа открыта, — вставить её нужно один раз</p></div>
-            <ol class="steps">
-              <li class="on"><span>1</span><b>Выберите, что вещать</b><small>Вставьте ссылку на видео справа или откройте вкладку «Экран»</small></li>
-              <li><span>2</span><b>Начните эфир</b><small>Кнопка вверху справа. Здесь появится то, что увидят в мире</small></li>
-              <li><span>3</span><b>Вставьте ссылку в плеер</b><small>В мире нужен AVPro-плеер и включённые Untrusted URLs</small></li>
-            </ol>
+            <div class="drop-hero" id="dropHero">
+              <h1>Вставьте ссылку или перетащите файл</h1>
+              <form class="hero-form" id="heroForm">
+                <label for="heroUrl" class="sr">Ссылка на видео</label>
+                <input id="heroUrl" type="url" placeholder="Ссылка на видео, плейлист или аниме" required autocomplete="off">
+                <button class="btn" type="submit">Добавить</button>
+              </form>
+              <div class="hero-tiles">
+                <button class="tile" id="tileFile" type="button"><svg class="ic" aria-hidden="true"><use href="#i-folder-plus"/></svg><b>Файл</b><small>Видео или звук с компьютера</small></button>
+                <button class="tile" id="tileScreen" type="button"><svg class="ic" aria-hidden="true"><use href="#i-display"/></svg><b>Экран</b><small>Монитор или окно программы</small></button>
+              </div>
+            </div>
           </div>
 
-          <div class="tags tags-left"><span class="tag-chip" id="monitorTag" hidden></span><span class="tag-chip soft" id="monitorBadge">Нет эфира</span></div>
+          <div class="tags tags-left"><span class="tag-chip" id="monitorTag" hidden></span></div>
           <div class="tags tags-right">
-            <span class="tag-chip soft health-chip" id="healthChip" hidden><i></i><span id="healthChipText"></span></span>
-            <button class="tag-btn" id="previewMute" type="button" title="Звук предпросмотра"><svg class="ic" aria-hidden="true"><use href="#i-mute"/></svg></button>
-            <button class="tag-btn" id="previewToggle" type="button" title="Выключить предпросмотр — разгрузит процессор"><svg class="ic" aria-hidden="true"><use href="#i-eye"/></svg></button>
+            <button class="tag-chip soft health-chip" id="healthChip" type="button" hidden><i></i><span id="healthChipText"></span></button>
+            <button class="tag-btn" id="previewMute" type="button" title="Звук предпросмотра" aria-label="Звук предпросмотра"><svg class="ic" aria-hidden="true"><use href="#i-mute"/></svg></button>
+            <button class="tag-btn" id="previewToggle" type="button" title="Выключить предпросмотр — разгрузит процессор" aria-label="Предпросмотр"><svg class="ic" aria-hidden="true"><use href="#i-eye"/></svg></button>
           </div>
         </div>
 
-        <div class="unity-tools deck" id="unityTools" hidden>
-          <div class="unity-progress"><span id="unityTaskText">Файл не готов</span><b id="unityTaskPercent">0%</b></div>
-          <div class="unity-progress-track"><i id="unityTaskBar"></i></div>
-          <div class="unity-actions"><button class="btn" id="prepareUnityQueue" type="button">Собрать файл</button><button class="btn" id="recordUnityCapture" type="button" hidden>Записать клип</button></div>
-          <small>Unity играет один ролик — выберите его в списке.</small>
-        </div>
 
         <!-- Нижняя карточка меняется по вкладке: плеер очереди, источник экрана
              или подсказка первого запуска. -->
@@ -168,15 +191,13 @@
               <button class="play-button" id="togglePause" type="button" title="Пауза" aria-label="Пауза"><svg class="ic" aria-hidden="true"><use href="#i-play"/></svg></button>
               <button class="icon-btn big" id="nextTrack" type="button" title="Следующее" aria-label="Следующее"><svg class="ic" aria-hidden="true"><use href="#i-next"/></svg></button>
             </div>
-            <div class="now">
-              <div class="now-cover" id="nowCover"><span><svg class="ic" aria-hidden="true"><use href="#i-note"/></svg></span></div>
-              <div class="now-copy"><b id="nowTitle">Эфир не запущен</b><small id="nowSource">Добавьте видео справа</small></div>
-            </div>
+            <div class="now" id="nowNext" hidden><div class="now-copy"><small>Дальше</small><b id="nowTitle" translate="no"></b></div></div>
+            <span class="grow" id="nowSpacer"></span>
             <div class="chips">
               <button class="chip-button" id="speedSelect" type="button" title="Скорость" aria-haspopup="menu" aria-expanded="false" data-value="1">1×</button>
               <button class="chip-button icon" id="loopSelect" type="button" title="Повтор" aria-haspopup="menu" aria-expanded="false" data-value="once"><svg class="ic" aria-hidden="true"><use href="#i-repeat"/></svg></button>
             </div>
-            <label class="deck-volume" for="mediaVolume"><svg class="ic" aria-hidden="true"><use href="#i-broadcast"/></svg><span class="vol-body"><span class="vol-head"><span title="Громкость в эфире">Громкость</span><output id="mediaVolumeValue">100%</output></span><input id="mediaVolume" class="range" type="range" min="0" max="400" step="5" value="100"></span></label>
+            <label class="deck-volume" for="mediaVolume" title="Громкость в эфире"><svg class="ic" aria-hidden="true"><use href="#i-sound"/></svg><input id="mediaVolume" class="range" type="range" min="0" max="400" step="5" value="100" aria-label="Громкость в эфире"><output id="mediaVolumeValue" class="sr">100%</output></label>
           </div>
         </div>
 
@@ -187,56 +208,71 @@
           <button class="btn" id="refreshPreview" type="button"><svg class="ic" aria-hidden="true"><use href="#i-refresh"/></svg><span>Обновить кадр</span></button>
         </div>
 
-        <div class="deck source-deck" id="hintDeck" hidden>
+        <div class="deck source-deck hint-card" id="hintDeck" hidden>
           <div class="deck-icon"><svg class="ic" aria-hidden="true"><use href="#i-link"/></svg></div>
-          <div class="deck-copy"><b>Ссылка уже готова — она вверху</b><small>Скопируйте её сейчас: адрес останется тем же, когда вы начнёте эфир</small></div>
-          <button class="btn" id="untrustedHelp" type="button">Как включить Untrusted URLs</button>
+          <div class="deck-copy"><b>В VRChat включите Untrusted URLs</b><small>Без этого плеер в мире не откроет ссылку. Настройка своя у каждого аккаунта</small></div>
+          <button class="btn" id="untrustedHelp" type="button">Как включить</button>
+          <button class="icon-btn" id="untrustedClose" type="button" title="Больше не показывать" aria-label="Закрыть подсказку"><svg class="ic" aria-hidden="true"><use href="#i-close"/></svg></button>
         </div>
       </section>
 
       <aside class="side">
-        <section id="queuePanel" class="panel">
-          <div class="panel-head"><h2>Очередь</h2><span class="count" id="queueCount">0</span><span class="current-list" id="currentList" hidden><span id="currentListName"></span><i id="currentListDirty" title="Есть несохранённые изменения" hidden></i></span><span class="grow"></span>
-            <div class="templates-anchor">
-              <button class="btn small" id="templatesButton" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="templateMenu"><svg class="ic" aria-hidden="true"><use href="#i-log"/></svg><span>Мои списки</span><span class="count mini" id="templateCount">0</span><svg class="ic chev" aria-hidden="true"><use href="#i-chevron"/></svg></button>
-              <div class="menu template-menu" id="templateMenu" role="dialog" aria-label="Мои списки" hidden>
-                <p class="menu-caption">Сохранённые списки</p>
-                <div class="template-list" id="templateList"></div>
-                <p class="menu-caption">Сохранить текущую очередь как новый список</p>
-                <form class="template-save" id="templateSaveForm">
-                  <input id="templateName" type="text" maxlength="80" placeholder="Название нового списка" aria-label="Название нового списка">
-                  <button class="btn primary" id="saveTemplate" type="submit">Сохранить</button>
+        <section id="queuePanel" role="tabpanel" aria-labelledby="queueTab" class="panel">
+          <div class="panel-head">
+            <div class="coll-anchor">
+              <button class="coll-switch single" id="collectionButton" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="collectionMenu"><svg class="ic" aria-hidden="true"><use href="#i-folder"/></svg><b id="collectionName" translate="no">Очередь</b><svg class="ic chev" aria-hidden="true"><use href="#i-chevron"/></svg></button>
+              <div class="menu coll-menu" id="collectionMenu" role="dialog" aria-label="Коллекции" hidden>
+                <ul class="coll-list" id="collectionList" aria-label="Коллекции"></ul>
+                <form class="coll-new" id="collectionNew" autocomplete="off">
+                  <label for="collectionNewName" class="sr">Название новой коллекции</label>
+                  <input id="collectionNewName" type="text" maxlength="60" placeholder="Новая коллекция">
+                  <button class="icon-btn edge" type="submit" title="Создать коллекцию" aria-label="Создать коллекцию"><svg class="ic" aria-hidden="true"><use href="#i-plus"/></svg></button>
                 </form>
-                <button class="btn text new-template" id="newEmptyTemplate" type="button"><svg class="ic" aria-hidden="true"><use href="#i-plus"/></svg>Новый пустой список</button>
+                <div class="coll-tools">
+                  <button class="menu-link" id="collectionFolder" type="button"><svg class="ic" aria-hidden="true"><use href="#i-folder"/></svg>Открыть папку на диске</button>
+                  <div class="coll-io"><span>Экспорт / Импорт</span>
+                    <button class="btn small" id="exportQueue" type="button" title="Сохранить очередь в файл JSON">Экспорт</button>
+                    <button class="btn small" id="importQueue" type="button" title="Добавить ролики из файла JSON в конец очереди">Импорт</button>
+                    <input id="importQueueFile" type="file" accept=".json,application/json" hidden></div>
+                </div>
               </div>
             </div>
+            <h2 id="queueTitle" hidden>Очередь</h2>
+            <span class="grow"></span>
+            <button class="btn text small" id="pickLocal" type="button" title="Выбрать файлы — или просто перетащите их в окно"><svg class="ic" aria-hidden="true"><use href="#i-folder-plus"/></svg><span>Файлы</span></button>
           </div>
           <div class="panel-add">
             <form id="addForm" class="add-media">
               <label for="mediaUrl" class="sr">Ссылка на видео</label>
               <input id="mediaUrl" type="url" placeholder="Ссылка на видео" required>
-              <button class="btn primary" id="addButton" type="submit">Добавить</button>
+              <button class="btn" id="addButton" type="submit">Добавить</button>
             </form>
-            <button class="drop-button" id="pickLocal" type="button" title="Выбрать файлы — или просто перетащите их в окно"><svg class="ic" aria-hidden="true"><use href="#i-folder-plus"/></svg><span>Файлы с компьютера</span></button>
+            <p class="parser-warn" id="parserWarn" role="status" hidden></p>
           </div>
           <div class="queue-list" id="queueList"></div>
-          <div class="panel-foot"><span id="queueSummary">0 видео</span><span class="grow"></span><button class="btn text" id="saveTemplateQuick" type="button">Сохранить список</button><button class="btn text danger-text" id="clearQueue" type="button">Очистить</button></div>
         </section>
 
-        <section id="screenPanel" class="panel" hidden>
+        <section id="screenPanel" role="tabpanel" aria-labelledby="screenTab" class="panel" hidden>
           <div class="panel-head"><h2>Что показывать</h2></div>
           <div class="panel-body">
             <div class="mode-cards" role="radiogroup" aria-label="Что показывать" id="captureCards">
-              <button type="button" role="radio" aria-checked="false" data-capture="monitor"><b>Монитор</b><small>Весь экран</small></button>
-              <button type="button" role="radio" aria-checked="false" data-capture="window"><b>Окно</b><small>Одна программа</small></button>
-              <button type="button" role="radio" aria-checked="false" data-capture="region"><b>Область</b><small>Выделить мышью</small></button>
-              <button type="button" role="radio" aria-checked="false" data-capture="desktop"><b>Все мониторы</b><small>Одной картинкой</small></button>
+              <button type="button" role="radio" aria-checked="false" data-capture="monitor"><b>Весь экран</b></button>
+              <button type="button" role="radio" aria-checked="false" data-capture="window"><b>Окно</b></button>
             </div>
+            <details class="adv" id="captureMore">
+              <summary>Ещё</summary>
+              <div class="adv-body">
+                <div class="mode-cards" role="radiogroup" aria-label="Ещё варианты" id="captureMoreCards">
+                  <button type="button" role="radio" aria-checked="false" data-capture="region"><b>Область</b></button>
+                  <button type="button" role="radio" aria-checked="false" data-capture="desktop"><b>Все мониторы</b></button>
+                </div>
+              </div>
+            </details>
             <select id="captureMode" hidden aria-hidden="true" tabindex="-1">
-              <option value="monitor">Монитор</option><option value="window">Окно программы</option><option value="region">Область</option><option value="desktop">Все мониторы</option>
+              <option value="monitor">Весь экран</option><option value="window">Окно программы</option><option value="region">Область</option><option value="desktop">Все мониторы</option>
             </select>
 
-            <div class="field" id="monitorFields"><span class="field-label">Монитор</span><select id="monitorSource" aria-label="Монитор"></select></div>
+            <div class="field" id="monitorFields"><span class="field-label">Какой монитор</span><select id="monitorSource" aria-label="Монитор"></select></div>
             <div class="field" id="windowFields" hidden><span class="field-label">Окно</span>
               <div class="field-row">
                 <div class="app-picker" id="windowPicker">
@@ -256,11 +292,14 @@
 
             <div class="field"><span class="field-label">Звук в эфире</span>
               <div class="radio-list" role="radiogroup" aria-label="Звук в эфире" id="audioCards">
-                <button type="button" role="radio" aria-checked="false" data-audio="process"><i></i><span>Только это окно</span></button>
+                <button type="button" role="radio" aria-checked="false" data-audio="process"><i></i><span>Звук выбранного окна</span></button>
                 <button type="button" role="radio" aria-checked="false" data-audio="system"><i></i><span>Всё, что слышно в Windows</span></button>
-                <button type="button" role="radio" aria-checked="false" data-audio="output"><i></i><span>Отдельный выход звука</span></button>
-                <button type="button" role="radio" aria-checked="false" data-audio="device"><i></i><span>Микрофон</span></button>
-                <button type="button" role="radio" aria-checked="false" data-audio="none"><i></i><span>Без звука</span></button>
+                <details class="adv inline" id="audioMore">
+                  <summary>Ещё</summary>
+                  <button type="button" role="radio" aria-checked="false" data-audio="output"><i></i><span>Отдельный выход звука</span></button>
+                  <button type="button" role="radio" aria-checked="false" data-audio="device"><i></i><span>Микрофон</span></button>
+                  <button type="button" role="radio" aria-checked="false" data-audio="none"><i></i><span>Без звука</span></button>
+                </details>
               </div>
               <select id="audioMode" hidden aria-hidden="true" tabindex="-1">
                 <option value="process">Звук выбранного окна</option><option value="system">Всё, что слышно в Windows</option><option value="output">Отдельный выход звука</option><option value="device">Микрофон</option><option value="none">Без звука</option>
@@ -282,29 +321,21 @@
               <p class="help" id="muteSetupNote" hidden>Некуда увести звук: нужен беззвучный выход. <button class="link" id="openMuteSettings" type="button">Настроить</button></p>
             </div>
           </div>
-          <div class="panel-apply">
-            <span class="apply-hint" id="applyHint"><i></i><span id="applyHintText">Эфир не запущен</span></span>
-            <button class="btn primary big" id="applyCapture" type="button">Показать в эфире</button>
+          <div class="panel-apply" id="panelApply" hidden>
+            <span class="apply-hint" id="applyHint"><i></i><span id="applyHintText">Показ идёт</span></span>
+            <button class="btn primary" id="applyCapture" type="button">Применить в показе</button>
           </div>
         </section>
       </aside>
     </main>
 
     <footer class="statusbar">
-      <span class="sb-item"><i class="dot" id="healthDot"></i><span id="streamHealth">поток запускается</span></span>
-      <span class="sb-sep"></span>
-      <span class="sb-item">Кодирует <b id="encoderLabel">проверка…</b></span>
-      <span class="sb-sep"></span>
-      <span class="sb-item link-state" id="linkState"><i></i><span>Готовлю…</span></span>
-      <span class="sb-sep" id="netSep" hidden></span>
-      <span class="sb-item" id="netInfo" hidden></span>
-      <span class="sb-item muted" id="trustHint"></span>
       <span class="grow"></span>
       <button class="btn text small" id="showLogsBar" type="button"><svg class="ic" aria-hidden="true"><use href="#i-log"/></svg>Журнал</button>
     </footer>
   </div>
 
-  <dialog id="logDialog" aria-labelledby="logTitle"><div class="dialog-head"><b id="logTitle">Журнал</b><button class="btn small" id="copyLogs" type="button" title="Скопировать весь журнал"><svg class="ic" aria-hidden="true"><use href="#i-copy"/></svg>Скопировать</button><button class="btn small" id="saveReport" type="button" title="Собрать один файл для помощи: сведения о системе и журналы"><svg class="ic" aria-hidden="true"><use href="#i-copy"/></svg>Отчёт для помощи</button><button class="btn small" id="openLogFolder" type="button" title="Открыть папку с журналом"><svg class="ic" aria-hidden="true"><use href="#i-folder-plus"/></svg>Папка</button><button class="icon-btn" id="closeLogs" type="button" title="Закрыть" aria-label="Закрыть"><svg class="ic" aria-hidden="true"><use href="#i-close"/></svg></button></div><pre id="logs" translate="no">Запуск…</pre></dialog>
+  <dialog id="logDialog" aria-labelledby="logTitle"><div class="dialog-head"><b id="logTitle">Журнал</b><div class="seg" id="logLevel" role="radiogroup" aria-label="Что показывать"><button type="button" role="radio" aria-checked="true" data-level="important" title="Предупреждения, ошибки и ключевые события">Важное</button><button type="button" role="radio" aria-checked="false" data-level="all" title="Все события">Всё</button><button type="button" role="radio" aria-checked="false" data-level="debug" title="Вместе с подробностями">Подробно</button></div><button class="btn small" id="saveReport" type="button" title="Собрать отчёт со сведениями о системе, ошибками и разбором и скопировать его — остаётся вставить в чат"><svg class="ic" aria-hidden="true"><use href="#i-copy"/></svg>Скопировать отчёт</button><button class="btn small" id="openLogFolder" type="button" title="Открыть папку с журналами"><svg class="ic" aria-hidden="true"><use href="#i-folder-plus"/></svg>Папка</button><button class="icon-btn" id="closeLogs" type="button" title="Закрыть" aria-label="Закрыть"><svg class="ic" aria-hidden="true"><use href="#i-close"/></svg></button></div><div id="logs" translate="no">Запуск…</div></dialog>
 
   <dialog id="serverDialog" aria-labelledby="serverDialogTitle">
     <div class="dialog-head"><b id="serverDialogTitle">Сервер</b><button class="icon-btn" id="serverDialogClose" type="button" aria-label="Закрыть"><svg class="ic" aria-hidden="true"><use href="#i-close"/></svg></button></div>
@@ -355,9 +386,8 @@
   <dialog id="settingsDialog" aria-labelledby="settingsTitle">
     <nav class="settings-nav" aria-label="Разделы настроек">
       <b id="settingsTitle">Настройки</b>
-      <button type="button" class="on" data-section="setLook"><svg class="ic" aria-hidden="true"><use href="#i-palette"/></svg>Оформление</button>
-      <button type="button" data-section="setStream"><svg class="ic" aria-hidden="true"><use href="#i-broadcast"/></svg>Эфир</button>
-      <button type="button" data-section="setNet"><svg class="ic" aria-hidden="true"><use href="#i-link"/></svg>Ссылки и серверы</button>
+      <button type="button" class="on" data-section="setNet"><svg class="ic" aria-hidden="true"><use href="#i-link"/></svg>Ссылки и серверы</button>
+      <button type="button" data-section="setLook"><svg class="ic" aria-hidden="true"><use href="#i-palette"/></svg>Оформление</button>
       <button type="button" data-section="setPhone"><svg class="ic" aria-hidden="true"><use href="#i-phone"/></svg>Телефон</button>
       <button type="button" data-section="setDisk"><svg class="ic" aria-hidden="true"><use href="#i-folder"/></svg>Скачанные видео</button>
       <button type="button" data-section="setApp"><svg class="ic" aria-hidden="true"><use href="#i-gear"/></svg>Программа</button>
@@ -376,26 +406,34 @@
           </div></div>
         <div class="theme-picker" role="radiogroup" aria-label="Тема">
           <button type="button" role="radio" aria-checked="true" data-theme-choice="midnight"><span class="swatch midnight"><i></i><i></i><i></i></span><b>Полночь</b></button>
-          <button type="button" role="radio" aria-checked="false" data-theme-choice="minimal"><span class="swatch minimal"><i></i><i></i><i></i></span><b>Минимализм</b></button>
           <button type="button" role="radio" aria-checked="false" data-theme-choice="minimal-light"><span class="swatch minimal-light"><i></i><i></i><i></i></span><b>Минимализм светлая</b></button>
+          <button type="button" role="radio" aria-checked="false" data-theme-choice="minimal"><span class="swatch minimal"><i></i><i></i><i></i></span><b>Минимализм</b></button>
+        </div>
+        <label class="switch-row"><input type="checkbox" id="ambientToggle">
+          <span class="switch-copy"><b>Живой фон и подсветка плеера</b><small>Фон темы двигается под музыку, вокруг плеера — продолжение картинки</small></span></label>
+        <details class="adv" id="moreLook">
+          <summary>Ещё оформление</summary>
+          <div class="adv-body">
+            <p class="sub-title">Другие темы</p>
+            <div class="theme-picker" role="radiogroup" aria-label="Другие темы">
           <button type="button" role="radio" aria-checked="false" data-theme-choice="stage"><span class="swatch stage"><i></i><i></i><i></i></span><b>Сцена</b></button>
           <button type="button" role="radio" aria-checked="false" data-theme-choice="terminal"><span class="swatch terminal"><i></i><i></i><i></i></span><b>Терминал</b></button>
           <button type="button" role="radio" aria-checked="false" data-theme-choice="matrix"><span class="swatch matrix"><i></i><i></i><i></i></span><b>Матрица</b></button>
           <button type="button" role="radio" aria-checked="false" data-theme-choice="night"><span class="swatch night"><i></i><i></i><i></i></span><b>Ночной мир</b></button>
           <button type="button" role="radio" aria-checked="false" data-theme-choice="broadcast"><span class="swatch broadcast"><i></i><i></i><i></i></span><b>Эфирная</b></button>
           <button type="button" role="radio" aria-checked="false" data-theme-choice="projector"><span class="swatch projector"><i></i><i></i><i></i></span><b>Глина</b></button>
-        </div>
-        <p class="sub-title">Шрифт</p>
+            </div>
+            <p class="sub-title">Шрифт</p>
         <div class="font-picker" role="radiogroup" aria-label="Шрифт">
-          <button type="button" role="radio" aria-checked="true" data-font-choice=""><span class="font-sample">Аа</span><span class="font-copy"><b>Как в теме</b><small>Свой у каждой темы</small></span></button>
-          <button type="button" role="radio" aria-checked="false" data-font-choice="unbounded"><span class="font-sample">Аа</span><span class="font-copy"><b>Unbounded</b><small>Широкий, к «Полночи»</small></span></button>
-          <button type="button" role="radio" aria-checked="false" data-font-choice="exo"><span class="font-sample">Аа</span><span class="font-copy"><b>Exo 2</b><small>Технический, к «Эфирной»</small></span></button>
-          <button type="button" role="radio" aria-checked="false" data-font-choice="rubik"><span class="font-sample">Аа</span><span class="font-copy"><b>Rubik</b><small>Мягкий, к «Глине»</small></span></button>
-          <button type="button" role="radio" aria-checked="false" data-font-choice="comfortaa"><span class="font-sample">Аа</span><span class="font-copy"><b>Comfortaa</b><small>Округлый и лёгкий</small></span></button>
-          <button type="button" role="radio" aria-checked="false" data-font-choice="serif"><span class="font-sample">Аа</span><span class="font-copy"><b>Playfair</b><small>Антиква, к «Минимализму»</small></span></button>
-          <button type="button" role="radio" aria-checked="false" data-font-choice="lora"><span class="font-sample">Аа</span><span class="font-copy"><b>Lora</b><small>Книжный, спокойный</small></span></button>
-          <button type="button" role="radio" aria-checked="false" data-font-choice="mono"><span class="font-sample">Аа</span><span class="font-copy"><b>JetBrains Mono</b><small>Моно, к «Терминалу»</small></span></button>
-          <button type="button" role="radio" aria-checked="false" data-font-choice="pixel"><span class="font-sample">Аа</span><span class="font-copy"><b>VT323</b><small>Экранный, к «Матрице»</small></span></button>
+          <button type="button" role="radio" aria-checked="true" data-font-choice=""><span class="font-sample">Аа</span><span class="font-copy"><b>Как в теме</b></span></button>
+          <button type="button" role="radio" aria-checked="false" data-font-choice="unbounded"><span class="font-sample">Аа</span><span class="font-copy"><b>Unbounded</b></span></button>
+          <button type="button" role="radio" aria-checked="false" data-font-choice="exo"><span class="font-sample">Аа</span><span class="font-copy"><b>Exo 2</b></span></button>
+          <button type="button" role="radio" aria-checked="false" data-font-choice="rubik"><span class="font-sample">Аа</span><span class="font-copy"><b>Rubik</b></span></button>
+          <button type="button" role="radio" aria-checked="false" data-font-choice="comfortaa"><span class="font-sample">Аа</span><span class="font-copy"><b>Comfortaa</b></span></button>
+          <button type="button" role="radio" aria-checked="false" data-font-choice="serif"><span class="font-sample">Аа</span><span class="font-copy"><b>Playfair</b></span></button>
+          <button type="button" role="radio" aria-checked="false" data-font-choice="lora"><span class="font-sample">Аа</span><span class="font-copy"><b>Lora</b></span></button>
+          <button type="button" role="radio" aria-checked="false" data-font-choice="mono"><span class="font-sample">Аа</span><span class="font-copy"><b>JetBrains Mono</b></span></button>
+          <button type="button" role="radio" aria-checked="false" data-font-choice="pixel"><span class="font-sample">Аа</span><span class="font-copy"><b>VT323</b></span></button>
         </div>
         <div class="setting-row"><span><b>Размер текста</b><small>Меняется только текст — кнопки и окно остаются прежними</small></span>
           <div class="seg scale-seg" id="uiScale" role="radiogroup" aria-label="Размер текста">
@@ -404,28 +442,12 @@
             <button type="button" role="radio" aria-checked="false" data-scale="1.1" style="font-size:15px">А</button>
             <button type="button" role="radio" aria-checked="false" data-scale="1.2" style="font-size:17px">А</button>
           </div></div>
-        <label class="switch-row"><input type="checkbox" id="ambientToggle" checked>
-          <span class="switch-copy"><b>Живой фон и подсветка плеера</b><small>Фон темы двигается под музыку, вокруг плеера — продолжение картинки</small></span></label>
-      </section>
-
-      <section class="settings-group" id="setStream">
-        <h3>Эфир</h3>
-        <div class="setting-row"><span><b>Кто кодирует видео</b><small id="encoderNote"></small></span>
-          <div class="seg" data-for="encoderMode" role="radiogroup" aria-label="Кто кодирует"></div>
-          <select id="encoderMode" hidden><option value="auto" data-short="Авто">Авто</option><option value="gpu" data-short="Видеокарта">Видеокарта</option><option value="cpu" data-short="Процессор">Процессор</option></select></div>
-        <div class="setting-row" id="muteDeviceRow"><span><b>Куда уводить звук при «Не слышать у себя»</b><small id="muteDeviceNote">Выход, который никто не слушает: звук идёт в эфир, а не в наушники</small></span>
-          <span class="row-actions"><select id="muteDevice" aria-label="Куда уводить звук приложения"></select><button class="icon-btn edge tall" id="refreshOutputs" type="button" title="Обновить список выходов" aria-label="Обновить список выходов"><svg class="ic" aria-hidden="true"><use href="#i-refresh"/></svg></button></span></div>
-        <p class="help">Нет подходящего выхода? Поставьте бесплатный <a class="link" href="https://vb-audio.com/Cable/" target="_blank" rel="noopener">VB-CABLE</a> и обновите список.</p>
+          </div>
+        </details>
       </section>
 
       <section class="settings-group" id="setNet">
         <h3>Ссылки и серверы</h3>
-        <div class="sub-block">
-          <p class="sub-title">Быстрая ссылка</p>
-          <div class="setting-row"><span><b>Сервис</b><small id="tunnelSpeedNote">В «Авто» программа берёт самый быстрый</small></span>
-            <span class="row-actions"><select id="tunnelProviderSelect" aria-label="Сервис быстрой ссылки"><option value="auto">Авто — самый быстрый</option><option value="cloudflare">Cloudflare</option><option value="serveo">Serveo</option><option value="pinggy">Pinggy — ссылка на час</option></select>
-            <button class="btn" id="testTunnels" type="button" title="Проверить все сервисы и измерить скорость">Проверить</button></span></div>
-        </div>
         <div class="sub-block" id="remoteOutput">
           <p class="sub-title">Свой сервер</p>
           <ul class="server-list" id="serverList"></ul>
@@ -444,23 +466,45 @@
             <div class="form-actions"><button class="btn" id="addServerCancel" type="button">Отмена</button><button class="btn primary" id="addServerSubmit" type="submit">Подключить</button></div>
           </form>
           <p class="help" id="serverHint"></p>
+          <details class="adv" id="serverAdvanced">
+            <summary>Дополнительно</summary>
+            <div class="adv-body">
           <div class="setting-row"><span><b>Скорость до сервера</b><small id="serverSpeedHint">Ещё не мерили</small></span><button class="btn" id="serverSpeedTest" type="button">Замерить</button></div>
-          <div class="setting-row"><span><b>Сетевая карта</b><small id="adapterHint">Поток на свой сервер пойдёт с неё напрямую, мимо VPN</small></span><select id="remoteAdapter" aria-label="Сетевая карта для потока на свой сервер"><option value="">Как в системе</option></select></div>
+          <div class="setting-row"><span><b>Сетевая карта</b><small id="adapterHint">Авто пробует прямое подключение при сбое системного маршрута</small></span><select id="remoteAdapter" aria-label="Сетевая карта для сервера и туннелей"><option value="__auto">Авто</option><option value="">Как в системе</option></select></div>
+            </div>
+          </details>
         </div>
         <div class="sub-block" id="localOutput">
           <p class="sub-title">В вашей сети</p>
+          <label class="setting-row"><span><b>Доступ по RTSP</b><small>Все устройства в сети смогут смотреть без PIN. Для интернета нужен белый IP.</small></span><input id="directAccess" type="checkbox"></label>
           <div class="direct-card" id="localLinkRow" hidden><span class="direct-caption" id="localLinkCaption" hidden>Ссылка для своей сети</span><button class="direct-copy" type="button" data-url="" title="Скопировать ссылку"><code></code><svg class="ic" aria-hidden="true"><use href="#i-copy"/></svg></button></div>
+        </div>
+        <details class="adv" id="netAdvanced">
+          <summary>Дополнительно</summary>
+          <div class="adv-body">
+        <div class="sub-block">
+          <p class="sub-title">Быстрая ссылка</p>
+          <div class="setting-row"><span><b>Сервис</b><small id="tunnelSpeedNote">В «Авто» программа берёт самый быстрый</small></span>
+            <span class="row-actions"><select id="tunnelProviderSelect" aria-label="Сервис быстрой ссылки"><option value="auto">Авто — самый быстрый</option><option value="cloudflare">Cloudflare</option><option value="serveo">Serveo</option><option value="pinggy">Pinggy — ссылка на час</option></select>
+            <button class="btn" id="testTunnels" type="button" title="Проверить все сервисы и измерить скорость">Проверить</button></span></div>
+        </div>
+            <div class="sub-block">
+              <p class="sub-title">Выход в интернет из вашей сети</p>
           <div class="setting-row"><span><b>Белый IP</b><small id="localHint"></small></span><input id="whiteIp" type="text" inputmode="decimal" placeholder="если есть" autocomplete="off"></div>
           <div class="direct-card white" id="whiteLinkRow" hidden><span class="direct-caption" id="whiteLinkCaption" hidden>Ссылка через интернет</span><button class="direct-copy" type="button" data-url="" title="Скопировать ссылку для интернета"><code></code><svg class="ic" aria-hidden="true"><use href="#i-copy"/></svg></button></div>
-        </div>
+            </div>
+          </div>
+        </details>
         <div class="sub-block" id="tunnelOutput" hidden></div>
       </section>
 
       <!-- Телефон: QR-код, адрес и код. Телефон запоминается после первого входа. -->
       <section class="settings-group" id="setPhone">
         <h3>Телефон</h3>
-        <select id="phoneAccess" hidden><option value="off">off</option><option value="on">on</option></select>
-        <div class="phone-card">
+        <label class="setting-row"><span><b>Доступ с телефона</b><small>Пока пульт включён, в вашей сети можно смотреть эфир по ссылке без кода. Для управления нужен код.</small></span>
+          <select id="phoneAccess"><option value="off">Выключен</option><option value="on">Включён</option></select>
+        </label>
+        <div class="phone-card" id="phoneCard" hidden>
           <span class="phone-qr" id="phoneQr" aria-label="QR-код для телефона"></span>
           <div class="phone-copy">
             <b>Наведите камеру телефона на код</b>
@@ -481,7 +525,7 @@
       <section class="settings-group" id="setDisk">
         <h3>Скачанные видео</h3>
         <div class="setting-row"><span><b>Где хранить</b></span><select id="cacheRoot" aria-label="Где хранить скачанные видео"></select></div>
-        <div class="setting-row"><span><b>Сколько места занимать</b><small><span id="cacheSize">0 МБ</span> <span id="cacheHint"></span></small></span>
+        <div class="setting-row"><span><b>Сколько места занимать</b><small id="cacheInfo" hidden><span id="cacheSize"></span> <span id="cacheHint"></span></small></span>
           <span class="row-actions"><select id="cacheLimit" aria-label="Сколько места занимать"><option value="0">Авто</option><option value="1">1 ГБ</option><option value="2">2 ГБ</option><option value="4">4 ГБ</option><option value="8">8 ГБ</option><option value="16">16 ГБ</option></select>
           <button class="icon-btn edge tall danger-icon" id="clearCache" type="button" title="Удалить скачанное" aria-label="Удалить скачанное"><svg class="ic" aria-hidden="true"><use href="#i-trash"/></svg></button></span></div>
       </section>
@@ -492,18 +536,29 @@
           <div class="seg" data-for="closeAction" role="radiogroup" aria-label="Крестик окна"></div>
           <select id="closeAction" hidden><option value="tray" data-short="Прячет в трей">Прячет в трей</option><option value="exit" data-short="Закрывает">Закрывает программу</option></select></div>
         <div class="setting-row"><span><b>Обновления</b><small id="updateNote">Проверяю…</small></span><button class="btn" id="checkUpdate" type="button"><svg class="ic" aria-hidden="true"><use href="#i-refresh"/></svg>Проверить</button></div>
+        <details class="adv" id="appAdvanced">
+          <summary>Дополнительно</summary>
+          <div class="adv-body">
+        <div class="setting-row"><span><b>Кто кодирует видео</b><small id="encoderNote"></small></span>
+          <div class="seg" data-for="encoderMode" role="radiogroup" aria-label="Кто кодирует"></div>
+          <select id="encoderMode" hidden><option value="auto" data-short="Авто">Авто</option><option value="gpu" data-short="Видеокарта">Видеокарта</option><option value="cpu" data-short="Процессор">Процессор</option></select></div>
+        <div class="setting-row" id="muteDeviceRow"><span><b>Куда уводить звук при «Не слышать у себя»</b><small id="muteDeviceNote">Выход, который никто не слушает: звук идёт в эфир, а не в наушники</small></span>
+          <span class="row-actions"><select id="muteDevice" aria-label="Куда уводить звук приложения"></select><button class="icon-btn edge tall" id="refreshOutputs" type="button" title="Обновить список выходов" aria-label="Обновить список выходов"><svg class="ic" aria-hidden="true"><use href="#i-refresh"/></svg></button></span></div>
+        <p class="help">Нет подходящего выхода? Поставьте бесплатный <a class="link" href="https://vb-audio.com/Cable/" target="_blank" rel="noopener">VB-CABLE</a> и обновите список.</p>
         <div class="setting-row"><span><b>Журнал</b><small>Поможет разобраться, если что-то пошло не так</small></span><button class="btn" id="showLogs" type="button"><svg class="ic" aria-hidden="true"><use href="#i-log"/></svg>Открыть</button></div>
         <div class="setting-row"><span><b>Порт программы</b><small id="portNote">По умолчанию 4717</small></span>
           <input id="portInput" type="number" min="1024" max="65400" step="1" inputmode="numeric" aria-label="Порт программы"></div>
+          </div>
+        </details>
       </section>
 
       <section class="settings-group" id="setHelp">
         <h3>Помощь</h3>
         <ol class="help-steps">
-          <li><b>Плеер в мире — AVPro.</b> У Unity-плеера нет живого эфира: для него программа собирает готовый файл.</li>
+          <li><b>Плеер в мире — AVPro.</b> Ссылка работает в видеоплеере VRChat на AVPro.</li>
           <li><b>Включите Untrusted URLs.</b> В VRChat: Settings → Comfort &amp; Safety → Allow Untrusted URLs. Настройка своя у каждого аккаунта — друзьям тоже нужно включить.</li>
           <li><b>Вставьте ссылку один раз.</b> Пока программа открыта, адрес не меняется: можно переключать видео и экран, resync не нужен.</li>
-          <li><b>Друзья не видят картинку?</b> Выберите вверху «Все в мире» — «Только я» открывается лишь на этом ПК и в вашей сети.</li>
+          <li><b>Друзья не видят картинку?</b> Нажмите вверху «Только вы — исправить»: пока там так, ссылка открывается лишь на этом ПК и в вашей сети.</li>
         </ol>
       </section>
     </div>
@@ -528,10 +583,11 @@
     </div>
   </dialog>
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <script src="/vendor/hls.min.js?v=0.29.0"></script>
+  <script src="/vendor/hls.min.js?v=__V__"></script>
   <script src="/vendor/qrcode.js"></script>
-  <script src="/m/en.js?v=0.60.0"></script>
-  <script src="/m/i18n.js?v=0.60.0"></script>
-  <script type="module" src="/app.js?v=0.60.0"></script>
+  <script src="/m/en.js?v=__V__"></script>
+  <script src="/m/i18n.js?v=__V__"></script>
+  <script src="/m/quality.js?v=__V__"></script>
+  <script type="module" src="/app.js?v=__V__"></script>
 </body>
 </html>

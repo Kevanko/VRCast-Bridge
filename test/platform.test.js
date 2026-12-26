@@ -1,12 +1,204 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { EventEmitter } from 'node:events';
+import { spawnSync } from 'node:child_process';
+import { runInNewContext } from 'node:vm';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, posix } from 'node:path';
 import {
   IS_LINUX, exe, listAudioLinux, listWindowsX11, parseClientList, parsePactlShort, parsePwDump, parseXprop,
   parseXrandr, parseXwininfo, pulseSource, screenInput, toolSources, which,
 } from '../src/platform.js';
+
+// Проверяем настоящую точку входа оболочки без запуска Electron, сети и процессов.
+function desktop({ env = {}, config = {}, status, spawnError = false, stuck = false, displays = [], timers }) {
+  const views = [], requests = [], signals = [], logs = [], children = [];
+  let start;
+  const app = {
+    commandLine: { appendSwitch() {} }, getPath: () => '/home/test', requestSingleInstanceLock: () => true,
+    on() {}, whenReady: () => ({ then: fn => { start = fn; } }), exit() {},
+  };
+  const contents = Object.assign(new EventEmitter(), { setWindowOpenHandler() {} });
+  class BrowserWindow extends EventEmitter {
+    webContents = contents;
+    loadURL(url) { views.push(decodeURIComponent(url)); }
+    setMenu() {}
+    hide() {}
+    isVisible() { return false; }
+    close() { contents.emit('close-requested'); }
+  }
+  const modules = {
+    electron: { app, BrowserWindow, Menu: { setApplicationMenu() {} }, screen: { getAllDisplays: () => displays } },
+    'node:path': posix,
+    'node:fs': {
+      readFileSync: file => file === '/custom/config.json' ? JSON.stringify(config) : '',
+      mkdirSync() {}, openSync: path => { logs.push(path); return 42; }, closeSync() {},
+    },
+    'node:child_process': { spawn(exe, args, options) {
+      const child = new EventEmitter();
+      child.kill = signal => { signals.push(signal); if (!stuck || signal === 'SIGKILL') child.emit('exit'); return true; };
+      children.push(options);
+      if (spawnError) queueMicrotask(() => child.emit('error', new Error('spawn failed')));
+      return child;
+    } },
+  };
+  const context = {
+    require: name => modules[name], process: { env, execPath: '/electron' }, __dirname: '/app/desktop',
+    AbortSignal, setTimeout: fn => setImmediate(fn), clearTimeout: clearImmediate,
+    fetch: async (url, opts = {}) => {
+      requests.push([opts.method || 'GET', url]);
+      return status(Number(new URL(url).port), children.length);
+    },
+  };
+  if (timers) {
+    class Tray extends EventEmitter { setToolTip() {} setContextMenu() {} }
+    Object.assign(modules.electron, { Tray, nativeImage: { createFromPath: () => ({ resize() {} }) } });
+    modules.electron.Menu.buildFromTemplate = items => items;
+    context.setTimeout = (fn, delay) => {
+      const timer = { fn, delay, unref() {} };
+      timers.push(timer);
+      return timer;
+    };
+    context.clearTimeout = () => {};
+  }
+  runInNewContext(readFileSync(new URL('../desktop/main.js', import.meta.url), 'utf8'), context);
+  return { start, requests, views, signals, logs, children, contents, stop: context.quitAll, state: context.readState, convert: context.convertRegion };
+}
+const vrcast = port => Response.json({ appVersion: '0.61.6', port, running: false, config: { closeToTray: false } });
+
+test('Electron: чужой ответ на занятом порту не открываем и не выключаем', async () => {
+  for (const status of [
+    () => Response.json({}), port => Response.json({ appVersion: '0.61.6', port, running: false, config: {} }, { status: 404 }),
+    port => Response.json({ appVersion: ' ', port, running: false, config: {} }),
+    port => vrcast(port + 1), () => new Response('not json'),
+  ]) {
+    const ui = desktop({ status });
+    await ui.start();
+    assert.match(ui.views.at(-1), /порт.*4717/i);
+    assert.equal(ui.children.length, 0);
+    await ui.stop();
+    assert.equal(ui.requests.some(([method]) => method === 'POST'), false);
+  }
+});
+
+test('Electron: привязка к уже работающему VRCast сохраняет его после выхода и учитывает смену порта', async () => {
+  const config = { port: 4818 };
+  const ui = desktop({ env: { VRCAST_DATA_DIR: '/custom' }, config, status: vrcast });
+  await ui.start();
+  assert.equal(ui.views.at(-1), 'http://127.0.0.1:4818/');
+  config.port = 4820;
+  assert.equal((await ui.state()).closeToTray, false);
+  assert.match(ui.requests.at(-1)[1], /:4820\//);
+  ui.contents.emit('will-navigate', { preventDefault() {} }, 'http://127.0.0.1:4820/');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(ui.views.at(-1), 'http://127.0.0.1:4820/');
+  await ui.stop();
+  assert.equal(ui.children.length, 0);
+  assert.equal(ui.requests.some(([method]) => method === 'POST'), false);
+});
+
+test('Electron: неверный VRCAST_PORT не затрагивает порт другого экземпляра', async () => {
+  for (const port of ['abc', '1023', '4717.5', '65401']) {
+    const ui = desktop({ env: { VRCAST_PORT: port }, status: vrcast });
+    await ui.start();
+    assert.match(ui.views.at(-1), /VRCAST_PORT/);
+    await ui.stop();
+    assert.equal(ui.children.length, 0);
+    assert.equal(ui.requests.length, 0);
+  }
+});
+
+const refused = () => { throw new TypeError('fetch failed', { cause: { code: 'ECONNREFUSED' } }); };
+
+test('Electron: ошибка создания процесса оставляет окно с путём к журналу', async () => {
+  const ui = desktop({ env: { VRCAST_DATA_DIR: '/custom' }, status: refused, spawnError: true });
+  await ui.start();
+  assert.ok(ui.views.at(-1).includes('/custom/logs/vrcast.log.stdout'));
+  await ui.stop();
+  assert.deepEqual(ui.signals, []);
+});
+
+test('Electron: собственный сервер закрывается по дескриптору и не затрагивает новый адрес', async () => {
+  const env = { VRCAST_DATA_DIR: '/custom', VRCAST_PORT: '4819' };
+  const ui = desktop({ env, config: { port: 4818 }, status: (port, children) => {
+    if (!children) refused();
+    return vrcast(port);
+  } });
+  await ui.start();
+  assert.equal(ui.views.at(-1), 'http://127.0.0.1:4819/');
+  assert.deepEqual(ui.logs, ['/custom/logs/vrcast.log.stdout']);
+  assert.equal(ui.children.length, 1);
+  await ui.stop();
+  assert.deepEqual(ui.signals, ['SIGTERM']);
+  assert.equal(ui.requests.some(([method]) => method === 'POST'), false);
+});
+
+test('Electron: схема close закрывает окно, зависший дочерний сервер останавливается после таймаута', async () => {
+  const ui = desktop({ stuck: true, status: (port, children) => children ? vrcast(port) : refused() });
+  await ui.start();
+  let closed = 0;
+  ui.contents.on('close-requested', () => closed++);
+  for (const url of ['vrcast://close-other', 'vrcast://close/']) ui.contents.emit('will-navigate', { preventDefault() {} }, url);
+  assert.equal(closed, 1);
+  await ui.stop();
+  assert.deepEqual(ui.signals, ['SIGTERM', 'SIGKILL']);
+});
+
+test('Electron: скрытый трей опрашивает сервер реже, во время эфира возвращается к штатному интервалу', async () => {
+  const timers = [];
+  let running = false;
+  const ui = desktop({ timers, status: port => Response.json({ appVersion: '0.62.2', port, running, config: {} }) });
+  await ui.start();
+  await timers.shift().fn();
+  assert.equal(timers[0].delay, 30000);
+  running = true;
+  await timers.shift().fn();
+  assert.equal(timers[0].delay, 3000);
+  await ui.stop();
+  await timers.shift().fn();
+  assert.equal(timers.length, 0);
+});
+
+test('Electron: выбор области и рамка используют начало и масштаб конкретного монитора X11', () => {
+  const { convert } = desktop({ displays: [
+    { bounds: { x: 0, y: 0, width: 1920, height: 1080 }, scaleFactor: 1 },
+    { bounds: { x: 1920, y: 0, width: 1280, height: 720 }, nativeOrigin: { x: 1920, y: 0 }, scaleFactor: 2 },
+  ] });
+  const rect = { x: 2020, y: 50, width: 320, height: 180 };
+  const pixels = { x: 2120, y: 100, width: 640, height: 360 };
+  assert.deepEqual({ ...convert(rect, true) }, pixels);
+  assert.deepEqual({ ...convert(pixels, false) }, rect);
+  assert.deepEqual({ ...convert({ x: 1800, y: 0, width: 200, height: 60 }, true) }, { x: 1800, y: 0, width: 280, height: 120 });
+  assert.equal(convert({ ...rect, x: -600 }, true), null);
+});
+
+// Подставляем curl в Bash, чтобы stop не трогал ни сеть, ни процессы пользователя.
+test('Linux CLI проверяет экземпляр перед остановкой и читает порт только из корня конфига', () => {
+  const gitBash = join(process.env.ProgramFiles || 'C:/Program Files', 'Git', 'bin', 'bash.exe');
+  const bash = process.platform === 'win32' && existsSync(gitBash) ? gitBash : 'bash';
+  const data = mkdtempSync(join(tmpdir(), 'vrcast-cli-'));
+  writeFileSync(join(data, 'config.json'), JSON.stringify({ port: 4821, servers: [{ port: 8554 }] }));
+  const run = body => spawnSync(bash, ['-c', `
+    curl() {
+      case "$*" in
+        *127.0.0.1:4821/api/status*) echo "$RESPONSE";;
+        *127.0.0.1:4821/api/shutdown*) echo "shutdown" >&2;;
+        *) echo "unexpected request" >&2; return 1;;
+      esac
+    }
+    pkill() { echo "unexpected pkill" >&2; return 1; }
+    set -- stop
+    source bin/vrcast
+  `], { windowsHide: true, timeout: 10000, encoding: 'utf8',
+    env: { ...process.env, VRCAST_DATA_DIR: data, VRCAST_PORT: '', RESPONSE: JSON.stringify(body) } });
+  const foreign = run({ port: 4821 });
+  assert.equal(foreign.status, 1);
+  assert.equal(foreign.stderr, '');
+  const owned = run({ port: 4821, appVersion: '0.62.2', running: true, config: {} });
+  assert.equal(owned.status, 0, owned.stderr);
+  assert.equal(owned.stderr.trim(), 'shutdown');
+});
 
 test('parseXrandr: мониторы со смещением, основной и отключённые', () => {
   const text = [

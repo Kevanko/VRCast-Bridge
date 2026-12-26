@@ -1,25 +1,38 @@
+import { routeCandidates, nextRoute, probeRoutes, edgeArgs, retryCloudflareRoute } from './routes.js';
 import http from 'node:http';
 import { spawn, spawnSync } from 'node:child_process';
 import { appendFileSync, chmodSync, copyFileSync, createReadStream, createWriteStream, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
-import { arch as osArch, availableParallelism, constants as osConstants, cpus, freemem, hostname, networkInterfaces, release as osRelease, setPriority, totalmem, version as osVersion } from 'node:os';
+import { arch as osArch, availableParallelism, constants as osConstants, cpus, freemem, hostname, networkInterfaces, release as osRelease, setPriority, totalmem, uptime, version as osVersion } from 'node:os';
 import { basename, delimiter, dirname, extname, join, normalize, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import crypto from 'node:crypto';
-import { Resolver } from 'node:dns/promises';
+import { Resolver, lookup as lookupAddress } from 'node:dns/promises';
 import { connect as netConnect, createServer as netCreateServer } from 'node:net';
 import { Readable, Transform } from 'node:stream';
-import { access, readFile, stat, statfs } from 'node:fs/promises';
+import { access, open, readFile, rm, stat, statfs, writeFile } from 'node:fs/promises';
+import { downloadWithResume, githubToolAsset } from './download.js';
 import { pipeline } from 'node:stream/promises';
-import { findKodikOnPage, inspectAnime, isAnimeUrl, listAnime, resolveAnime } from './anime.js';
-import { createJoin } from './join.js';
-import { hashToken, isLoopbackAddress, isPrivateAddress, lanHostAllowed, lanRouteOpenWithPin, lanRoutePaired, lanRouteAllowed, pickNetworkConfig, publishService, sameSecret, unpublishService } from './lan.js';
+import { findKodikOnPage, inspectAnime, isAnimeUrl, listAnime, resolveAnime, selfCheck as animeSelfCheck, parsersMessage } from './anime.js';
+import { checkLink } from './viewer-check.js';
+import { chooseDelivery, describeDelivery, isAutoDelivery } from './delivery.js';
+import { probeRtspResponse } from './rtsp-probe.js';
+import { allowedPhoneUrl, hashToken, isLoopbackAddress, isPrivateAddress, lanHostAllowed, lanRouteOpenWithPin, lanRoutePaired, lanRouteAllowed, pickNetworkConfig, sameSecret } from './lan.js';
+import { findSidecarSubtitles, parseTracks, producerEncodeArgs as buildProducerEncodeArgs, queueProducerArgs as buildQueueProducerArgs, relayHandoff, setptsExpression, subtitleFont, EXTERNAL_SUB_EXTENSIONS, TS_WRAP, unwrapPts } from './ffmpeg-args.js';
 import { downloadShare } from './download-share.js';
+import { closeSse, sendSse } from './sse.js';
+import { classifyProbe, createTunnelWatchdog, fetchTransportStream, InvalidSegment, playlistTiming,
+  segmentWindow, tunnelVideoBudget, adjustTunnelBudget, tunnelFallingBehind, measureTunnelSpeed } from './tunnel-watchdog.js';
+import { updateCloudflared } from './cloudflared-update.js';
 import { closestByDuration, spotifyCover, spotifyLinks, spotifyTracks } from './spotify.js';
-import { hideMemberSource, sanitizeContribution, sharedQueueItem, sharedServer, takeInitiative } from './group.js';
-import { IS_LINUX, IS_WIN, dataBase, exe, listAudioLinux, listMonitorsX11, listWindowsX11, pulseSource, screenInput, toolSources, which } from './platform.js';
+import { CollectionError, createCollections, MAX_ITEMS } from './collections.js';
+import { cleanLegacyData, cleanStaleRun, findTool, toolDirs } from './layout.js';
+import { createLogger, migrateLegacyLogs, redact, classifyLegacy, levelRank, stamp } from './logging.js';
+import { diagnose, diagnoseFfmpeg, trackEncoderError, describe as describeProblem, ОБЛАСТЬ_КОМПОНЕНТА, exitCodeName } from './diagnostics.js';
+import { buildReport, parseLines } from './report.js';
+import { IS_LINUX, IS_WIN, dataDir, exe, listAudioLinux, listMonitorsX11, listWindowsX11, pulseSource, screenInput, toolSources, which } from './platform.js';
 
 // VRCAST_TEST_VERSION — только для тестов обновления: программа «старой» версии.
-const APP_VERSION = process.env.VRCAST_TEST_VERSION || '0.61.6';
+const APP_VERSION = process.env.VRCAST_TEST_VERSION || '0.62.2';
 
 // Свободное место проверяем редко и в фоне: на полном диске ffmpeg не может
 // дописывать сегменты, эфир встаёт рывками, а причина ниоткуда не видна.
@@ -38,24 +51,35 @@ function watchFreeSpace() {
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const PUBLIC_DIR = join(ROOT, 'public');
+const assetVersion = APP_VERSION + '-' + Date.now().toString(36);
 const STANDBY_IMAGE = join(PUBLIC_DIR, 'standby.png');
-const DATA_DIR = join(dataBase(), 'VRCastBridge');
-const HLS_DIR = join(DATA_DIR, 'hls');
+const DATA_DIR = dataDir();
+// Служебные файлы эфира и временные кадры — в своих подпапках, а не вперемешку
+// с настройками: run\ (hls, конфиги mediamtx) и tmp\ (кадры предпросмотра).
+const RUN_DIR = join(DATA_DIR, 'run');
+const TMP_DIR = join(DATA_DIR, 'tmp');
+const HLS_DIR = join(RUN_DIR, 'hls');
+let livePlaylist = join(HLS_DIR, 'live.m3u8');
 const THUMB_DIR = join(DATA_DIR, 'thumbs');
 // Файлы, присланные с телефона: лежат здесь, пока трек в очереди.
 const UPLOAD_DIR = join(DATA_DIR, 'uploads');
 const DEFAULT_CACHE_DIR = join(DATA_DIR, 'media-cache');
-const UNITY_DIR = join(DATA_DIR, 'unity');
-const UNITY_ITEMS_DIR = join(UNITY_DIR, 'items');
-const UNITY_QUEUE_FILE = join(UNITY_DIR, 'queue.mp4');
-const UNITY_CAPTURE_FILE = join(UNITY_DIR, 'capture.mp4');
-const UNITY_STATE_FILE = join(UNITY_DIR, 'state.json');
 const CONFIG_FILE = join(DATA_DIR, 'config.json');
 const QUEUE_FILE = join(DATA_DIR, 'queue.json');
-const TEMPLATES_FILE = join(DATA_DIR, 'templates.json');
-const CAPTURE_PREVIEW = join(DATA_DIR, 'capture-preview.jpg');
-const LOG_FILE = join(DATA_DIR, 'vrcast.log');
-const DETAIL_LOG_FILE = join(DATA_DIR, 'vrcast-errors.log');
+const CAPTURE_PREVIEW = join(TMP_DIR, 'capture-preview.jpg');
+// Все журналы — в одном каталоге <данные>\logs: vrcast.log (важное),
+// vrcast-debug.log (всё с подробностями), launcher.log, layout.log, crash.log,
+// vrcast-report.txt. Файлы старых версий лежали в корне данных — переносим сюда.
+const LOG_DIR = join(DATA_DIR, 'logs');
+const LOG_FILE = join(LOG_DIR, 'vrcast.log');
+const DETAIL_LOG_FILE = join(LOG_DIR, 'vrcast-debug.log');
+migrateLegacyLogs(DATA_DIR, LOG_DIR);
+// Короткие строки для старого вида окна и консоль (её читает лаунчер).
+let logLines = [];
+const logger = createLogger({ dir: LOG_DIR, echo: (line, entry) => {
+  console.log(line);
+  logLines = [...logLines.slice(-99), `${line.slice(11, 19)}  ${entry.message}`];
+} });
 // Порт: переменная окружения главнее, затем выбранный в настройках, затем 4717.
 // RTSP и WebRTC считаются от него, поэтому потолок ниже 65535.
 const PORT_MIN = 1024, PORT_MAX = 65400;
@@ -76,28 +100,21 @@ const MEDIA_EXTENSIONS = new Set(['.mp4', '.mkv', '.webm', '.mov', '.avi', '.m4v
 const DIRECT_FILE = new RegExp(`[.](${[...MEDIA_EXTENSIONS].map(e => e.slice(1)).join('|')})([?#]|$)`, 'i');
 
 mkdirSync(HLS_DIR, { recursive: true });
+mkdirSync(TMP_DIR, { recursive: true });
 mkdirSync(THUMB_DIR, { recursive: true });
 mkdirSync(DEFAULT_CACHE_DIR, { recursive: true });
-mkdirSync(UNITY_ITEMS_DIR, { recursive: true });
+// Остатки удалённого режима Unity (подготовленные MP4) больше никому не нужны.
+try { rmSync(join(DATA_DIR, 'unity'), { recursive: true, force: true }); } catch {}
+// Мусор прежних версий (mediamtx-<порт>.yml, hls, кадры) лежал в корне данных.
+{
+  const removed = cleanLegacyData(DATA_DIR);
+  if (removed.length) console.log(`Убрал служебные файлы старых версий: ${removed.length}`);
+}
 // Файлы с паролем root для SSH (.ssh-<uuid>) живут секунды, но если программа
 // упала посреди установки сервера, пароль так и оставался лежать на диске.
 try {
   for (const name of readdirSync(DATA_DIR)) {
     if (name.startsWith('.ssh-')) rmSync(join(DATA_DIR, name), { force: true });
-  }
-} catch {}
-for (const file of [DETAIL_LOG_FILE]) {
-  try {
-    if (existsSync(file) && statSync(file).size > 4 * 1024 * 1024) {
-      const contents = readFileSync(file);
-      writeFileSync(file, contents.subarray(Math.max(0, contents.length - 1024 * 1024)));
-    }
-  } catch {}
-}
-try {
-  if (existsSync(LOG_FILE) && statSync(LOG_FILE).size > 2 * 1024 * 1024) {
-    const contents = readFileSync(LOG_FILE);
-    writeFileSync(LOG_FILE, contents.subarray(Math.max(0, contents.length - 512 * 1024)));
   }
 } catch {}
 
@@ -108,13 +125,11 @@ const defaults = {
   audioOutputId: '', audioProcessId: '', loopMode: 'once', playbackSpeed: 1,
   captureVolume: 1.5, mediaVolume: 1, mediaQuality: '720p', mediaFps: 60, localAppVolume: 1,
   muteLocalApp: false,
-  // Адрес сетевой карты, с которой поток уходит на свой сервер ('' — как
-  // решит система). Выбирает сам человек в настройках: так поток идёт мимо VPN.
-  remoteBindAddress: '',
+  // Новые установки пробуют запасной путь. Старые сохраняют системный маршрут.
+  routeAuto: true, remoteBindAddress: '',
   remoteBindName: '',
   // Какой сохранённый список сейчас открыт в очереди: «Сохранить» обновляет
   // его, а при выходе с изменениями программа спрашивает, сохранить ли их.
-  currentTemplateId: '',
   // Куда «Не слышать у себя» уводит звук приложения. Пусто — рекомендованный
   // беззвучный выход (Steam Streaming, VB-CABLE, Voicemeeter).
   muteDevice: '',
@@ -135,7 +150,6 @@ const defaults = {
   // Постоянный номер этого устройства: по нему группа отличает ПК друг от друга.
   deviceId: '',
   // Подключение этого ПК к другому устройству (его адрес и ключ), если оно есть.
-  joined: null,
   accessPin: '',
   // Привязанные телефоны: хранится только хеш ключа.
   pairedPhones: [],
@@ -152,7 +166,7 @@ function ближайшийБитрейт(value) {
 
 function loadConfig() {
   try {
-    const saved = { ...defaults, ...JSON.parse(readFileSync(CONFIG_FILE, 'utf8')) };
+    const saved = { ...defaults, routeAuto: false, ...JSON.parse(readFileSync(CONFIG_FILE, 'utf8')) };
     return { ...saved, videoBitrate: ближайшийБитрейт(saved.videoBitrate) };
   }
   catch { return { ...defaults }; }
@@ -161,31 +175,30 @@ function loadConfig() {
 let config = loadConfig();
 // Разовый перенос старой настройки: раньше по умолчанию стояли 5 секунд
 // задержки предпросмотра под HLS, сейчас канал мгновенный и ждать нечего.
+// Очередь на экране — это активная коллекция (<данные>/collections).
+const COLLECTIONS_DIR = join(DATA_DIR, 'collections');
+const collections = createCollections(COLLECTIONS_DIR, { log: message => { try { log(message); } catch { console.log(message); } }, legacyDir: DATA_DIR, defaultLoop: config.loopMode });
+collections.init(() => { try { const saved = JSON.parse(readFileSync(QUEUE_FILE, 'utf8')); return Array.isArray(saved) ? saved : []; } catch { return []; } });
 let queue = loadQueue();
-let templates = loadTemplates();
 let activeProcess = null;
 let activeAuxProcess = null;
 let activeWindowProcess = null;
 let activeFilterControl = null;
 let ffmpegHasZmq = false;
+let ffmpegCanDropPriming = false;
 let relayProcess = null;
 let standbyProcess = null;
 let pauseFrameProcess = null;
+let pauseFrameRevision = 0;
 let relayStartedAt = 0;
 let relayProfile = null;
-let relayBitrateKbps = 0;
 let mediaMtxProcess = null;
-let joinGroup = null; // подключение этого ПК к другому устройству (создаётся ниже)
 let mediaMtxFailures = 0;
 let mediaMtxLastError = '';
 const rtspPushProcesses = new Map();
 let lastRemotePushError = '';
 const rtspPushTimers = new Map();
 const rtspPublishPass = crypto.randomBytes(12).toString('hex');
-// Экран телефона в эфир: пароль выдаётся только привязанным устройствам (/api/lan-info).
-// Раньше путь phone был открыт всей сети — любой в той же Wi-Fi мог подменить эфир.
-const phonePublishPass = crypto.randomBytes(12).toString('hex');
-const phonePublishAuth = () => `Basic ${Buffer.from(`phone:${phonePublishPass}`).toString('base64')}`;
 let tunnelProcess = null;
 let tunnelCandidates = new Set();
 let tunnelUrl = '';
@@ -197,6 +210,15 @@ let tunnelProvider = '';
 // «готово» ставилось по факту получения адреса, а в VRChat бывало пусто.
 let tunnelServes = null;
 let tunnelVerifyTimer = null;
+let tunnelVerification = null;
+function cancelTunnelVerification() {
+  lastTunnelRequest = null;
+  nextTunnelSampleAt = 0;
+  clearTimeout(tunnelVerifyTimer);
+  tunnelVerifyTimer = null;
+  tunnelVerification?.abort();
+  tunnelVerification = null;
+}
 let tunnelMetrics = null;
 // Сколько видео реально пролезает через бесплатный туннель (кбит/с). Меряется
 // один раз, пока эфира нет: бесплатные каналы режут скорость до 0,5–1 Мбит/с,
@@ -211,7 +233,10 @@ let vpnInterface = '';
 // всегда, и по нему одному программа писала «через VPN» даже при DIRECT.
 let vpnRoute = '';
 let tunnelSpeedMbps = 0;
-const SPEEDTEST = crypto.randomBytes(2 * 1024 * 1024);
+// 384 КиБ укладываются в 6 секунд и на линии ~600 кбит/с.
+const SPEEDTEST = crypto.randomBytes(384 * 1024);
+const SHORT_SPEEDTEST = SPEEDTEST.subarray(0, 64 * 1024);
+const pendingSamples = new Set();
 let activeKind = null;
 let currentId = null;
 let currentStartedAt = null;
@@ -228,6 +253,8 @@ let sourcePosition = 0;
 let pausedPosition = 0;
 let queuePaused = false;
 let manualTransition = null;
+let queueStartTimer = null;
+let naturalEndTimer = null;
 let playbackRevision = 0;
 let playbackBusy = false;
 let hlsHealth = { ready: false, realtimeRatio: 0, segmentAge: null, segmentCount: 0, latest: '', updatedAt: 0 };
@@ -240,7 +267,6 @@ let maxLiveLatency = 0;
 let streamEvents = [];
 let freezeState = null;      // текущий фриз: { startedAt, itemId, position, latency }
 let driftCorrectedAt = 0;
-let streamSessionStart = 0;
 let streamWasReady = false;  // канал хоть раз вышел на режим — только тогда ловим фризы
 const qualityStats = { freezes: 0, freezeSeconds: 0, driftCorrections: 0, slowSpells: 0, worstRatio: 1 };
 let windowWatchTimer = null;
@@ -249,58 +275,69 @@ let audioLevelDb = -96;
 let audioSamples = 0;
 let audioSquares = 0;
 let activeAudioStartedAt = 0;
-let logLines = [];
 const resolvedMedia = new Map();
 const mediaCacheJobs = new Map();
 const mediaCacheProcesses = new Map();
-let unityBuildProcess = null;
-let unityBuildGeneration = 0;
-let unityBuild = loadUnityBuildState();
 let updateState = { checked: false, available: false, version: '', ready: false, notes: '', error: '',
   percent: 0, doneMb: 0, totalMb: 0, assetUrl: '', assetSize: 0, installing: false };
 let installingUpdate = false;
-let unityCaptureProcess = null;
-let unityCaptureStartedAt = 0;
-let unityCapture = { state: existsSync(UNITY_CAPTURE_FILE) ? 'ready' : 'idle', message: existsSync(UNITY_CAPTURE_FILE) ? 'Клип готов' : 'Запись ещё не создана', updatedAt: 0 };
-
-function loadUnityBuildState() {
-  try {
-    const saved = JSON.parse(readFileSync(UNITY_STATE_FILE, 'utf8'));
-    if (saved?.signature && existsSync(UNITY_QUEUE_FILE)) return { state: 'ready', progress: 1,
-      message: String(saved.message || 'Трек подготовлен'), signature: String(saved.signature), itemId: String(saved.itemId || ''),
-      title: String(saved.title || ''), updatedAt: Number(saved.updatedAt) || 0 };
-  } catch {}
-  return { state: 'idle', progress: 0, message: 'Очередь ещё не подготовлена', signature: '', updatedAt: 0 };
-}
-
-function saveUnityBuildState() {
-  try { writeFileSync(UNITY_STATE_FILE, JSON.stringify({ signature: unityBuild.signature, itemId: unityBuild.itemId, title: unityBuild.title,
-    message: unityBuild.message, updatedAt: unityBuild.updatedAt }, null, 2), 'utf8'); } catch {}
-}
-
 // YouTube регулярно ломает старые версии yt-dlp: ошибка выглядит как
 // «HTTP Error 403: Forbidden» на каждом треке. Поэтому носим свою копию и
 // обновляем её сами, а системную используем только как запасной вариант.
 
 function ytdlpPath() {
-  if (existsSync(YTDLP_UPDATED)) return YTDLP_UPDATED;
-  const own = join(DATA_DIR, 'tools', exe('yt-dlp'));
-  if (existsSync(own)) return own;
-  if (existsSync(YTDLP_BUNDLED)) return YTDLP_BUNDLED;
-  return 'yt-dlp';
+  return findTool(TOOL_DIRS, exe('yt-dlp')) || 'yt-dlp';
 }
 
 function refreshYtdlp() {
-  if (!existsSync(YTDLP_BUNDLED)) return;
+  const found = findTool(TOOL_DIRS, exe('yt-dlp'));
+  if (!found) return;
   try {
-    mkdirSync(join(DATA_DIR, 'tools'), { recursive: true });
-    if (!existsSync(YTDLP_UPDATED)) copyFileSync(YTDLP_BUNDLED, YTDLP_UPDATED);
+    mkdirSync(TOOL_DIR, { recursive: true });
+    // Копия из старого места (данные, runtime) переезжает в папку инструментов.
+    if (!existsSync(YTDLP_UPDATED)) copyFileSync(found, YTDLP_UPDATED);
   } catch (error) { return log(`Обновление yt-dlp: ${error.message}`); }
   // Обновление фоновое и необязательное: не работает — играем текущей версией.
   spawnCollect(YTDLP_UPDATED, ['-U'], 120000).then(result => {
     const line = String(result.stdout || '').split(/\r?\n/).find(text => /updat|already|latest/i.test(text));
     if (line) log(`yt-dlp: ${line.trim().slice(0, 160)}`);
   });
+}
+
+// cloudflared обновляем так же, как yt-dlp: при запуске (без блокировки старта) и раз
+// в сутки. Старый бинарь Cloudflare со временем перестаёт принимать. Путь — тот же,
+// что отдаёт toolPath() (папка инструментов), новых путей нет.
+let cloudflaredObnovlen = 0;
+async function обновитьCloudflared() {
+  const путь = CLOUDFLARED();
+  const источник = TOOL_SOURCES[exe('cloudflared')];
+  // Копия рядом с программой (ROOT/tools) только для чтения: обновляем свою, в TOOL_DIR.
+  if (!путь || !источник) return;
+  const свой = join(TOOL_DIR, exe('cloudflared'));
+  if (путь !== свой) { try { mkdirSync(TOOL_DIR, { recursive: true }); copyFileSync(путь, свой); } catch { return; } }
+  const тихо = действие => { try { return действие(); } catch {} };
+  const результат = await updateCloudflared({
+    path: свой, url: источник.url, log,
+    run: (команда, args) => spawnCollect(команда, args, 20000),
+    download: async (url, файл) => {
+      const asset = await githubToolAsset(url);
+      await downloadWithResume(asset.url, файл, null, { digest: asset.digest });
+    },
+    fs: { exists: existsSync, size: файл => statSync(файл).size, rename: renameSync, remove: файл => тихо(() => rmSync(файл, { force: true })),
+      chmod: файл => { if (!IS_WIN) chmodSync(файл, 0o755); } },
+  });
+  if (результат.updated) { cloudflaredObnovlen = Date.now(); tools.cloudflared = true; }
+  else logDetail(`cloudflared: ${результат.reason}`);
+}
+
+function планОбновленияCloudflared(задержка = 25000) {
+  const запуск = setTimeout(async () => {
+    // Скачивание (~35 МБ) отняло бы канал у зрителей — во время эфира откладываем.
+    if (activeKind || !tools.cloudflared) return планОбновленияCloudflared(30 * 60000);
+    await обновитьCloudflared().catch(error => logDetail(`Обновление cloudflared: ${error.message}`));
+    планОбновленияCloudflared(24 * 3600000);
+  }, задержка);
+  запуск.unref?.();
 }
 
 function toolAvailable(name, versionArgs = ['--version']) {
@@ -317,7 +354,7 @@ function toolAvailable(name, versionArgs = ['--version']) {
 // ограничена темпом реального времени, лишнего он не берёт, поэтому HIGH не
 // отнимает у игры больше, чем эфиру нужно, — но под нагрузкой эфир всегда
 // получает процессор первым. Исключение — кодирование на процессоре (ниже).
-// Фон (загрузки yt-dlp, превью, ffprobe, сборка для Unity, опросы PowerShell,
+// Фон (загрузки yt-dlp, превью, ffprobe, опросы PowerShell,
 // распаковка компонентов) — ступенью ниже обычного: он не срочный и не должен
 // отнимать процессор у эфира и игры. Не LOW: под полной нагрузкой игры он бы
 // почти не получал времени, и следующий трек не успевал бы скачаться.
@@ -334,15 +371,48 @@ function setChildPriority(child, priority) {
   if (child?.pid) { try { setPriority(child.pid, priority); } catch {} }
   return child;
 }
-// Каждый процесс эфира (продюсер, релей, пушеры, туннели) — в подробный журнал:
-// чем запущен и чем кончился. Без этого по журналу не понять, кто встал первым.
-// Пароли в адресах прячет logDetail.
+// Каждый процесс эфира (продюсер, релей, пушеры, туннели) — в журнал: чем запущен
+// и чем кончился. Запуск — подробность (debug). Конец — только если процесс упал
+// сам: код выхода, хвост stderr и причина из каталога диагностики. Остановку нами
+// (сигнал) и нормальный выход пишем как debug. Хвост stderr лежит на child и
+// доступен тем, кто разбирает отказ (туннели).
+const КОМПОНЕНТ_ПРОЦЕССА = [[/^(ffmpeg|ffprobe|mediamtx)/i, 'ffmpeg'], [/^(cloudflared|plink|ssh)/i, 'туннель'], [/^VRCast\./i, 'захват']];
+function хвостStderr(child, строк = 6, символов = 700) {
+  const хвост = (child.хвостСтрок || []).slice(-строк).join(' ⏎ ');
+  return хвост.length > символов ? '…' + хвост.slice(-символов) : хвост;
+}
 function следитьЗаПроцессом(child) {
   if (!child?.pid || child.следим) return child;
   child.следим = true;
-  const начало = Date.now(), имя = basename(String(child.spawnfile || '?'));
-  logDetail(`[процесс ${child.pid}] ${имя} ${(child.spawnargs || []).slice(1).join(' ').slice(0, 1500)}`);
-  child.once('exit', (code, signal) => logDetail(`[процесс ${child.pid}] ${имя} завершился: код ${code ?? '—'}${signal ? `, сигнал ${signal}` : ''}, работал ${((Date.now() - начало) / 1000).toFixed(1)} с`));
+  child.хвостСтрок = [];
+  const hardwareVideo = child.spawnargs?.some(arg => /^h264_(nvenc|amf|qsv)$/.test(arg));
+  child.stderr?.on('data', chunk => {
+    if (hardwareVideo) trackEncoderError(child, chunk);
+    for (const строка of String(chunk).split(/\r?\n/)) {
+      const текст = строка.trim();
+      if (!текст || /^(frame|size)=\s*\d/i.test(текст)) continue;
+      child.хвостСтрок.push(текст.slice(0, 300));
+      if (child.хвостСтрок.length > 14) child.хвостСтрок.shift();
+    }
+  });
+  const начало = Date.now(), имя = basename(String(child.spawnfile || '?')).replace(/\.exe$/i, '');
+  const компонент = (КОМПОНЕНТ_ПРОЦЕССА.find(([шаблон]) => шаблон.test(имя)) || [0, 'эфир'])[1];
+  logger.write('debug', компонент, 'PROC_START', `${имя} (pid ${child.pid}): ${(child.spawnargs || []).slice(1).join(' ').slice(0, 1200)}`);
+  child.once('exit', (code, signal) => {
+    const секунд = (Date.now() - начало) / 1000;
+    const когда = `работал ${секунд.toFixed(1)} с`;
+    // Нормальный конец: код 0, наш сигнал, выход ffmpeg по закрытию входа (255).
+    // Наши остановки идут сигналом SIGTERM/SIGINT; любой другой сигнал (SIGKILL, SIGSEGV) — падение снаружи.
+    // Туннели и mediamtx сообщают о своём падении сами (TUN_DROPPED, MTX_RESTART) — с причиной и хвостом; здесь не дублируем.
+    if (shuttingDown || компонент === 'туннель' || /^mediamtx/i.test(имя) || code === 0 || signal === 'SIGTERM' || signal === 'SIGINT' || (code === 255 && компонент === 'ffmpeg') || (code == null && !signal)) {
+      logger.write('debug', компонент, 'PROC_EXIT', `${имя} (pid ${child.pid}) завершился: код ${code ?? '—'}${signal ? `, сигнал ${signal}` : ''}, ${когда}`);
+      return;
+    }
+    const имяКода = exitCodeName(code), хвост = хвостStderr(child);
+    const текст = `${имя} упал: ${signal ? `сигнал ${signal} (снят снаружи или упал)` : `код ${code}`}${имяКода ? ` (${имяКода})` : ''}, ${когда}${хвост ? ` · stderr: «${хвост}»` : ' · stderr пуст'}`;
+    const найдено = (компонент === 'ffmpeg' ? diagnoseFfmpeg(`${хвост} код ${code ?? signal}`) : null) || diagnose(`${хвост} код ${code ?? signal}`, ОБЛАСТЬ_КОМПОНЕНТА[компонент] || '');
+    logEvent('warn', компонент, секунд < 3 ? 'PROC_START_FAILED' : 'PROC_CRASH', текст, найдено?.code || '');
+  });
   return child;
 }
 const onAir = child => setChildPriority(следитьЗаПроцессом(child), ПРИОРИТЕТ_ЭФИРА);
@@ -384,7 +454,6 @@ function spawnCollect(command, args, timeout = 10000, options = {}) {
 // SPS/PPS у каждого ключевого кадра: без них не начнёт и зритель, зашедший позже.
 // Параметры есть с FFmpeg 7.0; на старой сборке без них (проба ниже).
 let amfIdr = false;
-const amfIdrArgs = keyframes => (amfIdr ? ['-forced_idr', '1', '-header_spacing', String(keyframes)] : []);
 
 function encoderWorks(name, extra = []) {
   // Наличие ffmpeg уже известно из tools: раньше на каждый вариант кодировщика
@@ -401,7 +470,9 @@ function encoderWorks(name, extra = []) {
 // Тяжёлые сторонние утилиты больше не лежат внутри программы: EXE весил из-за
 // них 200 МБ. Теперь они докачиваются при первом запуске в папку данных, и
 // туда же кладётся ffmpeg, если его нет в системе.
-const TOOL_DIR = join(DATA_DIR, 'tools');
+// Папка инструментов — рядом с программой (tools\), старые места читаются тоже.
+const TOOL_DIRS = toolDirs({ root: ROOT, dataDir: DATA_DIR });
+const TOOL_DIR = TOOL_DIRS.primary;
 const TOOL_SOURCES = toolSources();
 let toolDownloads = {};
 
@@ -410,27 +481,26 @@ let toolDownloads = {};
 // находила ffmpeg, запоминала «видеокарты нет», и у всех, у кого ffmpeg не
 // стоит в системе, кодировал процессор. Заставка на старте тоже не поднималась.
 function addToolDirToPath() {
-  if (existsSync(join(TOOL_DIR, exe('ffmpeg'))) && !String(process.env.PATH || '').includes(TOOL_DIR)) {
-    process.env.PATH = `${TOOL_DIR}${delimiter}${process.env.PATH || ''}`;
+  const found = findTool(TOOL_DIRS, exe('ffmpeg'));
+  const directory = found ? dirname(found) : '';
+  if (directory && !String(process.env.PATH || '').split(delimiter).includes(directory)) {
+    process.env.PATH = `${directory}${delimiter}${process.env.PATH || ''}`;
   }
 }
 addToolDirToPath();
 
 function toolPath(name) {
-  const own = join(TOOL_DIR, name);
-  if (existsSync(own)) return own;
-  const bundled = join(ROOT, 'tools', name);
-  if (existsSync(bundled)) return bundled;
-  return IS_LINUX ? which(name) : '';
+  return findTool(TOOL_DIRS, name) || (IS_LINUX ? which(name) : '');
 }
+// Помощники звука и захвата окон: в tools\ (в старой раскладке — runtime\<версия>\tools).
+const helperPath = name => findTool(TOOL_DIRS, name) || join(TOOL_DIR, name);
 
 const CLOUDFLARED = () => toolPath(exe('cloudflared'));
 const MEDIAMTX = () => toolPath(exe('mediamtx'));
 const PLINK = () => toolPath(exe('plink'));
-const YTDLP_BUNDLED = join(ROOT, 'tools', exe('yt-dlp'));
 // Обновлённая копия живёт в данных приложения: она переживает обновление
 // программы и не затирается распаковкой встроенных компонентов.
-const YTDLP_UPDATED = join(DATA_DIR, 'tools', exe('yt-dlp'));
+const YTDLP_UPDATED = join(TOOL_DIR, exe('yt-dlp'));
 const SERVER_RTSP_PORT = 8554;
 // Версии на старте не спрашиваем запуском самих утилит: yt-dlp (PyInstaller)
 // распаковывается ~1 с на каждый запуск, cloudflared добавляет ещё
@@ -439,7 +509,7 @@ const SERVER_RTSP_PORT = 8554;
 // проверка. ffmpeg оставляем — его запуск дёшев (~30 мс) и точность тут важна.
 let tools = {
   ffmpeg: toolAvailable('ffmpeg', ['-version']),
-  ytdlp: existsSync(YTDLP_UPDATED) || Boolean(toolPath(exe('yt-dlp'))),
+  ytdlp: Boolean(toolPath(exe('yt-dlp'))),
   cloudflared: Boolean(CLOUDFLARED()),
   mediamtx: Boolean(MEDIAMTX()),
   plink: Boolean(PLINK()),
@@ -448,6 +518,8 @@ let tools = {
 // встроенная графика Intel. Что первым отзовётся на пробном кадре — тем и
 // кодируем. Проба тяжёлая (запуск ffmpeg), поэтому результат кешируем.
 const CPU_ENCODER = { name: 'libx264', label: 'Процессор', family: 'x264', hardware: false };
+const NO_GPU = process.env.VRCAST_NO_GPU === '1';
+const gpuAllowed = (mode = config.encoderMode) => !NO_GPU && mode !== 'cpu';
 let hardwareEncoder; // undefined — ещё не проверяли; объект или null — проверили
 function detectHardwareEncoder() {
   if (hardwareEncoder !== undefined) return hardwareEncoder;
@@ -466,70 +538,162 @@ function detectHardwareEncoder() {
   }
   return hardwareEncoder;
 }
-// Сведения о системе — в начало журнала каждого запуска. Без них по журналу
-// друга не понять, на чём он: видеокарта и её драйвер, Windows, VPN, обход
-// блокировок. Пароли, ключи и адреса серверов сюда не попадают.
+// Шапка сессии — в начало журнала каждого запуска и в отчёт для помощи. Без неё
+// по журналу друга не понять, на чём он: Windows, видеокарта и драйвер, версии
+// ffmpeg/yt-dlp/mediamtx/cloudflared, VPN и обход блокировок, режим доставки.
+// Пароли, ключи и адреса своих серверов сюда не попадают.
+async function версияИнструмента(команда, аргументы = ['--version'], строка = 0) {
+  try {
+    const { stdout, stderr } = await spawnCollect(команда, аргументы, 5000);
+    return String(stdout || stderr || '').split(/\r?\n/).map(x => x.trim()).filter(Boolean)[строка]?.slice(0, 120) || 'версия неизвестна';
+  } catch { return 'не запускается'; }
+}
 async function сведенияОСистеме() {
   const гб = байты => (байты / 1024 ** 3).toFixed(1);
   const ядра = cpus();
+  const зона = -new Date().getTimezoneOffset() / 60;
   const строки = [
-    `Система: ${osVersion()} (${osRelease()}, ${osArch()}) · Node ${process.version} · язык ${Intl.DateTimeFormat().resolvedOptions().locale}`,
-    `Процессор: ${ядра[0]?.model?.trim() || '?'} · ${ядра.length} потоков · память ${гб(totalmem())} ГБ, свободно ${гб(freemem())} ГБ`,
+    `Программа: VRCast Bridge ${APP_VERSION} · папка ${ROOT} · данные ${DATA_DIR} · инструменты ${TOOL_DIR} · журналы ${LOG_DIR}`,
+    `Система: ${osVersion()} (${osRelease()}, ${osArch()}) · Node ${process.version} · язык ${Intl.DateTimeFormat().resolvedOptions().locale} · UTC${зона >= 0 ? '+' : ''}${зона} · работает ПК ${(uptime() / 3600).toFixed(1)} ч`,
+    `Процессор: ${ядра[0]?.model?.trim() || '?'} · ${ядра.length} потоков · память ${гб(totalmem())} ГБ, свободно ${гб(freemem())} ГБ${freeDiskMb !== null ? ` · диск кэша свободно ${(freeDiskMb / 1024).toFixed(1)} ГБ` : ''}`,
   ];
-  const видео = IS_WIN
-    ? await spawnCollect('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
-      // Только латиница: кириллицу консоль PowerShell портит, подписи — на нашей стороне.
-      'Get-CimInstance Win32_VideoController | ForEach-Object { "$($_.Name)|$($_.DriverVersion)|$($_.CurrentHorizontalResolution)x$($_.CurrentVerticalResolution)|$($_.CurrentRefreshRate)" }'], 10000)
-    : await spawnCollect('sh', ['-c', 'lspci 2>/dev/null | grep -iE "vga|3d|display"'], 5000);
+  const [видео, питание] = IS_WIN
+    ? await Promise.all([
+      spawnCollect('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+        // Только латиница: кириллицу консоль PowerShell портит, подписи — на нашей стороне.
+        'Get-CimInstance Win32_VideoController | ForEach-Object { "$($_.Name)|$($_.DriverVersion)|$($_.CurrentHorizontalResolution)x$($_.CurrentVerticalResolution)|$($_.CurrentRefreshRate)" }'], 10000),
+      // Батарея и схема питания: на экономии и без розетки поток не успевает.
+      spawnCollect('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+        '$b = Get-CimInstance Win32_Battery; if ($b) { "battery|$($b.BatteryStatus)|$($b.EstimatedChargeRemaining)" } else { "battery|none" }; powercfg /getactivescheme'], 8000)])
+    : [await spawnCollect('sh', ['-c', 'lspci 2>/dev/null | grep -iE "vga|3d|display"'], 5000), { stdout: '' }];
   for (const строка of String(видео.stdout || '').split(/\r?\n/).map(x => x.trim()).filter(Boolean)) {
     const [имя, драйвер, экран, гц] = строка.split('|');
     строки.push(`Видеокарта: ${имя}${драйвер ? ` · драйвер ${драйвер}` : ''}${экран && экран !== 'x' ? ` · ${экран}${гц ? ` ${гц} Гц` : ''}` : ''}`);
   }
-  const ffmpeg = tools.ffmpeg ? String((await spawnCollect('ffmpeg', ['-hide_banner', '-version'], 5000)).stdout || '').split(/\r?\n/)[0] : 'нет';
-  строки.push(`FFmpeg: ${ffmpeg} · кодировщик ${encoder.label} (режим ${config.encoderMode || 'auto'}, видеокарта ${hardwareEncoder?.label || 'не найдена'})`);
+  const питаниеСтроки = String(питание.stdout || '').split(/\r?\n/).map(x => x.trim()).filter(Boolean);
+  if (питаниеСтроки.length) {
+    const [, статус, заряд] = (питаниеСтроки.find(x => x.startsWith('battery|')) || '').split('|');
+    // Название схемы консоль отдаёт в кодировке OEM, поэтому узнаём её по GUID.
+    const guid = (питаниеСтроки.join(' ').match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i) || [''])[0].toLowerCase();
+    const схема = { '381b4222-f694-41f0-9685-ff5bb260df2e': 'сбалансированная', '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c': 'высокая производительность',
+      'a1841308-3541-4fab-bc81-f71556f20b4a': 'экономия энергии', 'e9a42b02-d5df-448d-aa00-03f14749eb61': 'максимальная производительность' }[guid] || guid;
+    // BatteryStatus 1 — разряжается (от батареи), 2 — подключено питание.
+    строки.push(`Питание: ${статус === 'none' || !статус ? 'нет батареи (настольный ПК)' : `${статус === '1' ? 'от батареи' : 'от сети'}, заряд ${заряд}%`}${схема ? ` · схема «${схема}»` : ''}`);
+  }
+  const [ffmpeg, ytdlp, mediamtx, cloudflared] = await Promise.all([
+    tools.ffmpeg ? версияИнструмента('ffmpeg', ['-hide_banner', '-version']) : 'нет',
+    tools.ytdlp ? версияИнструмента(ytdlpPath()) : 'нет',
+    tools.mediamtx ? версияИнструмента(MEDIAMTX(), ['--version']) : 'нет',
+    CLOUDFLARED() && existsSync(CLOUDFLARED()) ? версияИнструмента(CLOUDFLARED(), ['--version']) : 'нет',
+  ]);
+  строки.push(`Кодировщик: ${encoder.label} (режим ${config.encoderMode || 'auto'}, видеокарта ${hardwareEncoder?.label || 'не найдена'})`);
+  строки.push(`Инструменты: ffmpeg ${ffmpeg} · yt-dlp ${ytdlp} · mediamtx ${mediamtx} · cloudflared ${cloudflared}`);
   // «Запрет» и другие обходы блокировок меняют сеть под программой — их видно по процессам.
   const процессы = IS_WIN ? await spawnCollect('tasklist', ['/FO', 'CSV', '/NH'], 8000) : await spawnCollect('ps', ['-eo', 'comm'], 5000);
   const обход = [...new Set(String(процессы.stdout || '').match(/\b(winws|goodbyedpi|zapret|nfqws|tpws|ciadpi|byedpi|spoofdpi)\b/gi) || [])].join(', ');
-  строки.push(`Сеть: VPN ${vpnInterface || 'нет'} · карта для потока ${выбраннаяКарта() || 'как в системе'} · обход блокировок ${обход || 'не найден'}`);
+  // fake-ip: VPN подменяет ответы DNS адресами из 198.18.0.0/15.
+  const днс = await lookupAddress('github.com', { all: false }).catch(() => null);
+  const fakeIp = днс && /^198\.1[89]\./.test(днс.address);
+  строки.push(`Сеть: VPN ${vpnInterface || 'нет'} · карта для потока ${выбраннаяКарта() || 'как в системе'} · обход блокировок: ${обход || 'не найден'} · DNS github.com ${днс ? (fakeIp ? `${днс.address} (fake-ip, DNS подменяется VPN)` : 'отвечает') : 'не отвечает'}`);
   строки.push(`Карты: ${сетевыеКарты().map(карта => `${карта.name}${карта.vpn ? ' (VPN)' : ''}`).join(', ') || 'нет'}`);
-  строки.push(`Настройки: вывод ${config.outputMode} · видео ${config.mediaQuality || '720p'}/${config.mediaFps || 30} · экран ${config.quality}/${config.fps} · битрейт ${config.videoBitrate || 'авто'} · ссылка ${config.tunnelProvider || 'auto'} · своих серверов ${allServers().length}`);
+  строки.push(`Доставка: вывод ${config.outputMode}${config.deliveryAuto === false ? ' (вручную)' : ' (авто)'} · ссылка ${config.tunnelProvider || 'auto'} · своих серверов ${allServers().length}`);
+  строки.push(`Настройки: видео ${config.mediaQuality || '720p'}/${config.mediaFps || 30} · экран ${config.quality}/${config.fps} · битрейт ${config.videoBitrate || 'авто'}`);
   return строки;
 }
+let сессияСтроки = [];
 async function записатьСистему() {
-  for (const строка of await сведенияОСистеме()) logDetail(строка);
+  if (shuttingDown) return;
+  // Не запускаем CIM и сразу несколько --version поверх начавшегося эфира.
+  // Явная команда «Отчёт» по-прежнему может собрать данные сразу.
+  if (!сессияСтроки.length && activeKind) {
+    setTimeout(запланироватьСведения, 30000).unref?.();
+    return;
+  }
+  if (!сессияСтроки.length) сессияСтроки = await сведенияОСистеме();
+  for (const строка of сессияСтроки) logger.write('info', 'система', 'SESSION_ENV', строка);
 }
 
-// «Отчёт для помощи»: один файл, который человек отправляет, когда что-то не
-// работает. Сведения о системе на сейчас, состояние эфира и ссылки, события
-// качества и хвосты обоих журналов. Пароли и ключи в журналы не попадают.
-async function собратьОтчёт() {
-  const хвост = (файл, строк) => { try { return readFileSync(файл, 'utf8').split(/\r?\n/).slice(-строк).join('\n'); } catch { return '(нет файла)'; } };
+function запланироватьСведения() {
+  записатьСистему().catch(error => logEvent('warn', 'система', 'SESSION_ENV_FAILED', `Сведения о системе не собраны: ${error.message}`));
+}
+
+// Хвост файла журнала: последние строки, без чтения всего файла.
+async function хвостФайла(файл, строк) {
+  let fd;
+  try {
+    fd = await open(файл, 'r');
+    const { size } = await fd.stat();
+    const от = Math.max(0, size - 256 * 1024);
+    const буфер = Buffer.alloc(size - от);
+    const { bytesRead } = await fd.read(буфер, 0, буфер.length, от);
+    return buffer2lines(буфер.subarray(0, bytesRead), строк);
+  } catch { return []; }
+  finally { await fd?.close().catch(() => {}); }
+}
+const buffer2lines = (буфер, строк) => буфер.toString('utf8').split(/\r?\n/).filter(Boolean).slice(-строк);
+
+// Состояние «сейчас» для отчёта: эфир, доставка, ссылки, парсеры, обновление.
+function состояниеДляОтчёта() {
   const s = status();
-  const части = [
-    `Отчёт VRCast Bridge ${APP_VERSION} · ${new Date().toISOString()}`,
-    '', '== Система', ...(await сведенияОСистеме()),
-    '', '== Сейчас',
-    `эфир: ${activeKind || 'нет'}${queuePaused ? ' (пауза)' : ''} · вывод ${config.outputMode} · кодировщик ${encoder.label} · готово ${s.linkReady ? 'да' : 'нет'}`,
-    `ссылка: ${JSON.stringify({ state: tunnelState, provider: tunnelProvider, serves: tunnelServes, error: tunnelError, options: ссылкиПула() })}`,
+  const ссылки = ссылкиПула().map(x => `${x.name}: ${x.state}${x.error ? ` (${x.error})` : ''}${x.kbps ? `, ${(x.kbps / 1000).toFixed(1)} Мбит/с` : ''}${x.active ? ' [активная]' : ''}`).join(' · ') || 'нет';
+  return [
+    `эфир: ${activeKind || 'нет'}${queuePaused ? ' (пауза)' : ''} · в очереди ${queue.length} · вывод ${config.outputMode} · кодировщик ${encoder.label}${безВидеокарты ? ' (откат на процессор до конца эфира)' : ''} · ссылка готова: ${s.linkReady ? 'да' : 'нет'}`,
+    `ссылка: ${tunnelState}${tunnelProvider ? ` (${tunnelProvider})` : ''}${tunnelError ? `, ошибка: ${tunnelError}` : ''} · отдаёт поток: ${tunnelServes} · сервисы: ${ссылки}`,
+    `сторож: ${волчок.snapshot ? JSON.stringify(волчок.snapshot()).slice(0, 300) : '—'}`,
     `свой сервер: принимает ${remoteChannelLive} · достижим ${remoteReachable} · хвост ${remoteBacklogSec.toFixed(1)} с · канал ${remoteCapacityKbps || '—'} кбит/с`,
     `HLS: ${JSON.stringify(hlsHealth)}`,
-    '', '== События эфира', ...streamEvents.map(событие => JSON.stringify(событие)),
-    '', '== Журнал (vrcast.log, последние 400 строк)', хвост(LOG_FILE, 400),
-    '', '== Подробный журнал (vrcast-errors.log, последние 2000 строк)', хвост(DETAIL_LOG_FILE, 2000),
+    `парсеры: ${parsersMessage(parsersState.kodik ? parsersState : null) || 'не проверялись'}`,
+    `обновление: доступно ${updateState.available ? updateState.version : 'нет'}${updateState.error ? `, ошибка: ${updateState.error}` : ''}`,
+    ...streamEvents.slice(-10).map(событие => `событие эфира: ${JSON.stringify(событие)}`),
   ];
-  const файл = join(DATA_DIR, 'vrcast-report.txt');
-  writeFileSync(файл, скрытьПароли(части.join('\n')), 'utf8');
-  return файл;
+}
+
+// «Отчёт для помощи»: один текст для вставки в чат и файл logs\vrcast-report.txt.
+async function собратьОтчётТекст(lang = 'ru') {
+  await logger.flush();
+  const записи = parseLines([...(await хвостФайла(`${LOG_FILE}.1`, 300)), ...(await хвостФайла(LOG_FILE, 900))]);
+  if (!сессияСтроки.length) сессияСтроки = await сведенияОСистеме();
+  return buildReport({
+    version: APP_VERSION, session: сессияСтроки, state: состояниеДляОтчёта(), entries: записи, lang,
+    tails: {
+      launcher: await хвостФайла(join(LOG_DIR, 'launcher.log'), 40),
+      layout: await хвостФайла(join(LOG_DIR, 'layout.log'), 30),
+      crash: await хвостФайла(join(LOG_DIR, 'crash.log'), 60),
+    },
+  });
 }
 
 // Режим выбора: auto — видеокарта, если есть, иначе процессор; gpu — только
 // видеокарта (нет — откат на процессор); cpu — всегда процессор.
 function pickEncoder(mode) {
-  if (mode === 'cpu') return CPU_ENCODER;
+  if (!gpuAllowed(mode)) return CPU_ENCODER;
   return detectHardwareEncoder() || CPU_ENCODER;
 }
 let encoder = pickEncoder(config.encoderMode);
-detectHardwareEncoder(); // узнаём про видеокарту сразу, чтобы настройки её показывали
+// Кодировщик на старте эфира; смена (видеокарта ↔ процессор, откат) — в журнал.
+let прошлыйКодировщик = encoder.label;
+function выбратьКодировщикЭфира() {
+  encoder = pickEncoder(config.encoderMode); безВидеокарты = false;
+  if (encoder.label === прошлыйКодировщик) return;
+  logEvent('info', 'ffmpeg', 'ENC_CHANGE', `Кодировщик: ${прошлыйКодировщик} → ${encoder.label} (режим ${config.encoderMode || 'auto'}, видеокарта ${hardwareEncoder?.label || 'не найдена'})`,
+    !encoder.hardware && config.encoderMode !== 'cpu' ? 'VRC-GPU-002' : '');
+  прошлыйКодировщик = encoder.label;
+}
+
+// Сбой при открытии или работе GPU может завершить FFmpeg раньше, чем
+// сработает наблюдение за зависшим потоком. Повторяем на CPU только при
+// явной ошибке драйвера. Битый файл или сетевой тайм-аут не повод менять кодер.
+function recoverEncoder(child) {
+  if (!encoder.hardware || stopping || shuttingDown) return false;
+  const failure = child.encoderFailed || (child.хвостСтрок || []).some(line =>
+    ['VRC-FFM-003', 'VRC-GPU-003'].includes(diagnoseFfmpeg(line)?.code));
+  if (!failure) return false;
+  logEvent('warn', 'ffmpeg', 'ENC_FALLBACK_CPU', `${encoder.label} сообщила об ошибке — перехожу на процессор до следующего эфира`, 'VRC-GPU-001');
+  encoder = CPU_ENCODER;
+  безВидеокарты = true;
+  прошлыйКодировщик = encoder.label;
+  return true;
+}
 
 // Кеш можно унести на другой диск: на системном место кончается быстрее всего.
 // Пустое значение — папка по умолчанию рядом с настройками.
@@ -555,7 +719,7 @@ async function listDrives() {
   return есть.filter(Boolean);
 }
 
-// Настройки, очередь и шаблоны пишем через временный файл и переименование:
+// Настройки и очередь пишем через временный файл и переименование:
 // сбой питания или полный диск посреди записи оставляют старый целый файл,
 // а не обрезанный JSON, который при следующем старте молча стал бы пустым.
 function writeJsonAtomic(file, value) {
@@ -571,12 +735,27 @@ function writeJsonAtomic(file, value) {
 }
 
 function saveConfig(next) {
-  config = { ...config, ...next };
-  writeJsonAtomic(CONFIG_FILE, config);
+  const updated = { ...config, ...next };
+  writeJsonAtomic(CONFIG_FILE, updated);
+  const deliveryChanged = updated.outputMode !== config.outputMode || updated.activeServerId !== config.activeServerId
+    || updated.remoteBindAddress !== config.remoteBindAddress || updated.routeAuto !== config.routeAuto;
+  const bitrateChanged = updated.videoBitrate !== config.videoBitrate;
+  const previousServer = config.servers?.find?.(item => item.id === config.activeServerId);
+  const nextServer = updated.servers?.find?.(item => item.id === updated.activeServerId);
+  if (previousServer?.host !== nextServer?.host || previousServer?.rtspPort !== nextServer?.rtspPort
+      || previousServer?.channel !== nextServer?.channel || updated.outputMode !== config.outputMode || updated.activeServerId !== config.activeServerId
+      || updated.remoteBindAddress !== config.remoteBindAddress || updated.routeAuto !== config.routeAuto
+      || updated.tunnelProvider !== config.tunnelProvider) отменитьЗамеры();
+  config = updated;
+  if (deliveryChanged || bitrateChanged) {
+    remoteBudgetKbps = 0;
+    if (deliveryChanged) remoteCapacityKbps = 0;
+    scheduleBitrateUpdate();
+  }
 }
 
 // Дочитывает то, чего не хватает, не блокируя работу: длительность, кодеки,
-// пригодность для Unity. Идёт по одному файлу за раз, чтобы не устраивать
+// кодеки. Идёт по одному файлу за раз, чтобы не устраивать
 // толпу ffprobe на большом списке.
 // Превью хранится как /thumbs/<id>.jpg. Файл мог пропасть: сборщик мусора
 // удаляет картинки, чей id больше не совпадает ни с одним треком (так бывало
@@ -610,7 +789,7 @@ async function fillMissingInfo(items) {
         duration: item.duration || сведения.duration || null,
         hasVideo: сведения.hasVideo, hasAudio: сведения.hasAudio,
         videoCodec: сведения.videoCodec, audioCodec: сведения.audioCodec,
-        unityCompatible: Boolean(сведения.unityCompatible), probed: true, unavailable: false, missing: false,
+        probed: true, unavailable: false, missing: false,
       });
       if ((сведения.hasVideo || сведения.hasAudio) && !item.thumbnail) generateThumbnail(item);
     } catch {
@@ -623,13 +802,26 @@ async function fillMissingInfo(items) {
   saveQueue();
 }
 
+// Выбор звуковой дорожки и субтитров: сохраняется вместе с элементом очереди.
+function normalizeTrackChoice(raw) {
+  const out = {};
+  const track = Math.floor(Number(raw.audioTrack));
+  if (track > 0 && track < 64) out.audioTrack = track;
+  const sub = raw.subtitle;
+  if (sub?.kind === 'external' && typeof sub.path === 'string' && sub.path) out.subtitle = { kind: 'external', path: sub.path };
+  else if (sub?.kind === 'embedded' && Number.isInteger(sub.index) && sub.index >= 0 && sub.index < 64) out.subtitle = { kind: 'embedded', index: sub.index, ...(sub.bitmap ? { bitmap: true } : {}) };
+  if (['small', 'normal', 'large'].includes(raw.subStyle)) out.subStyle = raw.subStyle;
+  for (const key of ['audioTracks', 'subTracks']) if (Array.isArray(raw[key])) out[key] = raw[key].slice(0, 64).map(t => ({ ...t })).filter(t => t && typeof t === 'object');
+  return out;
+}
+
 function normalizeQueueItem(raw, freshId = false) {
   if (!raw || typeof raw !== 'object' || typeof raw.sourceUrl !== 'string' || !raw.sourceUrl.trim()) return null;
   const local = Boolean(raw.local);
   const sourceUrl = local ? resolve(raw.sourceUrl) : raw.sourceUrl.trim();
   // Пропавший файл не выбрасываем: внешний диск или сетевая папка могли быть
   // просто не подключены, и следующее сохранение навсегда стёрло бы трек из
-  // очереди и шаблонов. Оставляем его недоступным — он краснеет в списке,
+  // очереди. Оставляем его недоступным — он краснеет в списке,
   // эфир его пропускает, а вернётся диск — трек снова заиграет.
   let пропал = false;
   if (local) {
@@ -649,13 +841,13 @@ function normalizeQueueItem(raw, freshId = false) {
     thumbnail: String(raw.thumbnail || '').slice(0, 2000), local,
     hasVideo: technical.hasVideo ?? raw.hasVideo !== false, hasAudio: technical.hasAudio ?? raw.hasAudio !== false,
     videoCodec: String(technical.videoCodec || raw.videoCodec || ''), audioCodec: String(technical.audioCodec || raw.audioCodec || ''),
-    unityCompatible: Boolean(technical.unityCompatible ?? raw.unityCompatible),
     // missing — отдельная пометка «файла нет на месте»: её эфир перепроверяет
     // перед запуском. Файл, который не прочитал ffprobe, остаётся недоступным,
     // а вот вернувшийся с диска трек снимает старую пометку сам.
     unavailable: пропал || (Boolean(raw.unavailable) && !raw.missing), probed: Boolean(raw.probed),
     missing: пропал,
     direct: Boolean(raw.direct), live: Boolean(raw.live),
+    ...normalizeTrackChoice(raw),
     // Пометку «аниме» раньше теряли при сохранении в список: серии из списка
     // шли через yt-dlp («Unsupported URL») и прогревались все подряд. Берём её
     // и по самой ссылке — так чинятся и уже сохранённые списки.
@@ -665,18 +857,77 @@ function normalizeQueueItem(raw, freshId = false) {
   };
 }
 
+function normalizeList(raw) { return (Array.isArray(raw) ? raw : []).map(item => normalizeQueueItem(item)).filter(Boolean); }
+
+function appendItems(items) {
+  if (queue.length + items.length > MAX_ITEMS) throw new CollectionError('В коллекции помещается до ' + MAX_ITEMS + ' роликов. Создайте другую коллекцию.');
+  queue.push(...items);
+}
+
 function loadQueue() {
-  try {
-    const saved = JSON.parse(readFileSync(QUEUE_FILE, 'utf8'));
-    return (Array.isArray(saved) ? saved : []).map(item => normalizeQueueItem(item)).filter(Boolean).slice(0, 500);
-  } catch { return []; }
+  try { return normalizeList(collections.read(collections.active).items); } catch { return []; }
 }
 
 function saveQueue() {
-  // Файлы подключённых устройств живут только пока те подключены — на диск не пишем.
-  writeJsonAtomic(QUEUE_FILE, queue.filter(item => !item.member));
+  try { collections.save(queue, { loopMode: config.loopMode }); }
+  catch (error) { log(`Коллекции: не удалось сохранить очередь — ${error.message}`); }
   warmQueueSoon();
-  joinGroup?.changed();
+}
+
+// Вид списка коллекций для интерфейса. У активной счёт и обложку берём с живой очереди.
+// Обложка — превью первого ролика, но только то, что реально открывается: ссылка или существующий файл.
+const coverUsable = url => /^https?:\/\//i.test(url) || (/^\/thumbs\//.test(url) && !thumbFileMissing({ thumbnail: url }));
+function collectionsView(withCovers = false) {
+  const active = collections.active;
+  const total = queue.reduce((sum, item) => sum + (Number(item.duration) > 0 ? Number(item.duration) : 0), 0);
+  const list = collections.list().map(({ covers, ...entry }) => {
+    const own = entry.id === active ? { ...entry, count: queue.length, durationSec: total > 0 ? Math.round(total) : null } : entry;
+    if (!withCovers) return own;
+    const candidates = entry.id === active ? queue.slice(0, 12).map(item => item.thumbnail) : covers;
+    return { ...own, cover: candidates.find(url => url && coverUsable(url)) || null };
+  });
+  return { active, collections: list };
+}
+function collectionsBrief() {
+  const brief = collections.brief();
+  const active = brief.collections.find(item => item.id === brief.active);
+  if (active) active.count = queue.length;
+  return brief;
+}
+
+// Подмена очереди на экране. Играющий ролик не трогаем: он доигрывает, а если его
+// нет в новой очереди, следующим пойдёт первый из неё.
+function replaceQueue(items) {
+  const keep = new Set(items.map(item => item.id));
+  for (const item of queue) if (!keep.has(item.id) && item.id !== currentId) forgetItemState(item.id);
+  queue = items;
+  queueIndex = currentId && activeKind === 'queue' ? queue.findIndex(entry => entry.id === currentId) : -1;
+  warmQueueSoon();
+  восстановитьПревью(queue);
+}
+
+function activateCollection(id) {
+  if (!collections.has(id)) throw new CollectionError('Коллекция не найдена.', 404);
+  if (id === collections.active) return;
+  collections.save(queue, { loopMode: config.loopMode });
+  const data = collections.read(id);
+  collections.activate(id);
+  replaceQueue(normalizeList(data.items));
+  if (['once', 'one', 'all'].includes(data.loopMode) && data.loopMode !== config.loopMode) saveConfig({ loopMode: data.loopMode });
+  log(`Коллекция «${data.name}»: в очереди роликов — ${queue.length}`);
+}
+
+function createCollection(name, items = []) {
+  collections.save(queue, { loopMode: config.loopMode });
+  const data = collections.create(name, items, { loopMode: config.loopMode, activate: true });
+  replaceQueue(normalizeList(data.items));
+  log(`Новая коллекция «${data.name}»`);
+  return data;
+}
+
+function openFolder(dir) {
+  if (process.env.VRCAST_NO_OPEN) return;
+  spawn(IS_WIN ? 'explorer.exe' : 'xdg-open', [dir], { windowsHide: true, detached: true, stdio: 'ignore' }).on('error', () => {}).unref();
 }
 
 // Ближайшие ролики готовим заранее, не дожидаясь запуска эфира: тогда переход
@@ -691,205 +942,74 @@ function warmQueueSoon() {
   }, 1500);
 }
 
-function loadTemplates() {
-  try {
-    const saved = JSON.parse(readFileSync(TEMPLATES_FILE, 'utf8'));
-    return (Array.isArray(saved) ? saved : []).filter(item => item && typeof item === 'object' && Array.isArray(item.items)).map(item => ({
-      id: String(item.id || crypto.randomUUID()), name: String(item.name || 'Без названия').slice(0, 80),
-      createdAt: String(item.createdAt || new Date().toISOString()), updatedAt: String(item.updatedAt || item.createdAt || new Date().toISOString()),
-      items: item.items.map(entry => normalizeQueueItem(entry)).filter(Boolean).slice(0, 500),
-      settings: {
-        loopMode: ['once', 'one', 'all'].includes(item.settings?.loopMode) ? item.settings.loopMode : 'once',
-        playbackSpeed: [0.5, 0.75, 1, 1.25, 1.5, 2].includes(Number(item.settings?.playbackSpeed)) ? Number(item.settings.playbackSpeed) : 1,
-        mediaVolume: Math.max(0, Math.min(4, Number(item.settings?.mediaVolume ?? 1))),
-      },
-    })).slice(0, 100);
-  } catch { return []; }
-}
-
-function saveTemplates() {
-  writeJsonAtomic(TEMPLATES_FILE, templates);
-}
-
-// Перед перезаписью или удалением список откладывается в копию: одна
-// неверная кнопка уже стоила списка на 170 клипов, вернуть его было не из чего.
-// Хранятся 30 последних копий.
-const TEMPLATE_BACKUP_DIR = join(DATA_DIR, 'templates-backup');
-function backupTemplate(template) {
-  try {
-    mkdirSync(TEMPLATE_BACKUP_DIR, { recursive: true });
-    const имя = String(template.name || 'список').replace(/[\\/:*?"<>|]+/g, '_').slice(0, 60);
-    writeFileSync(join(TEMPLATE_BACKUP_DIR, `${new Date().toISOString().replace(/[:.]/g, '-')} ${имя}.json`), JSON.stringify(template, null, 2));
-    const копии = readdirSync(TEMPLATE_BACKUP_DIR).filter(name => name.endsWith('.json')).sort();
-    for (const лишняя of копии.slice(0, Math.max(0, копии.length - 30))) rmSync(join(TEMPLATE_BACKUP_DIR, лишняя), { force: true });
-  } catch (error) { log(`Копия списка не сохранилась: ${error.message}`); }
-}
-
-function currentTemplate() {
-  return config.currentTemplateId ? templates.find(item => item.id === config.currentTemplateId) || null : null;
-}
-
-// Изменён ли открытый список: сравниваем ролики по адресам и порядку.
-const совпадаетСОчередью = template => template.items.length === queue.length
-  && template.items.every((item, index) => item.sourceUrl === queue[index]?.sourceUrl);
-
-function currentTemplateState() {
-  const template = currentTemplate();
-  if (!template) return null;
-  return { id: template.id, name: template.name, dirty: !совпадаетСОчередью(template) };
-}
-
-// Очередь уже лежит в каком-то сохранённом списке (слово в слово) — тогда
-// открыть другой можно без вопроса «заменить текущую?»: ничего не потеряется.
-function queueSaved() {
-  return !queue.length || templates.some(совпадаетСОчередью);
-}
-
-function templateSummaries() {
-  // Обложка списка — превью первого ролика, у которого оно есть.
-  return templates.map(item => ({ id: item.id, name: item.name, count: item.items.length, updatedAt: item.updatedAt,
-    // Обложка — первая картинка ролика: с сайта или свой кадр (у серий аниме).
-    cover: String(item.items.find(entry => /^(https?:\/\/|\/thumbs\/)/.test(entry.thumbnail || ''))?.thumbnail || '') }));
-}
-
 function очиститьОчередь() {
+  // Сначала фиксируем очистку. При ошибке диска оставляем эфир и файлы на месте.
+  collections.save([], { loopMode: config.loopMode });
   if (queue.length) log(`Очередь очищена: убрано видео — ${queue.length}`);
   if (activeKind === 'queue') stopActive();
-  for (const item of queue) if (item.member) groupMembers.get(item.member)?.removed.add(item.ownerItemId);
-  queue = []; resolvedMedia.clear(); mediaFailures.clear(); cacheDeclined.clear(); saveQueue();
+  queue = []; resolvedMedia.clear(); mediaFailures.clear(); cacheDeclined.clear(); warmQueueSoon();
 }
 
-// Новый пустой список: один на всех. Второй пустой не нужен — есть первый.
-function createEmptyTemplate(body) {
-  const пустой = templates.find(item => !item.items.length);
-  if (пустой) throw new Error(`Пустой список уже есть — «${пустой.name}». Откройте его и добавляйте видео.`);
-  const name = String(body.name || '').trim().slice(0, 80) || 'Новый список';
-  const now = new Date().toISOString();
-  const created = { id: crypto.randomUUID(), name, items: [], createdAt: now, updatedAt: now,
-    settings: { loopMode: config.loopMode, playbackSpeed: config.playbackSpeed, mediaVolume: config.mediaVolume } };
-  templates.push(created); saveTemplates();
-  очиститьОчередь();
-  saveConfig({ currentTemplateId: created.id });
-  log(`Создан пустой список: ${name}`);
-  return created.id;
+// Экспорт и импорт очереди: обычный JSON-файл, который можно сохранить, передать
+// или вернуть позже. Импорт добавляет ролики в конец очереди, ничего не заменяя.
+function exportQueue() {
+  return { app: 'VRCast Bridge', kind: 'queue', version: 1, exportedAt: new Date().toISOString(),
+    items: queue.map(item => ({ title: item.title, sourceUrl: item.sourceUrl, duration: item.duration, thumbnail: item.thumbnail,
+      local: item.local, hasVideo: item.hasVideo, hasAudio: item.hasAudio, direct: item.direct, live: item.live, anime: item.anime,
+      ...(item.search ? { search: item.search } : {}), ...(item.foundUrl ? { foundUrl: item.foundUrl } : {}) })) };
 }
 
-function saveQueueTemplate(body) {
-  if (!queue.length) throw new Error('Сначала добавьте медиа в очередь.');
-  const name = String(body.name || '').trim().slice(0, 80);
-  if (!name) throw new Error('Введите название шаблона.');
-  const existing = templates.find(item => item.id === String(body.id || ''));
-  const now = new Date().toISOString();
-  const snapshot = queue.filter(item => !item.member).map(item => ({ ...item }));
-  if (existing) {
-    backupTemplate(existing);
-    existing.name = name; existing.items = snapshot; existing.updatedAt = now;
-    existing.settings = { loopMode: config.loopMode, playbackSpeed: config.playbackSpeed, mediaVolume: config.mediaVolume };
-    saveTemplates(); saveConfig({ currentTemplateId: existing.id }); log(`Шаблон обновлён: ${name}`); return existing.id;
-  }
-  const created = { id: crypto.randomUUID(), name, items: snapshot, createdAt: now, updatedAt: now,
-    settings: { loopMode: config.loopMode, playbackSpeed: config.playbackSpeed, mediaVolume: config.mediaVolume } };
-  templates.push(created); saveTemplates(); saveConfig({ currentTemplateId: created.id }); log(`Шаблон сохранён: ${name}`); return created.id;
-}
-
-function applyQueueTemplate(id, append = false) {
-  const template = templates.find(item => item.id === String(id));
-  if (!template) throw new Error('Шаблон не найден.');
-  const restored = template.items.map(item => normalizeQueueItem(item, true)).filter(Boolean);
+function importQueue(body) {
+  const raw = Array.isArray(body) ? body : body?.items;
+  if (!Array.isArray(raw)) throw new Error('В файле нет списка роликов. Нужен файл, сохранённый кнопкой «Экспорт».');
+  const separate = body && !Array.isArray(body) && body.asCollection === true;
+  const restored = raw.map(item => normalizeQueueItem(item, true)).filter(Boolean);
+  if (!restored.length) throw new Error('В файле не нашлось подходящих роликов.');
+  if (restored.length > MAX_ITEMS) throw new CollectionError('Слишком много роликов в файле. Максимум ' + MAX_ITEMS + '.');
+  if (separate) createCollection(body.name || 'Импорт');
+  // Добавление не должно менять уже играющий трек и его настройки.
+  appendItems(restored);
   fillMissingInfo(restored).catch(() => {});
-  // Пустой список — это «начать с чистого листа»: очередь очищается, как по
-  // кнопке «Очистить», а список становится открытым, чтобы в него сохранять.
-  if (!template.items.length) {
-    if (append) return;
-    очиститьОчередь();
-    saveConfig({ currentTemplateId: template.id });
-    return;
-  }
-  if (!restored.length) throw new Error('В шаблоне не осталось доступных медиафайлов.');
-  if (append) {
-    // Добавление шаблона не должно менять уже играющий трек и его настройки.
-    queue = [...queue, ...restored].slice(0, 500);
-  } else if (activeKind === 'queue' && currentId) {
-    // Загрузка шаблона во время эфира раньше вызывала stopActive(): RTSP/HLS
-    // обрывался, а VRChat нередко уже не возвращался без Resync. Оставляем
-    // текущий producer жить. Если этот трек есть в шаблоне — продолжаем с его
-    // позиции; если нет — даём ему доиграть и затем переходим к шаблону.
-    const playing = queue.find(item => item.id === currentId);
-    let nextIndex = restored.findIndex(item => item.id === currentId || (playing && item.sourceUrl === playing.sourceUrl));
-    if (nextIndex >= 0) {
-      queue = restored;
-      currentId = queue[nextIndex].id;
-      queueIndex = nextIndex;
-    } else {
-      queue = [playing, ...restored].filter(Boolean).slice(0, 500);
-      queueIndex = 0;
-    }
-  } else {
-    queue = restored;
-  }
   saveQueue();
-  // Настройки шаблона применяем только в покое. В живом эфире смена скорости
-  // или громкости должна быть явным действием, а append вообще не должен
-  // незаметно менять звучание.
-  if (!append && activeKind !== 'queue') saveConfig(template.settings);
-  if (!append) saveConfig({ currentTemplateId: template.id });
-  for (const item of restored) if (item.local && item.hasVideo && !item.thumbnail) generateThumbnail(item);
-  кадрыДляСерий(restored);
-  log(`${append ? 'Добавлен' : 'Загружен'} шаблон: ${template.name}`);
+  восстановитьПревью(restored, false); // чужие /thumbs из файла с другого компьютера тоже заменяются
+  log(`Импорт очереди: добавлено роликов — ${restored.length}`);
+  return restored.length;
 }
 
-// Полные тексты ошибок уходят в отдельный файл: в окне журнала они не
-// помещаются, а для разбора нужны целиком.
-// Журнал подрезается не только при старте: сеанс на неделю раздувал файл
-// без всякого предела.
-let последняяПодрезка = 0;
-
-function trimDetailLog() {
-  if (Date.now() - последняяПодрезка < 600000) return;
-  последняяПодрезка = Date.now();
-  try {
-    if (statSync(DETAIL_LOG_FILE).size >= 4 * 1024 * 1024) {
-      const перенос = String.fromCharCode(10);
-      const строки = readFileSync(DETAIL_LOG_FILE, 'utf8').split(перенос);
-      writeFileSync(DETAIL_LOG_FILE, строки.slice(-4000).join(перенос), 'utf8');
-    }
-  } catch {}
-  // Основной журнал подрезался только при старте: недели в трее раздували
-  // его без предела. Та же мерка, что и при старте, — 2 МБ, оставляем 512 КБ.
-  try {
-    if (statSync(LOG_FILE).size > 2 * 1024 * 1024) {
-      const contents = readFileSync(LOG_FILE);
-      writeFileSync(LOG_FILE, contents.subarray(Math.max(0, contents.length - 512 * 1024)));
-    }
-  } catch {}
+// ---------- журнал ----------
+// Формат строки, редакция секретов, склейка повторов и ротация — в src/logging.js;
+// каталог «код → что делать» — в src/diagnostics.js. Здесь только входы для кода сервера:
+//   logEvent(уровень, компонент, СОБЫТИЕ, текст[, код]) — явное событие;
+//   log(текст) / logDetail(текст) — прежний вид, уровень и компонент выводятся из текста.
+// Ошибка и предупреждение без кода получают его по тексту, если случай известен.
+function logEvent(level, component, event, message, code = '') {
+  if (!code && levelRank(level) >= 2) code = diagnose(message, ОБЛАСТЬ_КОМПОНЕНТА[component] || '')?.code || '';
+  return logger.write(level, component, event, message, { code });
 }
 
-// Пароли и ключи в адресах (rtsp://vrcast:ключ@сервер) в журнал не попадают:
-// его прикладывают к жалобам, а ключ публикации — это доступ к чужому серверу.
-function скрытьПароли(message) {
-  return String(message).replace(/\/\/[^\/@\s]+@/g, '//***@');
-}
-
-function logDetail(message) {
-  message = скрытьПароли(message);
-  trimDetailLog();
-  try { appendFileSync(DETAIL_LOG_FILE, `${new Date().toISOString()}  ${message}\n`, 'utf8'); } catch {}
-}
-
-// Одна и та же строка подряд (двойной клик, повтор ошибки) — пишем один раз
-// и потом «повторилось N раз», а не стену одинаковых строк.
-let прошлаяСтрока = '', повторов = 0, прошлаяВремя = 0;
 function log(message) {
-  message = скрытьПароли(message);
-  if (message === прошлаяСтрока && Date.now() - прошлаяВремя < 30000) { повторов++; прошлаяВремя = Date.now(); return; }
-  if (повторов) { const n = повторов; повторов = 0; log(`(предыдущее сообщение повторилось ещё ${n} раз)`); }
-  прошлаяСтрока = message; прошлаяВремя = Date.now();
-  trimDetailLog();
-  const line = `${new Date().toLocaleTimeString('ru-RU')}  ${message}`;
-  logLines = [...logLines.slice(-99), line];
-  console.log(line);
-  try { appendFileSync(LOG_FILE, `${new Date().toISOString()}  ${message}\n`, 'utf8'); } catch {}
+  const c = classifyLegacy(message);
+  return logEvent(c.level, c.component, c.event, message);
 }
+
+// Подробности (всё, что не нужно в окне «Журнал»): только в vrcast-debug.log.
+const МЕТКИ_ПОДРОБНОСТЕЙ = { 'процесс': ['процесс', 'PROC'], 'настройки': ['настройки', 'CFG'], 'эфир': ['эфир', 'AIR_DETAIL'],
+  'состояние': ['эфир', 'AIR_STATE'], 'аниме': ['парсер', 'PARSER_CHECK'], 'зависание': ['эфир', 'AIR_STALL_DETAIL'] };
+function logDetail(message) {
+  const text = String(message);
+  const tag = /^\[([^\]\s0-9]+)[^\]]*\]\s*/.exec(text);
+  const [component, event] = (tag && МЕТКИ_ПОДРОБНОСТЕЙ[tag[1]]) || ['сервер', 'DETAIL'];
+  return logger.write('debug', component, event, text);
+}
+
+// Окно «Журнал», отчёт и проверки читают записи отсюда: уровень «важное» —
+// это info и выше без шума (подробности остаются в debug-файле).
+const ВАЖНЫЕ_СОБЫТИЯ = /^(SESSION_START|AIR_START|AIR_STOP|SRC_PLAY|TUN_READY|TUN_URL_CHANGED|TUN_RECOVERED|TUN_WATCHDOG_ACTION|ENC_|UPD_|CFG_CHANGE|DLV_STATE|REPORT_)/;
+const stampTime = ms => stamp(ms).slice(11, 19);
+function logEntries({ minLevel = 'info', limit = 300 } = {}) {
+  return logger.recent({ minLevel, limit });
+}
+
 
 // Что сейчас в эфире и на какой секунде — чтобы у фриза было «место».
 function streamContext() {
@@ -910,7 +1030,8 @@ function recordStreamEvent(kind, detail, extra = {}, contextOverride = null) {
   streamEvents = [...streamEvents.slice(-59), event];
   const место = context.position !== null ? ` · ${context.title || 'трек'} на ${context.position}с` : context.title ? ` · ${context.title}` : '';
   const хвост = Object.entries(extra).map(([k, v]) => `${k}=${v}`).join(' ');
-  logDetail(`[эфир] ${kind}: ${detail}${место}${хвост ? ` · ${хвост}` : ''}`);
+  logEvent('warn', 'эфир', { freeze: 'AIR_FREEZE', drift: 'AIR_DRIFT', 'remote-congestion': 'AIR_CONGESTION' }[kind] || 'AIR_QUALITY',
+    `${detail}${место}${хвост ? ` · ${хвост}` : ''}`, kind === 'freeze' ? 'VRC-FFM-011' : '');
 }
 
 let tunnelGeneration = 0;
@@ -923,18 +1044,22 @@ let tunnelGeneration = 0;
 // показывал ошибку и стоял.
 const пул = new Map(); // ключ → { key, name, child, url, state, kbps, ttfbMs, error, снаружи, timer }
 let выборТаймер = null;
+// Сторож перезапускает сервис «на месте»: пока он поднимается, запасные ссылки
+// не подхватывают адрес (иначе вышла бы смена сервиса, а не переподключение).
+let удержан = { key: '', до: 0 };
 const активнаяЗапись = () => [...пул.values()].find(запись => запись.child && запись.child === tunnelProcess && tunnelUrl);
 
 function stopPublicTunnel() {
   tunnelGeneration++;
   clearTimeout(выборТаймер); выборТаймер = null;
-  if (tunnelVerifyTimer) clearInterval(tunnelVerifyTimer);
-  tunnelVerifyTimer = null;
+  cancelTunnelVerification();
   for (const запись of пул.values()) { clearTimeout(запись.timer); запись.child?.kill('SIGTERM'); }
   пул.clear();
   провалыПула.clear();
   tunnelServes = null; tunnelMetrics = null; tunnelBudgetKbps = 0;
   tunnelProcess = null; tunnelCandidates = new Set(); tunnelUrl = ''; tunnelState = 'idle'; tunnelError = ''; tunnelProvider = '';
+  удержан = { key: '', до: 0 };
+  волчок.reset();
 }
 
 // Наш ли ответ идёт через ссылку: /stream/ping отдаёт «vrcast». Заглушка сервиса
@@ -952,21 +1077,25 @@ async function пингСсылки(url) {
 // Спрашиваем check-host.net: три случайных проверочных узла (страны выбирает
 // сервис, бывает и Россия), ответ за 5–15 с. Сервису уходит адрес ссылки.
 const внешниеПроверки = new Map(); // адрес → { at, ok }
-async function снаружиОткрывается(url, путь = '/stream/ping') {
+async function снаружиОткрывается(url, путь = '/stream/ping', signal) {
   const ключ = url + путь, было = внешниеПроверки.get(ключ);
   if (было && Date.now() - было.at < 120000) return было.ok;
-  const ok = await внешняяПроверка(url, путь);
+  const ok = await внешняяПроверка(url, путь, signal);
+  if (signal?.aborted) return false;
+  for (const [key, value] of внешниеПроверки) if (Date.now() - value.at >= 120000) внешниеПроверки.delete(key);
   внешниеПроверки.set(ключ, { at: Date.now(), ok });
   return ok;
 }
-async function внешняяПроверка(url, путь) {
+async function внешняяПроверка(url, путь, signal) {
+  const deadline = () => signal ? AbortSignal.any([signal, AbortSignal.timeout(10000)]) : AbortSignal.timeout(10000);
   try {
     const заявка = await (await fetch(`https://check-host.net/check-http?host=${encodeURIComponent(`${url}${путь}`)}&max_nodes=3`,
-      { headers: { accept: 'application/json' }, signal: AbortSignal.timeout(10000) })).json();
+      { headers: { accept: 'application/json' }, signal: deadline() })).json();
     for (let попытка = 0; попытка < 6 && заявка.request_id; попытка++) {
       await new Promise(resolve => setTimeout(resolve, 3000));
+      if (signal?.aborted) return false;
       const итог = await (await fetch(`https://check-host.net/check-result/${заявка.request_id}`,
-        { headers: { accept: 'application/json' }, signal: AbortSignal.timeout(10000) })).json();
+        { headers: { accept: 'application/json' }, signal: deadline() })).json();
       const ответы = Object.values(итог).filter(Boolean).flat();
       if (ответы.some(ответ => ответ?.[3] === '200')) return true;
       if (ответы.length >= Object.keys(итог).length) return false;
@@ -975,26 +1104,42 @@ async function внешняяПроверка(url, путь) {
   return false;
 }
 
-// Битрейт под канал активной ссылки: секундный сегмент должен доходить до зрителя
-// за полсекунды вместе с задержкой ответа, иначе плеер подвисает. Берём 60%
-// замера (остальное — запас на рывки туннеля), потолок 8 Мбит/с — это 1080p/60.
+// Для туннеля оставляем запас на одновременную загрузку двух сегментов.
 function применитьСкорость(запись) {
   if (!запись.kbps) return;
-  tunnelBudgetKbps = Math.max(800, Math.min(8000, Math.round(запись.kbps * 0.6 - 128)));
+  tunnelBudgetKbps = tunnelVideoBudget(запись.kbps, запись.ttfbMs);
+  scheduleBitrateUpdate();
   tunnelSpeedMbps = Number((запись.kbps / 1000).toFixed(2));
   if (tunnelMetrics) tunnelMetrics.throughputMbps = tunnelSpeedMbps;
-  const p = streamProfile('queue');
+  const p = профильКанала();
   log(`Скорость ссылки ${запись.name} ~${(запись.kbps / 1000).toFixed(1)} Мбит/с, ответ ${запись.ttfbMs} мс — эфир через неё пойдёт в ${p.quality}/${p.fps}, ${p.bitrateKbps} кбит/с`);
 }
 
 // Скорость каждой рабочей ссылки, по очереди: параллельные замеры делили бы
 // канал и врали. Во время эфира не меряем — замер отнял бы канал у зрителей.
 let очередьЗамеров = Promise.resolve();
+let замеры = new AbortController();
+const процессыЗамеров = new Set();
+
+function отменитьЗамеры() {
+  замеры.abort();
+  замеры = new AbortController();
+  for (const child of процессыЗамеров) {
+    try { child.kill('SIGTERM'); } catch {}
+  }
+}
+
+function процессЗамера(child) {
+  процессыЗамеров.add(child);
+  child.once('close', () => процессыЗамеров.delete(child));
+  return child;
+}
 function замеритьЗапись(запись) {
+  const { signal } = замеры;
   очередьЗамеров = очередьЗамеров.then(async () => {
-    if (пул.get(запись.key) !== запись || запись.снаружи || activeKind) return;
-    const { rawKbps, ttfbMs } = await measureTunnelKbps(запись.url);
-    if (пул.get(запись.key) !== запись || !(rawKbps > 50)) return;
+    if (signal.aborted || пул.get(запись.key) !== запись || запись.снаружи || activeKind || проверкаТуннелей.running) return;
+    const { rawKbps, ttfbMs } = await measureTunnelKbps(запись.url, signal);
+    if (signal.aborted || пул.get(запись.key) !== запись || !(rawKbps > 50)) return;
     запись.kbps = Math.round(rawKbps); запись.ttfbMs = ttfbMs;
     запомнитьСкоростьТуннеля(запись.key, rawKbps);
     if (tunnelProcess === запись.child) применитьСкорость(запись);
@@ -1006,34 +1151,60 @@ function замеритьЗапись(запись) {
 // снаружи и только потом называем нерабочей.
 async function проверитьНовую(запись) {
   for (const до = Date.now() + 40000; Date.now() < до;) {
-    if (пул.get(запись.key) !== запись) return;
+    if (пул.get(запись.key) !== запись || запись.state !== 'verifying') return;
     if (await пингСсылки(запись.url)) return готоваЗапись(запись, false);
     await new Promise(resolve => setTimeout(resolve, 2000));
   }
-  if (пул.get(запись.key) !== запись) return;
+  if (пул.get(запись.key) !== запись || запись.state !== 'verifying') return;
   if (await снаружиОткрывается(запись.url)) return готоваЗапись(запись, true);
-  if (пул.get(запись.key) === запись) отказЗаписи(запись, 'ссылка не открывается ни отсюда, ни снаружи');
+  if (пул.get(запись.key) === запись && запись.state === 'verifying') {
+    if (запись.key === 'cloudflare' && retryCloudflareRoute(путиПотока(), запись, '', true)) запись.retryRoute = true;
+    отказЗаписи(запись, 'ссылка не открывается ни отсюда, ни снаружи');
+  }
 }
 
 function готоваЗапись(запись, снаружи) {
   if (пул.get(запись.key) !== запись) return;
+  if (запись.state !== 'verifying') return;
+  запись.проверена = true;
   запись.state = 'ready'; запись.снаружи = снаружи; запись.error = '';
   провалыПула.delete(запись.key);
+  if (запись.key === 'cloudflare') cfНеСтартовал = 0;
+  if (удержан.key === запись.key) удержан = { key: '', до: 0 };
   log(`Быстрая ссылка · ${запись.name} работает${снаружи ? ' — с этого ПК не открывается (провайдер режет сервис), но снаружи открывается' : ''}`);
   if (!снаружи) замеритьЗапись(запись);
   if (!tunnelUrl) запланироватьВыбор();
 }
 
+// Отказ ссылки: причина, хвост stderr процесса и код из каталога диагностики.
+// Повторные отказы того же сервиса уходят в подробный журнал: первый — warn.
+function журналОтказаТуннеля(запись, причина, событие = 'TUN_FAILED') {
+  const хвост = запись.child ? хвостStderr(запись.child, 4, 400) : '';
+  const найдено = diagnose(`${причина} ${хвост}`, 'TUN');
+  logEvent(провалыПула.get(запись.key) ? 'debug' : 'warn', 'туннель', событие,
+    `Быстрая ссылка · ${запись.name}: ${причина}${хвост ? ` · stderr: «${хвост}»` : ''}`, найдено?.code || '');
+}
+
 function отказЗаписи(запись, причина) {
   запись.state = 'failed'; запись.error = причина;
-  (провалыПула.get(запись.key) ? logDetail : log)(`Быстрая ссылка · ${запись.name}: ${причина}`);
+  журналОтказаТуннеля(запись, причина);
   // Остальное (снять с активной, перезапуск позже) сделает обработчик закрытия.
   if (запись.child && запись.child.exitCode === null && запись.child.signalCode === null) return void запись.child.kill('SIGTERM');
   закрытаЗапись(запись);
 }
 
 function закрытаЗапись(запись) {
-  if (tunnelProcess === запись.child) снятьАктивную(запись);
+  // Пока пользователь ждёт выбранный сервис, один раз сразу пробуем вторую
+  // карту. Не выдаём временную ссылку, которую через несколько секунд заменим.
+  if (запись.retryRoute && пул.get(запись.key) === запись) {
+    clearTimeout(запись.timer);
+    запуститьЗапись(запись.key).catch(() => {});
+    return;
+  }
+  if (запись.child && tunnelProcess === запись.child) {
+    if (!запись.удержать) волчок.noteReason(запись.key === 'pinggy' && Date.now() - запись.startedAt > 55 * 60000 ? 'expired' : 'dropped');
+    снятьАктивную(запись);
+  }
   перезапуститьПозже(запись);
   проверитьВсеОтказали();
 }
@@ -1048,7 +1219,7 @@ function перезапуститьПозже(запись) {
   провалыПула.set(запись.key, провалы);
   запись.timer = setTimeout(() => {
     if (пул.get(запись.key) === запись && config.outputMode === 'tunnel' && !stopping && !shuttingDown) запуститьЗапись(запись.key);
-  }, запись.key === 'pinggy' ? 3000 : провалы <= 2 ? 10000 : 60000); // Pinggy сам закрывается через час — сразу новый
+  }, запись.быстро ? 500 : запись.key === 'pinggy' && провалы <= 2 ? 3000 : провалы <= 2 ? 10000 : 60000); // Pinggy сам закрывается через час — сразу новый
   запись.timer.unref?.();
 }
 
@@ -1056,6 +1227,7 @@ function перезапуститьПозже(запись) {
 // (пока она ещё поднимается — ждём её), иначе самую быструю из рабочих.
 // Открывающиеся только снаружи — в конце: их скорость отсюда не измерить.
 function лучшаяЗапись() {
+  if (удержан.key && Date.now() < удержан.до) return null;
   const выбран = пул.get(config.tunnelProvider);
   if (выбран?.state === 'ready') return выбран;
   if (выбран && выбран.state !== 'failed') return null;
@@ -1081,24 +1253,29 @@ function выбратьАктивную() {
 }
 
 function сделатьАктивной(запись, прежняя = '') {
+  tunnelSegmentStreak = 0;
   tunnelProcess = запись.child; tunnelProvider = запись.name; tunnelUrl = запись.url;
   tunnelServes = null; tunnelState = 'verifying'; tunnelError = ''; tunnelMetrics = null; tunnelVerifyFails = 0;
   tunnelBudgetKbps = 0; tunnelSpeedMbps = 0;
+  удержан = { key: '', до: 0 };
+  волчок.setTarget({ service: запись.name, url: запись.url });
   log(прежняя
     ? `Быстрая ссылка: «${прежняя}» перестала работать — переключил на ${запись.name}. Новый адрес: ${запись.url}/stream/live.m3u8`
     : `Публичная ссылка · ${запись.name} — проверяю, что она реально отдаёт поток…`);
   применитьСкорость(запись);
-  if (tunnelVerifyTimer) clearInterval(tunnelVerifyTimer);
-  setTimeout(verifyTunnelServes, 800);
-  tunnelVerifyTimer = setInterval(verifyTunnelServes, 30000);
+  scheduleBitrateUpdate();
+  cancelTunnelVerification();
+  tunnelVerification = new AbortController();
+  tunnelVerifyTimer = setTimeout(verifyTunnelServes, 800, tunnelVerification.signal);
   tunnelVerifyTimer.unref?.();
 }
 
 function снятьАктивную(запись) {
-  if (tunnelVerifyTimer) clearInterval(tunnelVerifyTimer);
-  tunnelVerifyTimer = null; tunnelProcess = null; tunnelUrl = ''; tunnelProvider = '';
+  cancelTunnelVerification();
+  tunnelProcess = null; tunnelUrl = ''; tunnelProvider = '';
   tunnelServes = null; tunnelMetrics = null; tunnelBudgetKbps = 0;
-  const следующая = лучшаяЗапись();
+  волчок.setTarget(null);
+  const следующая = запись.удержать ? null : лучшаяЗапись();
   if (следующая) return сделатьАктивной(следующая, запись.name);
   tunnelState = 'starting'; tunnelError = '';
   log(`Быстрая ссылка: «${запись.name}» перестала работать — жду, пока заработает другая`);
@@ -1121,27 +1298,122 @@ function проверитьВсеОтказали() {
 // режется провайдером). Снаружи не открывается, а туннель жив (наш ping через
 // него отвечает) — дело в потоке, а не в ссылке, менять сервис бесполезно.
 // Иначе ссылка мертва: переключаемся на запасную.
-async function провалАктивной(причина) {
+async function провалАктивной(signal, причина) {
   const запись = активнаяЗапись();
+  if (!запись || signal.aborted) return;
   // Эфира нет — потока в ссылке и не должно быть (плейлист 404). Туннель жив —
   // ссылка готова, её можно вставлять. Раньше это писалось «не отдаёт поток»
   // сотни раз подряд (журнал друга) и каждый раз дёргало внешнюю проверку.
-  if (!activeKind && запись && await пингСсылки(запись.url)) {
+  if (!activeKind && await пингСсылки(запись.url)) {
+    if (signal.aborted || activeKind) return;
     tunnelServes = true; tunnelState = 'ready'; tunnelError = '';
     return;
   }
-  if (запись && await снаружиОткрывается(запись.url, '/stream/live.m3u8')) {
-    if (активнаяЗапись() !== запись) return;
+  if (signal.aborted) return;
+  if (await снаружиОткрывается(запись.url, '/stream/live.m3u8', signal)) {
+    if (signal.aborted || активнаяЗапись() !== запись) return;
     запись.снаружи = true; tunnelServes = true; tunnelState = 'ready'; tunnelError = '';
     log(`Быстрая ссылка · ${запись.name}: отсюда поток идёт плохо, но снаружи открывается — зрителям видно, оставляю`);
     return;
   }
-  if (!запись || await пингСсылки(запись.url)) {
+  if (signal.aborted) return;
+  if (await пингСсылки(запись.url)) {
+    if (signal.aborted) return;
     tunnelServes = false; tunnelState = 'error'; tunnelMetrics = null; tunnelError = причина;
     log(`Публичная ссылка не отдаёт поток · ${причина}`);
     return;
   }
-  if (активнаяЗапись() === запись) отказЗаписи(запись, причина);
+  if (!signal.aborted && активнаяЗапись() === запись) отказЗаписи(запись, причина);
+}
+
+// ── Сторож публичной ссылки ──────────────────────────────────────────────────
+// Раз в 15 с стучится в публичный адрес /stream/ping и при нескольких промахах
+// подряд поднимается по лестнице: повторить → переподключить сервис → сменить
+// сервис → предложить свой сервер (логика — src/tunnel-watchdog.js). Трогает
+// только процесс туннеля: локальный RTSP/HLS и эфир идут как шли.
+const событияСторожа = [];
+async function пробаСсылки(url) {
+  const запись = активнаяЗапись();
+  try {
+    // cloudflared сам знает, есть ли у него соединения с краем (503 — нет ни одного).
+    if (запись?.metricsPort) {
+      const готов = await fetch(`http://127.0.0.1:${запись.metricsPort}/ready`, { signal: AbortSignal.timeout(2000) }).catch(() => null);
+      if (готов?.status === 503) return { ok: false, kind: 'edge-down', status: 503, detail: 'cloudflared: нет соединений с краем', definitive: true };
+    }
+    const ответ = await fetch(`${url}/stream/ping`, { signal: AbortSignal.timeout(6000), redirect: 'manual',
+      headers: { 'User-Agent': 'LibVLC/3.0 VRCast', 'Cache-Control': 'no-cache' } });
+    return classifyProbe({ status: ответ.status, body: await ответ.text() });
+  } catch (error) { return classifyProbe({ error }); }
+}
+
+// Зависший процесс туннеля на SIGTERM не отзывается (SIGSTOP, залипший SSH): через 3 с — SIGKILL.
+function добить(запись) {
+  const child = запись.child;
+  setTimeout(() => { try { if (child && child.exitCode === null && child.signalCode === null) child.kill('SIGKILL'); } catch {} }, 3000).unref?.();
+}
+
+async function сторожПерезапуск() {
+  const запись = активнаяЗапись();
+  if (!запись) return false;
+  log(`Сторож: ссылка ${запись.name} не отвечает — переподключаю (эфир не затрагивается)`);
+  запись.удержать = true; запись.быстро = true;
+  удержан = { key: запись.key, до: Date.now() + 45000 };
+  setTimeout(выбратьАктивную, 45500).unref?.();
+  отказЗаписи(запись, 'сторож: ссылка не отвечает снаружи'); добить(запись);
+  return true;
+}
+
+async function сторожСмена({ exclude = [] } = {}) {
+  const активная = активнаяЗапись();
+  const скорость = запись => запись.kbps || Number(config.tunnelSpeeds?.[запись.key]) || 0;
+  const другая = [...пул.values()].filter(запись => запись.state === 'ready' && запись !== активная && !exclude.includes(запись.name))
+    .sort((a, b) => (a.снаружи - b.снаружи) || скорость(b) - скорость(a))[0];
+  if (другая) {
+    log(`Сторож: ссылка ${активная?.name || ''} не отвечает — переключаю на ${другая.name}`);
+    сделатьАктивной(другая, активная?.name || '');
+    if (активная) { отказЗаписи(активная, 'сторож: ссылка не отвечает снаружи'); добить(активная); }
+    return { service: другая.name, url: другая.url };
+  }
+  if (!exclude.includes('Pinggy') && !пул.has('pinggy') && туннельДоступен('pinggy')) {
+    log('Сторож: запасных ссылок нет — поднимаю Pinggy (его ссылка живёт час)');
+    запуститьЗапись('pinggy').catch(() => {});
+    if (активная) { отказЗаписи(активная, 'сторож: ссылка не отвечает снаружи'); добить(активная); }
+    return { service: 'Pinggy', pending: true };
+  }
+  return null;
+}
+
+const волчок = createTunnelWatchdog({
+  probe: пробаСсылки,
+  confirmOutside: url => снаружиОткрывается(url, '/stream/ping'),
+  restart: сторожПерезапуск,
+  switchService: сторожСмена,
+  offerOwnServer: async () => { const сервер = allServers().find(item => serverReach[item.id] === true); return сервер ? { name: сервер.name } : null; },
+  onEvent: событие => {
+    событияСторожа.push({ at: Date.now(), ...событие }); if (событияСторожа.length > 12) событияСторожа.shift();
+    if (событие.type === 'url-changed') logEvent('info', 'туннель', 'TUN_URL_CHANGED', `Ссылка для друзей изменилась (${событие.service}, причина ${событие.reason || '—'}): ${событие.url}/stream/live.m3u8 — скопируйте её снова`);
+    else if (событие.type === 'recovered') logEvent('info', 'туннель', 'TUN_RECOVERED', `Сторож: ссылка снова открывается (${событие.service})${событие.by ? `, после ${событие.by}` : ''}`);
+    else if (событие.type === 'failed') logEvent('warn', 'туннель', 'TUN_WATCHDOG_FAILED', `Сторож: ссылка не открывается — ${событие.reason || 'причина не определена'}`, 'VRC-TUN-004');
+    else if (событие.type === 'own-server-offer') logEvent('warn', 'туннель', 'TUN_OWN_SERVER_OFFER', `Туннели не работают. Выберите свой сервер «${событие.name}» в разделе «Ссылки и серверы».`, 'VRC-TUN-006');
+    else if (событие.type === 'false-alarm') logEvent('debug', 'туннель', 'TUN_FALSE_ALARM', 'Сторож: отсюда ссылка не открылась, а снаружи открывается — оставляю');
+    else if (событие.type === 'action') logEvent('info', 'туннель', 'TUN_WATCHDOG_ACTION', `Сторож: шаг «${событие.kind}» (${событие.service || '—'}), ступень ${событие.rung ?? '—'}`);
+    else if (событие.type === 'state') logEvent(событие.state === 'ok' ? 'info' : 'warn', 'туннель', 'TUN_WATCHDOG_STATE', `Сторож: состояние ссылки ${событие.was} → ${событие.state} (${событие.service || '—'})`);
+    else if (событие.type === 'action-error' || событие.type === 'error') logEvent('warn', 'туннель', 'TUN_WATCHDOG_ERROR', `Сторож: сбой шага «${событие.kind || ''}» — ${событие.message}`);
+  },
+});
+
+// Запасные ссылки тоже проверяем: готовая «про запас», но давно мёртвая ссылка —
+// худшее, на что можно переключиться в беде.
+function проверитьЗапасные() {
+  const активная = активнаяЗапись();
+  for (const запись of пул.values()) {
+    if (запись.state !== 'ready' || запись === активная || запись.снаружи) continue;
+    пингСсылки(запись.url).then(ok => {
+      if (пул.get(запись.key) !== запись || запись.state !== 'ready' || запись === активнаяЗапись()) return;
+      запись.промахи = ok ? 0 : (запись.промахи || 0) + 1;
+      if (запись.промахи >= 2) отказЗаписи(запись, 'запасная ссылка перестала отвечать');
+    });
+  }
 }
 
 // Проверяем публичную ссылку так же, как её увидит плеер: тянем плейлист через
@@ -1149,47 +1421,115 @@ async function провалАктивной(причина) {
 // Заглушка или ошибка сети — это HTML или не-200, и тогда честно говорим, что
 // ссылка для VRChat не годится, вместо ложного «готово».
 let tunnelVerifyFails = 0;
-let tunnelVerifyBusy = false;
-async function verifyTunnelServes() {
+let tunnelSegmentStreak = 0;
+let lastTunnelRequest = null;
+let nextTunnelSampleAt = 0;
+function observeTunnelSegment(elapsedMs, durationSec, bytes, timeout = false) {
+  if (!activeProcess || queuePaused || config.outputMode !== 'tunnel') {
+    tunnelSegmentStreak = 0;
+    return;
+  }
+  const entry = активнаяЗапись();
+  const rate = bitrateKbps(sessionProfile());
+  const next = adjustTunnelBudget({ streak: tunnelSegmentStreak, elapsedMs, durationSec, rate, bytes, timeout,
+    budget: tunnelBudgetKbps, ceiling: tunnelVideoBudget(entry?.kbps, entry?.ttfbMs) });
+  tunnelSegmentStreak = next.streak;
+  applyTunnelBudget(next.budget, rate);
+}
+
+function applyTunnelBudget(budget, rate) {
+  if (budget === tunnelBudgetKbps) return;
+  tunnelBudgetKbps = budget;
+  const target = bitrateKbps(sessionProfile());
+  if (target === rate) return;
+  nextTunnelSampleAt = Date.now() + 10000;
+  if (target < rate) qualityStats.slowSpells++;
+  log(target < rate ? `Ссылка не успевает передавать видео — снижаю поток до ${target} кбит/с`
+    : `Ссылка снова передаёт видео с запасом — повышаю поток до ${target} кбит/с`);
+  scheduleBitrateUpdate();
+}
+
+// Не собираем адреса зрителей и не снижаем качество по их запросам.
+// При признаках отставания проверяем 64 КиБ через ту же ссылку, вместо
+// повторной загрузки целого мегабайтного сегмента поверх занятой линии.
+async function checkTunnelDemand(path, userAgent) {
+  const signal = tunnelVerification?.signal;
+  if (!signal || signal.aborted || !tunnelServes || !activeProcess || queuePaused ||
+      config.outputMode !== 'tunnel' || userAgent === 'LibVLC/3.0 VRCast') return;
+  const index = Number(path.match(/^\/stream\/segment-(\d+)\.ts$/)?.[1]);
+  if (!Number.isSafeInteger(index)) return;
+  const now = Date.now(), previous = lastTunnelRequest;
+  lastTunnelRequest = { index, at: now };
+  if (!tunnelVerifyTimer || tunnelVerifyFails || now < nextTunnelSampleAt || !hlsHealth.ready || активнаяЗапись()?.снаружи) return;
+  const latest = Number(hlsHealth.latest.match(/segment-(\d+)\.ts/)?.[1]);
+  if (!tunnelFallingBehind(previous, index, now, latest, hlsHealth.updatedAt)) return;
+  const producer = activeProcess, rate = producer.videoKbps;
+  if (!(rate > 600) || rate !== bitrateKbps(sessionProfile())) return;
+  nextTunnelSampleAt = now + 10000;
+  clearTimeout(tunnelVerifyTimer);
+  tunnelVerifyTimer = null;
+  const { rawKbps, buffered } = await measureTunnelBlock(tunnelUrl, signal, SHORT_SPEEDTEST);
+  if (signal.aborted) return;
+  if (producer === activeProcess && !queuePaused && config.outputMode === 'tunnel' &&
+      rate === bitrateKbps(sessionProfile()) && !buffered && rawKbps > 0 && rawKbps < (rate + 128) * 1.1) {
+    tunnelSegmentStreak = 0;
+    applyTunnelBudget(Math.max(600, Math.round(rawKbps * 0.75 - 128)), rate);
+  }
+  // Запросы зрителей не должны откладывать проверку настоящего видео.
+  scheduleTunnelVerification(signal);
+}
+
+function scheduleTunnelVerification(signal) {
+  const age = Math.max(0, Date.now() - (tunnelMetrics?.checkedAt ?? Date.now()));
+  const delay = tunnelServes === true && !tunnelVerifyFails
+    ? Math.max(1000, (tunnelSegmentStreak > 0 ? 8000 : 30000) - age)
+    : Math.min(30000, 1500 * 2 ** Math.min(5, tunnelVerifyFails - 1));
+  tunnelVerifyTimer = setTimeout(verifyTunnelServes, delay, signal);
+  tunnelVerifyTimer.unref?.();
+}
+
+async function verifyTunnelServes(signal) {
   const url = tunnelUrl, провайдер = tunnelProvider;
-  if (!url || config.outputMode !== 'tunnel' || tunnelVerifyBusy) return;
+  if (!url || config.outputMode !== 'tunnel' || signal.aborted) return;
+  tunnelVerifyTimer = null;
+  const producer = activeProcess;
   // Ссылка, которая с этого ПК не открывается, но снаружи открывается: отсюда её
   // не проверить, держим, пока жив процесс сервиса.
   if (активнаяЗапись()?.снаружи) { tunnelServes = true; tunnelState = 'ready'; return; }
-  tunnelVerifyBusy = true;
+  const deadline = () => AbortSignal.any([signal, AbortSignal.timeout(9000)]);
   // Один сбой у уже проверенной ссылки — чаще джиттер туннеля, чем смерть:
   // не прячем адрес и не пугаем «не отдаёт поток» до второго сбоя подряд.
   const сбой = () => ++tunnelVerifyFails < 2 && tunnelServes === true;
   try {
     const ответ = await fetch(`${url}/stream/live.m3u8`, { redirect: 'follow',
-      signal: AbortSignal.timeout(9000), headers: { 'User-Agent': 'LibVLC/3.0 VRCast' } });
+      signal: deadline(), headers: { 'User-Agent': 'LibVLC/3.0 VRCast' } });
     const текст = await ответ.text();
-    if (tunnelUrl !== url) return;
-    if (ответ.ok && /#EXTM3U/.test(текст)) {
+    if (signal.aborted || tunnelUrl !== url) return;
+    if (ответ.ok && /^#EXTM3U\s/.test(текст.trimStart())) {
       // Одного плейлиста мало: бесплатный туннель может вернуть m3u8, а сегменты
       // душить или отдавать настолько медленно, что смотреть физически нельзя.
       // Забираем последний сегмент и показываем фактическую скорость/возраст.
       const строки = текст.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
       const media = [...строки].reverse().find(line => !line.startsWith('#') && /\.ts(?:\?|$)/i.test(line));
-      if (!media) throw new Error('в плейлисте пока нет сегмента');
+      if (!media) throw new InvalidSegment('в плейлисте пока нет сегмента');
       const segmentUrl = new URL(media, `${url}/stream/live.m3u8`).toString();
       const started = Date.now();
-      const segmentResponse = await fetch(segmentUrl, { redirect: 'follow', signal: AbortSignal.timeout(9000),
-        headers: { 'User-Agent': 'LibVLC/3.0 VRCast' } });
-      const segment = await segmentResponse.arrayBuffer();
-      if (!segmentResponse.ok || segment.byteLength < 188) throw new Error(`сегмент не отдался (${segmentResponse.status})`);
+      const segmentSignal = deadline();
+      let bytes;
+      try {
+        bytes = await fetchTransportStream(segmentUrl, segmentSignal);
+      } catch (error) {
+        if (segmentSignal.aborted && !signal.aborted && tunnelUrl === url && producer && producer === activeProcess) {
+          observeTunnelSegment(Date.now() - started, playlistTiming(строки, Date.now()).durationSec, 0, true);
+        }
+        throw error;
+      }
+      if (signal.aborted || tunnelUrl !== url) return;
       const elapsedMs = Math.max(1, Date.now() - started);
-      const pdt = [...строки].reverse().find(line => line.startsWith('#EXT-X-PROGRAM-DATE-TIME:'));
-      const edgeMs = pdt ? Date.parse(pdt.slice('#EXT-X-PROGRAM-DATE-TIME:'.length)) : NaN;
-      tunnelMetrics = { checkedAt: Date.now(), segmentMs: elapsedMs,
-        throughputMbps: tunnelBudgetKbps ? tunnelSpeedMbps : null,
-        // Свежесть края плюс отступ EXT-X-START для туннеля: плеер стартует не
-        // с края, а на столько позади. Буфер самого плеера сверху.
-        audienceLatencySec: Number.isFinite(edgeMs) ? Number(Math.max(0, (Date.now() - edgeMs) / 1000 + TUNNEL_START_OFFSET).toFixed(1)) : null,
-        // Верхняя граница: плеер VRChat на Windows (Media Foundation) часто
-        // начинает не с края, а от начала окна плейлиста. Замер пользователя:
-        // при окне 12 с показывали 3–4 с, а реально было 8–9.
-        audienceLatencyMaxSec: Number.isFinite(edgeMs) ? Number(Math.max(0, (Date.now() - edgeMs) / 1000 + TUNNEL_WINDOW + elapsedMs / 1000).toFixed(1)) : null };
+      const timing = playlistTiming(строки, Date.now());
+      nextTunnelSampleAt = Math.max(nextTunnelSampleAt, Date.now() + 2500);
+      tunnelMetrics = { checkedAt: Date.now(), segmentMs: elapsedMs, throughputMbps: tunnelSpeedMbps || null, ...timing };
+      if (producer === activeProcess) observeTunnelSegment(elapsedMs, timing.durationSec, bytes);
       // «Готово» говорим сразу — скорость меряем следом, в фоне. Раньше ссылка
       // ждала замер (до 6 с), прежде чем её показать.
       if (tunnelServes !== true) log(`Публичная ссылка готова · ${провайдер} — реально отдаёт поток, можно отправлять друзьям`);
@@ -1197,34 +1537,67 @@ async function verifyTunnelServes() {
       if (tunnelMetrics && tunnelSpeedMbps) tunnelMetrics.throughputMbps = tunnelSpeedMbps;
       return;
     }
-    if (сбой()) return;
     const html = /<!doctype|<html/i.test(текст);
-    await провалАктивной(html ? `${провайдер} отдаёт страницу, а не поток — для VRChat не годится.`
-      : `${провайдер}: ссылка не отдаёт поток (ответ ${ответ.status}).`);
+    if (html || ответ.ok) throw new InvalidSegment('вместо плейлиста пришла страница или заглушка');
+    if (сбой()) return;
+    await провалАктивной(signal, `${провайдер}: ссылка не отдаёт поток (ответ ${ответ.status}).`);
   } catch (error) {
-    if (tunnelUrl !== url || сбой()) return;
-    await провалАктивной(`${провайдер}: ссылка не отдаёт поток (${String(error.message || error).slice(0, 80)}).`);
+    if (signal.aborted || tunnelUrl !== url || сбой()) return;
+    // Успешный ping и внешний HTTP 200 не доказывают, что сегмент можно проиграть.
+    if (error instanceof InvalidSegment) {
+      tunnelServes = false; tunnelState = 'error'; tunnelMetrics = null;
+      tunnelError = `${провайдер}: ${error.message}`;
+      const current = активнаяЗапись();
+      if (current && tunnelVerifyFails >= 3 && hlsHealth.ready) {
+        current.проверена = false;
+        отказЗаписи(current, tunnelError);
+      }
+      return;
+    }
+    await провалАктивной(signal, `${провайдер}: ссылка не отдаёт поток (${String(error.message || error).slice(0, 80)}).`);
   } finally {
-    tunnelVerifyBusy = false;
     // Пока ссылка не подтверждена, проверяем часто: адрес Cloudflare нередко
     // начинает резолвиться через несколько секунд, и ждать 30 с незачем.
-    if (tunnelUrl === url && tunnelServes !== true) setTimeout(verifyTunnelServes, 1500).unref?.();
+    if (!signal.aborted && tunnelUrl === url) {
+      scheduleTunnelVerification(signal);
+    }
   }
 }
 
 // Качаем тестовый блок через сам туннель столько, сколько успеем за 6 с.
-// Медленный канал не ждём до конца: скорость видна и по части.
+// Неполный ответ не сохраняем как успешный замер.
 // Отдельно меряем задержку ответа и чистую скорость: плеер качает много
 // маленьких сегментов, и на каждом теряется время до первого байта.
-async function measureTunnelKbps(url) {
+function measureTunnelKbps(url, signal) {
+  return measureTunnelSpeed(short => measureTunnelBlock(url, signal, short ? SHORT_SPEEDTEST : SPEEDTEST), signal);
+}
+
+async function measureTunnelBlock(url, signal, expected) {
+  const short = expected === SHORT_SPEEDTEST;
   const started = Date.now(); let bytes = 0, first = 0;
+  const query = (short ? '?sample=1&' : '?') + crypto.randomBytes(16).toString('hex');
+  pendingSamples.add(query);
   try {
-    const ответ = await fetch(`${url}/stream/speedtest.bin?${started}`, { signal: AbortSignal.timeout(6000),
+    const ответ = await fetch(`${url}/stream/speedtest.bin${query}`, { signal: AbortSignal.any([signal, AbortSignal.timeout(short ? 2000 : 6000)]),
       headers: { 'User-Agent': 'LibVLC/3.0 VRCast' } });
-    for await (const chunk of ответ.body) { first ||= Date.now(); bytes += chunk.length; }
-  } catch {}
+    if (!ответ.ok || !ответ.headers.get('content-type')?.includes('application/octet-stream')) {
+      await ответ.body?.cancel();
+      return { ttfbMs: Date.now() - started, rawKbps: 0 };
+    }
+    for await (const chunk of ответ.body) {
+      first ||= Date.now();
+      if (!expected.subarray(bytes, bytes + chunk.length).equals(chunk)) { bytes = 0; break; }
+      bytes += chunk.length;
+    }
+    if (bytes !== expected.length) bytes = 0;
+  } catch { bytes = 0; }
+  finally { pendingSamples.delete(query); }
   const ttfbMs = (first || Date.now()) - started;
-  return { ttfbMs, rawKbps: bytes * 8 / Math.max(1, Date.now() - (first || started)) };
+  // Если прокси буферизовал весь ответ, скорость чтения из локального
+  // буфера не отражает пропускную способность канала.
+  const elapsed = Date.now() - (first || started);
+  const buffered = elapsed < 20;
+  return { ttfbMs, buffered, rawKbps: bytes * 8 / Math.max(1, buffered ? Date.now() - started : elapsed) };
 }
 
 // Сообщение о неудаче с учётом выбора: если человек сам указал провайдера,
@@ -1234,11 +1607,12 @@ function tunnelFailMessage() {
   // Самая частая причина — VPN: Cloudflare через него не подключается (узлы
   // на порту 7844 рвутся). Лечится выбором своей сетевой карты — говорим прямо.
   if (vpnInterface && !выбраннаяКарта() && (!имя || config.tunnelProvider === 'cloudflare')) {
-    return `Включён VPN (${vpnInterface}) — через него ${имя ? `«${имя}»` : 'туннели'} часто не подключается. Настройки → «Сеть и серверы» → «Сетевая карта для потока»: выберите свою карту (Wi-Fi или Ethernet), и ссылка пойдёт мимо VPN. Или возьмите Serveo.`;
+    const выбор = config.routeAuto ? 'Выберите Wi-Fi или Ethernet вручную' : 'Выберите «Авто», чтобы при сбое попробовать подключение напрямую';
+    return `Ссылка не открылась. Обнаружен VPN (${vpnInterface}). ${выбор} в настройках «Ссылки и серверы» → «Дополнительно» → «Сетевая карта».`;
   }
   return имя
     ? `«${имя}» не отвечает — в вашей сети он, похоже, недоступен. Выберите «Авто» или другой туннель.`
-    : 'Не удалось подключить ни один публичный канал. Отключите VPN/фильтр или выберите другой туннель.';
+    : 'Не удалось подключить ни один публичный канал. Проверьте интернет; если он есть, отключите VPN/фильтр или выберите другой туннель.';
 }
 
 // ── Сервисы быстрой ссылки ───────────────────────────────────────────────────
@@ -1288,25 +1662,40 @@ async function узлыCloudflare(карта) {
   return адреса;
 }
 
+let cfProtocol = 'http2', cfНеСтартовал = 0;
+// Cloudflare не поднялся без адреса уже дважды подряд — протокол, скорее всего, режут.
+function неСтартовалCloudflare(запись) {
+  if (запись.key !== 'cloudflare' || запись.url || запись.протоколУчтён) return;
+  запись.протоколУчтён = true;
+  if (++cfНеСтартовал < 2) return;
+  cfНеСтартовал = 0;
+  cfProtocol = cfProtocol === 'http2' ? 'quic' : 'http2';
+  log(`Cloudflare не подключается — пробую другой протокол (${cfProtocol})`);
+}
+
 // Как запустить сервис: команда, аргументы и когда ссылка готова.
-async function командаТуннеля(ключ) {
-  const карта = выбраннаяКарта();
+async function командаТуннеля(ключ, карта = выбраннаяКарта()) {
   if (ключ === 'cloudflare') {
     const мимо = карта ? await узлыCloudflare(карта) : [];
-    return { cmd: CLOUDFLARED(), args: ['tunnel', '--no-autoupdate', '--protocol', 'http2',
-      ...(мимо.length ? ['--edge-bind-address', карта, ...мимо.flatMap(адрес => ['--edge', адрес])] : []),
-      '--url', `http://127.0.0.1:${PORT}`], ready: текст => /Registered tunnel connection/i.test(текст) };
+    // QUIC (UDP 7844) режут zapret и многие VPN — по умолчанию http2 (TCP). Если и он
+    // дважды не поднялся, пробуем другой протокол (см. cfНеСтартовал). /ready на
+    // своём порту — быстрый ответ, есть ли у туннеля соединения с краем.
+    const metricsPort = await freePort().catch(() => 0);
+    return { cmd: CLOUDFLARED(), args: ['tunnel', '--no-autoupdate', '--protocol', cfProtocol,
+      ...(metricsPort ? ['--metrics', `127.0.0.1:${metricsPort}`] : []),
+      ...edgeArgs(карта, мимо),
+      '--url', `http://127.0.0.1:${PORT}`], metricsPort, ready: текст => /Registered tunnel connection/i.test(текст) };
   }
   const { ssh: host, port: sshPort = 22, user = 'nokey', пароль } = ТУННЕЛИ[ключ];
   // С выбранной картой ssh/plink идёт через местный мост, иначе — напрямую.
-  const мост = карта ? await мостДо(host, sshPort) : 0;
+  const мост = карта ? await мостДо(host, sshPort, карта) : 0;
   const port = мост || sshPort, цель = `${user}@${мост ? '127.0.0.1' : host}`;
   const ssh = sshДляТуннеля();
   if (ssh) {
     // Без своих ключей пользователя (не светим их чужому серверу); вход пустой,
     // интерактивный — так пускает Serveo; ввод закрыт, поэтому ничего не ждёт.
     // Pinggy просит пароль: пустой отдаёт SSH_ASKPASS=true.
-    return { cmd: ssh, args: ['-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null', '-o', 'PubkeyAuthentication=no',
+    return { cmd: ssh, args: ['-o', 'StrictHostKeyChecking=accept-new', '-o', 'UserKnownHostsFile="' + join(DATA_DIR, 'tunnel_known_hosts').replaceAll('%', '%%') + '"', '-o', 'PubkeyAuthentication=no',
       '-o', `PasswordAuthentication=${пароль ? 'yes' : 'no'}`, '-o', 'NumberOfPasswordPrompts=1', '-o', 'ServerAliveInterval=30',
       '-o', 'ExitOnForwardFailure=yes', '-o', 'ConnectTimeout=15', '-T', '-p', String(port), '-R', `80:127.0.0.1:${PORT}`, цель],
     ...(пароль ? { env: { ...process.env, SSH_ASKPASS: which('true') || '/bin/true', SSH_ASKPASS_REQUIRE: 'force' } } : {}), ready: () => true };
@@ -1346,43 +1735,85 @@ function запомнитьСкоростьТуннеля(ключ, kbps) {
 // шло строго по одному, и проверка тянулась полторы минуты.
 let проверкаТуннелей = { running: false, current: '', results: {} };
 async function проверитьТуннели() {
-  if (проверкаТуннелей.running) return;
+  if (проверкаТуннелей.running || замерСервера.running || activeKind || shuttingDown) return;
+  отменитьЗамеры();
+  const { signal } = замеры;
   проверкаТуннелей = { running: true, current: 'all', results: {} };
   const дети = [];
   const ошибка = (ключ, error) => {
     проверкаТуннелей.results[ключ] = { error: error.message };
-    const подсказка = ключ === 'cloudflare' && vpnInterface && !выбраннаяКарта()
-      ? ' — включён VPN: выберите свою сетевую карту в «Сеть и серверы», тогда Cloudflare пойдёт мимо него' : '';
+    const подсказка = ключ === 'cloudflare' && vpnInterface && !config.routeAuto && !выбраннаяКарта()
+      ? ' — попробуйте «Авто» в настройках «Ссылки и серверы» → «Дополнительно» → «Сетевая карта»' : '';
     log(`Проверка ${ТУННЕЛИ[ключ].name}: ${error.message}${подсказка}`);
   };
   try {
     const ключи = Object.keys(ТУННЕЛИ).filter(туннельДоступен);
-    const адреса = await Promise.all(ключи.map(async ключ => {
-      try {
-        const команда = await командаТуннеля(ключ);
-        return await new Promise((resolve, reject) => {
-          const таймер = setTimeout(() => reject(new Error('не ответил за 20 с')), 20000);
-          const child = поднятьТуннель(команда, ключ, url => { clearTimeout(таймер); resolve(url); });
-          дети.push(child);
-          child.on('close', () => { clearTimeout(таймер); reject(new Error('отключился')); });
+    const routes = путиПотока();
+    const открыть = async (ключ, bind) => {
+      const команда = await командаТуннеля(ключ, bind);
+      if (signal.aborted) return null;
+      return new Promise((resolve, reject) => {
+        let diagnostic = '', done = false;
+        const попытка = { state: 'starting', bind };
+        const сбой = (reason, timedOut = false) => {
+          if (done) return;
+          done = true;
+          clearTimeout(таймер);
+          if (!signal.aborted && ключ === 'cloudflare' && retryCloudflareRoute(routes, попытка, diagnostic, timedOut)) {
+            child.kill('SIGTERM');
+            resolve(открыть(ключ, nextRoute(routes, bind)));
+          } else reject(new Error(reason));
+        };
+        const таймер = setTimeout(() => сбой('не ответил за 20 с', true), 20000);
+        const child = поднятьТуннель(команда, ключ, url => {
+          if (done) return;
+          done = true;
+          clearTimeout(таймер);
+          resolve({ url, bind, child });
         });
-      } catch (error) { ошибка(ключ, error); return null; }
+        дети.push(процессЗамера(child));
+        child.once('close', () => сбой('отключился'));
+        if (ключ === 'cloudflare') child.stderr.on('data', chunk => {
+          if (done) return;
+          diagnostic = (diagnostic + chunk).slice(-4096);
+          if (retryCloudflareRoute(routes, попытка, diagnostic)) сбой('нет связи с узлом Cloudflare');
+        });
+      });
+    };
+    const адреса = await Promise.all(ключи.map(async ключ => {
+      try { return await открыть(ключ, routes[0]); }
+      catch (error) { if (!signal.aborted) ошибка(ключ, error); return null; }
     }));
-    for (const [номер, ключ] of ключи.entries()) {
-      const адрес = адреса[номер];
-      if (!адрес || shuttingDown) continue;
-      проверкаТуннелей.current = ключ;
+    const измерить = async (ключ, { url, bind, child }) => {
       // Новый адрес (особенно у Cloudflare) начинает открываться не сразу:
       // замер на ноутбуке — бывает и дольше 12 с, проверка ложно писала «не отдаёт».
       let rawKbps = 0, ttfbMs = 0;
       for (const до = Date.now() + 30000; Date.now() < до && !(rawKbps > 50);) {
         await new Promise(resolve => setTimeout(resolve, 2000));
-        ({ rawKbps, ttfbMs } = await measureTunnelKbps(адрес));
+        if (signal.aborted) return;
+        ({ rawKbps, ttfbMs } = await measureTunnelKbps(url, signal));
+        if (signal.aborted) return;
       }
-      if (!(rawKbps > 50)) { ошибка(ключ, new Error('ссылка не отдаёт данные')); continue; }
+      if (!(rawKbps > 50)) {
+        // Регистрация ещё не доказывает, что зритель получит данные.
+        // Если системный путь не сработал, проверяем ровно одну другую карту.
+        if (ключ === 'cloudflare' && retryCloudflareRoute(routes, { state: 'verifying', bind }, '', true)) {
+          child.kill('SIGTERM');
+          const другая = await открыть(ключ, nextRoute(routes, bind));
+          if (другая && !signal.aborted) return измерить(ключ, другая);
+          return;
+        }
+        throw new Error('ссылка не отдаёт данные');
+      }
       запомнитьСкоростьТуннеля(ключ, rawKbps);
       проверкаТуннелей.results[ключ] = { kbps: Math.round(rawKbps), ttfbMs };
       log(`Проверка ${ТУННЕЛИ[ключ].name}: ~${(rawKbps / 1000).toFixed(1)} Мбит/с, ответ ${ttfbMs} мс`);
+    };
+    for (const [номер, ключ] of ключи.entries()) {
+      if (!адреса[номер] || shuttingDown || signal.aborted) continue;
+      проверкаТуннелей.current = ключ;
+      try { await измерить(ключ, адреса[номер]); }
+      catch (error) { if (!signal.aborted) ошибка(ключ, error); }
     }
   } finally {
     for (const child of дети) { try { child.kill('SIGTERM'); } catch {} }
@@ -1392,10 +1823,15 @@ async function проверитьТуннели() {
 
 async function запуститьЗапись(ключ) {
   const поколение = tunnelGeneration;
-  const запись = { key: ключ, name: ТУННЕЛИ[ключ].name, child: null, url: '', state: 'starting', kbps: 0, ttfbMs: 0, error: '', снаружи: false, timer: null };
+  const запись = { key: ключ, name: ТУННЕЛИ[ключ].name, child: null, url: '', state: 'starting', kbps: 0, ttfbMs: 0, error: '', снаружи: false, timer: null, startedAt: Date.now(), метрики: 0 };
+  const previous = пул.get(ключ);
+  const routes = путиПотока();
+  запись.retriedRoute = Boolean(previous?.retryRoute || провалыПула.get(ключ));
+  запись.bind = previous && !previous.проверена ? nextRoute(routes, previous.bind)
+    : routes.includes(previous?.bind) ? previous.bind : routes[0];
   пул.set(ключ, запись);
   let команда;
-  try { команда = await командаТуннеля(ключ); }
+  try { команда = await командаТуннеля(ключ, запись.bind); }
   catch (error) { if (пул.get(ключ) === запись) отказЗаписи(запись, error.message); return; }
   // Пока узнавали ключ и узлы, ссылку могли выключить или перезапустить.
   if (поколение !== tunnelGeneration || пул.get(ключ) !== запись || config.outputMode !== 'tunnel' || stopping) return;
@@ -1405,23 +1841,37 @@ async function запуститьЗапись(ключ) {
     запись.url = адрес.replace(/\/$/, ''); запись.state = 'verifying';
     проверитьНовую(запись).catch(() => {});
   });
-  запись.child = child;
+  запись.child = child; запись.metricsPort = команда.metricsPort || 0;
   onAir(child); tunnelCandidates.add(child);
   if (ключ === 'cloudflare') {
+    let diagnostic = '';
     child.stderr.on('data', chunk => {
       const строка = String(chunk).split(/\r?\n/).find(line => /\bERR\b/.test(line));
       if (строка) logDetail(`Cloudflare: ${строка.trim().slice(0, 300)}`);
+      if (запись.state !== 'starting' || пул.get(ключ) !== запись) return;
+      diagnostic = (diagnostic + chunk).slice(-4096);
+      if (retryCloudflareRoute(routes, запись, diagnostic)) {
+        запись.retryRoute = true;
+        отказЗаписи(запись, 'Соединение с узлом Cloudflare не установлено, пробую другую карту');
+        добить(запись);
+      }
     });
   }
   // Адреса за 25 с нет — в этой сети сервис сейчас недоступен.
-  запись.timer = setTimeout(() => { if (пул.get(ключ) === запись && запись.state === 'starting') отказЗаписи(запись, 'не выдал адрес за 25 с'); }, 25000);
+  запись.timer = setTimeout(() => {
+    if (пул.get(ключ) !== запись || запись.state !== 'starting') return;
+    if (ключ === 'cloudflare' && retryCloudflareRoute(routes, запись, '', true)) запись.retryRoute = true;
+    неСтартовалCloudflare(запись);
+    отказЗаписи(запись, 'не выдал адрес за 25 с');
+  }, 25000);
   const закрылся = code => {
     tunnelCandidates.delete(child);
     if (пул.get(ключ) !== запись || запись.закрыта) return;
     запись.закрыта = true;
+    неСтартовалCloudflare(запись);
     if (запись.state !== 'failed') {
       запись.state = 'failed'; запись.error = `отключился${code == null ? '' : ` (код ${code})`}`;
-      (провалыПула.get(запись.key) ? logDetail : log)(`Быстрая ссылка · ${запись.name}: ${запись.error}`);
+      журналОтказаТуннеля(запись, запись.error, 'TUN_DROPPED');
     }
     if (stopping || shuttingDown || config.outputMode !== 'tunnel') return;
     закрытаЗапись(запись);
@@ -1431,7 +1881,7 @@ async function запуститьЗапись(ключ) {
 }
 
 function startPublicTunnel() {
-  if (config.outputMode !== 'tunnel' || пул.size) return;
+  if (config.outputMode !== 'tunnel' || пул.size || shuttingDown) return;
   // Pinggy — только если его выбрали: его ссылка живёт час.
   const ключи = Object.keys(ТУННЕЛИ).filter(ключ => туннельДоступен(ключ) && (ключ !== 'pinggy' || config.tunnelProvider === 'pinggy'));
   if (!ключи.length) { tunnelState = 'error'; tunnelError = 'Компоненты публичной ссылки не найдены.'; return; }
@@ -1456,7 +1906,6 @@ function сменаСервиса() {
   const выбран = пул.get(config.tunnelProvider);
   if (выбран?.state === 'ready' && выбран !== активнаяЗапись()) {
     const прежняя = tunnelProvider;
-    if (tunnelVerifyTimer) clearInterval(tunnelVerifyTimer);
     tunnelUrl = '';
     сделатьАктивной(выбран);
     if (прежняя) log(`Быстрая ссылка: по выбору переключил с ${прежняя} на ${выбран.name}`);
@@ -1483,11 +1932,6 @@ function rtspAddress() {
 // установки и никогда не сохраняется: для эфира достаточно адреса и ключа
 // публикации. Отпечаток ключа хоста запоминается при первом подключении и
 // проверяется дальше — подменённый сервер наш пароль уже не получит.
-
-// Версия MediaMTX на сервере прибита к той же, что у программы: настройки ниже
-// пишутся под неё (ключи вроде moq появились недавно), а «latest» через API
-// GitHub упирался в его лимит запросов и мог принести несовместимый выпуск.
-const SERVER_MEDIAMTX_VERSION = 'v1.20.1';
 
 // Скрипт трогает ровно три вещи: каталог /opt/vrcast-relay, юнит
 // vrcast-relay.service и правила ufw/firewalld для двух портов. Удаление
@@ -1558,13 +2002,29 @@ function sshDiscoverHostKey(server) {
   });
 }
 
-function sshRun(server, password, script, timeout = 180000) {
+async function sshRun(server, password, script, timeout = 180000) {
+  // В Windows plink читает -pwfile из одноразового именованного канала.
+  // Стандартный ввод остаётся свободен для скрипта, пароль не попадает на диск.
+  if (/[\r\n\0]/.test(password)) throw new Error('В пароле есть недопустимые символы.');
+  const name = '.ssh-' + crypto.randomUUID();
+  const passwordFile = IS_WIN ? '\\\\.\\pipe\\' + name : join(DATA_DIR, name);
+  let pipe, reader;
+  if (IS_WIN) {
+    pipe = netCreateServer(socket => {
+      if (reader) return socket.destroy();
+      reader = socket;
+      pipe.close();
+      socket.on('error', () => {});
+      socket.end(password + '\n');
+    });
+    await new Promise((resolve, reject) => {
+      pipe.once('error', reject);
+      pipe.listen(passwordFile, resolve);
+    });
+  } else {
+    await writeFile(passwordFile, password + '\n', { mode: 0o600, flag: 'wx' });
+  }
   return new Promise((resolvePromise, reject) => {
-    // Пароль уходит файлом, а не аргументом: в списке процессов его не видно.
-    const passwordFile = join(DATA_DIR, `.ssh-${crypto.randomUUID()}`);
-    try { writeFileSync(passwordFile, `${password}\n`, { encoding: 'utf8', mode: 0o600 }); }
-    catch (error) { return reject(error); }
-    const cleanup = () => { try { rmSync(passwordFile, { force: true }); } catch {} };
     const child = inBackground(spawn(PLINK(), sshArgs(server, passwordFile), { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] }));
     let stdout = '', stderr = '';
     const timer = setTimeout(() => child.kill(), timeout);
@@ -1573,9 +2033,9 @@ function sshRun(server, password, script, timeout = 180000) {
     child.stderr.on('data', chunk => { stderr += chunk; });
     child.stdin.on('error', () => {});
     child.stdin.end(script);
-    child.on('error', error => { clearTimeout(timer); cleanup(); reject(new Error(`Не удалось запустить SSH: ${error.message}`)); });
+    child.on('error', error => { clearTimeout(timer); reject(new Error(`Не удалось запустить SSH: ${error.message}`)); });
     child.on('close', () => {
-      clearTimeout(timer); cleanup();
+      clearTimeout(timer);
       const failure = /VRCAST_ERR ([^\n]*)/.exec(stdout);
       if (failure) return reject(new Error(failure[1].trim()));
       if (!/VRCAST_OK/.test(stdout)) {
@@ -1584,22 +2044,24 @@ function sshRun(server, password, script, timeout = 180000) {
       }
       resolvePromise(stdout);
     });
-  });
-}
-
-// Проверка, отвечает ли сервер на нужном порту: без неё непонятно, почему
-// эфир «подключается» бесконечно — сервер выключен, порт закрыт или адрес не тот.
-function probeServer(host, port, timeout = 5000) {
-  return new Promise(resolve => {
-    const socket = netConnect({ host, port, timeout });
-    const finish = ok => { socket.destroy(); resolve(ok); };
-    socket.once('connect', () => finish(true));
-    socket.once('timeout', () => finish(false));
-    socket.once('error', () => finish(false));
+  }).finally(() => {
+    if (pipe?.listening) pipe.close();
+    reader?.destroy();
+    if (!IS_WIN) return rm(passwordFile, { force: true });
   });
 }
 
 let remoteReachable = null;
+let serverRoutes = new Map();
+let routeRevision = 0;
+function путиПотока() {
+  const adapters = сетевыеКарты();
+  return routeCandidates({ auto: config.routeAuto && !config.remoteBindName, pinned: выбраннаяКарта(adapters), adapters, health: интернетКарт });
+}
+function адресСервера(host, port) {
+  if (config.remoteBindAddress || config.remoteBindName) return выбраннаяКарта();
+  return config.routeAuto ? serverRoutes.get(`${host}:${port}`)?.address || '' : '';
+}
 let remoteChannelRejected = false;
 let outputSwitchTimer = null;
 let tunnelSwitchTimer = null;
@@ -1607,26 +2069,108 @@ let tunnelSwitchTimer = null;
 // не только активный — тогда в списке недоступный сервер сразу краснеет, а не
 // висит с вечным «подключаюсь».
 let serverReach = {};
-let serverProbeBusy = false;
+let serverProbeBusy = false, serverProbePending = false;
 async function probeAllServers() {
-  if (serverProbeBusy) return;
+  if (serverProbeBusy) { serverProbePending = true; return; }
   serverProbeBusy = true;
   try {
     const servers = savedServers();
     const результат = {};
+    const revision = routeRevision;
+    const routes = servers.length ? путиПотока() : [];
+    const updated = new Map();
     await Promise.all(servers.map(async s => {
       const порт = Number(s.rtspPort) || SERVER_RTSP_PORT;
       // Спрашиваем именно RTSP (OPTIONS), а не голый TCP: за VPN коннект
       // проходит даже к выключенному серверу, и тот ложно горел зелёным.
-      результат[s.id] = await probeRtspServer(s.host, порт);
+      const key = `${s.host}:${порт}`;
+      const old = serverRoutes.get(key);
+      const result = await probeRoutes(routes, old?.next, address => probeRtspServer(s.host, порт, address));
+      результат[s.id] = result.ok;
+      updated.set(key, { next: result.address, address: result.ok ? result.address : old?.address || '' });
     }));
+    if (revision !== routeRevision || shuttingDown) return;
+    const target = remoteRtspTarget();
+    const before = target && адресСервера(target.host, target.port);
+    serverRoutes = updated;
+    if (target && before !== адресСервера(target.host, target.port)) {
+      отменитьЗамеры();
+      remoteCapacityKbps = remoteBudgetKbps = 0;
+      remoteChannelLive = false;
+      log('Свой сервер отвечает через другой маршрут, переподключаю поток');
+      if (relayProcess) syncRtspPush();
+    }
+    // Свой сервер стал недоступен или снова доступен — одной записью на смену.
+    for (const s of servers) {
+      if (serverReach[s.id] === результат[s.id] || (serverReach[s.id] === undefined && результат[s.id])) continue;
+      logEvent(результат[s.id] ? 'info' : 'warn', 'доставка', результат[s.id] ? 'DLV_SERVER_UP' : 'DLV_SERVER_DOWN',
+        `Свой сервер «${s.name}» ${результат[s.id] ? 'снова отвечает' : 'не отвечает на RTSP (проверьте сервер, порт и VPN)'}`, результат[s.id] ? '' : 'VRC-SRV-001');
+    }
     serverReach = результат; // пересборка заодно выкидывает удалённые
     remoteReachable = config.outputMode === 'remote' ? (результат[config.activeServerId] ?? null) : null;
-  } finally { serverProbeBusy = false; }
+  } finally {
+    serverProbeBusy = false;
+    if (serverProbePending && !shuttingDown) {
+      serverProbePending = false;
+      setImmediate(probeAllServers);
+    }
+  }
 }
 function watchRemoteServer() {
   probeAllServers();
   setInterval(probeAllServers, 15000).unref();
+}
+
+// ─── Авто-выбор доставки (src/delivery.js) ───
+// По умолчанию эфир «для друзей»: свой сервер, если жив, иначе публичная ссылка,
+// иначе только этот ПК. Явный выбор в настройках отключает авто (deliveryAuto=false).
+function autoDecision() {
+  if (!isAutoDelivery(config)) return null;
+  return chooseDelivery({ servers: savedServers().map(s => ({ id: s.id, reachable: serverReach[s.id] ?? null })),
+    activeServerId: config.activeServerId, tunnelAvailable: Object.keys(ТУННЕЛИ).some(туннельДоступен), tunnelServes, tunnelState });
+}
+function applyAutoDelivery() {
+  if (!isAutoDelivery(config) || activeKind || stopping || shuttingDown) return;
+  const d = autoDecision();
+  if (!d || d.pending || !d.mode) return;
+  if (d.mode === config.outputMode && (d.mode !== 'remote' || d.serverId === config.activeServerId)) return;
+  log(`Доставка (авто): ${config.outputMode} → ${d.mode}. ${d.reason}`);
+  saveConfig({ outputMode: d.mode, ...(d.mode === 'remote' ? { activeServerId: d.serverId } : {}) });
+  remoteBudgetKbps = 0; remoteCapacityKbps = 0; remoteReachable = null;
+  probeAllServers();
+  clearTimeout(tunnelSwitchTimer);
+  tunnelSwitchTimer = setTimeout(() => {
+    stopPublicTunnel();
+    if (config.outputMode === 'tunnel') startPublicTunnel(); else { tunnelError = ''; tunnelState = 'idle'; }
+  }, 600);
+  clearTimeout(outputSwitchTimer);
+  outputSwitchTimer = setTimeout(syncRtspPush, 250);
+}
+
+// Проверка ссылки глазами зрителя (src/viewer-check.js): публичная ссылка, если
+// она есть, иначе локальный плейлист.
+async function checkViewerLink() {
+  const publicBase = config.outputMode === 'tunnel' && tunnelUrl && tunnelServes !== false ? tunnelUrl : '';
+  const hlsUrl = publicBase ? `${publicBase}/stream/live.m3u8` : `http://127.0.0.1:${PORT}/stream/live.m3u8`;
+  const quest = describeDelivery({ config, tunnelUrl, tunnelServes }).quest;
+  const result = await checkLink({ hlsUrl, publicBase, external: снаружиОткрывается, mainUrl: publicAddress(), questUrl: quest.url });
+  return { ...result, url: hlsUrl, scope: publicBase ? 'public' : 'local', checkedAt: Date.now() };
+}
+
+// Самопроверка парсеров аниме-сайтов (src/parser-selfcheck.js), в фоне.
+let parsersState = {};
+async function runParsersCheck() {
+  parsersState = await animeSelfCheck();
+  const bad = Object.entries(parsersState).filter(([, v]) => v.ok === false);
+  // По одной записи на парсер: что именно проверено и чем кончилось.
+  const имена = { kodik: ['Kodik', 'VRC-ANI-002'], animelib: ['AnimeLib', 'VRC-ANI-001'] };
+  for (const [ключ, состояние] of Object.entries(parsersState)) {
+    const [имя, код] = имена[ключ] || [ключ, 'VRC-ANI-003'];
+    if (состояние?.ok === false) logEvent('warn', 'парсер', 'PARSER_CHANGED', `${имя}: самопроверка не прошла — ${состояние.error || 'ответ изменился'}; добавление серий может не работать до обновления программы`, код);
+    else if (состояние?.ok === null) logEvent('info', 'парсер', 'PARSER_SKIPPED', `${имя}: самопроверка не выполнена — ${состояние.error || 'нет данных'}`);
+    else logEvent('debug', 'парсер', 'PARSER_OK', `${имя}: самопроверка прошла`);
+  }
+  if (!bad.length) logEvent('info', 'парсер', 'PARSER_OK', 'Аниме-сайты отвечают как ожидалось (самопроверка)');
 }
 
 // Безымянный сервер раньше подписывался собственным адресом — и в списке
@@ -1663,14 +2207,18 @@ function editServer(id, body) {
     else if (!next.channel || next.channel === 'live') next.channel = randomChannel();
   }
   saveConfig({ servers: savedServers().map(item => item.id === next.id ? next : item) });
+  if (server.host !== next.host) {
+    routeRevision++;
+    delete serverReach[next.id];
+    probeAllServers();
+  }
   if (config.outputMode === 'remote' && config.activeServerId === next.id) {
     // Сбрасываем и старую пометку об отказе канала: после смены адреса или
     // режима ссылки подключаемся заново с чистого листа, без залежавшегося
     // «сервер настроен по-старому».
-    remoteReachable = null; remoteChannelRejected = false;
-    probeAllServers();
-    stopRtspPush();
-    if (relayProcess) startRtspPush();
+    if (server.host !== next.host) remoteReachable = null;
+    remoteChannelRejected = false;
+    if (relayProcess) syncRtspPush();
   }
   log(`Сервер «${next.name}»: адрес ${next.host}`);
   return next;
@@ -1680,29 +2228,6 @@ function editServer(id, body) {
 // уместен: при установке сервер выдал ключ публикации, он лежит у него в
 // /opt/vrcast-relay/publish.key — этим ключом хозяин делится с друзьями, и
 // каждый из них вещает через ту же машину, ничего на ней не трогая.
-// Серверы с привязанного телефона: добавляем недостающие и обновляем ключ у известных.
-// Активный сервер и режим эфира не трогаем — это решает человек на ПК.
-function importServers(list) {
-  let added = 0, updated = 0;
-  const known = [...savedServers()];
-  for (const raw of (Array.isArray(list) ? list : []).slice(0, 20)) {
-    const host = String(raw?.host || '').trim();
-    const key = String(raw?.publishKey || raw?.key || '').trim();
-    if (!host || !АДРЕС_СЕРВЕРА.test(host) || !key) continue;
-    const port = портСервера(raw.rtspPort, SERVER_RTSP_PORT);
-    const existing = known.find(item => item.host === host && (Number(item.rtspPort) || SERVER_RTSP_PORT) === port);
-    if (existing) {
-      if (existing.publishKey !== key) { existing.publishKey = key; updated++; }
-      continue;
-    }
-    known.push({ id: crypto.randomUUID(), name: String(raw.name || '').trim().slice(0, 60) || randomServerName(), host, sshPort: 22, user: 'root', hostKey: '',
-      channel: 'live', publicIp: host, rtspPort: port, hlsPort: 0, publishKey: key, permanentLink: true, addedAt: new Date().toISOString() });
-    added++;
-  }
-  if (added || updated) { saveConfig({ servers: known.slice(0, 20) }); log(`Серверы с устройства: добавлено ${added}, обновлено ${updated}`); }
-  return { added, updated };
-}
-
 async function attachServer(body) {
   const адрес = String(body.host || '').trim().replace(/^\w+:\/\//, '').split(/[/:]/)[0];
   const ключ = String(body.key || '').trim();
@@ -1715,8 +2240,10 @@ async function attachServer(body) {
   const канал = String(body.channel || 'live').replace(/[^a-z0-9_-]/gi, '') || 'live';
   // Проверяем, что там вообще кто-то отвечает: адрес с опечаткой не должен
   // молча ложиться в список и всплывать только при запуске эфира.
-  const отвечает = await probeServer(адрес, порт);
-  if (!отвечает) throw new Error(`${адрес}:${порт} не отвечает. Проверьте адрес или настройте сервер заново.`);
+  const revision = routeRevision;
+  const route = await probeRoutes(путиПотока(), адресСервера(адрес, порт), bind => probeRtspServer(адрес, порт, bind));
+  if (revision !== routeRevision) throw new Error('Сеть изменилась во время проверки. Повторите подключение.');
+  if (!route.ok) throw new Error(`${адрес}:${порт} не отвечает на RTSP. Проверьте адрес и порт сервера.`);
   const прежний = savedServers().find(item => item.host === адрес);
   const entry = {
     id: прежний?.id || crypto.randomUUID(),
@@ -1726,9 +2253,7 @@ async function attachServer(body) {
     permanentLink: прежний?.permanentLink ?? true,
     addedAt: прежний?.addedAt || new Date().toISOString(),
   };
-  saveConfig({ servers: [...savedServers().filter(item => item.id !== entry.id), entry].slice(0, 20), activeServerId: entry.id });
-  stopRtspPush();
-  if (relayProcess && config.outputMode === 'remote') startRtspPush();
+  сохранитьСервер(entry, route.address);
   log(`Сервер подключён: ${entry.name} · ${entry.host}`);
   return entry;
 }
@@ -1743,6 +2268,7 @@ async function deployServer(body) {
   if (!АДРЕС_СЕРВЕРА.test(hostName)) throw new Error('Адрес сервера: только буквы, цифры, точки и дефис.');
   if (!password) throw new Error('Укажите пароль root.');
   const existing = savedServers().find(item => item.host === hostName);
+  if (!existing && savedServers().length >= 20) throw new Error('Сохранено 20 серверов. Удалите ненужный перед добавлением.');
   const server = { host: hostName, sshPort: портСервера(sshPortRaw, existing?.sshPort || 22),
     user: String(body.user || existing?.user || 'root').trim() || 'root', hostKey: existing?.hostKey || '' };
   const rtspPort = портСервера(body.rtspPort, Number(existing?.rtspPort) || SERVER_RTSP_PORT);
@@ -1760,10 +2286,7 @@ async function deployServer(body) {
     permanentLink: existing?.permanentLink ?? true,
     addedAt: existing?.addedAt || new Date().toISOString(),
   };
-  const servers = savedServers().filter(item => item.id !== entry.id);
-  saveConfig({ servers: [...servers, entry].slice(0, 20), activeServerId: entry.id });
-  stopRtspPush();
-  if (relayProcess && config.outputMode === 'remote') startRtspPush();
+  сохранитьСервер(entry);
   log(`Свой сервер готов: rtspt://${entry.host}:${entry.rtspPort}/live`);
   return entry;
 }
@@ -1773,6 +2296,7 @@ async function removeServer(id, password = '') {
   if (!server) throw new Error('Сервер не найден.');
   let cleaned = false, reason = '';
   if (password && tools.plink) {
+    if (!server.hostKey) server.hostKey = await sshDiscoverHostKey(server);
     try { await sshRun(server, password, `VRCAST_PORT_ARG=${server.rtspPort || SERVER_RTSP_PORT}\n${REMOVE_SCRIPT}`, 90000); cleaned = true; }
     catch (error) { reason = error.message; }
   }
@@ -1780,6 +2304,10 @@ async function removeServer(id, password = '') {
   const nextActive = config.activeServerId === server.id ? (servers[0]?.id || '') : config.activeServerId;
   const nextMode = !servers.length && config.outputMode === 'remote' ? 'local' : config.outputMode;
   saveConfig({ servers, activeServerId: nextActive, outputMode: nextMode });
+  routeRevision++;
+  delete serverReach[server.id];
+  if (config.outputMode === 'remote') remoteReachable = serverReach[nextActive] ?? null;
+  probeAllServers();
   // Рвём только то, что поменялось: удаление запасного сервера не должно
   // обрывать зрителей локального канала и активного сервера.
   syncRtspPush();
@@ -1788,13 +2316,25 @@ async function removeServer(id, password = '') {
   return { cleaned, reason };
 }
 
+function сохранитьСервер(entry, address) {
+  const others = savedServers().filter(item => item.id !== entry.id);
+  if (others.length >= 20) throw new Error('Сохранено 20 серверов. Удалите ненужный перед добавлением.');
+  saveConfig({ servers: [...others, entry], activeServerId: entry.id });
+  routeRevision++;
+  if (address !== undefined) serverRoutes.set(`${entry.host}:${entry.rtspPort}`, { address, next: address });
+  remoteReachable = null;
+  remoteChannelRejected = false;
+  probeAllServers();
+  if (relayProcess && config.outputMode === 'remote') syncRtspPush();
+}
+
 function savedServers() {
   return Array.isArray(config.servers) ? config.servers : [];
 }
 
 // Свои серверы плюс серверы подключённых устройств (те не сохраняются).
 function allServers() {
-  return [...savedServers(), ...groupServers];
+  return savedServers();
 }
 
 function activeServer() {
@@ -1822,8 +2362,7 @@ function setServerLinkMode(id, { permanent, regenerate = false } = {}) {
   saveConfig({ servers: savedServers().map(item => item.id === next.id ? next : item) });
   if (config.outputMode === 'remote' && config.activeServerId === next.id) {
     remoteReachable = null; remoteChannelRejected = false;
-    stopRtspPush();
-    if (relayProcess) startRtspPush();
+    if (relayProcess) syncRtspPush();
   }
   log(`Сервер «${next.name}»: ссылка ${next.permanentLink === false ? 'временная' : 'постоянная'}`);
   return next;
@@ -1845,7 +2384,6 @@ function isPrivateIp(ip) {
   // 198.18.0.0/15 — служебный диапазон; его занимают VPN-туннели (Clash/mihomo,
   // Koala Clash). Иначе адрес туннеля выдавался друзьям как «белый IP».
   if (a === 198 && (b === 18 || b === 19)) return true;
-  if (a === 198 && (b === 18 || b === 19)) return true; // тестовый диапазон / VPN
   if (a >= 224) return true; // multicast и зарезервированное
   return false;
 }
@@ -1854,12 +2392,16 @@ function isPrivateIp(ip) {
 // берём домашний адрес (192.168/10), а не виртуальные адаптеры WSL/Hyper-V.
 // Белый IP (задан вручную или реальный публичный на карте) даёт ссылку через
 // интернет — она нужна не всем, поэтому появляется только когда есть.
+function directAccess(settings) {
+  return settings.directAccess === true || Boolean(settings.whiteIp);
+}
 function directLinks() {
+  if (!directAccess(config)) return { local: '', white: '' };
   const ips = [...new Set(getLanAddresses())].filter(ip => /^[a-z0-9.:-]+$/i.test(ip));
   const ручной = String(config.whiteIp || '').trim();
   const локальные = ips.filter(ip => isPrivateIp(ip) && ip !== ручной);
   const домашний = локальные.find(ip => /^(192\.168\.|10\.)/.test(ip)) || локальные[0] || '';
-  const белыйIp = ручной || ips.find(ip => !isPrivateIp(ip)) || '';
+  const белыйIp = ручной;
   return {
     local: домашний ? `rtspt://${домашний}:${RTSP_PORT}/live` : '',
     white: белыйIp ? `rtspt://${белыйIp}:${RTSP_PORT}/live` : '',
@@ -1873,7 +2415,6 @@ function remoteRtspTarget() {
   const server = activeServer();
   if (!server?.host) return null;
   const port = Number(server.rtspPort) || SERVER_RTSP_PORT;
-  const hlsPort = Number(server.hlsPort) || 0;
   const channel = (server.channel || 'live').replace(/[^a-z0-9_-]/gi, '') || 'live';
   return { host: server.host, port, name: server.name, channel, playUrl: `rtspt://${server.host}:${port}/${channel}`,
     // Запасная ссылка: обычный HLS с того же сервера. Нужна там, где RTSP не
@@ -1919,42 +2460,6 @@ function requireReadyOutput() {
   if (!result.ready && !activeKind) throw Object.assign(new Error(result.message), { statusCode: 425, code: 'OUTPUT_NOT_READY' });
 }
 
-function unityBaseAddress() {
-  if (config.outputMode === 'tunnel' && tunnelUrl && tunnelProvider === 'Cloudflare') return tunnelUrl;
-  return `http://127.0.0.1:${PORT}`;
-}
-
-function unityQueueSignature(item) {
-  const payload = {
-    item: item ? { id: item.id, sourceUrl: item.sourceUrl, duration: item.duration } : null,
-    quality: config.mediaQuality || '720p', fps: Number(config.mediaFps) === 60 ? 60 : 30,
-    volume: Number(config.mediaVolume) || 0, speed: Number(config.playbackSpeed) || 1,
-  };
-  return crypto.createHash('sha256').update(JSON.stringify(payload)).digest('hex').slice(0, 16);
-}
-
-function unityCompatibility() {
-  const selectedItem = queue.find(item => item.id === unityBuild.itemId) || queue.find(item => item.id === currentId) || queue[0];
-  const signature = unityQueueSignature(selectedItem);
-  const queueReady = Boolean(selectedItem) && unityBuild.state === 'ready' && unityBuild.itemId === selectedItem.id
-    && unityBuild.signature === signature && existsSync(UNITY_QUEUE_FILE);
-  const captureReady = unityCapture.state === 'ready' && existsSync(UNITY_CAPTURE_FILE);
-  const unityPublic = config.outputMode === 'tunnel' && tunnelProvider === 'Cloudflare' && Boolean(tunnelUrl);
-  const selected = captureReady && activeKind === 'screen' ? 'capture' : 'queue';
-  const ready = selected === 'capture' ? captureReady : queueReady;
-  const path = selected === 'capture' ? '/media/unity-capture.mp4' : '/media/unity-queue.mp4';
-  let reason = selected === 'capture'
-    ? (unityCapture.state === 'recording' ? 'Идёт запись. Остановите её, чтобы Unity получил завершённый MP4.' : 'Сначала запишите и завершите клип захвата.')
-    : unityBuild.state === 'building' ? unityBuild.message : queue.length ? 'Выберите трек и подготовьте его для Unity.' : 'Добавьте видео в очередь.';
-  if (ready) reason = selected === 'capture' ? 'Готовый клип захвата. Это запись, не прямая трансляция.' : `Трек «${selectedItem.title}» готов для Unity.`;
-  return { available: ready, url: ready ? `${unityBaseAddress()}${path}` : '', reason,
-    selected, queue: { ...unityBuild, stale: unityBuild.state === 'ready' && unityBuild.signature !== signature,
-      available: queueReady, url: queueReady ? `${unityBaseAddress()}/media/unity-queue.mp4` : '', scope: unityPublic ? 'public' : 'local' },
-    capture: { ...unityCapture, elapsed: unityCaptureStartedAt ? (Date.now() - unityCaptureStartedAt) / 1000 : 0,
-      available: captureReady, url: captureReady ? `${unityBaseAddress()}/media/unity-capture.mp4` : '', scope: unityPublic ? 'public' : 'local' },
-    };
-}
-
 // ─── Автообновление ───────────────────────────────────────────────────────
 // Новая версия берётся из релизов на GitHub. Сам EXE заменить на ходу нельзя
 // (он занят), поэтому файл скачивается рядом, а подменяет его при выходе
@@ -1973,71 +2478,6 @@ function versionIsNewer(candidate, current) {
 }
 
 
-// Загрузка с докачкой. Оборванная связь на середине больше не означает
-// «качать заново»: недокачанный кусок остаётся на диске, и следующая попытка
-// просит у сервера продолжение с этого места. Пишем сразу в файл, а не
-// копим в памяти — иначе на десятках мегабайт программа раздувалась.
-async function downloadWithResume(url, target, onProgress, попыток = 4) {
-  let последняя = '';
-  for (let попытка = 1; попытка <= попыток; попытка++) {
-    let уже = 0;
-    try { уже = statSync(target).size; } catch {}
-    const headers = { 'User-Agent': 'VRCast-Bridge' };
-    if (уже > 0) headers.Range = `bytes=${уже}-`;
-    let файл = null;
-    try {
-      const ответ = await fetch(url, { headers, signal: AbortSignal.timeout(600000) });
-      // 206 — сервер отдаёт продолжение, 200 — не умеет и шлёт файл целиком.
-      // 416: на диске уже лежит весь файл (или больше), продолжать нечего —
-      // начинаем заново, иначе все попытки упираются в один и тот же отказ.
-      if (ответ.status === 416) { rmSync(target, { force: true }); continue; }
-      const продолжение = ответ.status === 206 && уже > 0;
-      if (!ответ.ok) throw new Error(`сервер ответил ${ответ.status}`);
-      if (!продолжение) уже = 0;
-      const остаток = Number(ответ.headers.get('content-length')) || 0;
-      const всего = продолжение ? уже + остаток : остаток;
-      файл = createWriteStream(target, продолжение ? { flags: 'a' } : { flags: 'w' });
-      // Постоянный обработчик: асинхронный ENOSPC/EIO после удачного write()
-      // иначе стал бы необработанным событием и уронил весь процесс.
-      let ошибкаЗаписи = null;
-      файл.on('error', error => { ошибкаЗаписи = error; });
-      let принято = уже;
-      let последнийПроцент = -1;
-      for await (const кусок of ответ.body) {
-        // Ждём и ошибку тоже: на переполненном диске drain не придёт никогда,
-        // и загрузка висела бы вечно.
-        if (ошибкаЗаписи) throw ошибкаЗаписи;
-        // Одноразовый обработчик ошибки снимается, как только пришёл drain:
-        // раньше на каждое ожидание вешался новый, и за большой файл их
-        // набирались сотни на одном потоке.
-        if (!файл.write(кусок)) await new Promise((ok, bad) => {
-          const сбой = error => { файл.off('drain', готово); bad(error); };
-          const готово = () => { файл.off('error', сбой); ok(); };
-          файл.once('drain', готово);
-          файл.once('error', сбой);
-        });
-        принято += кусок.length;
-        const процент = всего ? Math.round(принято / всего * 100) : 0;
-        if (процент !== последнийПроцент) { последнийПроцент = процент; onProgress?.(принято, всего); }
-      }
-      await new Promise((resolvePromise, reject) => файл.end(error => error ? reject(error) : resolvePromise()));
-      if (ошибкаЗаписи) throw ошибкаЗаписи;
-      if (всего && принято < всего) throw new Error('связь оборвалась');
-      return;
-    } catch (ошибка) {
-      последняя = ошибка.message;
-      if (попытка < попыток) {
-        logDetail(`Загрузка ${url.slice(0, 80)}: ${последняя}, продолжу с места обрыва (попытка ${попытка + 1})`);
-        await new Promise(r => setTimeout(r, 1500 * попытка));
-      }
-    } finally {
-      // При сбое поток закрываем сами и ждём, пока отпустит файл: иначе
-      // следующая попытка докачки шла бы поверх ещё открытого дескриптора.
-      if (файл && !файл.closed) await new Promise(ok => { файл.once('close', ok); файл.destroy(); });
-    }
-  }
-  throw new Error(последняя || 'не удалось скачать');
-}
 
 // Докачка недостающих компонентов. Идёт в фоне и по одному, чтобы не забивать
 // канал: программа тем временем уже открыта и показывает, чего ждёт.
@@ -2047,25 +2487,14 @@ async function downloadTool(name) {
   mkdirSync(TOOL_DIR, { recursive: true });
   toolDownloads = { ...toolDownloads, [name]: { state: 'work', percent: 0, label: source.label } };
   try {
-    let url = source.url;
-    if (source.github) {
-      // tag задаёт конкретный релиз (у BtbN сборки лежат в катящемся теге
-      // «latest»); без него берём тот, что помечен последним.
-      const relApi = source.tag
-        ? `https://api.github.com/repos/${source.github}/releases/tags/${source.tag}`
-        : `https://api.github.com/repos/${source.github}/releases/latest`;
-      const release = await fetch(relApi,
-        { headers: { 'User-Agent': 'VRCast-Bridge' }, signal: AbortSignal.timeout(20000) }).then(r => r.json());
-      url = (release.assets || []).find(item => source.asset.test(item.name))?.browser_download_url;
-      if (!url) throw new Error('нет подходящего файла в релизе');
-    }
+    const { url, digest } = await githubToolAsset(source.url);
     log(`Догружаю компонент: ${source.label}`);
     const temporary = join(TOOL_DIR, `${name}.part`);
     await downloadWithResume(url, temporary, (received, total) => {
       toolDownloads = { ...toolDownloads, [name]: { state: 'work',
         percent: total ? Math.round(received / total * 100) : 0, label: source.label,
         doneMb: Math.round(received / 1048576), totalMb: Math.round(total / 1048576) } };
-    });
+    }, { digest });
     if (source.unpack) {
       // В Windows есть встроенный tar, он же распаковывает zip — свои
       // распаковщики и лишние зависимости для этого не нужны.
@@ -2106,16 +2535,25 @@ function findFile(directory, name) {
   return null;
 }
 
-async function refreshToolsAsync() {
-  const проба = async (name, args) => (await spawnCollect(name, args, 5000).catch(() => null))?.status === 0;
-  tools.ffmpeg = await проба('ffmpeg', ['-version']);
+async function probeFfmpegFeatures() {
   // Фильтры zmq есть не в каждой сборке FFmpeg (в «essentials» их нет). Без них
   // трек с zmq в графе не стартовал бы вовсе — тогда горячих команд нет, и
   // скорость с громкостью применяются перезапуском трека с той же позиции.
-  if (tools.ffmpeg) ffmpegHasZmq = /\bazmq\b/.test((await spawnCollect('ffmpeg', ['-hide_banner', '-filters'], 5000).catch(() => null))?.stdout || '');
+  if (tools.ffmpeg) {
+    const probe = args => spawnCollect('ffmpeg', ['-hide_banner', ...args], 5000).then(r => r.stdout || '').catch(() => '');
+    const [filters, noise] = await Promise.all([probe(['-filters']), probe(['-h', 'bsf=noise'])]);
+    ffmpegHasZmq = /\bazmq\b/.test(filters);
+    ffmpegCanDropPriming = /-drop\s+<string>/.test(noise);
+  }
+}
+
+async function refreshToolsAsync() {
+  const проба = async (name, args) => (await spawnCollect(name, args, 5000).catch(() => null))?.status === 0;
+  tools.ffmpeg = await проба('ffmpeg', ['-version']);
+  await probeFfmpegFeatures();
   // ytdlpPath() в конце возвращает 'yt-dlp' — оно всегда истинно, поэтому
   // проверяем именно наличие файла, а не путь.
-  tools.ytdlp = existsSync(YTDLP_UPDATED) || Boolean(toolPath(exe('yt-dlp')));
+  tools.ytdlp = Boolean(toolPath(exe('yt-dlp')));
   tools.cloudflared = Boolean(CLOUDFLARED());
   tools.mediamtx = Boolean(MEDIAMTX());
   tools.plink = Boolean(PLINK());
@@ -2126,17 +2564,6 @@ async function refreshToolsAsync() {
     encoder = pickEncoder(config.encoderMode);
     if (encoder !== прежний) log(`Кодировщик: ${encoder.label}`);
   }
-}
-
-function refreshTools() {
-  // ffmpeg зовут по имени из десятка мест — проще добавить свою папку в PATH,
-  // чем тащить путь через все вызовы.
-  addToolDirToPath();
-  tools.ffmpeg = toolAvailable('ffmpeg', ['-version']);
-  tools.ytdlp = toolAvailable(ytdlpPath());
-  tools.cloudflared = Boolean(CLOUDFLARED()) && toolAvailable(CLOUDFLARED());
-  tools.mediamtx = Boolean(MEDIAMTX());
-  tools.plink = Boolean(PLINK());
 }
 
 // Если утилита лежит рядом с программой (папка tools возле EXE) — берём её
@@ -2208,7 +2635,7 @@ async function checkForUpdate() {
     // нажал «Обновить», — выглядело криво. Теперь запоминаем ссылку, а качаем
     // и ставим по кнопке (см. startUpdateInstall).
     updateState = { ...updateState, available: true, version, notes: String(release.body || '').slice(0, 400),
-      assetUrl: asset.browser_download_url, assetSize: Number(asset.size) || 0 };
+      assetUrl: asset.browser_download_url, assetDigest: asset.digest, assetSize: Number(asset.size) || 0 };
     log(`Доступна новая версия ${version} — нажмите «Обновить», чтобы скачать и поставить`);
   } catch (error) {
     updateState = { ...updateState, checked: true, error: error.message };
@@ -2233,7 +2660,7 @@ async function downloadUpdate(url, expectedSize) {
     await downloadWithResume(url, temporary, (принято, всего) => {
       updateState = { ...updateState, percent: всего ? Math.round(принято / всего * 100) : 0,
         doneMb: Math.round(принято / 1048576), totalMb: Math.round((всего || expectedSize || 0) / 1048576) };
-    });
+    }, { digest: updateState.assetDigest });
     if (expectedSize && statSync(temporary).size !== expectedSize) {
       rmSync(temporary, { force: true });
       throw new Error('файл скачался не полностью');
@@ -2266,7 +2693,7 @@ const ОТПЕЧАТОК = 'D1362EF2063676955579167816AC5856633D3A94';
 const ДОПУСТИМО = new Set(['Valid', 'NotTrusted', 'UnknownError']);
 
 async function проверитьПодпись(файл) {
-  const скрипт = `(Get-AuthenticodeSignature -LiteralPath '${файл.replace(/'/g, "''")}') | `
+  const скрипт = '(Get-AuthenticodeSignature -LiteralPath $env:VRCAST_VERIFY_PATH) | '
     + 'ForEach-Object { $_.Status.ToString() + [char]124 + $_.SignerCertificate.Thumbprint }';
   // Powershell запускаем с чистым PSModulePath: у собранной программы он в
   // унаследованном окружении бывал пустым/битым, и модуль Microsoft.PowerShell
@@ -2274,7 +2701,7 @@ async function проверитьПодпись(файл) {
   // в модуле, но не может загрузиться», подпись «не проверялась», обновление
   // срывалось. Системный путь к модулям всегда рабочий.
   const модули = `${process.env.SystemRoot || 'C:\\Windows'}\\System32\\WindowsPowerShell\\v1.0\\Modules`;
-  const опции = { env: { ...process.env, PSModulePath: модули } };
+  const опции = { env: { ...process.env, PSModulePath: модули, VRCAST_VERIFY_PATH: файл } };
   // Свежескачанный 50-МБ exe Windows Defender сразу берёт на проверку и держит
   // файл открытым — Get-AuthenticodeSignature в этот момент не может его
   // прочитать и молча отдаёт пустоту («не удалось проверить»), из-за чего
@@ -2297,63 +2724,6 @@ async function проверитьПодпись(файл) {
   return { ok: true, причина: состояние };
 }
 
-// Сценарий подмены: ждёт закрытия программы, ставит новый файл и запускает его.
-function applyUpdate() {
-  const target = process.env.VRCAST_EXE;
-  if (!target) throw new Error('Обновление доступно только в собранной программе.');
-  if (!updateState.ready || !existsSync(UPDATE_FILE)) throw new Error('Обновление ещё не скачано.');
-  const script = join(UPDATE_DIR, 'apply-update.cmd');
-  const logFile = join(UPDATE_DIR, 'apply-update.log');
-  const имя = basename(target);
-  // В .cmd знак % раскрывается даже внутри кавычек: папка «100% Games»
-  // превращалась в мусор, и обновление не ставилось. Удвоенный %% — буквальный.
-  const вКоманду = путь => String(путь).replace(/%/g, '%%');
-  // Раньше скрипт ЖДАЛ, пока «VRCast Bridge.exe» закроется сам. Но при обновлении
-  // сервер (node) завершался, а окно-оболочка оставалось открытым — скрипт ждал
-  // его вечно и подмена не происходила («кнопка зависает»). А если оболочка
-  // всё же закрывалась, exe ещё был занят долю секунды, copy без повтора молча
-  // падал — программа перезапускалась старой («не обновилось»). Теперь: сами
-  // закрываем оболочку, копируем с повтором, пока файл не освободится, и всё
-  // пишем в лог — чтобы неудача больше не была немой.
-  // Файл пишется в UTF-8 без BOM, а cmd читает его в OEM-кодировке: путь с
-  // кириллицей («Документы») превращался в мусор, и copy не находил файлы.
-  // chcp 65001 переключает разбор на UTF-8; первая строка остаётся ASCII.
-  writeFileSync(script, [
-    '@echo off',
-    'chcp 65001 >nul',
-    'setlocal EnableExtensions',
-    `set "LOG=${вКоманду(logFile)}"`,
-    '> "%LOG%" echo [%date% %time%] запуск установки',
-    'timeout /t 1 /nobreak >nul',
-    `taskkill /f /im "${вКоманду(имя)}" >nul 2>&1`,
-    '>> "%LOG%" echo закрыл оболочку (код %errorlevel%)',
-    'set /a n=0',
-    ':copy',
-    'timeout /t 1 /nobreak >nul',
-    `copy /y "${вКоманду(UPDATE_FILE)}" "${вКоманду(target)}" >nul 2>&1`,
-    'if not errorlevel 1 goto done',
-    'set /a n+=1',
-    '>> "%LOG%" echo попытка %n%: файл занят, жду',
-    'if %n% lss 25 goto copy',
-    '>> "%LOG%" echo НЕ УДАЛОСЬ: файл так и не освободился',
-    'goto end',
-    ':done',
-    '>> "%LOG%" echo скопировано, запускаю новую версию',
-    `start "" "${вКоманду(target)}"`,
-    ':end',
-    `del "%~f0"`,
-    '',
-  ].join('\r\n'), 'utf8');
-  // Запускаем не как дочерний процесс, а через WMI: обычный spawn попадает в
-  // группу процессов приложения (она гасит всех при закрытии оболочки), и
-  // скрипт умирал ровно в момент подмены exe. Процесс от WmiPrvSE в группу не
-  // входит и переживает закрытие.
-  const командная = `cmd /c "${script}"`.replace(/'/g, "''");
-  const ps = `Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine='${командная}'} | Out-Null`;
-  spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps],
-    { windowsHide: true, stdio: 'ignore' }).unref();
-  log(`Устанавливаю версию ${updateState.version} и перезапускаюсь`);
-}
 
 // Скачать (если ещё не скачано) и поставить — по кнопке «Обновить». Скачивание
 // идёт в фоне, прогресс виден в статусе; когда файл готов и подпись сошлась,
@@ -2363,7 +2733,7 @@ async function startUpdateInstall() {
   if (!process.env.VRCAST_EXE) throw new Error('Обновление доступно только в собранной программе.');
   if (!updateState.available) throw new Error('Обновлений нет.');
   installingUpdate = true;
-  updateState = { ...updateState, installing: true, error: '' };
+  updateState = { ...updateState, installing: true, swapReady: false, error: '' };
   try {
     if (!updateState.ready) {
       if (!updateState.assetUrl) throw new Error('Ссылка на обновление потерялась — проверьте обновления заново.');
@@ -2371,22 +2741,39 @@ async function startUpdateInstall() {
     }
     if (!updateState.ready) { installingUpdate = false; updateState = { ...updateState, installing: false }; return; }
     // Подменяет файл сама оболочка (vrcast://apply-update): окно увидит
-    // swapReady и отдаст ей команду. Скрипт через WMI — только запасной путь
-    // (/api/update/apply-script), если оболочка за 20 секунд не справилась.
+    // swapReady и отдаст команду. Замену с проверкой и откатом выполняет только лаунчер.
     updateState = { ...updateState, swapReady: true };
     log(`Обновление ${updateState.version} проверено — передаю установку оболочке`);
   } catch (error) {
     installingUpdate = false;
-    updateState = { ...updateState, installing: false, error: error.message };
+    updateState = { ...updateState, installing: false, swapReady: false, error: error.message };
     log(`Установка обновления: ${error.message}`);
   }
 }
 
+// delivery.tunnel: что с публичной ссылкой и почему она менялась, простыми словами.
+function статусСторожа() {
+  const снимок = волчок.snapshot();
+  // Ссылки нет совсем: все сервисы упали — это «не получилось», а не «восстанавливаю».
+  if (!tunnelUrl && tunnelState === 'error') { снимок.state = 'failed'; снимок.lastError = снимок.lastError || tunnelError; }
+  else if (!tunnelUrl && снимок.state === 'ok') снимок.state = 'checking';
+  // Общую причину доставки (src/delivery.js) заменяем, только пока ссылка восстанавливается или не открывается.
+  return { tunnel: снимок, tunnelEvents: событияСторожа.slice(-6),
+    ...(снимок.state !== 'ok' && снимок.state !== 'checking' && снимок.friendsReason ? { friendsReason: снимок.friendsReason } : {}) };
+}
+
 function status(withLogs = true) {
+  const карты = картыДляСтатуса();
+  const target = remoteRtspTarget();
+  const bound = target ? serverRoutes.get(`${target.host}:${target.port}`)?.address : активнаяЗапись()?.bind;
   const speed = Number(config.playbackSpeed) || 1;
   const runningElapsed = currentStartedAt ? Math.max(0, (Date.now() - currentStartedAt) / 1000) * speed : 0;
   const elapsed = queuePaused ? pausedPosition : sourcePosition + runningElapsed;
-  const desiredProfile = streamProfile(activeKind || 'queue');
+  // Сравниваем с форматом общего канала, как при запуске релея. У отдельного
+  // источника может быть 30 кадров при уже работающем канале 60 кадров/с.
+  const desiredProfile = профильКанала();
+  const targetBitrateKbps = bitrateKbps(relayProfile || desiredProfile);
+  const outputProfile = relayProfile && { ...relayProfile, bitrateKbps: activeProcess?.videoKbps || targetBitrateKbps };
   const deliveryReady = config.outputMode === 'tunnel' ? Boolean(tunnelUrl && tunnelServes === true)
     : config.outputMode === 'remote' ? Boolean(remoteReachable === true && remoteChannelLive) : Boolean(channelLive);
   const deliveryPhase = deliveryReady ? 'ready'
@@ -2395,13 +2782,11 @@ function status(withLogs = true) {
   return {
     appVersion: APP_VERSION,
     port: PORT,
-    phoneSource, tools, toolDownloads, disk: { freeMb: freeDiskMb, totalMb: totalDiskMb, low: freeDiskMb !== null && freeDiskMb < 3000 }, running: Boolean(activeKind), activeKind, currentId, queue: queue.map(hideMemberSource), templates: templateSummaries(), currentTemplate: currentTemplateState(), queueSaved: queueSaved(),
+    tools, toolDownloads, disk: { freeMb: freeDiskMb, totalMb: totalDiskMb, low: freeDiskMb !== null && freeDiskMb < 3000 }, running: Boolean(activeKind), activeKind, currentId, queue, collections: collectionsBrief(),
     progress: currentId ? { elapsed: currentDuration ? Math.min(elapsed, currentDuration) : elapsed, duration: currentDuration, buffered: скачаноДляСтатуса(currentId) } : null,
-    playback: { paused: queuePaused, busy: playbackBusy, buffering: Boolean(currentId && mediaCacheJobs.has(currentId)), revision: playbackRevision,
+    playback: { paused: queuePaused, busy: playbackBusy, buffering: Boolean(playbackBusy && currentId && mediaCacheJobs.has(currentId)), revision: playbackRevision,
       speed, loopMode: config.loopMode || 'once', canSeek: activeKind === 'queue' && Boolean(currentDuration) },
-    cache: { ready: cachedReadyCount(), total: queue.length, downloading: [...mediaCacheJobs.keys()],
-      // Какие ролики уже скачаны — очередь помечает их «Готово».
-      readyIds: queue.filter(item => !item.local && готовыеВКеше.has(cacheKey(item)) && !mediaCacheJobs.has(item.id)).map(item => item.id),
+    cache: { ...cacheReadiness(), total: queue.length, downloading: [...mediaCacheJobs.keys()],
       root: config.cacheRoot || '', path: mediaCacheDir(), drives: storageInfo.drives, sizeMb: storageInfo.sizeMb,
       limitGb: Number(config.cacheLimitGb) || 0 },
     audio: { levelDb: audioLevelDb, silent: audioLevelDb < -70,
@@ -2410,7 +2795,8 @@ function status(withLogs = true) {
         : config.audioMode === 'device' ? 'capturing' : 'initializing',
       requestedPid: config.audioMode === 'process' ? config.audioProcessId : '', helperRunning: Boolean(activeAuxProcess),
       localMuted: Boolean(config.audioMode === 'process' && config.muteLocalApp) },
-    performance: { encoder: encoder.label, hardware: encoder.hardware, continuousQueue: true, outputProfile: relayProfile,
+    performance: { encoder: encoder.label, hardware: encoder.hardware, continuousQueue: true, outputProfile,
+      targetBitrateKbps, bitrateLimited: targetBitrateKbps < Number(config.videoBitrate),
       desiredProfile, pendingProfile: Boolean(activeKind && relayProfile && !sameProfile(relayProfile, desiredProfile)),
       remoteBacklogSec: config.outputMode === 'remote' && activeKind ? Number(remoteBacklogSec.toFixed(1)) : 0,
       remoteCapacityKbps: config.outputMode === 'remote' ? remoteCapacityKbps || сохранённыйКанал() : 0,
@@ -2433,14 +2819,16 @@ function status(withLogs = true) {
       events: streamEvents.slice(-12) },
     stream: { ready: hlsHealth.ready, segmentCount: hlsHealth.segmentCount,
       state: !relayProcess ? 'offline' : hlsHealth.ready ? 'ready' : hlsHealth.segmentAge !== null && hlsHealth.segmentAge >= 4 ? 'stalled' : 'starting' },
-    compatibility: { unity: unityCompatibility() },
-    network: { vpn: vpnInterface, route: vpnRoute, adapters: картыСИнтернетом(), chosen: выбраннаяКарта() },
+    network: { vpn: vpnInterface, route: vpnRoute, adapters: картыСИнтернетом(карты), chosen: выбраннаяКарта(карты), bound: bound || '' },
     delivery: { mode: config.outputMode, phase: deliveryPhase, ready: deliveryReady,
-      error: config.outputMode === 'tunnel' ? tunnelError : config.outputMode === 'remote' && remoteReachable === false ? 'Сервер не отвечает.' : '' },
+      error: config.outputMode === 'tunnel' ? tunnelError : config.outputMode === 'remote' && remoteReachable === false ? 'Сервер не отвечает.' : '',
+      ...describeDelivery({ config, decision: autoDecision(), tunnelUrl, tunnelServes, remoteLive: deliveryReady }),
+      ...(config.outputMode === 'tunnel' ? статусСторожа() : {}) },
+    parsers: { ...parsersState, message: parsersMessage(parsersState.kodik ? parsersState : null) },
     // linkReady — единственный честный признак «ссылку уже можно вставлять».
     linkReady: deliveryReady,
     rtsp: { available: Boolean(mediaMtxProcess && rtspPushProcesses.has('local')), live: channelLive, url: rtspAddress(),
-      lanUrls: getLanAddresses().map(ip => `rtspt://${ip}:${RTSP_PORT}/live`),
+      lanUrls: directAccess(config) ? getLanAddresses().map(ip => `rtspt://${ip}:${RTSP_PORT}/live`) : [],
       direct: directLinks(), whiteIp: config.whiteIp || '',
       remote: config.outputMode === 'remote'
         ? { configured: Boolean(remoteRtspTarget()), live: remoteChannelLive, pushing: rtspPushProcesses.has('remote'), reachable: remoteReachable,
@@ -2456,14 +2844,12 @@ function status(withLogs = true) {
       servers: allServers().map(item => ({ id: item.id, name: item.name, host: item.host, owner: item.owner || '',
         rtspPort: item.rtspPort, addedAt: item.addedAt, reachable: serverReach[item.id] ?? null,
         permanentLink: item.permanentLink !== false, channel: item.channel || 'live', publishKey: undefined })) },
-    group: groupState(),
-    joined: joinGroup?.state() ?? null,
     playbackUrl: publicAddress(),
     webrtcUrl: mediaMtxProcess ? `http://127.0.0.1:${WEBRTC_PORT}/live/whep` : '',
     localPlaybackUrl: `http://127.0.0.1:${PORT}/stream/live.m3u8`,
     // Журнал (сотня строк) нужен только открытому окну журнала; опрос интерфейса
     // просит статус без него (?logs=0) — ответ на каждом тике заметно легче.
-    logs: withLogs ? logLines : undefined, logFolder: DATA_DIR, update: updateState,
+    logs: withLogs ? logLines : undefined, logFolder: LOG_DIR, update: updateState,
   };
 }
 
@@ -2481,8 +2867,15 @@ function обновитьГотовые() {
   try { готовыеВКеше = new Set(readdirSync(mediaCacheDir())); } catch { готовыеВКеше = new Set(); }
 }
 
-function cachedReadyCount() {
-  return queue.filter(item => item.local || (готовыеВКеше.has(cacheKey(item)) && !mediaCacheJobs.has(item.id))).length;
+function cacheReadiness() {
+  // Локальные файлы входят в счётчик, отметку «Скачано» ставим только ссылкам.
+  const readyIds = [];
+  let local = 0;
+  for (const item of queue) {
+    if (item.local) local++;
+    else if (!mediaCacheJobs.has(item.id) && готовыеВКеше.has(cacheKey(item))) readyIds.push(item.id);
+  }
+  return { ready: local + readyIds.length, readyIds };
 }
 
 // Адреса сетевых карт помним 15 секунд. networkInterfaces() на Windows —
@@ -2537,7 +2930,7 @@ async function inspectHlsHealth() {
   // состояние) — тогда прочитанное относится к старому каналу и выбрасывается.
   const снимок = hlsHealth;
   try {
-    const playlist = await readFile(join(HLS_DIR, 'live.m3u8'), 'utf8');
+    const playlist = await readFile(livePlaylist, 'utf8');
     const uris = playlist.split(/\r?\n/).filter(line => /^segment-\d+\.ts$/i.test(line.trim()));
     const latest = uris.at(-1) || '';
     if (!latest) throw new Error('нет сегментов');
@@ -2651,7 +3044,7 @@ function correctDrift() {
 
 function resetQualityTelemetry() {
   liveLatency = 0; maxLiveLatency = 0; freezeState = null; streamEvents = [];
-  driftCorrectedAt = 0; streamSessionStart = Date.now();
+  driftCorrectedAt = 0;
   qualityStats.freezes = 0; qualityStats.freezeSeconds = 0; qualityStats.driftCorrections = 0;
   qualityStats.slowSpells = 0; qualityStats.worstRatio = 1;
 }
@@ -2684,18 +3077,22 @@ function autoReduceQuality(state) {
   // Снижение живёт в памяти сеанса, а не в настройках. Раньше оно писалось в
   // config.json: один провал из-за проснувшегося антивируса — и выбранные
   // 1080p60 не возвращались никогда, пока человек сам не догадается.
-  const текущий = streamProfile(activeKind);
+  const текущий = sessionProfile(activeKind);
   let подпись = '';
-  if (текущий.fps > 30) { degrade = { ...degrade, fps: 30 }; подпись = '30 кадров'; }
+  if (!lightMode && !encoder.hardware) { lightMode = true; подпись = 'лёгкое кодирование'; }
+  else if (текущий.fps > 30) { degrade = { ...degrade, fps: 30 }; подпись = '30 кадров'; }
   else if (текущий.quality === '1080p') { degrade = { ...degrade, quality: '720p' }; подпись = '720p'; }
-  else if (!lightMode && !encoder.hardware) { lightMode = true; подпись = 'лёгкое кодирование'; }
   else if (текущий.quality === '720p') { degrade = { ...degrade, quality: '480p' }; подпись = '480p'; }
   if (!подпись) return;
 
   отставаний = 0;
   последнееСнижение = Date.now();
-  log(`Поток не успевает — снижаю нагрузку: ${подпись} (до конца эфира, настройки не меняются)`);
-  try { restartRelaySession(профильКанала()); } catch (error) { log(`Снижение качества: ${error.message}`); }
+  logEvent('warn', 'эфир', 'AIR_DEGRADE', `Поток не успевает — снижаю нагрузку: ${подпись} (до конца эфира, настройки не меняются) · кодировщик ${encoder.label}`, 'VRC-PWR-001');
+  try {
+    if (текущий.fps === профильКанала().fps && текущий.quality === профильКанала().quality && activeKind === 'queue' && activeProcess) {
+      transitionQueue('seek', queue[queueIndex]?.live ? 0 : currentSourcePosition());
+    } else restartRelaySession(профильКанала());
+  } catch (error) { log(`Снижение качества: ${error.message}`); }
 }
 
 // Раз в 30 с во время эфира — состояние всего тракта в подробный журнал. По
@@ -2719,7 +3116,7 @@ function снимокЭфира(state) {
   if (!activeKind || Date.now() - последнийСнимок < 30000) return;
   последнийСнимок = Date.now();
   queueMicrotask(() => { ключевыхКадров = 0; });
-  const p = streamProfile(activeKind), цп = загрузкаПроцессора();
+  const p = sessionProfile(activeKind), цп = загрузкаПроцессора();
   logDetail(`[состояние] ${activeKind}${queuePaused ? ' (пауза)' : ''} · ${p.quality}/${p.fps} ${bitrateKbps(p)} кбит/с · ${encoder.label}`
     + ` · сегмент ${Number(state.segmentAge || 0).toFixed(1)} с, темп ${Number(state.realtimeRatio || 0).toFixed(2)}`
     + ` · продюсер молчит ${((Date.now() - последниеДанныеПродюсера) / 1000).toFixed(1)} с · ключевых кадров ${ключевыхКадров}${encoder.family === 'amf' ? ` (IDR AMD ${amfIdr ? 'включены' : 'не поддерживаются этим FFmpeg'})` : ''} · релей ${relayProcess ? `очередь ${relayProcess.stdin?.writableLength || 0} Б` : 'нет'}`
@@ -2738,6 +3135,18 @@ let зависанийПодряд = 0, последнееЗависание = 0
 
 function watchStalledStream(state) {
   if (!activeKind || queuePaused) return;
+  // Пока идут пакеты заставки, свежесть HLS ничего не говорит о запуске
+  // следующего источника. Проверяем его отдельно тем же таймером.
+  const pending = activeKind === 'queue' && activeProcess;
+  if (pending?.waitingSince) {
+    if (!pending.startTimedOut && Date.now() - pending.waitingSince >= pending.startTimeoutMs) {
+      pending.startTimedOut = true;
+      logEvent('warn', 'эфир', 'AIR_STALL', 'Источник не выдал ни одного пакета с меткой времени за ' +
+        pending.startTimeoutMs / 1000 + ' с. Останавливаю зависший запуск.', 'VRC-FFM-011');
+      stopProducer(pending);
+    }
+    return;
+  }
   // Первые секунды после старта продюсера в плейлисте ещё старые сегменты:
   // журнал друга — «встал 581,7 с» через секунду после старта эфира и
   // перемотка трека в начало.
@@ -2748,11 +3157,10 @@ function watchStalledStream(state) {
   // возраст куска держится около секунды даже на слабой машине.
   if (возраст < 8 || Date.now() - последнийПерезапуск < 45000) return;
   последнийПерезапуск = Date.now();
-  log(`Поток встал (${возраст.toFixed(1)} с без новых кадров) — перезапускаю`);
   const молчит = (Date.now() - последниеДанныеПродюсера) / 1000;
-  logDetail(`[зависание] продюсер ${activeProcess ? 'жив' : 'нет'}, молчит ${молчит.toFixed(1)} с`
+  logEvent('warn', 'эфир', 'AIR_STALL', `Поток встал (${возраст.toFixed(1)} с без новых кадров) — перезапускаю · продюсер ${activeProcess ? 'жив' : 'нет'}, молчит ${молчит.toFixed(1)} с`
     + ` · ${безВидеокарты ? 'без видеокарты' : 'декодирование на видеокарте'} · релей ${relayProcess ? `жив, очередь ${relayProcess.stdin?.writableLength || 0} Б` : 'нет'} · `
-    + `пушеры ${[...rtspPushProcesses.keys()].join(', ') || 'нет'} · свой сервер ${remoteChannelLive ? 'принимает' : 'не принимает'} · кодировщик ${encoder.label} · ${activeKind}`);
+    + `пушеры ${[...rtspPushProcesses.keys()].join(', ') || 'нет'} · свой сервер ${remoteChannelLive ? 'принимает' : 'не принимает'} · кодировщик ${encoder.label} · ${activeKind}`, 'VRC-FFM-011');
   // Продюсер молчит раз за разом сразу после перезапуска на видеокарте — значит,
   // зависает её кодировщик (так было у друга с AMD: после каждого перезапуска
   // ни одного сегмента, и трек перезапускался по кругу каждые 45 с). До конца
@@ -2761,7 +3169,7 @@ function watchStalledStream(state) {
   последнееЗависание = Date.now();
   if (encoder.hardware && зависанийПодряд >= 2) {
     зависанийПодряд = 0;
-    log(`${encoder.label} перестаёт выдавать кадры раз за разом — до конца эфира декодирую и кодирую процессором`);
+    logEvent('warn', 'ffmpeg', 'ENC_FALLBACK_CPU', `${encoder.label} перестаёт выдавать кадры раз за разом — до конца эфира декодирую и кодирую процессором`, 'VRC-GPU-001');
     encoder = CPU_ENCODER; безВидеокарты = true;
     try { restartRelaySession(профильКанала()); } catch (error) { log(`Переход на процессор: ${error.message}`); }
     return;
@@ -2827,11 +3235,15 @@ function attachProcessLogs(child, label) {
       if (Date.now() - запущен < 3000 && /Invalid NAL unit size|Error splitting the input into NAL units|Decoding error: Invalid data|missing picture in access unit/i.test(text)) continue;
       были.add(text);
       // Раньше скрытые строки только считались, а надпись обещала их в файле.
-      if (показано < 3) { показано++; log(`${label}: ${text}`); } else { скрыто++; logDetail(`${label}: ${text}`); }
+      if (показано < 3) { показано++; logEvent('warn', компонентМетки(label), 'PROC_STDERR', `${label}: ${text}`, diagnoseFfmpeg(text)?.code || ''); }
+      else { скрыто++; logger.write('debug', компонентМетки(label), 'PROC_STDERR', `${label}: ${text}`); }
     }
   });
-  child.on('close', () => { if (скрыто) log(`${label}: и ещё ${скрыто} похожих строк — полностью в vrcast-errors.log`); });
-  child.on('error', error => log(`${label}: ${error.message}`));
+  child.on('close', () => { if (скрыто) logger.write('info', компонентМетки(label), 'PROC_STDERR_MORE', `${label}: и ещё ${скрыто} похожих строк — полностью в vrcast-debug.log`); });
+  child.on('error', error => logEvent('error', компонентМетки(label), 'PROC_SPAWN_ERROR', `${label}: ${error.message}`, diagnose(error.message)?.code || ''));
+}
+function компонентМетки(label) {
+  return /^(System audio|Window|Track)/i.test(label) ? 'захват' : /RTSP push/i.test(label) ? 'доставка' : 'ffmpeg';
 }
 
 // Насколько тише играет захватываемое приложение на этом компьютере.
@@ -2854,14 +3266,14 @@ function streamProfile(kind = activeKind) {
   // Бесплатный HTTP-туннель — резервный путь, а не CDN. Ограничиваем его
   // профилем, который реально проходит через такие каналы без постоянного
   // переполнения и пятнадцатисекундного хвоста.
-  // Быстрый канал (замер от ~7,7 Мбит/с: Cloudflare с выбранной картой даёт
+  // Быстрый канал (замер от ~11,6 Мбит/с: Cloudflare с выбранной картой даёт
   // 25–39, Serveo ~10) держит и 1080p/60 — там ограничение только мешает.
   if (config.outputMode === 'tunnel' && tunnelBudgetKbps < 4500) {
     if (profile.quality === '1080p') profile = { ...profile, quality: '720p' };
     if (profile.fps > 30) profile = { ...profile, fps: 30 };
     // Узкий канал: 720p на битрейте меньше 1,5 Мбит/с рассыпается на блоки,
     // 480p на том же битрейте выглядит чище.
-    if (!(Number(config.videoBitrate) > 0) && tunnelBudgetKbps && tunnelBudgetKbps < 1000) profile = { ...profile, quality: '480p' };
+    if (tunnelBudgetKbps && tunnelBudgetKbps < 1500) profile = { ...profile, quality: '480p' };
   }
   // Свой сервер с узким каналом: разрешение под битрейт. Меняется только при
   // новом сеансе (старт эфира) — посреди эфира смена разрешения рвёт плеер.
@@ -2949,7 +3361,6 @@ function reanchorRelay(keepPushers = false) {
   activeProcess = null;
   relay?.kill('SIGTERM');
   cleanHls();
-  producerClock = null;
   lastRelayPts = 0;
   relayStartedAt = Date.now();
   startRelay(profile);
@@ -2970,7 +3381,7 @@ function autoBitrateKbps(profile) {
 function configuredBitrateKbps(profile) {
   const выбран = Number(config.videoBitrate) || 0;
   let rate = выбран > 0 ? выбран : autoBitrateKbps(profile);
-  if (config.outputMode === 'tunnel') return выбран > 0 ? выбран : Math.max(800, Math.min(rate, tunnelBudgetKbps || 2200));
+  if (config.outputMode === 'tunnel') return Math.min(rate, tunnelBudgetKbps || 2200);
   // Свой сервер: 4,5 Мбит/с для старта — отдача с ПК через VPN у пользователя
   // 5–7 Мбит/с, и 6 Мбит/с забивали канал. Если и этого много, remoteGate снизит сам.
   if (config.outputMode === 'remote' && !выбран) rate = Math.min(rate, 4500);
@@ -3000,70 +3411,31 @@ function bitrate(profile) {
   return `${bitrateKbps(profile)}k`;
 }
 
-function videoEncodeArgs(profile = streamProfile()) {
-  const rate = bitrate(profile);
-  const keyframes = Math.max(8, Math.round(profile.fps * 0.5));
-  const gop = ['-g', String(keyframes), '-keyint_min', String(keyframes)];
-  if (encoder.family === 'nvenc') return ['-c:v', 'h264_nvenc', '-preset', 'p2', '-tune', 'll', '-rc', 'cbr',
-    '-b:v', rate, '-maxrate', rate, '-bufsize', rate, ...gop, '-bf', '0', '-spatial-aq', '1', '-pix_fmt', 'yuv420p'];
-  if (encoder.family === 'amf') return ['-c:v', 'h264_amf', '-usage', 'lowlatency', '-rc', 'cbr',
-    '-b:v', rate, '-maxrate', rate, ...gop, ...amfIdrArgs(keyframes), '-bf', '0', '-pix_fmt', 'yuv420p'];
-  if (encoder.family === 'qsv') return ['-c:v', 'h264_qsv', '-preset', 'veryfast', '-b:v', rate,
-    '-maxrate', rate, '-bufsize', rate, ...gop, '-bf', '0', '-async_depth', '1', '-pix_fmt', 'nv12'];
-  return ['-c:v', 'libx264', '-preset', 'veryfast', '-tune', 'zerolatency', '-pix_fmt', 'yuv420p',
-    ...gop, '-sc_threshold', '0', '-b:v', rate, '-maxrate', rate, '-bufsize', rate];
-}
-
-// Раньше здесь стоял constqp: качество постоянное, а битрейт какой получится.
-// На игре это выстреливало до десятков мегабит, канал захлёбывался, и зритель
-// видел фризы. Теперь поток ровный: сколько задано, столько и уходит.
-// Через интернет поток должен быть ровным: там любой всплеск упирается в
-// канал и оборачивается фризом у зрителя. А когда смотрят с этого же
-// компьютера, полоса бесплатна — и жёсткий CBR только вредит: на статичной
-// картинке биты уходят в пустоту, а на резком движении их не хватает.
-// Поэтому локально даём кодировщику дышать, ограничивая пик полуторакратно.
-function rateControlArgs(rate) {
-  const наружу = config.outputMode === 'remote' || config.outputMode === 'tunnel';
-  if (наружу) return ['-rc', 'cbr', '-b:v', rate, '-maxrate', rate, '-bufsize', rate];
-  const число = parseInt(rate, 10) || 3200;
-  return ['-rc', 'vbr', '-b:v', rate, '-maxrate', `${Math.round(число * 1.5)}k`, '-bufsize', `${Math.round(число * 2)}k`];
+// Релей только копирует H.264. Сравниваем с параметрами работающего
+// кодировщика, даже если настройки уже были сохранены другим запросом.
+let bitrateTimer = null;
+function scheduleBitrateUpdate() {
+  clearTimeout(bitrateTimer);
+  if (!activeProcess || queuePaused || stopping || shuttingDown) return;
+  const generation = playGeneration;
+  bitrateTimer = setTimeout(() => {
+    bitrateTimer = null;
+    if (generation !== playGeneration || !activeProcess || queuePaused || stopping || shuttingDown) return;
+    const target = bitrateKbps(sessionProfile());
+    if (activeProcess.videoKbps === target) return;
+    log(`Битрейт эфира: ${activeProcess.videoKbps} → ${target} кбит/с`);
+    if (activeKind === 'queue') transitionQueue('seek', queue[queueIndex]?.live ? 0 : currentSourcePosition());
+    else if (activeKind === 'screen' && !screenStarting) startScreen().catch(error => log(`Смена битрейта: ${error.message}`));
+  }, 150);
 }
 
 // Сколько потоков отдаём libx264: половину ядер, но не меньше двух и не
 // больше восьми (дальше выигрыша у zerolatency почти нет). Остальное — игре.
 const X264_THREADS = Math.max(2, Math.min(8, Math.floor((availableParallelism?.() || 4) / 2)));
 
-function producerEncodeArgs(profile = streamProfile()) {
-  const keyframes = Math.max(8, Math.round(profile.fps * 0.5));
-  const rate = bitrate(profile);
-  // Профиль main и уровень 4.1: так поток понимают все плееры, включая Quest,
-  // где high-профиль берётся не всегда. Цена — несколько процентов лишнего
-  // размера при том же качестве, и это дешевле, чем «у друга не открылось».
-  const gop = ['-g', String(keyframes), '-keyint_min', String(keyframes)];
-  // 4.1 не тянет 1080p60: его потолок — ровно 1080p30 (245760 макроблоков в
-  // секунду). nvenc на это отвечает «InitializeEncoder failed: Invalid Level»,
-  // захват падает сразу после старта, заставка падает следом — и так по кругу,
-  // пока автоснижение не уронит кадры до 30. Для 1080p60 берём 4.2.
-  const level = profileHeight(profile) > 720 && profile.fps > 30 ? '4.2' : '4.1';
-  const proff = ['-profile:v', 'main', '-level:v', level];
-  if (encoder.family === 'nvenc') return ['-c:v', 'h264_nvenc', '-preset', 'p3', '-tune', 'll',
-    ...proff, ...rateControlArgs(rate), '-rc-lookahead', '0', ...gop, '-bf', '0', '-pix_fmt', 'yuv420p'];
-  if (encoder.family === 'amf') return ['-c:v', 'h264_amf', '-usage', 'lowlatency', '-quality', 'speed',
-    ...proff, '-rc', 'cbr', '-b:v', rate, '-maxrate', rate, ...gop, ...amfIdrArgs(keyframes), '-bf', '0', '-pix_fmt', 'yuv420p'];
-  if (encoder.family === 'qsv') return ['-c:v', 'h264_qsv', '-preset', 'veryfast',
-    ...proff, '-b:v', rate, '-maxrate', rate, '-bufsize', rate, ...gop, '-bf', '0', '-async_depth', '1', '-pix_fmt', 'nv12'];
-  // На слабой машине даже veryfast не успевает: тогда переходим на ultrafast,
-  // это заметно дешевле по процессору ценой чуть большего размера потока.
-  return ['-c:v', 'libx264', '-preset', lightMode ? 'ultrafast' : 'veryfast', '-tune', 'zerolatency',
-    '-threads', String(X264_THREADS), ...proff, '-b:v', rate, '-maxrate', rate, '-bufsize', rate,
-    ...gop, '-sc_threshold', '0', '-bf', '0', '-pix_fmt', 'yuv420p'];
-}
-
-function encodedOutputArgs(profile = streamProfile()) {
-  const common = [...videoEncodeArgs(profile), '-c:a', 'aac', '-b:a', '160k', '-ar', '48000', '-flush_packets', '1'];
-  return [...common, '-f', 'hls', '-hls_time', '1', '-hls_list_size', '40', '-hls_delete_threshold', '4',
-    '-hls_start_number_source', 'epoch_us', '-hls_flags', 'delete_segments+omit_endlist+program_date_time+independent_segments+temp_file',
-    '-hls_segment_filename', join(HLS_DIR, 'segment-%08d.ts'), join(HLS_DIR, 'live.m3u8')];
+function producerEncodeArgs(profile = streamProfile(), still = false) {
+  return buildProducerEncodeArgs({ family: encoder.family, profile, rate: bitrate(profile), remote: config.outputMode === 'remote' || config.outputMode === 'tunnel',
+    amfIdr, lightMode, still, threads: X264_THREADS });
 }
 
 function relayOutputArgs(profile) {
@@ -3074,7 +3446,7 @@ function relayOutputArgs(profile) {
   // придерживал видео до 10 с (значение по умолчанию), ожидая пару для чередования.
   return ['-c', 'copy', '-max_interleave_delta', '500000', '-flush_packets', '1', '-f', 'hls', '-hls_time', '1', '-hls_list_size', '12', '-hls_delete_threshold', '3',
     '-hls_start_number_source', 'epoch_us', '-hls_flags', 'delete_segments+omit_endlist+program_date_time+independent_segments+temp_file',
-    '-hls_segment_filename', join(HLS_DIR, 'segment-%08d.ts'), join(HLS_DIR, 'live.m3u8')];
+    '-hls_segment_filename', join(HLS_DIR, 'segment-%08d.ts'), livePlaylist];
 }
 
 function streamTimestamp() {
@@ -3084,7 +3456,6 @@ function streamTimestamp() {
 // Каждый новый производитель обязан начинаться позже, чем успел досчитать
 // предыдущий. Иначе на стыке (заглушка → трек, трек → трек) таймстемпы уходят
 // назад: ffmpeg ругается Non-monotonic DTS и правит их, а плеер получает рывок.
-let producerClock = null;
 function nextProducerTimestamp() {
   const base = streamTimestamp();
   // Точка стыка = настенные часы. lastRelayPts — только нижняя граница
@@ -3104,9 +3475,18 @@ function nextProducerTimestamp() {
 // возврат старых кадров. Теперь берём метку самого кадра (PTS) из заголовка PES.
 let lastRelayPts = 0;
 
+// Каждый FFmpeg начинает нумерацию TS заново. Считаем только отданные
+// пакеты после очереди на стыке, отдельно для каждого PID, включая PAT/PMT.
+const relayContinuity = new Uint8Array(8192);
 function trackRelayClock(chunk) {
   for (let offset = 0; offset + 188 <= chunk.length; offset += 188) {
     if (chunk[offset] !== 0x47) continue;                     // не начало пакета
+    const pid = ((chunk[offset + 1] & 31) << 8) | chunk[offset + 2];
+    const header = chunk[offset + 3];
+    if (pid !== 0x1fff) {
+      if (header & 0x10) relayContinuity[pid] = (relayContinuity[pid] + 1) & 15;
+      chunk[offset + 3] = (header & 0xf0) | relayContinuity[pid];
+    }
     if ((chunk[offset + 1] & 0x40) === 0) continue;           // не начало PES
     const adaptation = (chunk[offset + 3] & 0x30) >> 4;
     if (adaptation === 0 || adaptation === 2) continue;       // полезной нагрузки нет
@@ -3119,14 +3499,13 @@ function trackRelayClock(chunk) {
     const pts = (chunk[b] & 0x0e) * 536870912
       + chunk[b + 1] * 4194304 + (chunk[b + 2] & 0xfe) * 16384
       + chunk[b + 3] * 128 + ((chunk[b + 4] & 0xfe) >> 1);
-    const seconds = pts / 90000;
-    // Скачок больше часа — это чужая метка или переполнение, её не берём.
+    const seconds = unwrapPts(pts, lastRelayPts * 90000) / 90000;
+    // Скачок больше часа — чужая метка, её не берём.
     if (seconds > lastRelayPts && seconds - lastRelayPts < 3600) lastRelayPts = seconds;
   }
 }
 
 function markProducerTimestamp(timestamp) {
-  producerClock = { startTs: timestamp, startWall: Date.now() };
   return timestamp;
 }
 
@@ -3151,8 +3530,9 @@ function stopProducer(child) {
 // AVPro в VRChat на live-разрывах ломался и требовал resync — без тега смена
 // источника проходит как обычный IDR-кадр, по аналогии с ТВ-вещанием.
 
-function mpegTsOutputArgs(profile = sessionProfile(), timestamp = markProducerTimestamp(nextProducerTimestamp())) {
-  return [...producerEncodeArgs(profile), '-c:a', 'aac', '-b:a', '128k', '-ar', '48000', '-ac', '2',
+function mpegTsOutputArgs(profile = sessionProfile(), { still = false, copyVideo = false } = {}) {
+  const timestamp = markProducerTimestamp(nextProducerTimestamp());
+  return [...(copyVideo ? ['-c:v', 'copy'] : producerEncodeArgs(profile, still)), '-c:a', 'aac', '-b:a', '128k', '-ar', '48000', '-ac', '2',
     '-output_ts_offset', timestamp.toFixed(3), '-mpegts_flags', 'resend_headers', '-muxdelay', '0', '-muxpreload', '0',
     '-flush_packets', '1', '-f', 'mpegts', 'pipe:1'];
 }
@@ -3190,14 +3570,14 @@ function stopAudioHelper(child) {
   // Возвращаем звук уведённым приложениям всегда, а не только когда помощника
   // пришлось убить: иначе увод, совпавший с закрытием, оставлял Spotify
   // беззвучным. Но не поверх нового помощника — тот уже увёл звук заново.
-  child.once('close', () => { clearTimeout(timer); if (!activeAuxProcess || activeAuxProcess === child) restoreRoutedApps(); });
+  child.once('close', () => { clearTimeout(timer); if (!shuttingDown && (!activeAuxProcess || activeAuxProcess === child)) restoreRoutedApps(); });
 }
 
 // «Не слышать у себя» уводит звук приложения на беззвучный выход, и Windows
 // запоминает это для exe. Помощник возвращает всё сам при штатной остановке;
 // если его пришлось убить (или программа упала), возвращаем по его списку.
 function restoreRoutedApps() {
-  const helper = join(ROOT, 'tools', 'VRCast.AudioCapture.exe');
+  const helper = helperPath('VRCast.AudioCapture.exe');
   if (!existsSync(helper) || !existsSync(join(DATA_DIR, 'routed-apps.txt'))) return;
   inBackground(spawn(helper, ['--unroute-pending'], { windowsHide: true, stdio: 'ignore' })).on('error', () => {});
 }
@@ -3235,7 +3615,7 @@ function startWindowWatcher(handle) {
     windowWatcher = { kill: () => clearInterval(timer) };
     return;
   }
-  const helper = join(ROOT, 'tools', 'VRCast.WindowCapture.exe');
+  const helper = helperPath('VRCast.WindowCapture.exe');
   if (!existsSync(helper)) return;
   const child = onAir(spawn(helper, ['--watch', '--hwnd', String(handle)], { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] }));
   windowWatcher = child;
@@ -3277,15 +3657,16 @@ function runScreenProcess(args, audioHelperArgs = null, windowHelperArgs = null)
   stopping = false;
   activeKind = 'screen';
   log(`Захват экрана · ${encoder.label} · ${config.quality}/${config.fps} FPS`);
-  stopStandby();
+  if (!standbyProcess?.cachedStandby) stopStandby();
   const stdio = ['ignore', 'pipe', 'pipe', audioHelperArgs ? 'pipe' : 'ignore', windowHelperArgs ? 'pipe' : 'ignore'];
   const child = onAirProducer(spawn('ffmpeg', args, { windowsHide: true, stdio }));
+  child.videoKbps = Number.parseInt(args[args.indexOf('-b:v') + 1], 10);
   let aux = null;
   let windowCapture = null;
   activeProcess = child;
   pipeToRelay(child);
   if (audioHelperArgs) {
-    const helper = join(ROOT, 'tools', 'VRCast.AudioCapture.exe');
+    const helper = helperPath('VRCast.AudioCapture.exe');
     if (!existsSync(helper)) {
       child.kill('SIGTERM'); activeProcess = null; activeKind = null;
       startStandby(sessionProfile('screen'));
@@ -3319,7 +3700,7 @@ function runScreenProcess(args, audioHelperArgs = null, windowHelperArgs = null)
     helperOwner.set(aux, child);
   }
   if (windowHelperArgs) {
-    const helper = join(ROOT, 'tools', 'VRCast.WindowCapture.exe');
+    const helper = helperPath('VRCast.WindowCapture.exe');
     if (!existsSync(helper)) {
       child.kill('SIGTERM'); aux?.kill('SIGTERM'); activeProcess = null; activeAuxProcess = null; activeKind = null;
       // Без этого ссылка отдавала замороженный кадр: заставку сняли, новый
@@ -3379,12 +3760,7 @@ function runScreenProcess(args, audioHelperArgs = null, windowHelperArgs = null)
     if (!keepWindowHelper && windowCapture && activeWindowProcess === windowCapture && helperOwner.get(windowCapture) === child) { stopWindowHelper(windowCapture); activeWindowProcess = null; windowHelperKey = ''; }
     const wasCurrent = activeProcess === child;
     if (wasCurrent) activeProcess = null;
-    if (wasCurrent && phoneSource && !stopping && !shuttingDown) {
-      phoneSource = false;
-      log('Устройство перестало передавать экран — эфир остановлен');
-      stopActive();
-      return;
-    }
+    if (wasCurrent && code) recoverEncoder(child);
     if (!stopping && code) log(`Захват остановился с кодом ${code}`);
     if (wasCurrent && relayProcess) startStandby(sessionProfile('screen'));
     if (wasCurrent && !relayProcess) activeKind = null;
@@ -3445,7 +3821,7 @@ function audioHelperArguments() {
   if (IS_LINUX || config.audioMode === 'device') return null;
   // Тишина через помощника нужна, чтобы потом на лету включить звук. Нет
   // помощника — обходимся тишиной из FFmpeg (anullsrc), эфир всё равно пойдёт.
-  if (config.audioMode === 'none') return existsSync(join(ROOT, 'tools', 'VRCast.AudioCapture.exe')) ? ['--silence'] : null;
+  if (config.audioMode === 'none') return existsSync(helperPath('VRCast.AudioCapture.exe')) ? ['--silence'] : null;
   if (!['system', 'output', 'process'].includes(config.audioMode)) return ['--silence'];
   const args = config.audioMode === 'output' && config.audioOutputId ? ['--device-id', config.audioOutputId]
     : config.audioMode === 'process' && /^\d+$/.test(String(config.audioProcessId)) ? ['--pid', String(config.audioProcessId)] : [];
@@ -3477,18 +3853,35 @@ async function replaceAudioHelperLive() {
   if (!args) return false;
   if (config.audioMode === 'process' && !/^\d+$/.test(String(config.audioProcessId)))
     throw new Error('Для звука приложения выберите окно с работающим процессом.');
-  const helper = join(ROOT, 'tools', 'VRCast.AudioCapture.exe');
+  const helper = helperPath('VRCast.AudioCapture.exe');
   if (!existsSync(helper)) throw new Error('Компонент системного звука не найден.');
+  const owner = activeProcess, previous = activeAuxProcess, signature = audioHelperSignature();
   const next = onAir(spawn(helper, args, { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] }));
   next.stdin.on('error', () => {}); next.stdout.on('error', () => {});
-  let failed = null;
-  next.once('error', error => { failed = error; });
-  await new Promise(resolvePromise => setTimeout(resolvePromise, 80));
-  if (failed || next.exitCode !== null) { stopAudioHelper(next); throw failed || new Error('Новый источник звука не запустился.'); }
-  const previous = activeAuxProcess;
-  try { previous?.stdout?.unpipe(activeProcess.stdio[3]); } catch {}
+  // Сохраняем прежний звук до прихода первых сэмплов. За время открытия
+  // устройства эфир мог остановиться или сменить источник.
+  const ready = await new Promise(resolve => {
+    const finish = ok => {
+      clearTimeout(timer);
+      next.stdout.off('readable', readable);
+      next.off('error', abort); next.off('close', abort); owner.off('close', abort);
+      resolve(ok);
+    };
+    const readable = () => finish(next.stdout.readableLength > 0);
+    const abort = () => finish(false);
+    const timer = setTimeout(abort, 2500);
+    next.stdout.once('readable', readable);
+    next.once('error', abort); next.once('close', abort); owner.once('close', abort);
+  });
+  if (owner !== activeProcess || activeKind !== 'screen' || previous !== activeAuxProcess
+    || signature !== audioHelperSignature() || !owner.stdio[3].writable || stopping || shuttingDown) {
+    stopAudioHelper(next);
+    return true;
+  }
+  if (!ready || next.exitCode !== null) { stopAudioHelper(next); throw new Error('Новый источник звука не запустился.'); }
+  previous?.stdout?.unpipe(owner.stdio[3]);
   observeAudio(next.stdout);
-  next.stdout.pipe(activeProcess.stdio[3], { end: false });
+  next.stdout.pipe(owner.stdio[3], { end: false });
   activeAuxProcess = next; activeAudioStartedAt = Date.now(); audioHelperKey = audioHelperSignature();
   helperOwner.set(next, activeProcess);
   attachProcessLogs(next, 'System audio');
@@ -3512,6 +3905,15 @@ function windowHelperSignature(profile) {
 
 let screenStarting = false;
 async function startScreen() {
+  // Проверки настроек — ДО остановки текущего эфира. Раньше они шли после
+  // stopActive, и неудачная попытка переключиться с плейлиста на захват
+  // (окно не выбрано) просто гасила работающий эфир у всех зрителей.
+  if (config.captureMode === 'window' && !/^\d+$/.test(String(config.captureWindowHandle))) throw new Error('Выберите окно для захвата.');
+  // Звук окна без процесса: раньше эта проверка стояла после добавления
+  // --local-volume и не срабатывала никогда — помощник уходил без --pid, то есть
+  // в режим ВСЕГО системного звука, и в эфир попадало всё (Discord, уведомления).
+  if (config.audioMode === 'process' && !/^\d+$/.test(String(config.audioProcessId))) throw new Error('Для звука приложения выберите окно с работающим процессом.');
+  if (NO_GPU) throw Object.assign(new Error('Захват экрана отключён в режиме VRCAST_NO_GPU.'), { status: 409 });
   if (screenStarting) throw new Error('Захват уже запускается.');
   screenStarting = true;
   try { await startScreenInner(); }
@@ -3530,37 +3932,10 @@ async function startScreen() {
   finally { screenStarting = false; keepAudioHelper = false; keepWindowHelper = false; }
 }
 
-// Экран телефона: приложение публикует его в MediaMTX на путь phone (WebRTC),
-// отсюда ffmpeg берёт картинку вместо захвата экрана ПК.
-let phoneSource = false;
-let phoneHasAudio = false;
-const phoneUrl = () => `rtsp://127.0.0.1:${RTSP_PORT}/phone`;
-
-// Есть ли поток телефона: обычный RTSP DESCRIBE (ответ мгновенный). ffprobe для этого не
-// годится: статичный экран шлёт ключевой кадр лишь по запросу, и он ждёт его до тайм-аута.
-function probePhoneStream() {
-  const none = { video: false, audio: false };
-  return new Promise(resolvePromise => {
-    const socket = netConnect(RTSP_PORT, '127.0.0.1');
-    let data = '';
-    const done = value => { socket.destroy(); resolvePromise(value); };
-    socket.setTimeout(3000, () => done(none));
-    socket.on('error', () => done(none));
-    socket.on('connect', () => socket.write(`DESCRIBE ${phoneUrl()} RTSP/1.0\r\nCSeq: 1\r\nAccept: application/sdp\r\n\r\n`));
-    socket.on('data', chunk => {
-      data += chunk;
-      const split = data.indexOf('\r\n\r\n');
-      if (split < 0) return;
-      const length = Number(data.match(/Content-Length:\s*(\d+)/i)?.[1] || 0);
-      if (data.length - split - 4 < length) return;
-      done(/^RTSP\/1\.0 200/.test(data) ? { video: /m=video/.test(data), audio: /m=audio/.test(data) } : none);
-    });
-  });
-}
-
 async function startScreenInner() {
+  отменитьЗамеры();
   const wasLive = Boolean(activeKind);
-  if (!wasLive) { encoder = pickEncoder(config.encoderMode); безВидеокарты = false; }
+  if (!wasLive) выбратьКодировщикЭфира();
   // Решаем до остановки: если настройки помощников те же, оставляем их жить.
   const текущийПрофиль = sessionProfile('screen');
   const тотЖеЗахват = wasLive && activeKind === 'screen';
@@ -3568,14 +3943,6 @@ async function startScreenInner() {
   // требует нового захвата окна, но звук при этом трогать незачем.
   keepAudioHelper = тотЖеЗахват && Boolean(activeAuxProcess) && audioHelperSignature() === audioHelperKey;
   keepWindowHelper = тотЖеЗахват && Boolean(activeWindowProcess) && windowHelperSignature(текущийПрофиль) === windowHelperKey;
-  // Проверки настроек — ДО остановки текущего эфира. Раньше они шли после
-  // stopActive, и неудачная попытка переключиться с плейлиста на захват
-  // (окно не выбрано) просто гасила работающий эфир у всех зрителей.
-  if (!phoneSource && config.captureMode === 'window' && !/^\d+$/.test(String(config.captureWindowHandle))) throw new Error('Выберите окно для захвата.');
-  // Звук окна без процесса: раньше эта проверка стояла после добавления
-  // --local-volume и не срабатывала никогда — помощник уходил без --pid, то есть
-  // в режим ВСЕГО системного звука, и в эфир попадало всё (Discord, уведомления).
-  if (!phoneSource && config.audioMode === 'process' && !/^\d+$/.test(String(config.audioProcessId))) throw new Error('Для звука приложения выберите окно с работающим процессом.');
   stopActive(false, true, true);
   // Список мониторов и окон спрашивается у PowerShell — это секунда и больше.
   // Нажатый за это время «Стоп» или запуск очереди раньше ничего не отменял:
@@ -3597,9 +3964,7 @@ async function startScreenInner() {
   let captureRect = null;
   let selectedWindow = null;
   let ddagrabOutput = null;
-  if (phoneSource) {
-    // Источник — экран телефона: ни монитор, ни окно искать не нужно.
-  } else if (config.captureMode === 'window') {
+  if (config.captureMode === 'window') {
     selectedWindow = (await listWindows()).find(item => item.handle === String(config.captureWindowHandle)) || null;
     проверитьОтмену();
       windowCaptureState = !selectedWindow ? 'missing' : selectedWindow.minimized ? 'minimized' : 'visible';
@@ -3609,15 +3974,14 @@ async function startScreenInner() {
   } else if (config.captureMode === 'monitor') {
     const monitors = await listMonitors();
     проверитьОтмену();
-    captureRect = monitors.find(item => item.id === config.captureMonitorId) || monitors.find(item => item.primary) || monitors[0];
+    const monitor = monitors.find(item => item.id === config.captureMonitorId) || monitors.find(item => item.primary) || monitors[0];
+    if (monitor) captureRect = { ...monitor, ambiguous: monitors.some(other => other !== monitor && other.width === monitor.width && other.height === monitor.height) };
     if (!captureRect) throw new Error('Система не вернула список мониторов.');
   } else if (config.captureMode === 'region') {
     captureRect = { x: Number(config.regionX) || 0, y: Number(config.regionY) || 0,
       width: Math.max(64, Number(config.regionWidth) || 1280), height: Math.max(64, Number(config.regionHeight) || 720) };
   }
-  if (phoneSource) {
-    args.push('-fflags', 'nobuffer', ...очередьВхода(16), '-rtsp_transport', 'tcp', '-i', phoneUrl());
-  } else if (IS_LINUX && (config.captureMode !== 'window' || windowCaptureState === 'visible')) {
+  if (IS_LINUX && (config.captureMode !== 'window' || windowCaptureState === 'visible')) {
     if (process.env.XDG_SESSION_TYPE === 'wayland') log('Wayland: захват экрана идёт через XWayland и может показывать только X11-окна');
     if (config.captureMode === 'window') startWindowWatcher(config.captureWindowHandle);
     args.push('-fflags', 'nobuffer', ...очередьВхода(16), ...screenInput({ rect: captureRect, windowId: config.captureMode === 'window' ? config.captureWindowHandle : null, fps: profile.fps }));
@@ -3639,13 +4003,9 @@ async function startScreenInner() {
     args.push('-fflags', 'nobuffer', ...очередьВхода(16), ...screenInput({ rect: captureRect, fps: profile.fps }));
   }
 
-  let audioHelperArgs = phoneSource ? null : audioHelperArguments();
-  const pulse = IS_LINUX && !phoneSource ? pulseSource(config) : null;
-  if (phoneSource) {
-    // Звук берём из потока телефона, а если его нет — тишина, чтобы плеер не ждал аудио.
-    if (phoneHasAudio) args.push('-map', '0:v:0', '-map', '0:a:0');
-    else args.push('-re', '-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000', '-map', '0:v:0', '-map', '1:a:0');
-  } else if (audioHelperArgs) {
+  let audioHelperArgs = audioHelperArguments();
+  const pulse = IS_LINUX ? pulseSource(config) : null;
+  if (audioHelperArgs) {
     // Захват процесса идёт ПОСЛЕ регулятора громкости Windows: «тише у себя»
     // помощник компенсирует усилением (см. SessionMuter в audio-helper).
     // Без use_wallclock_as_timestamps: штамп времени чтения из пайпа + aresample
@@ -3672,16 +4032,17 @@ async function startScreenInner() {
 
 // Локальный RTSP-сервер (MediaMTX): AVPro в VRChat играет rtspt:// с задержкой
 // ~0.5–1с против 3–15с у HLS. Публикация — только с localhost по паролю,
-// чтение открыто (этот ПК + локальная сеть). HLS остаётся для туннеля и Quest.
+// Чтение из сети включается отдельно. HLS остаётся для туннеля и Quest.
 function startMediaMtx() {
-  if (!tools.mediamtx || mediaMtxProcess) return;
+  if (!tools.mediamtx || mediaMtxProcess || shuttingDown) return;
+  перезапускMtxОтложен = false;
   // Порты RTSP и WebRTC считаются от порта программы: после его смены новые берутся при запуске.
   if (!process.env.VRCAST_RTSP_PORT) { RTSP_PORT = PORT + 1; WEBRTC_PORT = RTSP_PORT + 100; }
   // Имя файла настроек привязано к порту. Раньше он был один на всех, и две
   // запущенные копии программы (например, обычная и запасная на другом порту)
   // переписывали его друг за другом: вторая поднимала RTSP-сервер с чужими
   // портами, тот упирался в занятый адрес и падал — раз в две секунды по кругу.
-  const configFile = join(DATA_DIR, `mediamtx-${RTSP_PORT}.yml`);
+  const configFile = join(RUN_DIR, `mediamtx-${RTSP_PORT}.yml`);
   // RTP-порт обязан быть чётным (RTP чётный, RTCP следующий нечётный) —
   // иначе MediaMTX отказывается стартовать и мгновенный канал не поднимается.
   const rtpPort = RTSP_PORT + 1 + ((RTSP_PORT + 1) % 2);
@@ -3689,22 +4050,23 @@ function startMediaMtx() {
   // UDP 8000/8001 (RTP/RTCP) и 8892/8893 (Media-over-QUIC). Любая программа на
   // этих портах — и сервер не поднимался бы вовсе, а два экземпляра VRCast
   // конфликтовали бы между собой.
+  const bind = directAccess(config) ? '' : '127.0.0.1';
   writeFileSync(configFile, [
-    `logLevel: ${/^(error|warn|info|debug)$/.test(process.env.VRCAST_MEDIAMTX_LOG || '') ? process.env.VRCAST_MEDIAMTX_LOG : 'error'}`, `rtspAddress: :${RTSP_PORT}`,
-    `rtpAddress: :${rtpPort}`, `rtcpAddress: :${rtpPort + 1}`,
+    `logLevel: ${/^(error|warn|info|debug)$/.test(process.env.VRCAST_MEDIAMTX_LOG || '') ? process.env.VRCAST_MEDIAMTX_LOG : 'error'}`, `rtspAddress: ${bind}:${RTSP_PORT}`,
+    `rtpAddress: ${bind}:${rtpPort}`, `rtcpAddress: ${bind}:${rtpPort + 1}`,
     `multicastRTPPort: ${rtpPort + 2}`, `multicastRTCPPort: ${rtpPort + 3}`,
     'rtmp: no', 'hls: no', 'srt: no', 'moq: no', 'api: no', 'metrics: no', 'pprof: no', 'playback: no',
     // Предпросмотр берётся отсюда: WebRTC отдаёт кадр за доли секунды,
     // тогда как HLS собирает секундные куски и всегда отстаёт.
-    'webrtc: yes', `webrtcAddress: :${WEBRTC_PORT}`, `webrtcLocalUDPAddress: :${WEBRTC_PORT + 1}`,
-    'webrtcIPsFromInterfaces: no', `webrtcAdditionalHosts: [${['127.0.0.1', ...(config.lanAccess === true ? getLanAddresses() : [])].map(host => `'${host}'`).join(', ')}]`,
+    'webrtc: yes', `webrtcAddress: 127.0.0.1:${WEBRTC_PORT}`, `webrtcLocalUDPAddress: 127.0.0.1:${WEBRTC_PORT + 1}`,
+    'webrtcIPsFromInterfaces: no', "webrtcAdditionalHosts: ['127.0.0.1']",
     'authInternalUsers:',
     '- user: any', '  permissions:', '  - action: read',
-    // Экран телефона: публиковать на путь phone можно только из своей сети и только при включённом пульте.
-    ...(config.lanAccess === true ? ['- user: phone', `  pass: ${phonePublishPass}`, "  ips: ['127.0.0.1', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '169.254.0.0/16']", '  permissions:', '  - action: publish', '    path: phone'] : []),
     `- user: vrcast`, `  pass: ${rtspPublishPass}`, `  ips: ['127.0.0.1']`, '  permissions:', '  - action: publish',
-    'paths:', '  live: {}', '  phone:', '    overridePublisher: no', '',
+    'paths:', '  live: {}', '',
   ].join('\n'), 'utf8');
+  // Конфиги других портов (старые запуски) больше никому не нужны: mediamtx читает файл только при старте.
+  cleanStaleRun(RUN_DIR, { keep: basename(configFile) });
   // MediaMTX пишет свои ошибки в stdout, а не в stderr. Раньше stdout
   // выбрасывался, и при падении в журнале стояло «Причина: не сообщил» — хотя
   // сервер прямо говорил, что порт занят или зарезервирован Windows.
@@ -3730,22 +4092,26 @@ function startMediaMtx() {
   setTimeout(() => { if (relayProcess && !stopping && !shuttingDown) startRtspPush(); }, 900).unref?.();
   attachProcessLogs(child, 'RTSP server');
   child.on('close', code => {
-    if (mediaMtxProcess === child) mediaMtxProcess = null;
-    if (stopping || shuttingDown || !code) return;
+    if (mediaMtxProcess !== child) return; // штатная остановка или замена
+    mediaMtxProcess = null;
+    // code === null — убит сигналом (OOM-killer на Linux): это тоже падение, не тихий выход.
+    if (stopping || shuttingDown || code === 0) return;
     // Бесконечный перезапуск раз в две секунды заваливал журнал и ничего не
     // чинил. Пробуем несколько раз с нарастающей паузой и говорим, почему.
     mediaMtxFailures += 1;
     if (mediaMtxFailures > 5) {
-      log(`RTSP-сервер не запускается (код ${code}). Причина: ${mediaMtxLastError || 'не сообщил'}`);
+      logEvent('error', 'ffmpeg', 'MTX_GAVE_UP', `RTSP-сервер не запускается (код ${code}), перезапуски прекращены. Причина: ${mediaMtxLastError || 'не сообщил'}`, mtxКод());
       return;
     }
     const пауза = Math.min(15000, 1500 * mediaMtxFailures);
-    log(`RTSP-сервер остановился (код ${code}), перезапускаю через ${Math.round(пауза / 1000)} с${mediaMtxLastError ? ` · ${mediaMtxLastError}` : ''}`);
+    logEvent('warn', 'ffmpeg', 'MTX_RESTART', `RTSP-сервер остановился (код ${code}), перезапускаю через ${Math.round(пауза / 1000)} с (попытка ${mediaMtxFailures})${mediaMtxLastError ? ` · ${mediaMtxLastError}` : ''}`, mtxКод());
     setTimeout(startMediaMtx, пауза);
   });
   // Продержался десять секунд — считаем, что поднялся.
   setTimeout(() => { if (mediaMtxProcess === child) mediaMtxFailures = 0; }, 10000).unref?.();
 }
+// Код из каталога: порт занят, иначе общий «падает снова и снова».
+const mtxКод = () => (/занят/.test(mediaMtxLastError) ? 'VRC-MTX-001' : 'VRC-MTX-003');
 
 // Готовность ссылки проверяем ровно так, как это делает плеер: спрашиваем у
 // RTSP-сервера описание потока. Пока публикующего нет, он отвечает 404 — и
@@ -3758,43 +4124,12 @@ let channelProbeBusy = false;
 // Живой ли RTSP-сервер вообще. Голый TCP-коннект тут врёт: за VPN (Koala Clash)
 // хендшейк проходит даже к мёртвому серверу. OPTIONS честнее — на него отвечает
 // только настоящий RTSP, и выключенный сервер перестаёт гореть зелёным.
-function probeRtspServer(host, port) {
-  return new Promise(resolve => {
-    let ответ = '';
-    const socket = netConnect({ host, port });
-    const конец = ок => { try { socket.destroy(); } catch {} resolve(ок); };
-    // 3 секунды: выключенный сервер (TCP за VPN проходит, а RTSP молчит)
-    // краснеет быстрее, но живому серверу подальше хватает времени ответить.
-    socket.setTimeout(3000);
-    socket.on('timeout', () => конец(false));
-    socket.on('error', () => конец(false));
-    const разрыв = String.fromCharCode(13, 10);
-    const запрос = ['OPTIONS rtsp://' + host + ':' + port + '/ RTSP/1.0', 'CSeq: 1', '', ''].join(разрыв);
-    socket.on('connect', () => socket.write(запрос));
-    socket.on('data', chunk => {
-      ответ += chunk;
-      if (ответ.includes(разрыв + разрыв)) конец(/^RTSP\/1\.0/.test(ответ));
-    });
-  });
+function probeRtspServer(host, port, localAddress = '') {
+  return probeRtspResponse({ host, port, localAddress, resolveAddress: реальныйАдрес });
 }
 
-function probeRtsp(host, port, channel) {
-  return new Promise(resolve => {
-    let ответ = '';
-    const socket = netConnect({ host, port });
-    const конец = ок => { try { socket.destroy(); } catch {} resolve(ок); };
-    socket.setTimeout(2500);
-    socket.on('timeout', () => конец(false));
-    socket.on('error', () => конец(false));
-    const разрыв = String.fromCharCode(13, 10);
-    const запрос = ['DESCRIBE rtsp://' + host + ':' + port + '/' + channel + ' RTSP/1.0', 'CSeq: 1',
-      'Accept: application/sdp', '', ''].join(разрыв);
-    socket.on('connect', () => socket.write(запрос));
-    socket.on('data', chunk => {
-      ответ += chunk;
-      if (ответ.includes(разрыв + разрыв)) конец(ответ.startsWith('RTSP/1.0 200'));
-    });
-  });
+function probeRtsp(host, port, channel, localAddress = '') {
+  return probeRtspResponse({ host, port, channel, localAddress, resolveAddress: реальныйАдрес });
 }
 
 let remoteChannelLive = false;
@@ -3808,8 +4143,11 @@ async function watchChannel() {
     // именно его адрес, и «готово» должно означать «оттуда уже играет».
     // Без релея публиковать туда нечего — и чужую машину не дёргаем зря:
     // раньше в простое на неё уходило по два DESCRIBE в секунду без конца.
-    const цель = config.outputMode === 'remote' && relayProcess ? remoteRtspTarget() : null;
-    remoteChannelLive = цель ? await probeRtsp(цель.host, цель.port, цель.channel || 'live') : false;
+    const pusher = rtspPushProcesses.get('remote');
+    const цель = pusher && relayProcess ? remoteRtspTarget() : null;
+    remoteChannelLive = Boolean(цель
+      && await probeRtsp(цель.host, цель.port, цель.channel, адресСервера(цель.host, цель.port))
+      && pusher === rtspPushProcesses.get('remote') && цель.publishUrl === remoteRtspTarget()?.publishUrl);
   } finally { channelProbeBusy = false; }
 }
 
@@ -3821,12 +4159,19 @@ function restartMediaMtx() {
   const start = () => { if (!started) { started = true; startMediaMtx(); } };
   old.once('close', () => setTimeout(start, 100));
   setTimeout(start, 4000).unref?.();
-  stopMediaMtx();
+  // Смена доступа к локальному RTSP не должна обрывать показ на своём сервере.
+  stopMediaMtx(true);
 }
 
-function stopMediaMtx() {
+function stopMediaMtx(localOnly = false) {
   channelLive = false;
-  stopRtspPush();
+  if (localOnly) {
+    clearTimeout(rtspPushTimers.get('local'));
+    rtspPushTimers.delete('local');
+    rtspPushProcesses.get('local')?.kill('SIGTERM');
+    rtspPushProcesses.delete('local');
+    rtspPushUrls.delete('local');
+  } else stopRtspPush();
   mediaMtxProcess?.kill('SIGTERM');
   mediaMtxProcess = null;
 }
@@ -3836,8 +4181,9 @@ function rtspTargets() {
   const remote = remoteRtspTarget();
   // Выбрана сетевая карта — пушер идёт через местный мост, который открывает
   // соединение до сервера с её адреса (ffmpeg сам так не умеет).
-  const мост = remote && выбраннаяКарта() && remoteBridge?.address()?.port;
-  if (remote) targets.push({ id: 'remote', url: мост ? remote.publishUrl.replace(`@${remote.host}:${remote.port}/`, `@127.0.0.1:${мост}/`) : remote.publishUrl });
+  const bind = remote && адресСервера(remote.host, remote.port);
+  const мост = bind && remoteBridge?.address()?.port;
+  if (remote && (!bind || мост)) targets.push({ id: 'remote', bind, url: мост ? remote.publishUrl.replace(`@${remote.host}:${remote.port}/`, `@127.0.0.1:${мост}/`) : remote.publishUrl });
   return targets;
 }
 
@@ -3855,14 +4201,28 @@ const ЗАМЕР_СЕКУНД = 5, ЗАМЕР_ПОТОЛОК = 40 * 1024 * 1024;
 let замерСервера = { running: false, kbps: 0, at: 0, error: '' };
 async function замеритьКаналСервера(причина = '') {
   const remote = remoteRtspTarget();
-  if (!remote || замерСервера.running || activeKind) return;
+  if (!remote || замерСервера.running || проверкаТуннелей.running || activeKind || shuttingDown) return;
+  отменитьЗамеры();
+  const { signal } = замеры;
   замерСервера = { ...замерСервера, running: true, error: '' };
-  const карта = выбраннаяКарта();
+  const карта = адресСервера(remote.host, remote.port);
   log(`Меряю канал до своего сервера «${remote.name}»${причина ? ` (${причина})` : ''}${карта ? ` через карту ${карта}` : ''}: ${ЗАМЕР_СЕКУНД} с тестового потока…`);
   let байт = 0, первый = 0, доставлено = 0, текст = '', ошибкаСети = '', мыЗакрыли = false;
+  const sockets = new Set();
+  function track(socket) {
+    sockets.add(socket);
+    socket.once('close', () => sockets.delete(socket));
+    return socket;
+  }
+  const closeSockets = () => { for (const socket of sockets) socket.destroy(); };
+  signal.addEventListener('abort', closeSockets, { once: true });
   const мост = netCreateServer(async local => {
-    local.pause(); local.on('error', () => {});
-    const upstream = netConnect({ host: await реальныйАдрес(remote.host), port: remote.port, ...(карта ? { localAddress: карта } : {}) });
+    if (signal.aborted) return local.destroy();
+    track(local).pause(); local.on('error', () => {});
+    const host = карта ? await реальныйАдрес(remote.host) : remote.host;
+    if (signal.aborted || local.destroyed) return;
+    const upstream = netConnect({ host, port: remote.port, ...(карта ? { localAddress: карта } : {}) });
+    track(upstream);
     upstream.on('error', error => { ошибкаСети = error.message; local.destroy(); });
     upstream.on('end', () => { if (!мыЗакрыли) ошибкаСети = 'сервер сам оборвал соединение'; else if (первый && !доставлено) доставлено = Date.now(); });
     local.on('data', chunk => {
@@ -3879,6 +4239,7 @@ async function замеритьКаналСервера(причина = '') {
   });
   try {
     await new Promise((resolve, reject) => { мост.once('error', reject); мост.listen(0, '127.0.0.1', resolve); });
+    signal.throwIfAborted();
     const адрес = `rtsp://vrcast:${encodeURIComponent(activeServer()?.publishKey || '')}@127.0.0.1:${мост.address().port}/vrcast-speedtest-${crypto.randomUUID().slice(0, 8)}`;
     // Путь у каждого замера свой: сервер не пускает второго отправителя в занятый путь
     // (overridePublisher: no) — замер с другого ПК или зависшая сессия ломали его всегда.
@@ -3886,6 +4247,7 @@ async function замеритьКаналСервера(причина = '') {
       // Шум, сжатый без потерь: кадры огромные, кодировщику легко — упираемся в сеть, а не в процессор.
       const child = spawn('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=1280x720:r=30,noise=alls=100:allf=t',
         '-c:v', 'libx264', '-preset', 'ultrafast', '-qp', '0', '-an', '-f', 'rtsp', '-rtsp_transport', 'tcp', адрес], { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
+      процессЗамера(child);
       child.stderr.setEncoding('utf8'); child.stderr.on('data', chunk => { текст = (текст + chunk).slice(-600); });
       const стоп = setTimeout(() => child.kill('SIGTERM'), ЗАМЕР_СЕКУНД * 1000 + 3000);
       const потолок = setInterval(() => { if (байт >= ЗАМЕР_ПОТОЛОК || (первый && Date.now() - первый > ЗАМЕР_СЕКУНД * 1000)) child.kill('SIGTERM'); }, 100);
@@ -3894,7 +4256,8 @@ async function замеритьКаналСервера(причина = '') {
     });
     // Ждём, пока сервер дочитает всё, что застряло в пути (у VPN бывает много).
     const предел = Date.now() + 45000;
-    while (!доставлено && !ошибкаСети && байт > 0 && Date.now() < предел) await new Promise(resolve => setTimeout(resolve, 100));
+    while (!signal.aborted && !доставлено && !ошибкаСети && байт > 0 && Date.now() < предел) await new Promise(resolve => setTimeout(resolve, 100));
+    signal.throwIfAborted();
     if (ошибкаСети) throw new Error(`${карта ? `карта ${карта} ` : ''}не достаёт до сервера: ${ошибкаСети}`);
     if (!доставлено) throw new Error(байт ? 'сервер не подтвердил приём за 45 с — канал очень узкий или соединение рвётся' : 'поток не ушёл');
     const kbps = Math.round(байт * 8 / Math.max(0.5, (доставлено - первый) / 1000) / 1000);
@@ -3903,14 +4266,23 @@ async function замеритьКаналСервера(причина = '') {
         : /401|Unauthorized/i.test(текст) ? 'сервер не принял ключ публикации'
         : текст.trim().split(/\r?\n/).pop() || 'сервер оборвал проверочный поток');
     }
+    if (remote.publishUrl !== remoteRtspTarget()?.publishUrl || карта !== адресСервера(remote.host, remote.port)) {
+      throw new Error('Маршрут изменился во время замера');
+    }
     remoteCapacityKbps = kbps; запомнитьКанал();
     замерСервера = { running: false, kbps, at: Date.now(), error: '' };
     log(`Канал до своего сервера: ~${(kbps / 1000).toFixed(1)} Мбит/с (${(байт / 1048576).toFixed(1)} МБ за ${((доставлено - первый) / 1000).toFixed(1)} с${карта ? `, карта ${карта}` : ''})`);
   } catch (error) {
+    if (signal.aborted) {
+      замерСервера = { running: false, kbps: 0, at: 0, error: '' };
+      return;
+    }
     замерСервера = { running: false, kbps: 0, at: Date.now(), error: error.message };
     log(`Замер канала до своего сервера не удался: ${error.message}`);
   } finally {
+    signal.removeEventListener('abort', closeSockets);
     мост.close();
+    closeSockets();
   }
 }
 
@@ -3927,11 +4299,13 @@ let rtspPushQuality = '';
 // работает, не трогаем — рвётся только то, что реально изменилось (новый свой
 // сервер, другой канал, уход в «этот ПК»). Раньше при каждой смене глушились
 // все пушеры разом, и локальный канал с предпросмотром моргал на пару секунд.
+const pushKey = target => JSON.stringify([target.url, target.bind, target.id === 'remote' && remoteRtspTarget()?.publishUrl]);
 function syncRtspPush() {
   if (!relayProcess) { stopRtspPush(); return; }
-  const нужные = new Map(rtspTargets().map(t => [t.id, t.url]));
+  const нужные = new Map(rtspTargets().map(t => [t.id, pushKey(t)]));
   for (const [id, child] of [...rtspPushProcesses]) {
     if (нужные.get(id) === rtspPushUrls.get(id)) continue; // адрес не менялся — оставляем
+    if (id === 'remote') remoteChannelLive = false;
     const timer = rtspPushTimers.get(id); if (timer) { clearTimeout(timer); rtspPushTimers.delete(id); }
     child.kill('SIGTERM'); rtspPushProcesses.delete(id); rtspPushUrls.delete(id);
   }
@@ -3969,7 +4343,7 @@ function startRtspPush() {
       // переподключается сам.
       '-f', 'rtsp', '-rtsp_transport', 'tcp', '-timeout', '5000000', target.url], { windowsHide: true, stdio: ['pipe', 'ignore', 'pipe'] }));
     rtspPushProcesses.set(target.id, child);
-    rtspPushUrls.set(target.id, target.url);
+    rtspPushUrls.set(target.id, pushKey(target));
     rtspPushStartedAt.set(target.id, Date.now());
     child.stdin.on('error', () => {});
     if (target.id === 'remote') {
@@ -4012,6 +4386,7 @@ function startRtspPush() {
     child.on('close', () => {
       if (rtspPushProcesses.get(target.id) !== child) return;
       rtspPushProcesses.delete(target.id);
+      if (target.id === 'remote') remoteChannelLive = false;
       // Обрыв одного получателя не трогает ни HLS, ни остальные каналы:
       // недоступный свой сервер не должен ронять локальную ссылку.
       if (stopping || shuttingDown || !relayProcess || rtspPushTimers.has(target.id)) return;
@@ -4029,6 +4404,7 @@ function startRtspPush() {
 }
 
 function stopRtspPush() {
+  remoteChannelLive = false;
   for (const timer of rtspPushTimers.values()) clearTimeout(timer);
   rtspPushTimers.clear();
   for (const child of rtspPushProcesses.values()) child.kill('SIGTERM');
@@ -4107,26 +4483,36 @@ function проверитьКарту(адрес) {
   });
 }
 let картыПроверяются = false;
-async function обновитьИнтернетКарт() {
+async function обновитьИнтернетКарт(карты) {
   if (картыПроверяются) return;
   картыПроверяются = true;
-  try { await Promise.all(сетевыеКарты().filter(карта => !карта.vpn).map(карта => проверитьКарту(карта.address))); }
+  try { await Promise.all(карты.map(карта => проверитьКарту(карта.address))); }
   finally { картыПроверяются = false; }
 }
-// Для настроек: карты с интернетом (и выбранная, даже если сейчас без него).
+// Синхронный опрос Windows общий для всех клиентов статуса и SSE.
+// При подключении по-прежнему проверяем актуальные карты без этого кеша.
+let снимокКарт;
+function картыДляСтатуса() {
+  const now = performance.now();
+  if (!снимокКарт || now - снимокКарт.at >= 5000) снимокКарт = { at: now, карты: сетевыеКарты() };
+  return снимокКарт.карты;
+}
 // Все карты: выбрать можно только живую карту мимо VPN, но VPN и карты без сети
 // тоже показываем (серыми) — чтобы было видно, что программа их нашла.
-function картыСИнтернетом() {
-  if (!картыПроверяются && [...интернетКарт.values()].every(x => Date.now() - x.at > 60000)) обновитьИнтернетКарт();
-  return сетевыеКарты().map(карта => ({ ...карта, online: Boolean(интернетКарт.get(карта.address)?.online),
+function картыСИнтернетом(карты) {
+  if (!картыПроверяются) {
+    const now = Date.now();
+    const проверить = карты.filter(карта => !карта.vpn && now - (интернетКарт.get(карта.address)?.at || 0) > 60000);
+    if (проверить.length) обновитьИнтернетКарт(проверить);
+  }
+  return карты.map(карта => ({ ...карта, online: Boolean(интернетКарт.get(карта.address)?.online),
     rttMs: интернетКарт.get(карта.address)?.rttMs || 0 }));
 }
 // Выбранная карта. Помним и адрес, и имя: роутер выдал новый адрес — карта та
 // же, выбор не слетает. Кабель вынули — идём как система.
-function выбраннаяКарта() {
+function выбраннаяКарта(карты = сетевыеКарты()) {
   const адрес = config.remoteBindAddress, имя = config.remoteBindName;
-  const карты = сетевыеКарты();
-  if (адрес && карты.some(карта => карта.address === адрес)) return адрес;
+  if (адрес && карты.some(карта => карта.address === адрес && !карта.vpn && (!имя || карта.name === имя))) return адрес;
   return (имя && карты.find(карта => карта.name === имя && !карта.vpn)?.address) || '';
 }
 
@@ -4150,13 +4536,15 @@ async function реальныйАдрес(host) {
 // Местный мост до host:port с выбранной сетевой карты — для клиентов, которые
 // сами к адресу привязаться не умеют (plink туннелей). Один на направление.
 const мосты = new Map();
-function мостДо(host, port) {
-  const ключ = `${host}:${port}`;
+function мостДо(host, port, карта) {
+  const ключ = `${host}:${port}/${карта}`;
   if (мосты.has(ключ)) return мосты.get(ключ);
   const готов = new Promise((resolve, reject) => {
     const мост = netCreateServer(async local => {
       local.pause(); local.on('error', () => {});
-      const upstream = netConnect({ host: await реальныйАдрес(host), port, ...(выбраннаяКарта() ? { localAddress: выбраннаяКарта() } : {}) });
+      const ip = await реальныйАдрес(host);
+      if (local.destroyed) return;
+      const upstream = netConnect({ host: ip, port, localAddress: карта });
       upstream.setNoDelay(true); local.setNoDelay(true);
       upstream.on('error', () => local.destroy());
       local.on('close', () => upstream.destroy());
@@ -4174,10 +4562,13 @@ let remoteBridge = null;
 function startRemoteBridge() {
   remoteBridge = netCreateServer(async local => {
     local.pause(); local.on('error', () => {});
-    const цель = remoteRtspTarget(), адрес = выбраннаяКарта();
+    const цель = remoteRtspTarget();
     if (!цель) return local.destroy();
-    const upstream = netConnect({ host: await реальныйАдрес(цель.host), port: цель.port, ...(адрес ? { localAddress: адрес } : {}) });
-    local.resume();
+    const адрес = адресСервера(цель.host, цель.port);
+    if (!адрес) return local.destroy();
+    const ip = await реальныйАдрес(цель.host);
+    if (local.destroyed || цель.publishUrl !== remoteRtspTarget()?.publishUrl) return local.destroy();
+    const upstream = netConnect({ host: ip, port: цель.port, localAddress: адрес });
     upstream.setNoDelay(true); local.setNoDelay(true);
     upstream.on('error', error => {
       log(`Сетевая карта ${адрес || '(системная)'} не достаёт до сервера: ${error.message}`);
@@ -4201,7 +4592,11 @@ function mihomoConnections(pipe) {
     const request = http.get({ socketPath: `\\\\.\\pipe\\${pipe}`, path: '/connections', timeout: 2000 }, response => {
       let text = '';
       response.setEncoding('utf8');
-      response.on('data', chunk => { text += chunk; });
+      response.on('error', () => resolve(null));
+      response.on('data', chunk => {
+        if (text.length + chunk.length > 4 * 1024 * 1024) { request.destroy(); resolve(null); return; }
+        text += chunk;
+      });
       response.on('end', () => { try { resolve(JSON.parse(text).connections || null); } catch { resolve(null); } });
     });
     request.on('timeout', () => request.destroy());
@@ -4213,14 +4608,20 @@ async function проверитьМаршрут() {
   if (!vpnInterface || config.outputMode === 'local') { vpnRoute = ''; return; }
   // Поток идёт с выбранной карты — мимо TUN, mihomo его и не видит. Так и для
   // своего сервера, и для туннелей (Cloudflare, Serveo, Pinggy).
-  const черезКарту = config.outputMode === 'remote' || config.outputMode === 'tunnel';
-  if (черезКарту && выбраннаяКарта()) { vpnRoute = 'direct'; return; }
+  const target = remoteRtspTarget();
+  const bound = target ? rtspPushProcesses.has('remote') && адресСервера(target.host, target.port) : активнаяЗапись()?.bind;
+  if (bound) { vpnRoute = 'direct'; return; }
   // Наружу поток несут только эти процессы: ffmpeg (свой сервер) и клиенты туннелей.
-  const наши = /^(ffmpeg|cloudflared|ssh|plink)(\.exe)?$/i;
+  const sender = target ? rtspPushProcesses.get('remote') : tunnelProcess;
+  if (!sender?.pid) { vpnRoute = ''; return; }
+  const port = target?.port || (активнаяЗапись()?.key === 'cloudflare' ? 7844 : активнаяЗапись()?.key === 'pinggy' ? 443 : 22);
+  const наши = target ? /^ffmpeg(\.exe)?$/i : активнаяЗапись()?.key === 'cloudflare' ? /^cloudflared(\.exe)?$/i : /^(ssh|plink)(\.exe)?$/i;
   for (const pipe of mihomoPipes()) {
     const list = await mihomoConnections(pipe);
-    if (!list) continue;
-    const свои = list.filter(item => наши.test(item.metadata?.process || '')
+    if (sender !== (target ? rtspPushProcesses.get('remote') : tunnelProcess)) return;
+    if (!Array.isArray(list)) continue;
+    const свои = list.filter(item => наши.test(item?.metadata?.process || '')
+      && Number(item.metadata.destinationPort) === port && (!item.metadata.processId || Number(item.metadata.processId) === sender.pid)
       && !/^127\./.test(item.metadata?.destinationIP || ''));
     // Своих соединений через mihomo нет — значит, и сказать нечего. Раньше
     // здесь оставалось прошлое «через VPN» и висело, когда путь уже сменился.
@@ -4371,7 +4772,6 @@ function noteRemoteCongestion(force = false) {
 // («со временем всё больше»). Теперь время первого пакета = «сейчас» (но не
 // раньше уже отданного), и все PTS/DTS/PCR продюсера сдвигаются на одну
 // величину — звук и видео вместе, без рассинхрона.
-const TS_WRAP = 2 ** 33;
 const readPts = (b, at) => ((b[at] >> 1) & 7) * 1073741824 + b[at + 1] * 4194304 + (b[at + 2] >> 1) * 32768 + b[at + 3] * 128 + (b[at + 4] >> 1);
 function writePts(b, at, value) {
   const v = ((value % TS_WRAP) + TS_WRAP) % TS_WRAP;
@@ -4425,7 +4825,7 @@ function запуститьЭнергию() {
       // музыкой целиком, а не мигает на каждый удар бочки.
       const дб = 10 * Math.log10(сумма / 200 / 1073741824 + 1e-12);
       const уровень = Math.max(0, Math.min(1, (дб + 48) / 36)).toFixed(2);
-      for (const res of слушателиЭнергии) res.write(`data: ${уровень}\n\n`);
+      for (const res of слушателиЭнергии) sendSse(res, `data: ${уровень}\n\n`);
     }
   });
   child.on('close', () => { if (энергияFfmpeg === child) энергияFfmpeg = null; });
@@ -4443,7 +4843,7 @@ function maxChunkPts(chunk) {
   for (let o = 0; o + 188 <= chunk.length; o += 188) {
     if (chunk[o] !== 0x47) continue;
     const { ptsAt } = packetTimes(chunk, o);
-    if (ptsAt >= 0) max = Math.max(max, readPts(chunk, ptsAt) / 90000);
+    if (ptsAt >= 0) max = Math.max(max, unwrapPts(readPts(chunk, ptsAt), lastRelayPts * 90000) / 90000);
   }
   return max;
 }
@@ -4481,15 +4881,34 @@ function retimeChunk(child, chunk) {
     for (let o = 0; o + 188 <= data.length; o += 188) {
       if (data[o] !== 0x47) continue;
       const { ptsAt, dtsAt } = packetTimes(data, o);
-      if (dtsAt >= 0) первая = Math.min(первая, readPts(data, dtsAt));
-      else if (ptsAt >= 0) первая = Math.min(первая, readPts(data, ptsAt));
+      const at = dtsAt >= 0 ? dtsAt : ptsAt;
+      if (at >= 0) {
+        const ticks = readPts(data, at);
+        первая = первая === Infinity ? ticks : Math.min(первая, unwrapPts(ticks, первая));
+      }
     }
     // Кадров ещё нет (только таблицы) — копим, пока не придёт первый.
-    if (первая === Infinity) { st.rest = Buffer.concat([Buffer.from(data), st.rest]); return Buffer.alloc(0); }
+    if (первая === Infinity) {
+      // Таблицы PAT/PMT до первого кадра занимают несколько пакетов. Поток
+      // без меток не должен накапливаться и сканироваться заново без предела.
+      if (data.length > 512 * 1024) {
+        st.rest = Buffer.alloc(0);
+        log('Видеопоток не содержит меток времени, останавливаю источник');
+        stopProducer(child);
+      } else st.rest = Buffer.concat([data, st.rest]);
+      return Buffer.alloc(0);
+    }
     // Ровно следующий кадр за последним отданным: lastRelayPts — максимум и по
     // звуку, так что назад не уходит ни одна дорожка. Любой запас сверху — дыра
     // в метках, которую плеер VRChat выжидает, и задержка растёт с каждым стыком.
-    st.target = Math.max(streamTimestamp(), lastRelayPts + 1 / (sessionProfile().fps || 30));
+    // Короткое опоздание запуска не должно превращаться в пропуск кадров
+    // у зрителя. Оставляем до 80 мс на разброс времени инициализации FFmpeg,
+    // но не переносим более длинное отставание на следующие ролики.
+    const active = child === activeProcess;
+    const handoff = relayHandoff(streamTimestamp(), lastRelayPts, sessionProfile().fps,
+      active && standbyProcess?.cachedStandby, active && activeKind === 'queue');
+    if (handoff.shiftMs) relayStartedAt += handoff.shiftMs;
+    st.target = handoff.target;
     st.delta = Math.round(st.target * 90000) - первая;
   }
   for (let o = 0; o + 188 <= data.length; o += 188) {
@@ -4502,7 +4921,10 @@ function retimeChunk(child, chunk) {
   return data;
 }
 
-function pipeToRelay(child, first = null, firstReady = true) {
+// При естественном конце файла FFmpeg может закрыться раньше, чем наступит
+// время последних кадров. Сохраняем их ритм до первых данных нового источника.
+let finishingProducer = null;
+function pipeToRelay(child, onFirstPacket = null) {
   producerStartedAt = Date.now();
   // Сколько потока может копить получатель, который не успевает. Перезапуск
   // пушера рвёт всех его зрителей, поэтому запас большой: 8 с для своего
@@ -4518,18 +4940,30 @@ function pipeToRelay(child, first = null, firstReady = true) {
   // на каждое переключение, и плеер VRChat держал всё это в своём буфере как
   // задержку. Кусок придерживается, пока часы эфира не дойдут до его метки.
   const очередь = [];
-  let таймер = null, последний = 0;
-  const живой = () => child === activeProcess || child === outgoingProducer || child === standbyProcess;
+  let таймер = null, последний = 0, waitingDrain = false;
+  const живой = () => child === activeProcess || child === outgoingProducer || child === standbyProcess || child === finishingProducer;
   const выдать = () => {
     таймер = null;
     // Продюсер уже сменили — его придержанный хвост лёг бы поверх нового.
     if (!живой()) { очередь.length = 0; return; }
-    while (очередь.length && очередь[0][0] <= Date.now() + 2) deliver(очередь.shift()[1]);
+    while (!waitingDrain && очередь.length && очередь[0][0] <= Date.now() + 2) deliver(очередь.shift()[1]);
+    if (waitingDrain) return;
     if (очередь.length) таймер = setTimeout(выдать, Math.max(1, очередь[0][0] - Date.now()));
+    else if (child === finishingProducer) finishingProducer = null;
   };
-  const send = (raw, готово = false) => {
-    const chunk = готово ? raw : retimeChunk(child, raw);
+  const send = raw => {
+    if (!живой()) return;
+    const chunk = retimeChunk(child, raw);
     if (!chunk.length) return;
+    // В начале stdout могут прийти только таблицы TS или часть пакета.
+    // Обрезаем старый поток лишь после получения первой метки нового.
+    if (child === activeProcess && standbyProcess?.cachedStandby) stopStandby();
+    if (child === activeProcess && outgoingProducer) releaseOutgoing();
+    if (onFirstPacket && child === activeProcess) {
+      onFirstPacket();
+      onFirstPacket = null;
+    }
+    if (finishingProducer && finishingProducer !== child) finishingProducer = null;
     const метка = maxChunkPts(chunk);
     const рано = метка ? Math.min(1000, Math.max(0, (метка - streamTimestamp()) * 1000)) : 0;
     const когда = последний = Math.max(последний, Date.now() + рано);
@@ -4544,10 +4978,18 @@ function pipeToRelay(child, first = null, firstReady = true) {
     // Релея может не быть те доли секунды, пока он поднимается после падения.
     // Обработчик его ошибок вешается один раз при запуске релея.
     const relayIn = relayProcess?.stdin;
-    if (relayIn?.writable && !relayIn.write(chunk)) {
+    if (relayIn?.writable && !relayIn.write(chunk) && !waitingDrain) {
       // Тот же backpressure, что давал pipe(): релей не успевает — ждём его.
+      waitingDrain = true;
       child.stdout.pause();
-      relayIn.once('drain', () => child.stdout.resume());
+      const resume = () => {
+        for (const event of ['drain', 'close', 'error']) relayIn.off(event, resume);
+        waitingDrain = false;
+        if (!живой()) { очередь.length = 0; return; }
+        if (очередь.length && !таймер) выдать();
+        if (!waitingDrain) child.stdout.resume();
+      };
+      for (const event of ['drain', 'close', 'error']) relayIn.once(event, resume);
     }
     for (const [id, pusher] of rtspPushProcesses) {
       const sink = pusher.stdin;
@@ -4569,8 +5011,7 @@ function pipeToRelay(child, first = null, firstReady = true) {
       if (id === 'remote') remoteDropStreak = 0;
     }
   };
-  if (first?.length) send(first, firstReady);
-  child.stdout.on('data', chunk => send(chunk));
+  child.stdout.on('data', send);
 }
 
 // ── Стык треков без замершего кадра ─────────────────────────────────────────
@@ -4581,29 +5022,40 @@ function pipeToRelay(child, first = null, firstReady = true) {
 // отстают от настенных часов одинаково, поэтому стык ложится почти встык.
 let outgoingProducer = null;
 let handoffTimer = null;
-let handoffFlush = null;
 
 function releaseOutgoing() {
   clearTimeout(handoffTimer); handoffTimer = null;
   const old = outgoingProducer; outgoingProducer = null;
   if (old) stopProducer(old);
-  const flush = handoffFlush; handoffFlush = null;
-  flush?.();
 }
 
 function abortHandoff() {
-  handoffFlush = null;
+  clearTimeout(naturalEndTimer);
+  clearTimeout(queueStartTimer);
   releaseOutgoing();
 }
 
 // Вместо stopProducer(activeProcess) при переходе: трек уходит, но звучит.
-function handOff() {
-  abortHandoff();
+function handOff(natural = false) {
   const old = activeProcess;
+  // Отменённый до первого пакета трек не должен заговорить поверх
+  // заставки или уже звучащего трека при следующем переключении.
+  if (old.waitingSince) {
+    clearTimeout(naturalEndTimer);
+    clearTimeout(queueStartTimer);
+    activeProcess = null;
+    stopProducer(old);
+    consumeManualTransition();
+    return;
+  }
+  abortHandoff();
   outgoingProducer = old; activeProcess = null; activeFilterControl = null;
-  const тишина = () => {
+  const тишина = code => {
     if (outgoingProducer !== old) return;
+    if (natural && code === 0) finishingProducer = old;
     releaseOutgoing();
+    // У следующего трека свой таймер заставки на случай медленного открытия.
+    if (natural && code === 0) return;
     if (!activeProcess && activeKind === 'queue' && !queuePaused && !stopping) startStandby(sessionProfile('queue'));
   };
   // Уходящий доиграл, а новый ещё не открылся (ролик из сети разбирается) —
@@ -4620,7 +5072,7 @@ function scheduleRelayRecovery() {
   if (relayRecoveryTimer) return;
   relayFailures += 1;
   if (relayFailures > 5) {
-    log('Релей эфира падает раз за разом — перестаю поднимать сам. Запустите эфир заново.');
+    log('Релей эфира падает раз за разом — перестаю поднимать сам. Начните показ заново.');
     return;
   }
   relayRecoveryTimer = setTimeout(() => {
@@ -4654,8 +5106,12 @@ function очередьВхода(размер) {
 }
 
 function startRelay(profile) {
+  // При смене качества старый FFmpeg ещё может дописывать свой .tmp.
+  // Публичный адрес один, файлы плейлистов у процессов разные.
+  const playlist = livePlaylist = join(HLS_DIR, 'live-' + crypto.randomUUID() + '.m3u8');
+  hlsHealth = { ...hlsHealth, latest: '', updatedAt: 0, realtimeRatio: 0, ready: false, segmentCount: 0 };
+  finishingProducer = null;
   relayProfile = { ...profile };
-  relayBitrateKbps = Number(profile.bitrateKbps) || configuredBitrateKbps(profile);
   // Без низкого dts_delta_threshold: один мусорный PTS из оборванного пакета
   // «компенсировался» глобальным сдвигом в минус, таймстемпы заворачивались
   // через 2^33 и AVPro ломался до resync. Непрерывность обеспечивают
@@ -4670,11 +5126,19 @@ function startRelay(profile) {
   attachProcessLogs(relayProcess, 'HLS relay');
   const relay = relayProcess;
   relay.on('close', code => {
+    // Уже запрошенные сегменты остаются доступными ещё одно окно.
+    setTimeout(async () => {
+      const raw = await readFile(playlist, 'utf8').catch(() => '');
+      for (const name of raw.split(/\r?\n/).filter(line => /^segment-\d+\.ts$/.test(line))) {
+        await rm(join(HLS_DIR, name), { force: true }).catch(() => {});
+      }
+      await rm(playlist, { force: true }).catch(() => {});
+    }, 16000).unref();
     // Остановили сами (смена сессии, пересборка, выход) — к этому моменту
     // relayProcess уже другой или пуст. Раньше и на это писалось «релей
     // остановился», пугая человека на каждой смене качества.
     if (relayProcess !== relay) return;
-    relayProcess = null; relayStartedAt = 0; relayProfile = null; relayBitrateKbps = 0;
+    relayProcess = null; relayStartedAt = 0; relayProfile = null;
     if (stopping || shuttingDown) return;
     // Релей умер сам. Раньше его не поднимал никто: HLS и RTSP вставали
     // насовсем, сторож перезапускал трек в пустоту («Cannot read properties of
@@ -4725,7 +5189,7 @@ function preparePausedFrame(media, position, preferredBroadcastFrame = null, pre
     const profile = sessionProfile('queue');
     const height = profileHeight(profile);
     const width = Math.round(height * 16 / 9 / 2) * 2;
-    const frameFile = join(DATA_DIR, 'pause-frame.png');
+    const frameFile = join(TMP_DIR, 'pause-frame.png');
     rmSync(frameFile, { force: true });
     const seekArgs = broadcastFrameSource ? [] : ['-ss', Math.max(0, Number(position) || 0).toFixed(3)];
     const frameFilter = `${broadcastFrameSource ? 'reverse,' : ''}scale=${width}:${height}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=fast_bilinear,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1`;
@@ -4764,29 +5228,42 @@ function startPausedFrameProducer(frameFile) {
   stopStandby();
   const args = ['-hide_banner', '-loglevel', 'warning', '-i', frameFile,
     '-re', '-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000', '-map', '0:v:0', '-map', '1:a:0',
-    '-vf', stillFrameFilter(profile.fps), '-r', String(profile.fps), '-fps_mode', 'cfr', ...mpegTsOutputArgs(profile)];
+    '-vf', stillFrameFilter(profile.fps), '-r', String(profile.fps), '-fps_mode', 'cfr', ...mpegTsOutputArgs(profile, { still: true })];
   const child = onAirProducer(spawn('ffmpeg', args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }));
   standbyProcess = child;
   pipeToRelay(child);
   attachProcessLogs(child, 'Paused frame');
-  child.on('close', () => { if (standbyProcess === child) standbyProcess = null; });
+  child.on('close', code => {
+    if (standbyProcess !== child) return;
+    standbyProcess = null;
+    if (queuePaused && code && recoverEncoder(child)) startPausedFrameProducer(frameFile);
+    else if (queuePaused) startStandby(profile);
+  });
 }
 
 // Пауза целиком: кадр готовим при живом продюсере, затем меняем источник одним
 // движением. Зритель видит замирание там же, где обычная задержка канала.
 async function pauseWithFrozenFrame(generation, frameSource, preferOriginal) {
+  // Перемотка сетевого ролика на паузе меняет позицию продолжения,
+  // но не должна отменять остановку ещё работающего источника.
+  const revision = ++pauseFrameRevision;
+  const valid = () => !stopping && generation === playGeneration && queuePaused && revision === pauseFrameRevision;
+  pauseFrameProcess?.kill('SIGTERM');
   const item = queue[queueIndex];
   let media = null;
   // Кадр берём из уже готового куска эфира. Разбирать ссылку через yt-dlp
   // здесь нельзя: это секунды, и пауза из-за них срабатывала с опозданием.
-  const готовыйКадр = frameSource || latestHlsSegment();
+  // При перемотке старый HLS-фрагмент показывает предыдущую позицию.
+  // Для локального файла берём кадр из новой позиции без сетевых запросов.
+  const useOriginal = preferOriginal && item?.local;
+  const готовыйКадр = useOriginal ? null : frameSource || latestHlsSegment();
   if (!готовыйКадр && item) {
     try { media = await resolveItem(item); }
     catch (error) { log(`Стоп-кадр: ${error.message}`); }
-    if (stopping || generation !== playGeneration || !queuePaused) return;
+    if (!valid()) return;
   }
-  const frameFile = await preparePausedFrame(media, pausedPosition, frameSource, preferOriginal);
-  if (stopping || generation !== playGeneration || !queuePaused) return;
+  const frameFile = await preparePausedFrame(media, pausedPosition, готовыйКадр, useOriginal).catch(() => null);
+  if (!valid()) return;
   const producer = activeProcess;
   activeProcess = null;
   currentStartedAt = null;
@@ -4795,8 +5272,12 @@ async function pauseWithFrozenFrame(generation, frameSource, preferOriginal) {
   else startStandby(sessionProfile('queue'));
 }
 
-function startStandby(profile = sessionProfile()) {
-  if (!relayProcess || standbyProcess || activeProcess) return;
+// Готовим секунду видео один раз для каждого профиля. В цикле копируем H.264,
+// звук оставляем непрерывным, без повторения задержки AAC на каждом стыке.
+const standbyClip = join(TMP_DIR, 'standby.mp4');
+let standbyKey = '';
+function startStandby(profile = sessionProfile(), fallback = false) {
+  if (!relayProcess || standbyProcess || activeProcess || shuttingDown) return;
   const height = profileHeight(profile);
   const width = Math.round(height * 16 / 9 / 2) * 2;
   // «-re» обязателен на КАЖДОМ lavfi-входе: непейсируемый anullsrc генерирует
@@ -4810,35 +5291,68 @@ function startStandby(profile = sessionProfile()) {
     ? ['-i', STANDBY_IMAGE]
     : ['-re', '-f', 'lavfi', '-i', `color=c=0x17121f:s=${width}x${height}:r=${profile.fps}`];
   const fit = `scale=${width}:${height}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=fast_bilinear,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1`;
-  const args = ['-hide_banner', '-loglevel', 'warning', ...videoInput,
+  const cached = hasImage && !fallback;
+  const encode = producerEncodeArgs(profile, true);
+  const key = JSON.stringify([width, height, profile.fps, encode]);
+  if (cached && (key !== standbyKey || !existsSync(standbyClip))) {
+    standbyKey = '';
+    const build = inBackground(следитьЗаПроцессом(spawn('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y',
+      '-framerate', String(profile.fps), '-i', STANDBY_IMAGE, '-vf', fit + ',loop=loop=-1:size=1:start=0',
+      '-frames:v', String(profile.fps), ...encode, '-an', standbyClip],
+    { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] })));
+    standbyProcess = build;
+    const timeout = setTimeout(() => build.kill(), 12000);
+    build.once('error', error => log(`Заставка: ${error.message}`));
+    build.once('close', code => {
+      clearTimeout(timeout);
+      if (standbyProcess !== build) return;
+      standbyProcess = null;
+      if (code && recoverEncoder(build)) return startStandby(profile);
+      if (code === 0) standbyKey = key;
+      startStandby(profile, code !== 0 || !existsSync(standbyClip));
+    });
+    return;
+  }
+  const args = ['-hide_banner', '-loglevel', 'warning',
+    ...(cached ? ['-stream_loop', '-1', '-re', '-i', standbyClip] : videoInput),
     '-re', '-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000', '-map', '0:v:0', '-map', '1:a:0',
-    '-vf', hasImage ? `${fit},${stillFrameFilter(profile.fps)}` : fit,
-    '-r', String(profile.fps), '-fps_mode', 'cfr', ...mpegTsOutputArgs(profile)];
+    ...(cached ? [] : ['-vf', hasImage ? `${fit},${stillFrameFilter(profile.fps)}` : fit,
+      '-r', String(profile.fps), '-fps_mode', 'cfr']), ...mpegTsOutputArgs(profile, { still: true, copyVideo: cached })];
   const child = onAirProducer(spawn('ffmpeg', args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }));
+  // Готовую заставку можно копировать, пока открывается новый источник.
+  // При её перекодировании второй аппаратный сеанс запускать не надо.
+  child.cachedStandby = cached;
   standbyProcess = child;
   pipeToRelay(child);
   attachProcessLogs(child, 'Standby');
-  child.on('close', () => { if (standbyProcess === child) standbyProcess = null; });
+  child.on('close', code => {
+    if (standbyProcess !== child) return;
+    standbyProcess = null;
+    if (!cached && code && recoverEncoder(child)) return startStandby(profile);
+    if (cached) {
+      standbyKey = '';
+      startStandby(profile, true);
+    }
+  });
 }
 
 function ensureRelay(profile = streamProfile()) {
   if (!relayProcess) {
     cleanHls();
-    producerClock = null;
     lastRelayPts = 0;
     relayStartedAt = Date.now();
     resetQualityTelemetry();
     try { startRelay(profile); }
-    catch (error) { relayStartedAt = 0; relayProfile = null; relayBitrateKbps = 0; throw error; }
+    catch (error) { relayStartedAt = 0; relayProfile = null; throw error; }
   }
   startStandby(profile);
 }
 
 function startQueue(initialIndex = 0) {
-  phoneSource = false;
   if (!queue.length) throw new Error('Очередь пуста. Добавьте ссылку или файл.');
+  отменитьЗамеры();
   const wasLive = Boolean(activeKind);
-  if (!wasLive) { encoder = pickEncoder(config.encoderMode); безВидеокарты = false; }
+  if (!wasLive) выбратьКодировщикЭфира();
   stopActive(false, true, true);
   stopping = false;
   activeKind = 'queue';
@@ -4862,7 +5376,14 @@ function startQueue(initialIndex = 0) {
     startPublicTunnel();
   } catch (error) { activeKind = null; playbackBusy = false; throw error; }
   const generation = playGeneration;
-  setTimeout(() => startQueueItem(Math.max(0, Math.min(queue.length - 1, initialIndex)), 0, generation), 180);
+  // Ролик запоминаем по id: за эти 180 мс очередь могли подменить (смена коллекции), и тот же номер
+  // указал бы на чужой ролик. Исчез вместе со списком — играет первый из нового.
+  const wantedId = queue[initialIndex]?.id;
+  queueStartTimer = setTimeout(() => {
+    queueStartTimer = null;
+    const at = wantedId ? queue.findIndex(entry => entry.id === wantedId) : -1;
+    startQueueItem(Math.max(0, Math.min(queue.length - 1, at >= 0 ? at : initialIndex)), 0, generation);
+  }, 180);
 }
 
 function spawnJson(command, args, timeout = 60000) {
@@ -4889,7 +5410,7 @@ function spawnJson(command, args, timeout = 60000) {
 async function resolveRemoteMedia(entryUrl) {
   // Из сети берём не больше, чем уходит в эфир: при 720p/30 тянуть 4K/60 —
   // лишние мегабиты и декодирование, из-за которых эфир «не успевал».
-  const профиль = streamProfile('queue');
+  const профиль = профильКанала();
   const h = profileHeight(профиль), f = `[height<=${h}][fps<=${профиль.fps}]`;
   const preferred = [
     `bestvideo[vcodec^=avc1]${f}+bestaudio[acodec^=mp4a]`,
@@ -5091,10 +5612,10 @@ function cacheKey(item) {
 }
 
 // Ролики, которые хранить стоит: текущая очередь и все сохранённые списки.
-function нужныеКлючиКеша() {
+function нужныеКлючиКеша(прочие = collections.allItems()) {
   const keys = new Set();
   for (const item of queue) if (!item.local) keys.add(cacheKey(item));
-  for (const template of templates) for (const item of template.items || []) if (!item.local && item.sourceUrl) keys.add(cacheKey(item));
+  for (const item of прочие) if (!item.local && typeof item.sourceUrl === 'string') keys.add(cacheKey(item));
   return keys;
 }
 
@@ -5107,7 +5628,7 @@ function занятыеКлючиКеша() {
 function перенестиСтарыйКеш() {
   try {
     const имеющиеся = new Set(readdirSync(mediaCacheDir()));
-    const все = [...queue, ...templates.flatMap(template => template.items || [])];
+    const все = queue;
     for (const item of все) {
       if (item.local || !item.id || !имеющиеся.has(String(item.id))) continue;
       const key = cacheKey(item);
@@ -5128,7 +5649,7 @@ function cachedMediaPath(key) {
 async function cachedMedia(item, filePath) {
   const [info, startAt] = await Promise.all([mediaInfoAsync(filePath), первыйКлючевой(filePath)]);
   return { title: item.title, duration: info.duration || item.duration, combinedUrl: filePath, videoUrl: null, audioUrl: null,
-    hasVideo: info.hasVideo, hasAudio: info.hasAudio, cached: true, unityCompatible: info.unityCompatible, startAt };
+    hasVideo: info.hasVideo, hasAudio: info.hasAudio, cached: true, startAt };
 }
 
 // Скачанные серии с Kodik начинаются не с ключевого кадра: первый — на 2-й
@@ -5162,17 +5683,19 @@ function mediaCacheLimit() {
 }
 
 // Регулярная уборка: кеш по лимиту, папки удалённых треков, ненужные превью
-// и временные файлы Unity. Без неё мусор копился до конца свободного места.
+// и временные файлы. Без неё мусор копился до конца свободного места.
 function cleanupStorage() {
   trimMediaCache();
   обновитьГотовые();
   storageInfo = { ...storageInfo, sizeMb: mediaCacheSizeMb() };
   listDrives().then(drives => { storageInfo = { ...storageInfo, drives }; }).catch(() => {});
-  const alive = new Set(queue.map(item => item.id));
-  for (const item of [...queue, ...templates.flatMap(list => list.items || [])]) { const m = /^\/thumbs\/([^/?]+)\.jpg/.exec(item.thumbnail || ''); if (m) alive.add(decodeURIComponent(m[1])); }
+  // Кеш и превью неактивных коллекций тоже нужны: их роликов в очереди сейчас нет.
+  const прочие = collections.allItems();
+  const alive = new Set([...queue, ...прочие].map(item => String(item.id)));
+  for (const item of [...queue, ...прочие]) { const m = /^\/thumbs\/([^/?]+)\.jpg/.exec(item.thumbnail || ''); if (m) alive.add(decodeURIComponent(m[1])); }
   try {
     // Удаляем только то, чего нет ни в очереди, ни в одном сохранённом списке.
-    const нужные = нужныеКлючиКеша(), занятые = занятыеКлючиКеша();
+    const нужные = нужныеКлючиКеша(прочие), занятые = занятыеКлючиКеша();
     for (const name of readdirSync(mediaCacheDir())) {
       if (нужные.has(name) || занятые.has(name)) continue;
       rmSync(join(mediaCacheDir(), name), { recursive: true, force: true });
@@ -5181,11 +5704,6 @@ function cleanupStorage() {
   try {
     for (const name of readdirSync(THUMB_DIR)) {
       if (!alive.has(name.replace(/\.[a-z0-9]+$/i, ''))) rmSync(join(THUMB_DIR, name), { force: true });
-    }
-  } catch {}
-  try {
-    for (const name of readdirSync(UNITY_DIR)) {
-      if (name.endsWith('.tmp.mp4')) rmSync(join(UNITY_DIR, name), { force: true });
     }
   } catch {}
 }
@@ -5262,13 +5780,14 @@ function startCacheDownload(item) {
     // Во время эфира качаем бережно: четыре потока на полной скорости забивают
     // канал, и картинка у зрителя начинает отставать, хотя сам поток исправен.
     const эфирИдёт = Boolean(activeKind);
+    const height = profileHeight(профильКанала());
     const args = ['--no-warnings', '--no-playlist', '--newline', '--retries', '8', '--fragment-retries', '8',
       '--concurrent-fragments', эфирИдёт ? '1' : '4', ...(эфирИдёт ? ['--limit-rate', '4M'] : []),
       // «<=?» пропускает и форматы без известной высоты: у прямых файлов и
       // страниц, разобранных общим разборщиком, её нет, и строгое «<=» давало
       // «Requested format is not available» — такие ролики не кешировались никогда.
       '--socket-timeout', '20', '-f',
-      'bv*[vcodec^=avc1][height<=?1080]+ba[ext=m4a]/b[ext=mp4][height<=?1080]/best[height<=?1080]',
+      `bv*[vcodec^=avc1][height<=?${height}]+ba[ext=m4a]/b[ext=mp4][height<=?${height}]/best[height<=?${height}]`,
       '--merge-output-format', 'mp4', '--remux-video', 'mp4', '-o', join(directory, 'source.%(ext)s'), sourceUrl];
     const child = inBackground(spawn(ytdlpPath(), args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }));
     mediaCacheProcesses.set(child, item.id);
@@ -5294,9 +5813,17 @@ function startCacheDownload(item) {
       if (!file) return reject(new Error('Загруженный файл не найден.'));
       cachedMedia(item, file).then(resolvePromise, reject);
     });
-  })).then(media => {
-    log(`Трек буферизирован: ${item.title}`); готовыеВКеше.add(cacheKey(item)); trimMediaCache();
-    storageInfo = { ...storageInfo, sizeMb: mediaCacheSizeMb() }; return media;
+  })).then(async media => {
+    log(`Трек буферизирован: ${item.title}`); готовыеВКеше.add(cacheKey(item));
+    if (activeKind) {
+      // Во время эфира учитываем только новый файл, не обходим весь диск.
+      const file = await stat(media.combinedUrl).catch(() => null);
+      if (file) storageInfo.sizeMb += Math.ceil(file.size / 1048576);
+    } else {
+      trimMediaCache();
+      storageInfo = { ...storageInfo, sizeMb: mediaCacheSizeMb() };
+    }
+    return media;
   }).finally(() => { скачаноДоля.delete(item.id); if (mediaCacheJobs.get(item.id) === promise) mediaCacheJobs.delete(item.id); });
   mediaCacheJobs.set(item.id, promise);
   return promise;
@@ -5352,158 +5879,6 @@ function stopMediaCacheDownloads() {
     try { child.kill('SIGTERM'); } catch {}
   }
   mediaCacheProcesses.clear();
-}
-
-function unityVideoEncodeArgs(profile) {
-  const keyframes = Math.max(30, profile.fps * 2);
-  const col = ['-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709'];
-  const base = ['-profile:v', 'baseline', '-level:v', '4.1', '-g', String(keyframes), '-bf', '0'];
-  if (encoder.family === 'nvenc') return ['-c:v', 'h264_nvenc', '-preset', 'p4', ...base,
-    '-rc', 'vbr', '-cq', '24', '-b:v', '0', '-pix_fmt', 'yuv420p', ...col];
-  if (encoder.family === 'amf') return ['-c:v', 'h264_amf', '-quality', 'quality', ...base,
-    '-rc', 'cqp', '-qp_i', '24', '-qp_p', '24', '-pix_fmt', 'yuv420p', ...col];
-  if (encoder.family === 'qsv') return ['-c:v', 'h264_qsv', '-preset', 'slow', ...base,
-    '-global_quality', '24', '-pix_fmt', 'nv12', ...col];
-  return ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', ...base,
-    '-pix_fmt', 'yuv420p', ...col];
-}
-
-function runUnityFfmpeg(args, label, generation = unityBuildGeneration) {
-  return new Promise((resolvePromise, reject) => {
-    const child = inBackground(spawn('ffmpeg', args, { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] }));
-    unityBuildProcess = child;
-    let stderr = '';
-    child.stderr.setEncoding('utf8');
-    child.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-12000); });
-    child.on('error', reject);
-    child.on('close', code => {
-      if (unityBuildProcess === child) unityBuildProcess = null;
-      if (generation !== unityBuildGeneration) return reject(new Error('Подготовка отменена.'));
-      if (code !== 0) return reject(new Error((stderr || `${label}: FFmpeg завершился с кодом ${code}`).trim().split(/\r?\n/).pop()));
-      resolvePromise();
-    });
-  });
-}
-
-function unityNormalizeArgs(media, output, profile) {
-  const height = profileHeight(profile);
-  const width = Math.round(height * 16 / 9 / 2) * 2;
-  const args = ['-hide_banner', '-loglevel', 'warning', '-fflags', '+genpts'];
-  let inputIndex = 0, videoIndex = null, audioIndex = null;
-  if (media.videoUrl && media.audioUrl && media.videoUrl !== media.audioUrl) {
-    args.push('-i', media.videoUrl); videoIndex = inputIndex++;
-    args.push('-i', media.audioUrl); audioIndex = inputIndex++;
-  } else {
-    args.push('-i', media.combinedUrl || media.videoUrl || media.audioUrl);
-    if (media.hasVideo) videoIndex = inputIndex;
-    if (media.hasAudio) audioIndex = inputIndex;
-    inputIndex++;
-  }
-  if (videoIndex === null) { args.push('-f', 'lavfi', '-i', `color=c=0x080611:s=${width}x${height}:r=${profile.fps}`); videoIndex = inputIndex++; }
-  if (audioIndex === null) { args.push('-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000'); audioIndex = inputIndex++; }
-  const speed = Math.max(0.5, Math.min(2, Number(config.playbackSpeed) || 1));
-  const volume = Math.max(0, Math.min(4, Number(config.mediaVolume) || 0));
-  args.push('-map', `${videoIndex}:v:0`, '-map', `${audioIndex}:a:0`, '-shortest',
-    '-vf', `scale=${width}:${height}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=bicubic,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setpts=PTS/${speed}`,
-    '-af', `atempo=${speed},volume=${volume.toFixed(2)},aresample=async=1:first_pts=0`, '-r', String(profile.fps), '-fps_mode', 'cfr',
-    ...unityVideoEncodeArgs(profile), '-c:a', 'aac', '-b:a', '160k', '-ar', '48000', '-ac', '2', '-movflags', '+faststart', '-y', output);
-  return args;
-}
-
-function unityFastRemuxArgs(media, output) {
-  const args = ['-hide_banner', '-loglevel', 'warning', '-i', media.combinedUrl, '-map', '0:v:0'];
-  if (media.hasAudio) args.push('-map', '0:a:0');
-  args.push('-c', 'copy', '-movflags', '+faststart', '-y', output);
-  return args;
-}
-
-async function buildUnityQueue(itemId = '') {
-  if (!queue.length) throw new Error('Добавьте хотя бы один трек в очередь.');
-  if (unityBuildProcess || unityBuild.state === 'building') throw new Error('Очередь уже подготавливается.');
-  if (activeKind) throw new Error('Остановите эфир перед подготовкой Unity-файла. Так кодирование не вызовет зависания звука.');
-  const selectedItem = queue.find(item => item.id === String(itemId)) || queue.find(item => item.id === currentId) || queue[0];
-  const generation = ++unityBuildGeneration;
-  const signature = unityQueueSignature(selectedItem);
-  // Готовится ровно один трек. Раньше здесь был цикл по списку файлов — от
-  // версии, склеивавшей всю очередь; от неё же остались рабочая папка и доли
-  // прогресса, считавшиеся от длины списка из одного элемента.
-  const profile = streamProfile('queue');
-  const workDir = join(UNITY_ITEMS_DIR, `${signature}-${Date.now()}`);
-  mkdirSync(workDir, { recursive: true });
-  unityBuild = { state: 'building', progress: 0, message: `Загружаю: ${selectedItem.title}`, signature,
-    itemId: selectedItem.id, title: selectedItem.title, updatedAt: Date.now() };
-  log(`Unity: подготовка одного трека — ${selectedItem.title}`);
-  try {
-    if (generation !== unityBuildGeneration) throw new Error('Подготовка отменена.');
-    unityBuild = { ...unityBuild, progress: 0.05, message: `Кодирование: ${selectedItem.title}`, updatedAt: Date.now() };
-    const media = await stableQueueMedia(selectedItem);
-    // Отмену могли нажать, пока ролик качался. Без этой проверки после
-    // «Отменить» всё равно запускалось полное кодирование на минуты, а новая
-    // подготовка упиралась в «Очередь уже подготавливается».
-    if (generation !== unityBuildGeneration) throw new Error('Подготовка отменена.');
-    const output = join(workDir, 'track.mp4');
-    const canRemux = media.unityCompatible && (Number(config.playbackSpeed) || 1) === 1 && (Number(config.mediaVolume) || 0) === 1;
-    await runUnityFfmpeg(canRemux ? unityFastRemuxArgs(media, output) : unityNormalizeArgs(media, output, profile), 'Трек', generation);
-    const temporary = join(UNITY_DIR, `queue-${signature}.tmp.mp4`);
-    unityBuild = { ...unityBuild, progress: 0.97, message: 'Создаю индекс MP4…', updatedAt: Date.now() };
-    if (existsSync(temporary)) rmSync(temporary, { force: true });
-    renameSync(output, temporary);
-    if (existsSync(UNITY_QUEUE_FILE)) rmSync(UNITY_QUEUE_FILE, { force: true });
-    renameSync(temporary, UNITY_QUEUE_FILE);
-    unityBuild = { state: 'ready', progress: 1, message: `Готово: ${selectedItem.title}`, signature,
-      itemId: selectedItem.id, title: selectedItem.title, updatedAt: Date.now() };
-    saveUnityBuildState();
-    log(`Unity: трек подготовлен — ${selectedItem.title}`);
-  } catch (error) {
-    if (generation === unityBuildGeneration) unityBuild = { state: 'error', progress: 0, message: error.message, signature,
-      itemId: selectedItem.id, title: selectedItem.title, updatedAt: Date.now() };
-    log(`Unity: ${error.message}`);
-  } finally {
-    try { rmSync(workDir, { recursive: true, force: true }); } catch {}
-  }
-}
-
-function stopUnityBuild() {
-  unityBuildGeneration++;
-  unityBuildProcess?.kill('SIGTERM');
-  unityBuildProcess = null;
-  if (unityBuild.state === 'building') unityBuild = { ...unityBuild, state: 'idle', progress: 0, message: 'Подготовка отменена', updatedAt: Date.now() };
-}
-
-function startUnityCaptureRecording() {
-  if (activeKind !== 'screen' || !relayProcess) throw new Error('Сначала запустите захват экрана в эфир.');
-  if (unityCaptureProcess) throw new Error('Запись уже идёт.');
-  const profile = streamProfile('screen');
-  const temporary = join(UNITY_DIR, 'capture.tmp.mp4');
-  rmSync(temporary, { force: true });
-  const args = ['-hide_banner', '-loglevel', 'warning', '-live_start_index', '-2', '-i', `http://127.0.0.1:${PORT}/stream/live.m3u8`,
-    '-map', '0:v:0', '-map', '0:a:0', '-vf', 'setpts=PTS-STARTPTS', '-af', 'asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0',
-    ...unityVideoEncodeArgs(profile), '-c:a', 'aac', '-b:a', '160k', '-ar', '48000', '-ac', '2', '-movflags', '+faststart', '-y', temporary];
-  const child = inBackground(spawn('ffmpeg', args, { windowsHide: true, stdio: ['pipe', 'ignore', 'pipe'] }));
-  unityCaptureProcess = child; unityCaptureStartedAt = Date.now();
-  unityCapture = { state: 'recording', message: 'Идёт запись захвата…', updatedAt: Date.now() };
-  let stderr = '';
-  child.stderr.setEncoding('utf8'); child.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-12000); });
-  child.on('close', code => {
-    if (unityCaptureProcess === child) unityCaptureProcess = null;
-    unityCaptureStartedAt = 0;
-    if (code === 0 && existsSync(temporary) && statSync(temporary).size > 1024) {
-      if (existsSync(UNITY_CAPTURE_FILE)) rmSync(UNITY_CAPTURE_FILE, { force: true });
-      renameSync(temporary, UNITY_CAPTURE_FILE);
-      unityCapture = { state: 'ready', message: 'Клип готов для Unity', updatedAt: Date.now() };
-      log('Unity: клип захвата готов');
-    } else {
-      unityCapture = { state: 'error', message: (stderr || 'Не удалось завершить запись').trim().split(/\r?\n/).pop(), updatedAt: Date.now() };
-      rmSync(temporary, { force: true });
-    }
-  });
-  log('Unity: началась запись клипа захвата');
-}
-
-function stopUnityCaptureRecording() {
-  if (!unityCaptureProcess) throw new Error('Запись сейчас не идёт.');
-  unityCapture = { ...unityCapture, state: 'finalizing', message: 'Завершаю MP4…', updatedAt: Date.now() };
-  unityCaptureProcess.stdin.write('q\n');
 }
 
 function preloadNext(index) {
@@ -5581,6 +5956,8 @@ async function prefetchQueue(fromIndex = queueIndex) {
     const ближайшие = ближайшиеТреки(queue.length, fromIndex);
     for (const [номер, item] of ближайшие.entries()) {
       if (shuttingDown) return;
+      if (freeDiskMb !== null && freeDiskMb < 3000) break;
+      if (activeKind && storageInfo.sizeMb * 1048576 >= mediaCacheLimit()) break;
       if (номер >= PREFETCH_AHEAD && (storageInfo.sizeMb || 0) * 1024 * 1024 > mediaCacheLimit() * 0.9) break;
       // Пометка «недоступен» живёт в queue.json, а память об ошибках — только до
       // перезапуска: без этой проверки каждый запуск заново гонял yt-dlp по
@@ -5631,7 +6008,7 @@ async function prefetchQueue(fromIndex = queueIndex) {
 // (она перестала выдавать кадры) декодируем процессором: на части драйверов
 // AMD зависает и декодер d3d11va, а не только кодировщик.
 let безВидеокарты = false;
-const HWACCEL = () => (безВидеокарты ? [] : ['-hwaccel', 'auto']);
+const HWACCEL = () => (gpuAllowed() && !безВидеокарты ? ['-hwaccel', 'auto'] : []);
 // Сетевой вход: -reconnect срабатывает только на ошибку, а подвисший сегмент
 // (Rutube через VPN) FFmpeg ждал молча — кадры вставали, сторож перезапускал
 // трек каждые 45 с. Таймаут чтения 15 с превращает зависание в ошибку и
@@ -5697,20 +6074,25 @@ async function sendFilterCommand(port, target, command, value) {
   if (!/^0\s/.test(reply)) throw new Error(`FFmpeg не принял настройку: ${reply.slice(0, 120)}`);
 }
 
-function setptsExpression(speed) {
-  const value = Math.max(0.5, Math.min(2, Number(speed) || 1));
-  return `if(isnan(PREV_OUTPTS),PTS/${value},PREV_OUTPTS+(PTS-PREV_INPTS)/${value})`;
-}
-
 // Скорость и громкость меняются командой в уже идущий FFmpeg — без разрыва.
 // Не вышло (FFmpeg без zmq, трек ещё открывается) — прежний путь: перезапуск
 // трека с той же позиции. Позицию берём ДО смены скорости в настройках.
-async function applyMediaLive(hot, position) {
+async function applyMediaLive(hot, position, speedChanged = false) {
   // Пока команда шла, трек мог смениться или встать на паузу — тогда позицию
   // не трогаем: она уже чужая.
   const child = activeProcess, generation = playGeneration;
+  // Во время стыка параметры уже сохранены и попадут в новый FFmpeg.
+  // Перемотка здесь отменила бы ожидающий переход к следующему треку.
+  if (!child) return;
   const тотЖе = () => activeProcess === child && generation === playGeneration && !queuePaused;
-  try { await hot(); if (тотЖе()) { sourcePosition = position; currentStartedAt = Date.now(); } }
+  try {
+    await hot();
+    if (speedChanged && тотЖе() && !child.waitingSince) {
+      sourcePosition = position;
+      currentStartedAt = Date.now();
+      scheduleNaturalEnd(child);
+    }
+  }
   catch (error) {
     if (!тотЖе()) return;
     if (activeFilterControl) log(`Настройка на лету не прошла (${error.message}) — перезапускаю трек с той же позиции`);
@@ -5733,85 +6115,22 @@ async function hotMediaSpeed(speed) {
   ]);
 }
 
-function queueProducerArgs(media, timestampOffset, seekPosition = 0, control = null) {
+function queueProducerArgs(media, timestampOffset, seekPosition = 0, control = null, item = null) {
   const profile = sessionProfile('queue');
-  const height = profileHeight(profile);
-  const width = Math.round(height * 16 / 9 / 2) * 2;
-  const args = ['-hide_banner', '-loglevel', 'warning', '-fflags', '+genpts'];
-  // Темп держат realtime/arealtime ПОСЛЕ фильтров. Благодаря этому скорость и
-  // громкость можно менять командами FFmpeg без убийства процесса и провала
-  // звука. Пейсинг входа (-re/-readrate) для горячей скорости не подходит.
-  const speed = Math.max(0.5, Math.min(2, Number(config.playbackSpeed) || 1));
-  let inputIndex = 0, videoIndex = null, audioIndex = null;
-
-  // Заголовки должны стоять перед каждым сетевым входом
-  const headerArgs = [];
-  if (media.headers && typeof media.headers === 'object') {
-    const lines = Object.entries(media.headers)
-      .filter(([name]) => /^(referer|user-agent|cookie|origin)$/i.test(name))
-      .map(([name, value]) => `${name}: ${value}`);
-    if (lines.length) headerArgs.push('-headers', `${lines.join('\r\n')}\r\n`);
-  }
-  if (media.videoUrl && media.audioUrl && media.videoUrl !== media.audioUrl) {
-    if (seekPosition > 0) args.push('-ss', seekPosition.toFixed(3));
-    args.push(...headerArgs, ...очередьВхода(1024), ...СЕТЕВОЙ_ВХОД, ...HWACCEL(), '-i', media.videoUrl);
-    videoIndex = inputIndex++;
-    if (seekPosition > 0) args.push('-ss', seekPosition.toFixed(3));
-    args.push(...headerArgs, ...очередьВхода(1024), ...СЕТЕВОЙ_ВХОД, '-i', media.audioUrl);
-    audioIndex = inputIndex++;
-  } else {
-    const source = media.combinedUrl || media.videoUrl || media.audioUrl;
-    if (seekPosition > 0) args.push('-ss', seekPosition.toFixed(3));
-    args.push(...очередьВхода(1024));
-    if (!media.cached && /^https?:/i.test(source)) args.push(...headerArgs, ...СЕТЕВОЙ_ВХОД);
-    // Плейлист .m3u8 бывает и живым эфиром, и обычным видео — снаружи не
-    // различить. Поэтому начинаем с последнего куска (для эфира это край, для
-    // видео просто игнорируется) и всегда держим темп реального времени:
-    // без него готовый плейлист проглатывается вдвое быстрее и эфир уезжает.
-    if (media.live) args.push('-live_start_index', '-1');
-    args.push(...HWACCEL(), '-i', source);
-    if (media.hasVideo) videoIndex = inputIndex;
-    if (media.hasAudio) audioIndex = inputIndex;
-    inputIndex++;
-  }
-
-  if (videoIndex === null) {
-    // -re обязателен: без него lavfi-подложка генерируется со скоростью CPU и
-    // разносит таймлайн (аудио-треки без видео ломали плеер именно так).
-    args.push('-f', 'lavfi', '-i', `color=c=0x080611:s=${width}x${height}:r=${profile.fps}`);
-    videoIndex = inputIndex++;
-  }
-  if (audioIndex === null) {
-    args.push('-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000');
-    audioIndex = inputIndex++;
-  }
-
-  const mediaVolume = Math.max(0, Math.min(4, Number(config.mediaVolume) || 0));
-  // Заглавная V берёт только настоящее видео и пропускает обложку альбома.
-  // Субтитры и служебные дорожки VRChat не понимает вовсе — отрезаем их явно,
-  // вместе с главами и метаданными файла.
-  // Адрес ZMQ проходит два уровня разбора filtergraph, поэтому каждой ':'
-  // нужны три обратные косые черты (официальный синтаксис FFmpeg). String.raw
-  // не даёт JavaScript съесть один из уровней экранирования.
-  const videoControl = control ? `,zmq=bind_address=${String.raw`tcp\\\://127.0.0.1\\\:${control.videoPort}`}` : '';
-  const audioControl = control ? `,azmq=bind_address=${String.raw`tcp\\\://127.0.0.1\\\:${control.audioPort}`}` : '';
-  // Выражение setpts — в одинарных кавычках: с «\,» свежий FFmpeg всё равно
-  // резал его по запятым («No such filter: 'PTS/1'») и ни один трек не стартовал.
-  const pts = `'${setptsExpression(speed)}'`;
-  args.push('-map', `${videoIndex}:V:0`, '-map', `${audioIndex}:a:0`,
-    '-sn', '-dn', '-map_chapters', '-1', '-map_metadata', '-1', '-shortest',
-    '-vf', `scale=${width}:${height}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=fast_bilinear,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1,setpts@media_pts=${pts},realtime${videoControl}`,
-    '-af', `atempo@media_tempo=${speed},volume@media_volume=${mediaVolume.toFixed(2)},alimiter=limit=0.97:level=disabled,aresample=async=1000:first_pts=0,arealtime${audioControl}`,
-    '-r', String(profile.fps), '-fps_mode', 'cfr', ...producerEncodeArgs(profile), '-c:a', 'aac', '-b:a', '128k', '-ar', '48000', '-ac', '2',
-    '-max_muxing_queue_size', '4096',
-    '-output_ts_offset', timestampOffset.toFixed(3), '-mpegts_flags', 'resend_headers', '-muxdelay', '0', '-muxpreload', '0', '-flush_packets', '1', '-f', 'mpegts', 'pipe:1');
-  return args;
+  const font = subtitleFont(process.platform, existsSync, process.env);
+  return buildQueueProducerArgs({ media, timestampOffset, seekPosition, control, profile,
+    speed: config.playbackSpeed, volume: config.mediaVolume, encodeArgs: producerEncodeArgs(profile), dropPriming: ffmpegCanDropPriming,
+    hwaccel: HWACCEL(), inputQueue: очередьВхода, netInput: СЕТЕВОЙ_ВХОД,
+    // Дорожки и субтитры относятся к файлу целиком — у раздельных видео/звук-потоков их нет.
+    subtitle: item?.subtitle || null, subStyle: item?.subStyle || 'normal', audioTrack: item?.audioTrack || 0,
+    platform: process.platform, fontName: font.fontName, fontsDir: font.fontsDir });
 }
 
 let мгновенныхПадений = 0;
 
 async function startQueueItem(index, position = 0, generation = playGeneration, retry = 0) {
   if (stopping || generation !== playGeneration || preparingNext || activeProcess || queuePaused || !queue.length) return;
+  playbackBusy = true;
   preparingNext = true;
   queueIndex = Math.max(0, Math.min(queue.length - 1, index));
   let item = queue[queueIndex];
@@ -5828,7 +6147,8 @@ async function startQueueItem(index, position = 0, generation = playGeneration, 
       if (!activeProcess && !outgoingProducer && !queuePaused) startStandby(sessionProfile('queue'));
       файлаНет = await access(item.sourceUrl).then(() => false, () => true);
       // Пока ждали диск, могли нажать «Стоп», паузу или выбрать другой трек.
-      if (stopping || generation !== playGeneration || queuePaused || manualTransition) {
+      if (generation !== playGeneration) return;
+      if (stopping || queuePaused || manualTransition) {
         preparingNext = false;
         return consumeManualTransition(generation);
       }
@@ -5838,6 +6158,7 @@ async function startQueueItem(index, position = 0, generation = playGeneration, 
   } catch (error) {
     // Без этого исключение здесь оставляло preparingNext навсегда поднятым,
     // и очередь молча переставала реагировать на любые переключения.
+    if (generation !== playGeneration) return;
     preparingNext = false;
     log(`Подготовка трека: ${error.message}`);
     return;
@@ -5899,62 +6220,69 @@ async function startQueueItem(index, position = 0, generation = playGeneration, 
     if (manualTransition) return;
     currentDuration = media.duration || item.duration || null;
     if (!sourcePosition && media.startAt) sourcePosition = pausedPosition = media.startAt;
-    stopStandby();
+    if (!standbyProcess?.cachedStandby) stopStandby();
     const offset = markProducerTimestamp(nextProducerTimestamp());
-    const child = onAirProducer(spawn('ffmpeg', queueProducerArgs(media, offset, sourcePosition, control), { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }));
+    const child = onAirProducer(spawn('ffmpeg', queueProducerArgs(media, offset, sourcePosition, control, item), { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }));
+    child.videoKbps = bitrateKbps(sessionProfile('queue'));
     activeProcess = child;
     activeFilterControl = control && { ...control, child };
-    if (outgoingProducer) {
-      // Старый ещё звучит: первые куски нового придерживаем, пока старый не
-      // дойдёт до метки нового. Больше секунды не ждём — лучше короткая дыра
-      // во времени, чем задержка, растущая на каждом переходе.
-      // Старый режем, только когда известна метка нового (его первый пакет):
-      // до этого новый ещё открывается, и отрезанный заранее старый давал паузу.
-      // Новый выдал первый пакет — значит, готов. Старый обрываем сразу, а
-      // метку новому ставим уже после этого: ровно следующий кадр за последним
-      // отданным. Раньше метка бралась заранее, старый доигрывал до неё минус
-      // два кадра, плюс 40 мс запаса — дыра ~0,07 с на каждом стыке, плеер
-      // VRChat её выжидал, и задержка росла с каждым переключением.
-      const held = [];
-      const hold = chunk => { held.push(chunk); if (held.length === 1) releaseOutgoing(); };
-      handoffFlush = () => { child.stdout.off('data', hold); pipeToRelay(child, held.length ? Buffer.concat(held) : null, false); };
-      child.stdout.on('data', hold);
-    } else pipeToRelay(child);
-    currentStartedAt = Date.now();
-    playbackBusy = false;
-    // Время до первого куска — то, сколько зрители ждали переход.
-    child.stdout.once('data', () => log(`Сейчас играет: ${item.title} — в эфире через ${((Date.now() - началоПодготовки) / 1000).toFixed(1)} с`));
+    child.waitingSince = Date.now();
+    child.startTimeoutMs = item.local || media.cached ? 12000 : 30000;
+    pipeToRelay(child, () => {
+      currentStartedAt = Date.now();
+      child.startupMs = currentStartedAt - child.waitingSince;
+      child.waitingSince = 0;
+      playbackBusy = false;
+      scheduleNaturalEnd(child);
+      log(`Сейчас играет: ${item.title} — в эфире через ${((currentStartedAt - началоПодготовки) / 1000).toFixed(1)} с`);
+    });
     attachProcessLogs(child, 'Track');
     preloadNext(queueIndex);
     child.on('close', (exitCode, signal) => {
       // В Linux убитый сигналом процесс закрывается с кодом null: это авария
       // (например, OOM-killer), а не конец файла.
-      const code = exitCode ?? (signal ? 1 : 0);
+      const code = child.startTimedOut ? 1 : exitCode ?? (signal ? 1 : 0);
       // A rapid seek/jump may already have replaced this producer.  In that
       // case its late close event must not advance or stop the new track.
       if (activeProcess !== child) return;
+      clearTimeout(naturalEndTimer);
       const ranFor = currentStartedAt ? (Date.now() - currentStartedAt) / 1000 : 0;
+      if (code === 0 && !manualTransition && !stopping && !queuePaused && generation === playGeneration) {
+        finishingProducer = child;
+      }
       activeProcess = null;
       if (activeFilterControl?.child === child) activeFilterControl = null;
       currentStartedAt = null;
       if (stopping || generation !== playGeneration) return;
-      const transition = manualTransition;
-      manualTransition = null;
       // На паузе показом занимается pauseWithFrozenFrame. Без этой проверки
       // закрытие продюсера принималось за «трек доиграл» и эфир мог встать.
       if (queuePaused) return;
-      playbackBusy = Boolean(transition && transition.type !== 'pause');
+      if (manualTransition) return consumeManualTransition(generation);
+      playbackBusy = false;
+      if (child.startTimedOut && (item.local || media.cached) && encoder.hardware && !stopping && !shuttingDown) {
+        logEvent('warn', 'ffmpeg', 'ENC_FALLBACK_CPU', 'Затянулся запуск локального видео. Пробую тот же кадр на процессоре.', 'VRC-GPU-001');
+        encoder = CPU_ENCODER;
+        безВидеокарты = true;
+        прошлыйКодировщик = encoder.label;
+        playbackBusy = true;
+        return scheduleQueueStart(queueIndex, sourcePosition, generation, retry, ПАУЗА_ПОВТОРА);
+      }
+      if (code && recoverEncoder(child)) {
+        const live = item.live || media.live || (!item.local && !currentDuration);
+        const elapsed = child.__ts?.delta == null ? 0 : ranFor * (Number(config.playbackSpeed) || 1);
+        playbackBusy = true;
+        if (!outgoingProducer) startStandby(sessionProfile('queue'));
+        return scheduleQueueStart(queueIndex, live ? 0 : sourcePosition + elapsed, generation, retry, ПАУЗА_ПОВТОРА);
+      }
       // При переходе на другой трек заставку не поднимаем: следующий
       // производитель стартует через десятки миллисекунд, а лишний запуск
       // ffmpeg только добавлял задержку на каждое переключение.
-      if (transition?.type !== 'seek' && transition?.type !== 'jump') startStandby(sessionProfile('queue'));
-      if (transition?.type === 'seek') return setTimeout(() => startQueueItem(queueIndex, transition.position, generation), ПАУЗА_ПЕРЕХОДА);
-      if (transition?.type === 'jump') return setTimeout(() => startQueueItem(transition.index, transition.position || 0, generation), ПАУЗА_ПЕРЕХОДА);
+      if (code) startStandby(sessionProfile('queue'));
       if (code && code !== 255 && !item.local && retry < 1 && ranFor < 8) {
         resolvedMedia.delete(item.id);
         playbackBusy = true;
         log(`Источник устарел — обновляю прямую ссылку: ${item.title}`);
-        return setTimeout(() => startQueueItem(queueIndex, sourcePosition, generation, retry + 1), ПАУЗА_ПОВТОРА);
+        return scheduleQueueStart(queueIndex, sourcePosition, generation, retry + 1, ПАУЗА_ПОВТОРА);
       }
       // Трек, отыгравший уже какое-то время, с ненулевым кодом — это авария
       // (ffmpeg упал или его убили, оборвалась сеть), а не конец файла: штатный
@@ -5974,7 +6302,7 @@ async function startQueueItem(index, position = 0, generation = playGeneration, 
         мгновенныхПадений = 0;
         log(живой ? `Эфир прервался (код ${code}) — подключаюсь заново: ${item.title}`
           : `Трек прервался (код ${code}) — продолжаю с ${Math.floor(позиция)} с: ${item.title}`);
-        return setTimeout(() => startQueueItem(queueIndex, позиция, generation, retry + 1), ПАУЗА_ПОВТОРА);
+        return scheduleQueueStart(queueIndex, позиция, generation, retry + 1, ПАУЗА_ПОВТОРА);
       }
       if (code && code !== 255) log(`Трек завершился с кодом ${code}`);
       // Трек, который падает сразу (файл испорчен или пропал после добавления),
@@ -5987,38 +6315,62 @@ async function startQueueItem(index, position = 0, generation = playGeneration, 
         log('Треки не открываются один за другим — эфир остановлен. Проверьте файлы в очереди.');
         return stopActive();
       }
-      if (config.loopMode === 'one') return setTimeout(() => startQueueItem(queueIndex, 0, generation), ПАУЗА_ПЕРЕХОДА);
+      if (config.loopMode === 'one') return scheduleQueueStart(queueIndex, 0, generation);
       const nextIndex = queueIndex + 1;
-      if (nextIndex < queue.length) return setTimeout(() => startQueueItem(nextIndex, 0, generation), ПАУЗА_ПЕРЕХОДА);
-      if (config.loopMode === 'all') return setTimeout(() => startQueueItem(0, 0, generation), ПАУЗА_ПЕРЕХОДА);
+      if (nextIndex < queue.length) return scheduleQueueStart(nextIndex, 0, generation);
+      if (config.loopMode === 'all') return scheduleQueueStart(0, 0, generation);
       log('Очередь проиграна один раз');
       stopActive();
     });
   } catch (error) {
+    if (generation !== playGeneration || manualTransition || queuePaused) return;
     rememberMediaFailure(item.id, error.message);
     log(`Не удалось открыть «${item.title}»: ${error.message}`);
     if (!stopping && generation === playGeneration) {
       const next = queueIndex + 1;
-      if (next < queue.length) setTimeout(() => startQueueItem(next, 0, generation), 150);
+      if (next < queue.length) scheduleQueueStart(next, 0, generation, 0, 150);
+      else if (config.loopMode === 'all' && queue.length > 1 && queue.some(entry => !entry.unavailable && !mediaFailure(entry.id))) {
+        scheduleQueueStart(0, 0, generation, 0, 150);
+      }
       else stopActive();
     }
   } finally {
     clearTimeout(заставка);
-    preparingNext = false;
-    consumeManualTransition(generation);
+    if (generation === playGeneration) {
+      preparingNext = false;
+      consumeManualTransition(generation);
+    }
   }
+}
+
+// EOF, повтор после сбоя и кнопки используют один таймер. Новая команда
+// отменяет предыдущую, даже если FFmpeg ещё не успел запуститься.
+function scheduleQueueStart(index, position, generation, retry = 0, delay = ПАУЗА_ПЕРЕХОДА) {
+  clearTimeout(queueStartTimer);
+  queueStartTimer = setTimeout(() => {
+    queueStartTimer = null;
+    if (generation !== playGeneration || queuePaused || stopping) return;
+    manualTransition = null;
+    startQueueItem(index, position, generation, retry);
+  }, delay);
 }
 
 function consumeManualTransition(generation = playGeneration) {
   if (activeProcess || preparingNext || stopping || generation !== playGeneration || !manualTransition) return;
   const transition = manualTransition;
-  manualTransition = null;
-
-  if (transition.type === 'seek') setTimeout(() => startQueueItem(queueIndex, transition.position, generation), ПАУЗА_ОЧЕРЕДИ);
-  if (transition.type === 'jump') setTimeout(() => startQueueItem(transition.index, transition.position || 0, generation), ПАУЗА_ОЧЕРЕДИ);
+  const index = transition.type === 'seek' ? queueIndex : transition.index;
+  scheduleQueueStart(index, transition.position || 0, generation, 0, ПАУЗА_ОЧЕРЕДИ);
 }
 
+// Почему остановлен эфир: кто остановил (кнопка, выход, очередь кончилась) — в
+// журнал одной строкой, с тем, что в эфире было.
+let причинаОстановки = '';
 function stopActive(clearCurrent = true, keepTunnel = true, keepRelay = true) {
+  if (activeKind && clearCurrent) {
+    const контекст = streamContext();
+    logEvent('info', 'эфир', 'AIR_STOP', `Эфир остановлен — ${причинаОстановки || 'очередь закончилась или источник не открылся (см. строки выше)'} · был ${контекст.kind}${контекст.title ? `: ${контекст.title}` : ''}${контекст.position !== null ? ` на ${контекст.position} с` : ''}`);
+  }
+  причинаОстановки = '';
   stopping = true;
   stopMediaCacheDownloads();
   stopWindowWatch();
@@ -6030,12 +6382,13 @@ function stopActive(clearCurrent = true, keepTunnel = true, keepRelay = true) {
   if (!keepAudioHelper) stopAudioHelper(activeAuxProcess);
   if (!keepWindowHelper) stopWindowHelper(activeWindowProcess);
   abortHandoff();
+  finishingProducer = null;
   stopProducer(activeProcess);
   // На паузе в эфире стоит стоп-кадр трека — он живёт на месте заставки, и
   // startStandby его не трогал: после «Стоп» зрители так и видели замерший
   // кадр фильма вместо экрана ожидания.
   if (queuePaused) stopStandby();
-  if (!keepRelay) { stopStandby(); stopRtspPush(); relayProcess?.kill('SIGTERM'); relayProcess = null; relayStartedAt = 0; relayProfile = null; relayBitrateKbps = 0; }
+  if (!keepRelay) { stopStandby(); stopRtspPush(); relayProcess?.kill('SIGTERM'); relayProcess = null; relayStartedAt = 0; relayProfile = null; }
   if (!keepTunnel) stopPublicTunnel();
   activeProcess = null; activeKind = null;
   activeFilterControl = null;
@@ -6067,7 +6420,8 @@ const часы = секунды => { const t = Math.max(0, Math.round(Number(с�
 function transitionQueue(type, value = null) {
   if (activeKind !== 'queue') throw new Error('Очередь сейчас не играет.');
   const название = queue.find(entry => entry.id === currentId)?.title || '';
-  if (type === 'pause' && !queuePaused) log(`Пауза: «${название}» на ${часы(Number.isFinite(Number(value)) ? value : currentSourcePosition())}`);
+  const visiblePosition = value == null ? NaN : Number(value);
+  if (type === 'pause' && !queuePaused) log(`Пауза: «${название}» на ${часы(Number.isFinite(visiblePosition) ? visiblePosition : currentSourcePosition())}`);
   else if (type === 'resume' && queuePaused) log(`Продолжаю «${название}» с ${часы(pausedPosition)}`);
   else if (type === 'seek') log(`Перемотка «${название}» на ${часы(value)}`);
   else if (type === 'next' || type === 'previous') log(type === 'next' ? 'Следующее видео по кнопке' : 'Предыдущее видео по кнопке');
@@ -6075,7 +6429,6 @@ function transitionQueue(type, value = null) {
     if (queuePaused) return;
     abortHandoff();
     const pausingPendingSeek = manualTransition?.type === 'seek' || playbackBusy;
-    const visiblePosition = Number(value);
     pausedPosition = Number.isFinite(visiblePosition) ? Math.max(0, Math.min(currentDuration || Number.MAX_SAFE_INTEGER, visiblePosition)) : currentSourcePosition();
     queuePaused = true;
     currentStartedAt = null;
@@ -6096,7 +6449,14 @@ function transitionQueue(type, value = null) {
     pausedPosition = position;
     sourcePosition = position;
     playbackRevision++;
-    if (queuePaused) { playbackBusy = false; return; }
+    if (queuePaused) {
+      playbackBusy = false;
+      if (queue[queueIndex]?.local) {
+        clearTimeout(queueStartTimer);
+        queueStartTimer = setTimeout(() => pauseWithFrozenFrame(playGeneration, null, true), 120);
+      }
+      return;
+    }
     currentStartedAt = null;
     playbackBusy = true;
     manualTransition = { type: 'seek', position };
@@ -6126,23 +6486,35 @@ function transitionQueueTo(index, position = 0) {
   else consumeManualTransition();
 }
 
-// Естественный конец трека встречаем заранее. Позиция по настенным часам
-// опережает то, что уже ушло в эфир, ровно на отставание потока, — поэтому в
-// момент, когда она дошла до длительности, у старого в запасе как раз столько,
-// сколько новому нужно на запуск, и метка нового совпадает с концом старого.
-setInterval(() => {
-  if (activeKind !== 'queue' || !activeProcess || outgoingProducer || queuePaused || preparingNext
-    || manualTransition || stopping || !currentDuration || !currentStartedAt) return;
+// Текущая позиция начинается с первого пакета. Для запуска следующего
+// трека оставляем время на открытие кодировщика отдельно от этого счётчика.
+function scheduleNaturalEnd(child) {
+  clearTimeout(naturalEndTimer);
+  if (!child || !currentStartedAt || !currentDuration || queue[queueIndex]?.live) return;
+  const remaining = (currentDuration - currentSourcePosition()) * 1000 / (Number(config.playbackSpeed) || 1);
+  if (!Number.isFinite(remaining) || remaining < 100) return;
+  // Учитываем таймер запуска и один кадр. Периодический опрос давал
+  // разброс до 100 мс на каждом стыке и будил процесс даже в простое.
+  const leadMs = Math.min(child.startupMs || 0, 500, remaining / 4);
+  const delay = remaining - leadMs - ПАУЗА_ОЧЕРЕДИ - 1000 / (sessionProfile().fps || 30);
+  naturalEndTimer = setTimeout(() => {
+    if (activeProcess !== child || activeKind !== 'queue' || outgoingProducer || queuePaused
+      || preparingNext || manualTransition || stopping || !currentStartedAt) return;
+    if (delay > 2147483647) return scheduleNaturalEnd(child);
+    advanceAtNaturalEnd();
+  }, Math.min(2147483647, Math.max(1, delay)));
+  naturalEndTimer.unref?.();
+}
+
+function advanceAtNaturalEnd() {
   const item = queue[queueIndex];
   if (!item || item.live) return;
-  const осталось = (currentDuration - currentSourcePosition()) / (Number(config.playbackSpeed) || 1);
-  if (осталось > 0.05 || осталось < -2) return;
   let next = config.loopMode === 'one' ? queueIndex : queueIndex + 1;
   if (next >= queue.length) { if (config.loopMode !== 'all') return; next = 0; }
   sourcePosition = 0; pausedPosition = 0; currentStartedAt = null; playbackRevision++;
   manualTransition = { type: 'jump', index: next, position: 0 };
-  handOff();
-}, 100).unref?.();
+  handOff(true);
+}
 
 async function playbackCommand(body) {
   const action = String(body.action || '');
@@ -6165,7 +6537,7 @@ async function playbackCommand(body) {
     saveConfig({ playbackSpeed: speed });
     if (activeKind === 'queue') {
       if (queuePaused) pausedPosition = position;
-      else await applyMediaLive(() => hotMediaSpeed(speed), position);
+      else await applyMediaLive(() => hotMediaSpeed(speed), position, true);
     }
   } else if (action === 'volume') {
     // До 4× — как и ползунок в настройках (400%). Раньше здесь стоял предел 2,
@@ -6227,9 +6599,9 @@ async function addAnime(rawUrl, choice = {}) {
   if (серии.length > 2000) throw new Error('Слишком много серий за раз — добавьте по сезонам.');
   const added = серии.map(серия => ({ id: crypto.randomUUID(), title: серия.title, sourceUrl: серия.sourceUrl,
     duration: null, thumbnail: серия.thumbnail || '', local: false, hasVideo: true, hasAudio: true, anime: true }));
-  const известные = new Map([...queue, ...templates.flatMap(list => list.items || [])].filter(entry => entry.anime).map(entry => [entry.sourceUrl, entry]));
+  const известные = new Map(queue.filter(entry => entry.anime).map(entry => [entry.sourceUrl, entry]));
   for (const item of added) { const был = известные.get(item.sourceUrl); if (был?.duration) item.duration = был.duration; if (был && !нетКадра(был)) item.thumbnail = был.thumbnail; }
-  queue.push(...added);
+  appendItems(added);
   saveQueue();
   log(`Добавлено серий: ${added.length}${added.length === 1 ? ` — ${added[0].title}` : ''}`);
   prefetchQueue(0);
@@ -6240,10 +6612,6 @@ async function addAnime(rawUrl, choice = {}) {
 // Длительность серий — без скачивания: из плейлиста потока (два запроса к
 // сайту на серию). По одной и с паузой, чтобы 366 серий не легли пачкой
 // запросов на сайт и не тормозили эфир; очередь сразу показывает 24:26.
-let сохранениеСписков = null;
-function saveTemplatesSoon() {
-  сохранениеСписков ||= setTimeout(() => { сохранениеСписков = null; saveTemplates(); }, 3000);
-}
 let сохранениеОчереди = null;
 function saveQueueSoon() {
   сохранениеОчереди ||= setTimeout(() => { сохранениеОчереди = null; saveQueue(); }, 3000);
@@ -6274,7 +6642,7 @@ async function addUrl(rawUrl, options = {}) {
       hasVideo: сведения ? сведения.hasVideo : true, hasAudio: сведения ? сведения.hasAudio : true,
       direct: true, live,
     };
-    queue.push(item);
+    appendItems([item]);
     saveQueue();
     log(`Добавлена прямая ссылка${live ? ' (живой поток)' : ''}: ${item.title}`);
     if (!live) prefetchQueue(0);
@@ -6325,7 +6693,7 @@ async function addUrl(rawUrl, options = {}) {
       local: false, hasVideo: true, hasAudio: true,
     };
   });
-  queue.push(...added);
+  appendItems(added);
   saveQueue();
   log(`Добавлено по ссылке: ${added.length}`);
   // Качаем сразу, не дожидаясь эфира: тогда первый запуск и любой переход
@@ -6353,7 +6721,7 @@ async function addSpotify(rawUrl, options) {
     sourceUrl: `https://open.spotify.com/track/${track.id}`, search: track.artist ? `${track.artist} - ${track.title}` : track.title,
     duration: track.duration, thumbnail: track.cover, local: false, hasVideo: true, hasAudio: true,
   }));
-  queue.push(...added);
+  appendItems(added);
   saveQueue();
   log(`Добавлено из Spotify${found.title ? ` «${found.title}»` : ''}: ${added.length} — звук возьмём с YouTube`);
   prefetchQueue(0);
@@ -6396,15 +6764,7 @@ function источникТрека(item) {
 }
 
 const FFPROBE_ARGS = ['-v', 'error', '-show_entries',
-  'format=duration,format_name:stream=codec_type,codec_name:stream_disposition=attached_pic', '-of', 'json'];
-
-function mediaInfo(filePath) {
-  const result = spawnSync('ffprobe', [...FFPROBE_ARGS, filePath], {
-    windowsHide: true, encoding: 'utf8', timeout: 20000, maxBuffer: 2 * 1024 * 1024,
-  });
-  if (result.error || result.status !== 0) throw new Error('FFprobe не смог прочитать файл.');
-  return parseMediaInfo(result.stdout);
-}
+  'format=duration,format_name:stream=index,codec_type,codec_name:stream_tags=language,title:stream_disposition=attached_pic,default', '-of', 'json'];
 
 async function mediaInfoAsync(filePath) {
   const result = await spawnCollect('ffprobe', [...FFPROBE_ARGS, filePath], 20000);
@@ -6424,13 +6784,12 @@ function parseMediaInfo(stdout) {
   const data = JSON.parse(stdout);
   const videoCodec = data.streams?.find(настоящееВидео)?.codec_name || '';
   const audioCodec = data.streams?.find(stream => stream.codec_type === 'audio')?.codec_name || '';
-  const mp4Container = String(data.format?.format_name || '').split(',').some(name => ['mov', 'mp4', 'm4a', '3gp', '3g2', 'mj2'].includes(name));
   return {
     duration: Number(data.format?.duration) || null,
     hasVideo: data.streams?.some(настоящееВидео) || false,
     hasAudio: data.streams?.some(stream => stream.codec_type === 'audio') || false,
     videoCodec, audioCodec,
-    unityCompatible: mp4Container && videoCodec === 'h264' && (!audioCodec || audioCodec === 'aac'),
+    ...(() => { const { audio, subtitles } = parseTracks(data.streams); return { audioTracks: audio, subTracks: subtitles }; })(),
   };
 }
 
@@ -6452,23 +6811,23 @@ function generateThumbnail(item, source = null) {
 }
 
 function качатьПревью() {
-  // По четыре: один кадр — это секунда работы ffmpeg, эфиру не мешает.
-  while (занятоПревью < 4 && очередьПревью.length) {
+  // По два (в эфире — по одному): один кадр — это секунда работы ffmpeg на низком приоритете.
+  while (занятоПревью < (activeKind ? 1 : 2) && очередьПревью.length) {
     const [item, source] = очередьПревью.shift();
     занятоПревью++;
     const дальше = () => { занятоПревью--; source?.done?.(); качатьПревью(); };
-    Promise.resolve(source ? source.input : item.sourceUrl).then(input => {
+    Promise.resolve(source?.input ?? item.sourceUrl).then(input => {
       const destination = join(THUMB_DIR, `${item.id}.jpg`);
       // Для видео — кадр на первой секунде (у серии — из середины, мимо
       // заставки); для музыки — встроенная обложка.
-      const args = item.hasVideo || source
+      const args = item.hasVideo || source?.input
         ? ['-hide_banner', '-loglevel', 'error', '-ss', String(source?.at ?? 1), '-i', input,
            '-frames:v', '1', '-vf', 'scale=320:-2', '-q:v', '4', '-y', destination]
         : ['-hide_banner', '-loglevel', 'error', '-i', input,
            '-an', '-map', 'disp:attached_pic', '-vf', 'scale=320:-2', '-q:v', '4', '-y', destination];
       const child = inBackground(spawn('ffmpeg', args, { windowsHide: true, stdio: 'ignore' }));
       previewChildren.add(child);
-      const готово = () => { previewChildren.delete(child); дальше(); };
+      const готово = () => { if (previewChildren.delete(child)) дальше(); };
       child.on('close', code => {
         if (code === 0) {
           const кадр = `/thumbs/${item.id}.jpg?v=${Date.now()}`;
@@ -6476,7 +6835,7 @@ function качатьПревью() {
           item.thumbnail = кадр;
           // В списках у серии другой id (при открытии списка id новые) — ищем по ссылке.
           if (item.anime) запомнитьОСерии(item.sourceUrl, { thumbnail: кадр });
-          else { for (const entry of queue) if (entry.id === item.id) entry.thumbnail = кадр; saveQueue(); }
+          else { for (const entry of queue) if (entry.id === item.id) entry.thumbnail = кадр; saveQueueSoon(); }
         }
         готово();
       });
@@ -6500,12 +6859,12 @@ const MEDIA_INFO_FILE = join(DATA_DIR, 'media-info.json');
 const сведенияОСериях = (() => { try { return new Map(Object.entries(JSON.parse(readFileSync(MEDIA_INFO_FILE, 'utf8')))); } catch { return new Map(); } })();
 let сохранениеСведений = null;
 function запомнитьОСерии(sourceUrl, поля) {
-  for (const entry of [...queue, ...templates.flatMap(list => list.items || [])]) if (entry.sourceUrl === sourceUrl) Object.assign(entry, поля);
-  if (поля.duration) {
-    сведенияОСериях.set(sourceUrl, { duration: поля.duration });
+  for (const entry of queue) if (entry.sourceUrl === sourceUrl) Object.assign(entry, поля);
+  if (поля.duration || поля.thumbnail) {
+    сведенияОСериях.set(sourceUrl, { ...сведенияОСериях.get(sourceUrl), ...поля });
     сохранениеСведений ||= setTimeout(() => { сохранениеСведений = null; writeJsonAtomic(MEDIA_INFO_FILE, Object.fromEntries(сведенияОСериях)); }, 3000);
   }
-  saveQueueSoon(); saveTemplatesSoon();
+  saveQueueSoon();
 }
 // Подставить известное время сериям без него (после добавления, открытия списка, запуска).
 function временаИзКеша(items) {
@@ -6514,17 +6873,18 @@ function временаИзКеша(items) {
   return есть;
 }
 
+let кадрыОбещание = Promise.resolve();
 function кадрыДляСерий(items) {
-  if (временаИзКеша(items)) { saveQueueSoon(); saveTemplatesSoon(); }
+  if (временаИзКеша(items)) { saveQueueSoon(); }
   for (const item of items) if (нуженРазбор(item) && !кадрыСерий.some(other => other.sourceUrl === item.sourceUrl)) кадрыСерий.push(item);
-  if (кадрыИдут) return;
+  if (кадрыИдут) return кадрыОбещание;
   кадрыИдут = true;
   // Сначала время у всех — по восемь серий разом (это лишь запрос к сайту),
   // потом кадры — по четыре (это ещё и кусок видео). По порядку списка.
   const поОчереди = (пачка, сколько, шаг) => { const список = [...пачка]; return Promise.all(Array.from({ length: сколько }, async () => {
     for (let item; (item = список.shift());) { if (shuttingDown) return; await шаг(item).catch(() => {}); }
   })); };
-  (async () => {
+  кадрыОбещание = (async () => {
     while (кадрыСерий.length) {
       const пачка = кадрыСерий.splice(0);
       // Сайт отвечает «429, слишком много запросов», если спрашивать быстро:
@@ -6548,7 +6908,7 @@ function кадрыДляСерий(items) {
       if (неВышло.length) setTimeout(() => кадрыДляСерий(неВышло), 60000).unref?.();
       // Кадры — по два: им тоже нужна ссылка с сайта, а он не любит частых запросов.
       await поОчереди(пачка, 2, async item => {
-        if (!нетКадра(item)) return;
+        if (!нетКадра(item) || shuttingDown || (!item.дляОбложки && !queue.some(other => other.sourceUrl === item.sourceUrl))) return; // список сменили — чужие кадры не нужны
         const вход = cachedMediaPath(cacheKey(item)) || (await resolveAnime(item.sourceUrl))?.url;
         if (!вход) return;
         const at = Math.round((Number(item.duration) || 1440) * 0.4);
@@ -6556,6 +6916,122 @@ function кадрыДляСерий(items) {
       });
     }
   })().finally(() => { кадрыИдут = false; });
+  return кадрыОбещание;
+}
+
+// Превью нового списка после смены коллекции, импорта и запуска. Файла /thumbs/…
+// могло не оказаться (уборка, перенос данных): тогда в списке висел пустой значок.
+// Сетевые ссылки (http) оставляем как есть. Первые ~30 строк — сразу, остальные
+// малыми порциями и только пока нет эфира: тот же низкий приоритет, что у остального
+// фона, а во время эфира они ждут. Серии аниме идут через кадрыДляСерий (по два).
+let превьюПоколение = 0;
+const превьюПорция = 12, превьюВидимых = 30;
+const спать = мс => new Promise(done => setTimeout(done, мс).unref?.());
+function восстановитьПревью(items, новыйСписок = true) {
+  const поколение = новыйСписок ? ++превьюПоколение : превьюПоколение;
+  let правка = false;
+  const нужные = [];
+  for (const item of items) {
+    const путь = String(item.thumbnail || '');
+    if (путь && !путь.startsWith('/thumbs/')) continue; // ссылка из данных
+    if (путь && !thumbFileMissing(item)) continue;
+    if (путь) { item.thumbnail = ''; правка = true; }
+    if (item.anime) {
+      const известный = сведенияОСериях.get(item.sourceUrl)?.thumbnail;
+      if (известный && !thumbFileMissing({ thumbnail: известный })) { item.thumbnail = известный; правка = true; }
+      else нужные.push(item);
+    } else if (item.local && !item.unavailable && (item.hasVideo || item.hasAudio)) нужные.push(item);
+  }
+  if (правка) saveQueueSoon();
+  if (!нужные.length) return Promise.resolve();
+  const запустить = порция => Promise.all([
+    кадрыДляСерий(порция.filter(item => item.anime)),
+    ...порция.filter(item => !item.anime).map(item => new Promise(done => generateThumbnail(item, { done }))),
+  ]).catch(() => {});
+  return (async () => {
+    // В эфире — только самое видимое (10), остальное ждёт конца эфира.
+    const видимых = activeKind ? 10 : превьюВидимых;
+    await запустить(нужные.slice(0, видимых));
+    for (let i = видимых; i < нужные.length; i += превьюПорция) {
+      await спать(8000);
+      while (activeKind && !shuttingDown && поколение === превьюПоколение) await спать(30000);
+      if (shuttingDown || поколение !== превьюПоколение) return;
+      await запустить(нужные.slice(i, i + превьюПорция));
+    }
+  })().catch(() => {});
+}
+
+// Обложки неактивных коллекций: один кадр первого ролика на коллекцию (а не весь список),
+// по одному, не в эфир. Остальные превью такой коллекции вернутся, когда её откроют.
+async function восстановитьОбложки() {
+  for (const entry of collections.list()) {
+    while (activeKind && !shuttingDown) await спать(30000);
+    if (shuttingDown) return;
+    if (entry.id === collections.active) continue;
+    try {
+      const first = normalizeList(collections.read(entry.id).items)[0];
+      if (!first || (first.thumbnail && !first.thumbnail.startsWith('/thumbs/')) || (first.thumbnail && !thumbFileMissing(first))) continue;
+      first.thumbnail = '';
+      const известный = first.anime && сведенияОСериях.get(first.sourceUrl)?.thumbnail;
+      if (известный && !thumbFileMissing({ thumbnail: известный })) first.thumbnail = известный;
+      else if (first.anime) { first.дляОбложки = true; await кадрыДляСерий([first]); }
+      else if (first.local && !first.unavailable) await new Promise(done => generateThumbnail(first, { done }));
+      if (!first.thumbnail || entry.id === collections.active) continue; // пока ждали, коллекцию могли открыть
+      const data = collections.read(entry.id);
+      if (data.items[0]?.sourceUrl === first.sourceUrl) { data.items[0].thumbnail = first.thumbnail; collections.save(data.items, { id: entry.id }); }
+    } catch {}
+  }
+}
+
+// Дорожки элемента: встроенные из ffprobe (для локального файла — свежие) и
+// одноимённые файлы субтитров рядом. Для сетевых роликов дорожек нет.
+async function trackInfo(item) {
+  let audio = item.audioTracks || [], subtitles = item.subTracks || [], external = [];
+  if (item.local && !item.unavailable) {
+    try {
+      const info = await mediaInfoAsync(item.sourceUrl);
+      audio = item.audioTracks = info.audioTracks; subtitles = item.subTracks = info.subTracks;
+    } catch {}
+    try {
+      const dir = dirname(item.sourceUrl);
+      external = findSidecarSubtitles(basename(item.sourceUrl), readdirSync(dir)).map(f => ({ path: join(dir, f.name), name: f.name, lang: f.lang, ext: f.ext }));
+    } catch {}
+  }
+  return { id: item.id, audio, subtitles, external, audioTrack: item.audioTrack || 0, subtitle: item.subtitle || null, subStyle: item.subStyle || 'normal' };
+}
+
+// Выбор дорожки/субтитров. Поля необязательные; subtitle: null — выключить.
+// Играющий сейчас элемент перезапускается с текущей позиции.
+async function setTracks(item, body) {
+  const info = await trackInfo(item);
+  if ('audioTrack' in body) {
+    const n = Math.floor(Number(body.audioTrack));
+    if (!Number.isInteger(n) || n < 0 || (info.audio.length ? n >= info.audio.length : n > 0)) throw new Error('Такой звуковой дорожки нет.');
+    if (n > 0) item.audioTrack = n; else delete item.audioTrack;
+  }
+  if ('subStyle' in body) {
+    if (!['small', 'normal', 'large'].includes(body.subStyle)) throw new Error('Размер субтитров: small, normal или large.');
+    item.subStyle = body.subStyle;
+  }
+  if ('subtitle' in body) {
+    const sub = body.subtitle;
+    if (sub === null) delete item.subtitle;
+    else if (sub?.kind === 'external') {
+      const path = resolve(String(sub.path || ''));
+      if (!EXTERNAL_SUB_EXTENSIONS.includes(extname(path).toLowerCase()) || !existsSync(path) || !statSync(path).isFile()) throw new Error('Файл субтитров не найден или имеет неподдерживаемый тип.');
+      item.subtitle = { kind: 'external', path };
+    } else if (sub?.kind === 'embedded') {
+      const found = info.subtitles[Math.floor(Number(sub.index))];
+      if (!item.local || !found) throw new Error('Такой встроенной дорожки субтитров нет.');
+      item.subtitle = { kind: 'embedded', index: found.index, ...(found.bitmap ? { bitmap: true } : {}) };
+    } else throw new Error('subtitle: null, {kind:"external",path} или {kind:"embedded",index}.');
+  }
+  saveQueue();
+  if (activeKind === 'queue' && item.id === currentId && activeProcess) {
+    log(`Дорожки изменены для «${item.title}» — перезапуск с текущей позиции`);
+    transitionQueue('seek', currentSourcePosition());
+  }
+  return trackInfo(item);
 }
 
 async function addLocalFiles(paths) {
@@ -6571,15 +7047,21 @@ async function addLocalFiles(paths) {
       // видно, а не молча срывал добавление всей пачки из-за одного файла.
       const item = { id: crypto.randomUUID(), title: basename(filePath), sourceUrl: filePath,
         thumbnail: '', local: true, probed: true, unavailable: true, hasVideo: false, hasAudio: false };
-      queue.push(item); added.push(item);
+      added.push(item);
       continue;
     }
     if (!info.hasVideo && !info.hasAudio) continue;
     const item = { id: crypto.randomUUID(), title: basename(filePath), sourceUrl: filePath, thumbnail: '', local: true, probed: true, unavailable: false, ...info };
-    queue.push(item); added.push(item); generateThumbnail(item);
+    try {
+      const [best] = findSidecarSubtitles(basename(filePath), readdirSync(dirname(filePath)));
+      if (best) item.subtitle = { kind: 'external', path: join(dirname(filePath), best.name) };
+    } catch {}
+    added.push(item);
   }
   if (!added.length) throw new Error('Не найдено поддерживаемых видео или аудиофайлов.');
+  appendItems(added);
   saveQueue();
+  for (const item of added) if (!item.unavailable) generateThumbnail(item);
   log(`Добавлено с компьютера: ${added.length}`);
   return added;
 }
@@ -6598,7 +7080,7 @@ async function listAudioDevices() {
 
 async function listAudioOutputs() {
   if (IS_LINUX) return (await listAudioLinux(spawnCollect)).sinks;
-  const helper = join(ROOT, 'tools', 'VRCast.AudioCapture.exe');
+  const helper = helperPath('VRCast.AudioCapture.exe');
   if (!existsSync(helper)) return [];
   const result = await spawnCollect(helper, ['--list-devices'], 10000);
   if (result.status !== 0 || !result.stdout.trim()) return [];
@@ -6621,8 +7103,11 @@ async function runPowerShellJson(script) {
 const ddagrabIndexes = new Map();
 
 async function ddagrabIndexFor(monitor) {
-  if (!monitor || !tools.ffmpeg) return null;
-  if (ddagrabIndexes.has(monitor.id)) return ddagrabIndexes.get(monitor.id);
+  if (!gpuAllowed() || безВидеокарты) return null;
+  if (!monitor || monitor.ambiguous || !tools.ffmpeg) return null;
+  const cached = ddagrabIndexes.get(monitor.id);
+  const geometry = [monitor.x, monitor.y, monitor.width, monitor.height].join(',');
+  if (cached?.geometry === geometry && Date.now() - cached.at < 30000) return cached.index;
   const guess = Math.max(0, (Number(String(monitor.id).match(/(\d+)$/)?.[1]) || 1) - 1);
   let found = null;
   for (const index of [...new Set([guess, 0, 1, 2, 3])]) {
@@ -6634,7 +7119,7 @@ async function ddagrabIndexFor(monitor) {
     const size = `${probe?.stderr || ''}`.match(/,\s(\d{3,5})x(\d{3,5})/);
     if (size && Number(size[1]) === monitor.width && Number(size[2]) === monitor.height) { found = index; break; }
   }
-  ddagrabIndexes.set(monitor.id, found);
+  ddagrabIndexes.set(monitor.id, { geometry, index: found, at: Date.now() });
   log(found === null
     ? `Монитор ${monitor.id}: аппаратный захват недоступен, работаю через GDI`
     : `Монитор ${monitor.id}: аппаратный захват экрана (выход ${found})`);
@@ -6725,9 +7210,12 @@ async function ensureAppIcons(paths) {
   const нужны = [...new Set(paths.filter(Boolean))].filter(path => !existsSync(join(ICON_DIR, `${iconKey(path)}.png`)));
   if (!нужны.length) return;
   mkdirSync(ICON_DIR, { recursive: true });
-  const пары = нужны.map(path => `@{s='${path.replace(/'/g, "''")}';d='${join(ICON_DIR, `${iconKey(path)}.png`).replace(/'/g, "''")}'}`).join(',');
-  const script = `Add-Type -AssemblyName System.Drawing; foreach($i in @(${пары})){ try{ $icon=[System.Drawing.Icon]::ExtractAssociatedIcon($i.s); $bitmap=$icon.ToBitmap(); $bitmap.Save($i.d,[System.Drawing.Imaging.ImageFormat]::Png); $bitmap.Dispose(); $icon.Dispose() }catch{} }`;
-  await spawnCollect('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], 15000).catch(() => {});
+  const script = 'Add-Type -AssemblyName System.Drawing; foreach($i in (ConvertFrom-Json -InputObject $env:VRCAST_ICON_PATHS)){ $icon=$bitmap=$null; try{ $icon=[System.Drawing.Icon]::ExtractAssociatedIcon($i.s); $bitmap=$icon.ToBitmap(); $bitmap.Save($i.d,[System.Drawing.Imaging.ImageFormat]::Png) }catch{} finally{ if($bitmap){$bitmap.Dispose()}; if($icon){$icon.Dispose()} } }';
+  for (let i = 0; i < нужны.length; i += 24) {
+    const paths = нужны.slice(i, i + 24).map(s => ({ s, d: join(ICON_DIR, `${iconKey(s)}.png`) }));
+    await spawnCollect('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], 15000,
+      { env: { ...process.env, VRCAST_ICON_PATHS: JSON.stringify(paths) } }).catch(() => {});
+  }
 }
 
 async function selectedCaptureRect() {
@@ -6769,7 +7257,7 @@ async function ensureLivePreview() {
 
   const кадры = '15';
   if (config.captureMode === 'window' && IS_WIN) {
-    const helper = join(ROOT, 'tools', 'VRCast.WindowCapture.exe');
+    const helper = helperPath('VRCast.WindowCapture.exe');
     if (!existsSync(helper)) return false;
     const захват = inBackground(spawn(helper, ['--hwnd', String(rect.handle), '--width', '960', '--height', '540', '--fps', кадры],
       { windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] }));
@@ -6796,6 +7284,7 @@ async function ensureLivePreview() {
 }
 
 async function generateCapturePreview() {
+  if (NO_GPU) return { unavailable: true, minimized: false, rect: null, reason: 'Захват экрана отключён в режиме VRCAST_NO_GPU.' };
   // Во время эфира скриншоты не делаем: параллельный захват дерётся за GPU/CPU
   // с рабочим кодировщиком, а монитор в UI и так показывает сам поток.
   if (activeKind === 'screen') {
@@ -6815,9 +7304,9 @@ async function generateCapturePreview() {
     if (rect.minimized) return { unavailable: false, minimized: true, rect };
   }
   if (config.captureMode === 'window' && IS_WIN) {
-    const helper = join(ROOT, 'tools', 'VRCast.WindowCapture.exe');
+    const helper = helperPath('VRCast.WindowCapture.exe');
     if (!existsSync(helper)) throw new Error('Компонент изолированного захвата окна не найден.');
-    const capture = inBackground(spawn(helper, ['--hwnd', rect.handle, '--width', '960', '--height', '540', '--fps', '5'], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }));
+    const capture = inBackground(spawn(helper, ['--hwnd', rect.handle, '--width', '960', '--height', '540', '--fps', '5'], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] }));
     const converter = inBackground(spawn('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-f', 'rawvideo', '-pixel_format', 'nv12', '-video_size', '960x540', '-framerate', '5', '-i', 'pipe:0', '-frames:v', '1', '-q:v', '3', '-y', CAPTURE_PREVIEW], { windowsHide: true, stdio: ['pipe', 'ignore', 'pipe'] }));
     capture.stdout.on('error', () => {}); converter.stdin.on('error', () => {});
     capture.stdout.pipe(converter.stdin);
@@ -6863,16 +7352,30 @@ const mime = {
 // смотреть чужой экран, пока идёт трансляция.
 function общийДоступ(public_) { return public_ ? { 'Access-Control-Allow-Origin': '*' } : {}; }
 
-function serveFile(res, base, relative, cache = false, public_ = false, head = false) {
+async function serveFile(res, base, relative, cache = false, public_ = false, head = false) {
   const safe = normalize(relative).replace(/^(\.\.(\\|\/|$))+/, '');
   const file = join(base, safe);
-  if ((!file.startsWith(base + sep) && file !== base) || !existsSync(file)) return false;
-  res.writeHead(200, { 'Content-Type': mime[extname(file)] || 'application/octet-stream',
-    'Cache-Control': cache ? 'public, max-age=3600' : 'no-store', ...общийДоступ(public_) });
-  // HEAD: только заголовки, без тела. Плееры (AVPro в VRChat) проверяют ссылку
-  // запросом HEAD перед проигрыванием — без ответа на него ссылка «ломалась».
-  if (head) { res.end(); return true; }
-  createReadStream(file).pipe(res); return true;
+  if (!file.startsWith(base + sep)) return false;
+  // Не задерживаем пересылку TS, пока Windows проверяет свежий файл.
+  // Заголовки и тело относятся к одному открытому файлу даже при ротации.
+  const handle = await open(file, 'r').catch(() => null);
+  if (!handle) return false;
+  let streaming = false;
+  try {
+    const info = await handle.stat();
+    if (!info.isFile() || res.destroyed) return false;
+    res.writeHead(200, { 'Content-Type': mime[extname(file)] || 'application/octet-stream',
+      'Content-Length': info.size, 'Cache-Control': cache ? 'public, max-age=3600' : 'no-store', ...общийДоступ(public_) });
+    if (head || !info.size) res.end();
+    else {
+      const body = handle.createReadStream({ end: info.size - 1 });
+      streaming = true;
+      void pipeline(body, res).catch(() => res.destroy());
+    }
+    return true;
+  } finally {
+    if (!streaming) await handle.close();
+  }
 }
 
 function serveRangeMp4(req, res, filePath, public_ = false) {
@@ -6885,7 +7388,7 @@ function serveRangeMp4(req, res, filePath, public_ = false) {
     'Cache-Control': 'no-cache, no-store', 'CDN-Cache-Control': 'no-store', ...общийДоступ(public_) };
   if (!range) {
     res.writeHead(200, { ...common, 'Content-Length': size });
-    if (req.method === 'HEAD') res.end(); else createReadStream(filePath).pipe(res);
+    if (req.method === 'HEAD') res.end(); else void pipeline(createReadStream(filePath), res).catch(() => res.destroy());
     return true;
   }
   // «bytes=-N» — это последние N байт, а не первые: так плееры дочитывают
@@ -6897,16 +7400,8 @@ function serveRangeMp4(req, res, filePath, public_ = false) {
     res.writeHead(416, { 'Content-Range': `bytes */${size}` }); res.end(); return true;
   }
   res.writeHead(206, { ...common, 'Content-Length': end - start + 1, 'Content-Range': `bytes ${start}-${end}/${size}` });
-  if (req.method === 'HEAD') res.end(); else createReadStream(filePath, { start, end }).pipe(res);
+  if (req.method === 'HEAD') res.end(); else void pipeline(createReadStream(filePath, { start, end }), res).catch(() => res.destroy());
   return true;
-}
-
-function serveUnityMedia(req, res, id, public_ = false) {
-  if (id === 'unity-queue') return serveRangeMp4(req, res, UNITY_QUEUE_FILE, public_);
-  if (id === 'unity-capture') return serveRangeMp4(req, res, UNITY_CAPTURE_FILE, public_);
-  const item = queue.find(entry => entry.id === id);
-  if (!item?.local || !item.unityCompatible || !existsSync(item.sourceUrl)) return false;
-  return serveRangeMp4(req, res, item.sourceUrl, public_);
 }
 
 function prepareLivePlaylist(raw, segmentLimit, startOffset) {
@@ -6926,13 +7421,6 @@ function prepareLivePlaylist(raw, segmentLimit, startOffset) {
   return [...header, ...lines.slice(bodyStart), ''].join('\n');
 }
 
-// Отступ старта для зрителей туннеля (EXT-X-START): запас на его джиттер.
-const TUNNEL_START_OFFSET = 3;
-// Окно плейлиста для туннеля, сегментов по ~1 с. Было 12: плеер VRChat
-// стартовал ближе к началу окна, и задержка у зрителей доходила до 8–9 с.
-// 6 — всё ещё вдвое больше отступа старта, запас на джиттер туннеля есть.
-const TUNNEL_WINDOW = 6;
-
 // Приём файла с телефона: тело запроса пишется на диск как есть. Имя очищаем от
 // путей и служебных символов, тип проверяем по расширению, размер ограничиваем
 // свободным местом — загрузка не должна забить диск.
@@ -6941,12 +7429,21 @@ function safeUploadName(raw) {
   return name && name !== '.' && name !== '..' ? name : '';
 }
 
+let uploadInProgress = false;
 async function receiveUpload(req, rawName) {
+  if (uploadInProgress) throw Object.assign(new Error('Дождитесь окончания загрузки предыдущего файла.'), { status: 409 });
+  uploadInProgress = true;
+  try { return await saveUpload(req, rawName); }
+  finally { uploadInProgress = false; }
+}
+
+async function saveUpload(req, rawName) {
   const name = safeUploadName(rawName);
   if (!name || !MEDIA_EXTENSIONS.has(extname(name).toLowerCase())) throw new Error('Нужен видео- или аудиофайл (mp4, mkv, webm, mov, mp3 и т. п.).');
   const size = Number(req.headers['content-length']) || 0;
   mkdirSync(UPLOAD_DIR, { recursive: true });
-  const free = (await statfs(UPLOAD_DIR)).bavail * (await statfs(UPLOAD_DIR)).bsize;
+  const { bavail, bsize } = await statfs(UPLOAD_DIR);
+  const free = bavail * bsize;
   if (size && size > free - 2 * 1024 ** 3) throw new Error('На компьютере не хватает места для этого файла.');
   const target = join(UPLOAD_DIR, `${crypto.randomUUID().slice(0, 8)}-${name}`);
   const partial = `${target}.part`;
@@ -6968,11 +7465,26 @@ async function receiveUpload(req, rawName) {
 }
 
 // Трек убрали из очереди — присланный файл больше не нужен (если его не держит другой трек).
-function dropUploadedFile(item) {
-  const file = item?.local ? resolve(String(item.sourceUrl || '')) : '';
-  if (!file || !file.startsWith(UPLOAD_DIR + sep) || queue.some(other => other.sourceUrl === item.sourceUrl)
-    || templates.some(list => list.items.some(other => other.sourceUrl === item.sourceUrl))) return;
-  try { rmSync(file, { force: true }); } catch {}
+// FFmpeg может ещё держать ролик открытым при создании превью в Windows.
+// Перед каждой повторной попыткой сверяем ссылки во всех коллекциях.
+async function dropUploadedFiles(items) {
+  const pending = new Set(items.filter(item => item?.local && item.sourceUrl)
+    .map(item => resolve(item.sourceUrl)).filter(file => dirname(file) === UPLOAD_DIR));
+  for (const delay of [0, 60, 150, 300, 600]) {
+    if (!pending.size) return;
+    if (delay) await new Promise(done => setTimeout(done, delay));
+    for (const other of [...queue, ...collections.allItems()]) {
+      if (other.local && other.sourceUrl) pending.delete(resolve(other.sourceUrl));
+    }
+    for (const file of pending) {
+      try { rmSync(file, { force: true }); pending.delete(file); }
+      catch (error) {
+        if (!['EBUSY', 'EPERM', 'EACCES'].includes(error.code)) pending.delete(file);
+        logDetail(`Удаление загрузки: ${error.code}`);
+      }
+    }
+  }
+  if (pending.size) log(`Файлы загрузок ещё заняты: ${pending.size}`);
 }
 
 // Состояние для телефона: приложение подписывается и получает полный статус при
@@ -6985,7 +7497,7 @@ let тактыСобытий = 0;
 // Телефону незачем знать адреса и пользователей своих серверов: оставляем названия.
 function дляСети(state, paired = false) {
   const servers = (state.config.servers || []).map(({ id, name, reachable, permanentLink, owner }) => ({ id, name, reachable, permanentLink, owner }));
-  return { ...state, config: { ...state.config, servers, pairedPhones: undefined, accessPin: undefined, joined: undefined, deviceId: undefined, whiteIp: paired ? state.config.whiteIp : '', remoteBindAddress: '' } };
+  return { ...state, config: { ...state.config, servers, pairedPhones: undefined, accessPin: undefined, deviceId: undefined, whiteIp: paired ? state.config.whiteIp : '', remoteBindAddress: '' } };
 }
 
 // Привязка телефона к ПК: шестизначный код показан в настройках программы, действует
@@ -7023,20 +7535,12 @@ function pairPhone(req, body) {
   const token = crypto.randomBytes(24).toString('base64url');
   const phone = { id: crypto.randomUUID().slice(0, 8), name: String(body.name || 'Устройство').slice(0, 40), kind: ['pc', 'web'].includes(body.kind) ? body.kind : 'phone', hash: hashToken(token), at: new Date().toISOString() };
   saveConfig({ pairedPhones: [phone, ...(config.pairedPhones || [])].slice(0, 20) });
+  отозватьОтвязанныеПотоки();
   rotatePin();
   pairFailures.delete(ip);
   log(`Устройство привязано: ${phone.name}`);
   return token;
 }
-
-// ── Группа устройств ───────────────────────────────────────────────────────
-// Админ — это ПК, к которому подключились. Участники (телефоны, другие ПК) равны:
-// присылают свои файлы и серверы, пока подключены, и могут управлять эфиром.
-// Эфир один, ведёт его тот, кто начал последним; перехватить можно с любого устройства.
-const groupMembers = new Map(); // id привязки -> { dropTimer, removed:Set }
-let groupServers = [];
-let groupController = null;
-const GROUP_GRACE_MS = Number(process.env.VRCAST_GROUP_GRACE_MS) || 15000;
 
 function pairedByToken(token) {
   if (!token) return null;
@@ -7044,137 +7548,24 @@ function pairedByToken(token) {
   return (config.pairedPhones || []).find(phone => sameSecret(phone.hash, hash)) || null;
 }
 
-// Кто прислал запрос: сам ПК (окно программы) или привязанное устройство.
-function actorOf(req) {
-  // С ключом привязки — это привязанное устройство (даже если оно запущено на этом же компьютере); без ключа с loopback — сама программа.
-  const phone = pairedByToken(String(req.headers['x-vrcast-token'] || ''));
-  if (phone) return { id: phone.id, name: phone.name, kind: phone.kind || 'phone' };
-  return isLoopbackAddress(req.socket.remoteAddress) ? { id: 'self', name: deviceName(), kind: 'pc' } : null;
-}
-
-function takeLead(req) { groupController = takeInitiative(groupController, actorOf(req)); }
-
-const memberOnline = id => [...слушателиСобытий].some(res => res.memberId === id);
-
-function dropQueueItems(match) {
-  const gone = queue.filter(match);
-  if (!gone.length) return;
-  const wasCurrent = gone.some(item => item.id === currentId);
-  const currentPosition = queue.findIndex(item => item.id === currentId);
-  queue = queue.filter(item => !match(item));
-  for (const item of gone) forgetItemState(item.id);
-  saveQueue();
-  if (activeKind !== 'queue') return;
-  if (wasCurrent) {
-    if (!queue.length) stopActive();
-    else transitionQueueTo(Math.min(Math.max(0, currentPosition), queue.length - 1), 0);
-  } else if (currentId) queueIndex = Math.max(0, queue.findIndex(item => item.id === currentId));
-}
-
-function dropMember(id, why = 'отключилось') {
-  const state = groupMembers.get(id);
-  clearTimeout(state?.dropTimer);
-  groupMembers.delete(id);
-  const hadItems = queue.some(item => item.member === id);
-  const hadServers = groupServers.some(item => item.member === id);
-  if (!hadItems && !hadServers) return;
-  const usedServer = groupServers.some(item => item.member === id && item.id === config.activeServerId);
-  groupServers = groupServers.filter(item => item.member !== id);
-  dropQueueItems(item => item.member === id);
-  // Эфир шёл на сервер ушедшего устройства — возвращаемся на местную ссылку, иначе поток уйдёт в никуда.
-  if (usedServer) {
-    stopActive(true, true, false);
-    saveConfig({ activeServerId: '', outputMode: 'local' });
-    remoteReachable = null; remoteChannelRejected = false;
-  }
-  if (groupController?.id === id) groupController = null;
-  log(`Устройство ${why}: его файлы и серверы убраны из общего списка`);
-}
-
-// Устройство отвалилось от потока событий: ждём, не вернётся ли (смена сети, сон экрана).
-function scheduleMemberDrop(id) {
-  if (!id || memberOnline(id)) return;
-  const state = groupMembers.get(id) || { removed: new Set() };
-  groupMembers.set(id, state);
-  clearTimeout(state.dropTimer);
-  state.dropTimer = setTimeout(() => { if (!memberOnline(id)) dropMember(id); }, GROUP_GRACE_MS);
-  state.dropTimer.unref?.();
-}
-
-function applyContribution(member, body, address) {
-  const shared = sanitizeContribution(body, address);
-  const state = groupMembers.get(member.id) || { removed: new Set() };
-  groupMembers.set(member.id, state);
-  clearTimeout(state.dropTimer); state.dropTimer = null;
-  const sent = new Set(shared.queue.map(item => item.id));
-  state.removed = new Set([...state.removed].filter(id => sent.has(id)));
-  const ours = new Map(queue.filter(item => item.member === member.id).map(item => [item.ownerItemId, item]));
-  dropQueueItems(item => item.member === member.id && !sent.has(item.ownerItemId));
-  let changed = false;
-  for (const item of shared.queue) {
-    if (state.removed.has(item.id)) continue;
-    const fresh = sharedQueueItem(member, item, shared.media);
-    const known = ours.get(item.id);
-    // Уже знакомый файл: обновляем только адрес и название, разобранное ffprobe не трогаем.
-    if (known && queue.includes(known)) {
-      Object.assign(known, { title: fresh.title, sourceUrl: fresh.sourceUrl, owner: fresh.owner });
-      // Файл мог не открыться (ещё не было связи) — при очередном обмене пробуем снова.
-      if (known.unavailable && !known.duration) { known.unavailable = false; probeSharedItem(known); }
-      continue;
+function отозватьОтвязанныеПотоки() {
+  for (const res of слушателиСобытий) {
+    if (res.networkToken !== null && !pairedByToken(res.networkToken)) {
+      слушателиСобытий.delete(res);
+      res.destroy();
     }
-    queue.push(fresh); changed = true; probeSharedItem(fresh);
   }
-  if (changed) { saveQueue(); log(`Файлы устройства «${member.name}» в общем списке: ${shared.queue.length - state.removed.size}`); }
-  const before = groupServers.filter(item => item.member === member.id).map(item => item.id).join();
-  groupServers = [...groupServers.filter(item => item.member !== member.id), ...shared.servers.map(item => sharedServer(member, item))];
-  if (before !== groupServers.filter(item => item.member === member.id).map(item => item.id).join()) log(`Серверы устройства «${member.name}» доступны всем`);
-  return { removed: [...state.removed] };
-}
-
-// У файла телефона нет длительности и обложки: узнаём их по сети, как у своих файлов.
-function probeSharedItem(item) {
-  mediaInfoAsync(item.sourceUrl).then(info => {
-    if (!queue.includes(item)) return;
-    Object.assign(item, { duration: item.duration || info.duration, hasVideo: info.hasVideo, hasAudio: info.hasAudio,
-      videoCodec: info.videoCodec, audioCodec: info.audioCodec });
-    if (info.hasVideo || info.hasAudio) generateThumbnail(item); else item.unavailable = true;
-  }).catch(() => { if (queue.includes(item)) item.unavailable = true; });
-}
-
-joinGroup = createJoin({
-  getJoined: () => (config.joined && config.joined.base && config.joined.token ? config.joined : null),
-  setJoined: value => saveConfig({ joined: value }),
-  items: () => queue.filter(item => item.local && !item.member && !item.unavailable).map(item => ({ id: item.id, title: item.title, duration: item.duration })),
-  servers: () => savedServers().filter(item => item.host && item.publishKey).map(item => ({ id: item.id, name: item.name, host: item.host,
-    rtspPort: Number(item.rtspPort) || SERVER_RTSP_PORT, publishKey: item.publishKey, channel: item.channel || 'live' })),
-  deviceName: () => deviceName(),
-  port: () => PORT,
-  dropItems: ids => dropQueueItems(item => ids.includes(item.id)),
-  log,
-});
-
-function groupState() {
-  return {
-    admin: { id: config.deviceId || '', name: deviceName(), kind: 'pc' },
-    controller: groupController,
-    members: (config.pairedPhones || []).map(phone => ({ id: phone.id, name: phone.name, kind: phone.kind || 'phone', online: memberOnline(phone.id),
-      files: queue.filter(item => item.member === phone.id).length, servers: groupServers.filter(item => item.member === phone.id).length })),
-  };
 }
 
 function рассылкаСобытий(только = null) {
+  отозватьОтвязанныеПотоки();
+  if (только && !слушателиСобытий.has(только)) return;
   const текст = JSON.stringify(дляСети(status(false)));
-  if (только) { только.write(`data: ${текст}\n\n`); return; }
+  const событие = `data: ${текст}\n\n`;
+  if (только) { sendSse(только, событие); return; }
   if (текст === последнееСобытие) return;
   последнееСобытие = текст;
-  for (const res of слушателиСобытий) {
-    if (res.networkToken !== null && accessPinSet() && !(config.pairedPhones || []).some(phone => sameSecret(phone.hash, hashToken(res.networkToken)))) {
-      слушателиСобытий.delete(res);
-      try { res.end(); } catch {}
-      continue;
-    }
-    res.write(`data: ${текст}\n\n`);
-  }
+  for (const res of слушателиСобытий) sendSse(res, событие);
 }
 
 function запуститьСобытия() {
@@ -7182,7 +7573,9 @@ function запуститьСобытия() {
   таймерСобытий = setInterval(() => {
     try {
       рассылкаСобытий();
-      if (++тактыСобытий % 37 === 0) for (const res of слушателиСобытий) res.write(': ping\n\n');
+      if (++тактыСобытий % 37 === 0) {
+        for (const res of слушателиСобытий) sendSse(res, ': ping\n\n', { heartbeat: true });
+      }
     } catch {}
   }, 400);
   таймерСобытий.unref?.();
@@ -7193,15 +7586,30 @@ function остановитьСобытия() {
   таймерСобытий = null; последнееСобытие = '';
 }
 
-// Включили или выключили пульт: меняем адрес прослушивания и объявление в сети.
+function закрытьСерверИВыйти() {
+  shuttingDown = true;
+  отменитьЗамеры();
+  clearInterval(hlsHealthTimer);
+  for (const timer of [warmTimer, tunnelSwitchTimer, outputSwitchTimer, handoffTimer, relayRecoveryTimer]) clearTimeout(timer);
+  остановитьСобытия();
+  остановитьЭнергию();
+  for (const res of [...слушателиСобытий, ...слушателиЭнергии]) closeSse(res);
+  server.close(() => process.exit(process.exitCode ?? 0));
+  server.closeIdleConnections?.();
+  setTimeout(() => server.closeAllConnections?.(), 300).unref();
+  setTimeout(() => process.exit(process.exitCode ?? 0), 2000).unref();
+}
+
+// Включили или выключили пульт: меняем адрес прослушивания.
 // Выключено — слушаем только свой компьютер (и системе не за что просить файрвол).
 let слушаемАдрес = HOST;
+let перепривязкаИдёт = false;
 // Порт свободен? Проверка перед сменой: занятый порт уронил бы программу.
-function portIsFree(port) {
+function portIsFree(port, host) {
   return new Promise(resolve => {
     const probe = netCreateServer();
-    probe.once('error', () => resolve(false));
-    probe.listen(port, '0.0.0.0', () => probe.close(() => resolve(true)));
+    probe.once('error', error => resolve(error));
+    probe.listen(port, host, () => probe.close(() => resolve(null)));
   });
 }
 // Новый порт из настроек вступает в силу сразу, без перезапуска программы. Окно и телефоны переходят сами.
@@ -7216,49 +7624,77 @@ function перезапуститьMtxКогдаМожно(причина) {
 }
 // Слушать другой порт или адрес. Не вышло (занят) — возвращаемся на прежний,
 // а не роняем программу посреди эфира.
-function перепривязать(порт, адрес, прежнийПорт, прежнийАдрес) {
+function перепривязать(порт, адрес, прежнийПорт, прежнийАдрес, послеУспеха) {
+  // Идущие запросы и потоки не рвём: окно шлёт их сразу после ответа на смену
+  // настройки (раздел «Телефон» включает доступ по сети), и принудительный
+  // обрыв давал ERR_CONNECTION_* на lan-info, pair/pin и energy. Старые
+  // соединения доживают на прежнем сокете (адрес проверяется в каждом запросе),
+  // а при смене порта закрываем только простаивающие: иначе клиент мог бы
+  // продолжать ходить на старый порт по уже открытому соединению.
+  // Начиная с Node 19 server.close() сам закрывает и простаивающие соединения —
+  // а окно как раз собирается ими воспользоваться. На время закрытия слушателя
+  // подменяем этот метод пустышкой.
+  server.closeIdleConnections = () => {};
   server.close();
-  server.closeAllConnections?.();
+  delete server.closeIdleConnections;
+  if (порт !== прежнийПорт) server.closeIdleConnections?.();
   const откат = error => {
     log(`Не удалось занять ${адрес}:${порт} (${error.code || error.message}) — остаюсь на ${прежнийАдрес}:${прежнийПорт}`);
     PORT = прежнийПорт; слушаемАдрес = прежнийАдрес;
-    server.listen(прежнийПорт, прежнийАдрес);
+    const прежняяСеть = { port: прежнийПорт, lanAccess: прежнийАдрес === '0.0.0.0' };
+    try { saveConfig(прежняяСеть); }
+    catch (ошибка) {
+      config = { ...config, ...прежняяСеть };
+      log(`Не удалось записать прежние сетевые настройки: ${ошибка.code || ошибка.message}`);
+    }
+    const ошибкаОтката = ошибка => { перепривязкаИдёт = false; log(`Не удалось восстановить слушатель: ${ошибка.code || ошибка.message}`); };
+    server.once('error', ошибкаОтката);
+    server.listen(прежнийПорт, прежнийАдрес, () => { server.off('error', ошибкаОтката); перепривязкаИдёт = false; });
   };
   server.once('error', откат);
-  server.listen(порт, адрес, () => server.off('error', откат));
+  server.listen(порт, адрес, () => {
+    server.off('error', откат);
+    перепривязкаИдёт = false;
+    послеУспеха?.();
+  });
 }
 
 function applyPortChange() {
   if (process.env.VRCAST_PORT) return;
   const wanted = validPort(config.port) ? Number(config.port) : 4717;
-  if (wanted === PORT) return;
+  if (wanted === PORT) { перепривязкаИдёт = false; return; }
   const old = PORT;
   PORT = wanted;
-  log(`Порт программы: ${old} → ${PORT}`);
-  перепривязать(PORT, слушаемАдрес, old, слушаемАдрес);
-  if (config.lanAccess === true) publishService({ port: PORT, version: APP_VERSION, log, name: deviceName() });
-  // Публичная ссылка ведёт на порт программы: переподнимаем туннель.
-  if (tunnelProcess) { stopPublicTunnel(); if (config.outputMode === 'tunnel') setTimeout(startPublicTunnel, 500); }
-  // MediaMTX считает порты от нашего. Идущий эфир не прерываем: он пересядет на новые порты при следующем запуске.
-  перезапуститьMtxКогдаМожно('Быстрые ссылки RTSP сменят порт');
+  const прежнийАдрес = слушаемАдрес;
+  слушаемАдрес = config.lanAccess === true ? '0.0.0.0' : HOST;
+  перепривязать(PORT, слушаемАдрес, old, прежнийАдрес, () => {
+    log(`Порт программы: ${old} → ${PORT}`);
+    if (прежнийАдрес !== HOST && слушаемАдрес === HOST) закрытьСетевыеСоединения();
+    // Переподнимаем службы только после успешной смены порта.
+    if (tunnelProcess) { stopPublicTunnel(); if (config.outputMode === 'tunnel') setTimeout(startPublicTunnel, 500); }
+    перезапуститьMtxКогдаМожно('Быстрые ссылки RTSP сменят порт');
+  });
 }
+// Открытые соединения: при выключении доступа по сети рвём только чужие
+// (телефоны), а соединения самого окна остаются нетронутыми.
+const соединенияСервера = new Set();
+function закрытьСетевыеСоединения() {
+  for (const сокет of соединенияСервера) if (!isLoopbackAddress(сокет.remoteAddress)) сокет.destroy();
+}
+
 function applyLanAccess() {
   const wanted = config.lanAccess === true ? '0.0.0.0' : HOST;
   if (wanted !== слушаемАдрес) {
     const прежний = слушаемАдрес;
     слушаемАдрес = wanted;
     перепривязать(PORT, wanted, PORT, прежний);
-  }
-  if (config.lanAccess === true) publishService({ port: PORT, version: APP_VERSION, log, name: deviceName() });
-  else unpublishService();
-  // MediaMTX читает правила публикации из своего файла: перезапускаем с новыми.
-  перезапуститьMtxКогдаМожно('Новые правила доступа к RTSP');
+  } else перепривязкаИдёт = false;
+  if (config.lanAccess !== true) закрытьСетевыеСоединения();
   log(config.lanAccess === true ? 'Доступ с других устройств включён' : 'Доступ с других устройств выключен');
 }
 
 // Свои адреса: только они имеют право на пульт управления.
 const localHosts = () => new Set([`127.0.0.1:${PORT}`, `localhost:${PORT}`, `[::1]:${PORT}`]);
-const ownOrigin = () => `http://127.0.0.1:${PORT}`;
 
 const server = http.createServer(async (req, res) => {
   try {
@@ -7274,7 +7710,8 @@ const server = http.createServer(async (req, res) => {
     // Туннель приходит к нам с этого же ПК; подставленный Host из сети — не туннель.
     const publicTunnelHost = isLoopbackAddress(req.socket.remoteAddress) && Boolean((tunnelHost && requestHost === tunnelHost)
       || /\.(trycloudflare\.com|pinggy-free\.link|free\.pinggy\.net|serveo\.net|serveousercontent\.com)$/.test(requestHost));
-    if (publicTunnelHost && !url.pathname.startsWith('/stream/') && !url.pathname.startsWith('/media/')) {
+    if (publicTunnelHost && !url.pathname.startsWith('/stream/')
+      && url.pathname !== '/watch' && url.pathname !== '/vendor/hls.min.js') {
       return json(res, 404, { error: 'Через публичную ссылку доступен только медиапоток.' });
     }
     // Пульт управления открыт только со своего же адреса. Без этой проверки
@@ -7309,15 +7746,23 @@ const server = http.createServer(async (req, res) => {
         return json(res, 403, { error: 'Обращение с чужого адреса.' });
       }
       const origin = String(req.headers.origin || '');
-      if (origin && origin !== ownOrigin() && !publicTunnelHost) {
+      if (origin && origin !== `http://${hostHeader}` && !publicTunnelHost) {
         return json(res, 403, { error: 'Запрос со стороннего сайта.' });
       }
     }
     const прокси = req.method === 'GET' && url.pathname.match(/^\/hls-proxy\/([^/]+)\/(?:index\.m3u8|seg\/(\d+)\.ts)$/);
     if (прокси) return await отдатьПрокси(res, decodeURIComponent(прокси[1]), прокси[2] === undefined ? null : Number(прокси[2]));
     if (req.method === 'GET' && url.pathname === '/api/status') return json(res, 200, status(url.searchParams.get('logs') !== '0'));
+    if (req.method === 'POST' && url.pathname === '/api/link/check') return json(res, 200, await checkViewerLink());
+    if (req.method === 'POST' && url.pathname === '/api/parsers/check') { await runParsersCheck(); return json(res, 200, { ...parsersState, message: parsersMessage(parsersState) }); }
+    if (req.method === 'POST' && url.pathname === '/api/delivery/auto') {
+      const body = await readBody(req);
+      saveConfig({ deliveryAuto: body.auto !== false });
+      if (config.deliveryAuto) applyAutoDelivery(true);
+      return json(res, 200, status(false).delivery);
+    }
     if (req.method === 'GET' && url.pathname === '/api/capture-preview') {
-      if (existsSync(CAPTURE_PREVIEW)) { res.writeHead(200, { 'Content-Type': 'image/jpeg', 'Cache-Control': 'no-store' }); createReadStream(CAPTURE_PREVIEW).pipe(res); return; }
+      if (existsSync(CAPTURE_PREVIEW)) { res.writeHead(200, { 'Content-Type': 'image/jpeg', 'Cache-Control': 'no-store' }); await pipeline(createReadStream(CAPTURE_PREVIEW), res).catch(() => res.destroy()); return; }
       return json(res, 404, { error: 'Предпросмотр ещё не создан.' });
     }
     if (req.method === 'GET' && url.pathname === '/api/app-icon') {
@@ -7325,7 +7770,7 @@ const server = http.createServer(async (req, res) => {
       const файл = join(ICON_DIR, `${ключ}.png`);
       if (!/^[0-9a-f]{40}$/.test(ключ) || !existsSync(файл)) return json(res, 404, { error: 'Значок не найден.' });
       res.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'max-age=3600' });
-      createReadStream(файл).pipe(res); return;
+      await pipeline(createReadStream(файл), res).catch(() => res.destroy()); return;
     }
     if (req.method === 'POST' && url.pathname === '/api/capture-preview') return json(res, 200, await generateCapturePreview());
     if (req.method === 'GET' && url.pathname === '/api/capture-sources') {
@@ -7333,32 +7778,37 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, { windows, monitors, audioDevices, audioOutputs });
     }
     if (req.method === 'GET' && url.pathname === '/api/windows') return json(res, 200, await listWindows());
-    if (req.method === 'POST' && url.pathname === '/api/unity/queue/build') {
-      if (!queue.length) throw new Error('Добавьте хотя бы один трек в очередь.');
-      if (unityBuildProcess || unityBuild.state === 'building') throw new Error('Очередь уже подготавливается.');
-      if (activeKind) throw new Error('Сначала остановите эфир. Unity-подготовка не запускается параллельно, чтобы звук не зависал.');
-      const body = await readBody(req);
-      void buildUnityQueue(String(body.id || '')).catch(error => log(`Unity: ${error.message}`)); return json(res, 202, status());
+    // Окно «Журнал»: записи текущего запуска. level=important (по умолчанию: предупреждения,
+    // ошибки и ключевые события) | all (всё важное и обычное) | debug (вместе с подробностями).
+    // Для записей с кодом приходит разбор из каталога диагностики на нужном языке.
+    if (req.method === 'GET' && url.pathname === '/api/logs') {
+      const lang = url.searchParams.get('lang') === 'en' ? 'en' : 'ru';
+      const level = ['important', 'all', 'debug'].includes(url.searchParams.get('level')) ? url.searchParams.get('level') : 'important';
+      const лимит = Math.max(20, Math.min(1000, Number(url.searchParams.get('limit')) || 300));
+      const записи = logEntries({ minLevel: level === 'debug' ? 'debug' : 'info', limit: 1000 })
+        .filter(e => level !== 'important' || levelRank(e.level) >= 2 || ВАЖНЫЕ_СОБЫТИЯ.test(e.event)).slice(-лимит);
+      const проблемы = {};
+      for (const e of записи) if (e.code && !проблемы[e.code]) { const разбор = describeProblem(e.code, lang); if (разбор) проблемы[e.code] = разбор; }
+      return json(res, 200, { level, folder: LOG_DIR, problems: проблемы,
+        entries: записи.map(e => ({ time: stampTime(e.ts), level: e.level, component: e.component, event: e.event, message: redact(e.message), code: e.code || '', count: e.count })) });
     }
-    if (req.method === 'POST' && url.pathname === '/api/unity/queue/cancel') {
-      stopUnityBuild(); return json(res, 200, status());
-    }
-    if (req.method === 'POST' && url.pathname === '/api/unity/capture/start') {
-      startUnityCaptureRecording(); return json(res, 202, status());
-    }
-    if (req.method === 'POST' && url.pathname === '/api/unity/capture/stop') {
-      stopUnityCaptureRecording(); return json(res, 202, status());
-    }
+    // «Отчёт для помощи»: собирается, сохраняется в logs\vrcast-report.txt и возвращается текстом
+    // (кнопка «Скопировать отчёт»). open=true дополнительно показывает файл в проводнике.
     if (req.method === 'POST' && url.pathname === '/api/report') {
-      const файл = await собратьОтчёт();
-      log('Отчёт для помощи сохранён: vrcast-report.txt');
-      if (IS_WIN) spawn('explorer.exe', [`/select,${файл}`], { windowsHide: true, detached: true, stdio: 'ignore' }).on('error', () => {}).unref();
-      else spawn('xdg-open', [DATA_DIR], { detached: true, stdio: 'ignore' }).on('error', () => {}).unref();
-      return json(res, 200, { ok: true, file: файл });
+      const тело = await readBody(req).catch(() => ({}));
+      const текст = await собратьОтчётТекст(тело.lang === 'en' ? 'en' : 'ru');
+      const файл = join(LOG_DIR, 'vrcast-report.txt');
+      await writeFile(файл, текст, 'utf8');
+      logger.write('info', 'сервер', 'REPORT_BUILT', `Отчёт для помощи собран (${Math.round(Buffer.byteLength(текст) / 1024)} КБ): logs\\vrcast-report.txt`);
+      if (тело.open === true) {
+        if (IS_WIN) spawn('explorer.exe', [`/select,${файл}`], { windowsHide: true, detached: true, stdio: 'ignore' }).on('error', () => {}).unref();
+        else spawn('xdg-open', [LOG_DIR], { detached: true, stdio: 'ignore' }).on('error', () => {}).unref();
+      }
+      return json(res, 200, { ok: true, file: файл, text: текст });
     }
     if (req.method === 'POST' && url.pathname === '/api/logs/open') {
       // Открыть папку через проводник: копировать путь руками неудобно.
-      spawn(IS_WIN ? 'explorer.exe' : 'xdg-open', [DATA_DIR], { windowsHide: true, detached: true, stdio: 'ignore' }).on('error', () => {}).unref();
+      spawn(IS_WIN ? 'explorer.exe' : 'xdg-open', [LOG_DIR], { windowsHide: true, detached: true, stdio: 'ignore' }).on('error', () => {}).unref();
       return json(res, 200, { ok: true });
     }
     if (req.method === 'POST' && url.pathname === '/api/cache/clear') {
@@ -7389,20 +7839,19 @@ const server = http.createServer(async (req, res) => {
       return json(res, 202, status());
     }
     if (req.method === 'POST' && url.pathname === '/api/update/apply-script') {
-      // Запасной путь: оболочка не подменила файл сама — старый сценарий
-      // через cmd-скрипт (ждёт закрытия, копирует, запускает).
-      applyUpdate();
-      json(res, 200, { ok: true });
-      setTimeout(() => { stopActive(true, true, false); stopPublicTunnel(); stopMediaMtx(); server.close(() => process.exit(0)); }, 400);
-      return;
+      // Оболочка не подтвердила запуск. Никогда не обходим проверку подписи
+      // или резервное копирование через внешний сценарий подмены.
+      if (installingUpdate && updateState.swapReady) {
+        installingUpdate = false;
+        updateState = { ...updateState, installing: false, swapReady: false, ready: false,
+          error: 'Оболочка не установила обновление. Повторите попытку или скачайте установщик со страницы релизов.' };
+      }
+      return json(res, 200, status());
     }
     if (req.method === 'POST' && url.pathname === '/api/servers') {
       const body = await readBody(req);
       const server = await deployServer(body);
       return json(res, 201, { server: { id: server.id, name: server.name, host: server.host, rtspPort: server.rtspPort }, status: status() });
-    }
-    if (req.method === 'POST' && url.pathname === '/api/servers/import') {
-      return json(res, 200, importServers((await readBody(req)).servers));
     }
     if (req.method === 'POST' && url.pathname === '/api/servers/attach') {
       const body = await readBody(req);
@@ -7463,9 +7912,46 @@ const server = http.createServer(async (req, res) => {
       log(`Эфир переключён на свой сервер: ${activeServer()?.name || id}`);
       return json(res, 200, status());
     }
+    if (url.pathname === '/api/collections' || url.pathname.startsWith('/api/collections/')) {
+      try {
+        const parts = url.pathname.split('/').filter(Boolean).slice(2);
+        const view = extra => ({ ...collectionsView(true), ...extra });
+        if (!parts.length && req.method === 'GET') return json(res, 200, view());
+        if (!parts.length && req.method === 'POST') { createCollection((await readBody(req)).name); return json(res, 201, view({ status: status(false) })); }
+        if (parts[0] === 'folder' && req.method === 'GET') return json(res, 200, { path: COLLECTIONS_DIR });
+        if (parts[0] === 'open-folder' && req.method === 'POST') {
+          if (res.forNetwork) return json(res, 403, { error: 'Это действие доступно только на самом компьютере.' });
+          mkdirSync(COLLECTIONS_DIR, { recursive: true }); openFolder(COLLECTIONS_DIR);
+          return json(res, 200, { ok: true, path: COLLECTIONS_DIR });
+        }
+        const id = decodeURIComponent(parts[0] || '');
+        if (!collections.has(id)) return json(res, 404, { error: 'Коллекция не найдена.' });
+        if (parts.length === 2 && parts[1] === 'activate' && req.method === 'POST') { activateCollection(id); return json(res, 200, view({ status: status(false) })); }
+        if (parts.length === 2 && parts[1] === 'clear' && req.method === 'POST') {
+          if (id === collections.active) { const previous = [...queue]; очиститьОчередь(); await dropUploadedFiles(previous); }
+          else collections.clear(id);
+          return json(res, 200, view({ status: status(false) }));
+        }
+        if (parts.length === 2 && parts[1] === 'duplicate' && req.method === 'POST') {
+          if (id === collections.active) collections.save(queue, { loopMode: config.loopMode });
+          collections.duplicate(id); return json(res, 201, view());
+        }
+        if (parts.length === 1 && req.method === 'PATCH') { collections.rename(id, (await readBody(req)).name); return json(res, 200, view()); }
+        if (parts.length === 1 && req.method === 'DELETE') {
+          const wasActive = id === collections.active;
+          if (wasActive) collections.save(queue, { loopMode: config.loopMode });
+          const next = collections.remove(id);
+          if (wasActive) { const data = collections.read(next); replaceQueue(normalizeList(data.items)); if (['once', 'one', 'all'].includes(data.loopMode)) saveConfig({ loopMode: data.loopMode }); }
+          log('Коллекция удалена');
+          return json(res, 200, view({ status: status(false) }));
+        }
+      } catch (error) { return json(res, error.status || 400, { error: error.message }); }
+    }
     if (req.method === 'POST' && url.pathname === '/api/queue') {
       const body = await readBody(req);
-      const result = await addUrl(String(body.url || '').trim(), { anime: body.anime, confirm: body.confirm });
+      const rawUrl = String(body.url || '').trim();
+      if (fromNetwork && !await allowedPhoneUrl(rawUrl)) return json(res, 403, { error: 'С телефона доступна только внешняя ссылка на видео.' });
+      const result = await addUrl(rawUrl, { anime: body.anime, confirm: body.confirm });
       // Большой плейлист — сначала спрашиваем, ничего не добавляя.
       if (result.ask) return json(res, 200, { ask: result.ask });
       return json(res, 201, { added: result, status: status() });
@@ -7474,57 +7960,20 @@ const server = http.createServer(async (req, res) => {
       try { return json(res, 200, { token: pairPhone(req, await readBody(req)) }); }
       catch (error) { return json(res, error.status || 400, { error: error.message }); }
     }
-    if (req.method === 'GET' && url.pathname === '/api/pair/check') return json(res, 200, { paired: true, id: actorOf(req)?.id || '' });
-    // Свои серверы для работы телефона без ПК: только привязанному телефону, вместе с ключом публикации.
-    if (req.method === 'GET' && url.pathname === '/api/servers/export') {
-      return json(res, 200, { servers: savedServers().filter(item => item.host).map(item => ({ id: item.id, name: item.name, host: item.host,
-        rtspPort: Number(item.rtspPort) || SERVER_RTSP_PORT, publishKey: item.publishKey || '' })) });
-    }
-    // Этот компьютер как участник чужой группы: подключиться, отключиться, управлять эфиром админа.
-    if (req.method === 'POST' && url.pathname === '/api/join') {
-      const body = await readBody(req);
-      const state = await joinGroup.join(body.address, body.code, { name: deviceName() });
-      // Файлы забирает админ по сети, поэтому доступ из сети включаем: без него он до нас не достучится.
-      const needLan = config.lanAccess !== true;
-      if (needLan) saveConfig({ lanAccess: true });
-      if (needLan) res.once('finish', () => setTimeout(applyLanAccess, 50));
-      return json(res, 200, { joined: state });
-    }
-    if (req.method === 'POST' && url.pathname === '/api/join/leave') { await joinGroup.leave(); return json(res, 200, { joined: null }); }
-    if (req.method === 'POST' && url.pathname === '/api/join/control') { const body = await readBody(req); return json(res, 200, { joined: await joinGroup.control(String(body.action)) }); }
-    // Наши файлы для админа: по ключу, который знает только он.
-    if (req.method === 'GET' && url.pathname.startsWith('/api/media/')) {
-      const given = url.searchParams.get('k') || '';
-      if (!config.joined?.mediaKey || !sameSecret(given, config.joined.mediaKey)) return json(res, 403, { error: 'Нет доступа.' });
-      const item = queue.find(entry => entry.id === decodeURIComponent(url.pathname.slice('/api/media/'.length)));
-      if (!item?.local || !serveRangeMp4(req, res, item.sourceUrl)) return json(res, 404, { error: 'Файл не найден.' });
-      return;
-    }
-    if (req.method === 'POST' && url.pathname === '/api/group/contribute') {
-      const member = pairedByToken(String(req.headers['x-vrcast-token'] || ''));
-      if (!member) return json(res, 401, { error: 'Сначала привяжите устройство.', code: 'pin' });
-      const reply = applyContribution(member, await readBody(req), req.socket.remoteAddress);
-      return json(res, 200, { ...reply, controller: groupController });
-    }
-    if (req.method === 'POST' && url.pathname === '/api/group/take') {
-      const actor = actorOf(req);
-      if (!actor) return json(res, 401, { error: 'Сначала привяжите устройство.', code: 'pin' });
-      groupController = takeInitiative(groupController, actor);
-      return json(res, 200, { controller: groupController });
-    }
-    if (req.method === 'POST' && url.pathname === '/api/group/leave') {
-      const member = pairedByToken(String(req.headers['x-vrcast-token'] || ''));
-      if (!member) return json(res, 401, { error: 'Устройство не привязано.' });
-      saveConfig({ pairedPhones: (config.pairedPhones || []).filter(phone => phone.id !== member.id) });
-      dropMember(member.id, 'вышло из группы');
+    if (req.method === 'POST' && url.pathname === '/api/pair/forget') {
+      const current = pairedByToken(String(req.headers['x-vrcast-token'] || ''));
+      if (!current) return json(res, 401, { error: 'Устройство не привязано.' });
+      saveConfig({ pairedPhones: config.pairedPhones.filter(phone => phone.hash !== current.hash) });
+      отозватьОтвязанныеПотоки();
       return json(res, 200, { ok: true });
     }
+    if (req.method === 'GET' && url.pathname === '/api/pair/check') return json(res, 200, { paired: true, id: pairedByToken(String(req.headers['x-vrcast-token'] || ''))?.id || '' });
     if (req.method === 'GET' && url.pathname === '/api/pair/pin') return json(res, 200, { pin: currentPin(), phones: (config.pairedPhones || []).length });
     if (req.method === 'POST' && url.pathname === '/api/pair/pin/rotate') { rotatePin(); return json(res, 200, { pin: pairingPin, phones: (config.pairedPhones || []).length }); }
     if (req.method === 'POST' && url.pathname === '/api/pair/remove') {
       const body = await readBody(req);
       saveConfig({ pairedPhones: (config.pairedPhones || []).filter(phone => phone.id !== String(body.id)) });
-      dropMember(String(body.id), 'удалено админом');
+      отозватьОтвязанныеПотоки();
       return json(res, 200, { phones: (config.pairedPhones || []).length });
     }
     if (req.method === 'POST' && url.pathname === '/api/pair/rename') {
@@ -7534,44 +7983,43 @@ const server = http.createServer(async (req, res) => {
       saveConfig({ pairedPhones: (config.pairedPhones || []).map(phone => phone.id === String(body.id) ? { ...phone, name } : phone) });
       return json(res, 200, { phones: (config.pairedPhones || []).length });
     }
-    if (req.method === 'POST' && url.pathname === '/api/pair/clear') { for (const phone of config.pairedPhones || []) dropMember(phone.id, 'отвязано'); saveConfig({ pairedPhones: [] }); rotatePin(); log('Все телефоны отвязаны'); return json(res, 200, { pin: pairingPin, phones: 0 }); }
+    if (req.method === 'POST' && url.pathname === '/api/pair/clear') { saveConfig({ pairedPhones: [] }); отозватьОтвязанныеПотоки(); rotatePin(); log('Все телефоны отвязаны'); return json(res, 200, { pin: pairingPin, phones: 0 }); }
     if (req.method === 'GET' && url.pathname === '/api/lan-info') {
       const pinRequired = accessPinSet();
       if (pinRequired && !isPairedRequest(req)) return json(res, 200, { name: deviceName(), version: APP_VERSION, port: PORT, pinRequired, theme: config.theme || '' });
       const { rtsp, playbackUrl } = status(false);
       if (!config.deviceId) saveConfig({ deviceId: crypto.randomUUID() });
-      return json(res, 200, { id: config.deviceId, kind: 'pc', name: deviceName(), version: APP_VERSION, port: PORT, webrtcPort: WEBRTC_PORT, rtspPort: RTSP_PORT, lanAccess: config.lanAccess === true, pinRequired, theme: config.theme || '',
-        addresses: getLanAddresses().map(address => `http://${address}:${PORT}`), playbackUrl, rtspLanUrls: rtsp?.lanUrls || [],
-        ...(isPairedRequest(req) ? { phonePublishAuth: phonePublishAuth() } : {}) });
+      return json(res, 200, { id: config.deviceId, kind: 'pc', name: deviceName(), version: APP_VERSION, port: PORT, rtspPort: RTSP_PORT, lanAccess: config.lanAccess === true, pinRequired, theme: config.theme || '',
+        addresses: getLanAddresses().map(address => `http://${address}:${PORT}`), playbackUrl, rtspLanUrls: rtsp?.lanUrls || [] });
     }
-    if (req.method === 'GET' && url.pathname === '/api/events') {
+    if (req.method === 'GET' && (url.pathname === '/api/events' || url.pathname === '/api/energy')) {
+      if (shuttingDown) return json(res, 503, { error: 'Программа закрывается.' });
+      const события = url.pathname === '/api/events';
+      const слушатели = события ? слушателиСобытий : слушателиЭнергии;
+      слушатели.add(res);
+      res.once('close', () => {
+        слушатели.delete(res);
+        if (!слушатели.size) (события ? остановитьСобытия : остановитьЭнергию)();
+      });
       res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' });
-      res.write('retry: 2000\n\n');
-      // Помним, чей это поток: отвязали устройство или сменили PIN — поток закроем, а не оставим жить до обрыва.
-      res.networkToken = fromNetwork ? String(req.headers['x-vrcast-token'] || '') : null;
-      res.memberId = res.networkToken ? pairedByToken(res.networkToken)?.id || null : null;
-      if (res.memberId) clearTimeout(groupMembers.get(res.memberId)?.dropTimer);
-      слушателиСобытий.add(res);
-      рассылкаСобытий(res);
-      запуститьСобытия();
-      req.on('close', () => { слушателиСобытий.delete(res); scheduleMemberDrop(res.memberId); if (!слушателиСобытий.size) остановитьСобытия(); });
-      return;
-    }
-    if (req.method === 'GET' && url.pathname === '/api/energy') {
-      res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' });
-      res.write('retry: 3000\n\n');
-      слушателиЭнергии.add(res);
-      req.on('close', () => { слушателиЭнергии.delete(res); if (!слушателиЭнергии.size) остановитьЭнергию(); });
+      sendSse(res, события ? 'retry: 2000\n\n' : 'retry: 3000\n\n');
+      if (события) {
+        res.networkToken = fromNetwork ? String(req.headers['x-vrcast-token'] || '') : null;
+        рассылкаСобытий(res);
+        запуститьСобытия();
+      }
       return;
     }
     if (req.method === 'POST' && url.pathname === '/api/servers/speedtest') {
       if (activeKind) throw new Error('Остановите эфир — замер забьёт канал и помешает зрителям.');
+      if (проверкаТуннелей.running) throw new Error('Дождитесь окончания проверки туннелей.');
       if (!remoteRtspTarget()) throw new Error('Сначала выберите свой сервер.');
       замеритьКаналСервера('по кнопке').catch(() => {});
       return json(res, 200, status());
     }
     if (req.method === 'POST' && url.pathname === '/api/tunnels/test') {
       if (activeKind) throw new Error('Остановите эфир — проверка забьёт канал и помешает зрителям.');
+      if (замерСервера.running) throw new Error('Дождитесь окончания замера скорости сервера.');
       проверитьТуннели().catch(error => log(`Проверка туннелей: ${error.message}`));
       return json(res, 200, status());
     }
@@ -7579,6 +8027,7 @@ const server = http.createServer(async (req, res) => {
       // Для аниме-сайтов — сведения для окна выбора: серии, озвучки, качество.
       const rawUrl = String((await readBody(req)).url || '').trim();
       if (!validWebUrl(rawUrl) || !isAnimeUrl(rawUrl)) return json(res, 200, { kind: 'other' });
+      if (fromNetwork && !await allowedPhoneUrl(rawUrl)) return json(res, 403, { error: 'С телефона доступна только внешняя ссылка на видео.' });
       try { return json(res, 200, { kind: 'anime', ...await inspectAnime(rawUrl) }); }
       catch (error) { throw new Error(`Не удалось получить серии: ${error.message}`); }
     }
@@ -7586,42 +8035,15 @@ const server = http.createServer(async (req, res) => {
       const body = await readBody(req); const added = await addLocalFiles(Array.isArray(body.paths) ? body.paths : []);
       return json(res, 201, { added, status: status() });
     }
-    if (req.method === 'POST' && url.pathname === '/api/templates') {
-      const body = await readBody(req); const id = saveQueueTemplate(body);
-      return json(res, 201, { id, status: status() });
+    if (req.method === 'GET' && url.pathname === '/api/queue/export') {
+      const data = JSON.stringify(exportQueue(), null, 2);
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store',
+        'Content-Disposition': `attachment; filename="vrcast-queue-${new Date().toISOString().slice(0, 10)}.json"` });
+      res.end(data); return;
     }
-    if (req.method === 'POST' && url.pathname === '/api/templates/empty') {
-      createEmptyTemplate(await readBody(req));
-      return json(res, 200, status());
-    }
-    if (req.method === 'POST' && url.pathname === '/api/templates/current/save') {
-      // «Сохранить» в открытый список — и из окна, и из вопроса при выходе.
-      const template = currentTemplate();
-      if (!template) throw new Error('Открытого списка нет — сохраните очередь как новый список.');
-      saveQueueTemplate({ id: template.id, name: template.name });
-      return json(res, 200, status());
-    }
-    if (req.method === 'POST' && /^\/api\/templates\/[^/]+\/rename$/.test(url.pathname)) {
-      const template = templates.find(item => item.id === decodeURIComponent(url.pathname.split('/')[3]));
-      if (!template) throw new Error('Список не найден.');
-      const name = String((await readBody(req)).name || '').trim().slice(0, 80);
-      if (!name) throw new Error('Введите название списка.');
-      template.name = name; template.updatedAt = new Date().toISOString(); saveTemplates();
-      log(`Список переименован: ${name}`);
-      return json(res, 200, status());
-    }
-    if (req.method === 'POST' && /^\/api\/templates\/[^/]+\/load$/.test(url.pathname)) {
-      const id = decodeURIComponent(url.pathname.split('/')[3]); const body = await readBody(req);
-      applyQueueTemplate(id, Boolean(body.append)); return json(res, 200, status());
-    }
-    if (req.method === 'DELETE' && url.pathname.startsWith('/api/templates/')) {
-      const id = decodeURIComponent(url.pathname.split('/').pop());
-      const удаляемый = templates.find(item => item.id === id);
-      if (!удаляемый) throw new Error('Шаблон не найден.');
-      backupTemplate(удаляемый);
-      templates = templates.filter(item => item.id !== id);
-      if (config.currentTemplateId === id) saveConfig({ currentTemplateId: '' });
-      saveTemplates(); return json(res, 200, status());
+    if (req.method === 'POST' && url.pathname === '/api/queue/import') {
+      const added = importQueue(await readBody(req));
+      return json(res, 200, { added, status: status() });
     }
     if (req.method === 'POST' && url.pathname === '/api/queue/move') {
       // Перетаскивание в очереди: ролик встаёт на новое место, играющий
@@ -7651,15 +8073,19 @@ const server = http.createServer(async (req, res) => {
       saveQueue();
       return json(res, 201, { added, status: status() });
     }
+    if ((req.method === 'GET' || req.method === 'POST') && /^\/api\/queue\/[^/]+\/tracks$/.test(url.pathname)) {
+      const item = queue.find(entry => entry.id === decodeURIComponent(url.pathname.split('/')[3]));
+      if (!item) return json(res, 404, { error: 'Ролик не найден в очереди.' });
+      if (req.method === 'GET') return json(res, 200, await trackInfo(item));
+      return json(res, 200, await setTracks(item, await readBody(req)));
+    }
     if (req.method === 'DELETE' && url.pathname.startsWith('/api/queue/')) {
       const id = decodeURIComponent(url.pathname.split('/').pop());
       const removedIndex = queue.findIndex(item => item.id === id);
       if (removedIndex >= 0) log(`Убрано из очереди: «${queue[removedIndex].title}»${id === currentId && activeKind === 'queue' ? ' — оно играло, перехожу к следующему' : ''}`);
       const removedItem = removedIndex >= 0 ? queue[removedIndex] : null;
       // Чужой файл убрали: владельцу сообщим при следующем обмене, и он уберёт его у себя.
-      if (removedItem?.member) groupMembers.get(removedItem.member)?.removed.add(removedItem.ownerItemId);
       queue = queue.filter(item => item.id !== id); forgetItemState(id); saveQueue();
-      if (removedItem) dropUploadedFile(removedItem);
       // Удаление играющего трека раньше оставляло висячий currentId и сбитый
       // queueIndex: UI показывал «эфир не запущен», а очередь после трека вставала.
       if (activeKind === 'queue' && removedIndex >= 0) {
@@ -7668,29 +8094,34 @@ const server = http.createServer(async (req, res) => {
           else transitionQueueTo(Math.min(removedIndex, queue.length - 1), 0);
         } else if (removedIndex < queueIndex) queueIndex--;
       }
+      if (removedItem) await dropUploadedFiles([removedItem]);
       return json(res, 200, status());
     }
     if (req.method === 'DELETE' && url.pathname === '/api/queue') {
       const previous = [...queue];
       очиститьОчередь();
-      previous.forEach(dropUploadedFile);
-      // Очистили очередь — дальше собирается новый список, а не правится старый.
-      saveConfig({ currentTemplateId: '' });
+      await dropUploadedFiles(previous);
       return json(res, 200, status());
     }
     if (req.method === 'POST' && url.pathname === '/api/config') {
       let body = await readBody(req);
+      if (перепривязкаИдёт) return json(res, 409, { error: 'Настройки сети ещё применяются. Повторите сохранение.' });
       // Телефон меняет только настройки эфира; кеш, порт, доступ из сети и прочее — на самом ПК.
       if (res.forNetwork) body = pickNetworkConfig(body);
       const next = {
         outputMode: ['local', 'tunnel', 'remote'].includes(body.outputMode) ? body.outputMode : (config.outputMode || 'local'),
+        // Явная смена способа доставки в настройках выключает авто; вернуть — deliveryAuto: true.
+        deliveryAuto: typeof body.deliveryAuto === 'boolean' ? body.deliveryAuto
+          : (['local', 'tunnel', 'remote'].includes(body.outputMode) && body.outputMode !== config.outputMode ? false : isAutoDelivery(config)),
         cacheRoot: typeof body.cacheRoot === 'string' ? body.cacheRoot.trim().slice(0, 300) : config.cacheRoot,
         videoBitrate: ближайшийБитрейт(body.videoBitrate ?? config.videoBitrate),
         autoQuality: body.autoQuality === undefined ? config.autoQuality !== false : Boolean(body.autoQuality),
         encoderMode: ['auto', 'gpu', 'cpu'].includes(body.encoderMode) ? body.encoderMode : (config.encoderMode || 'auto'),
         whiteIp: body.whiteIp === undefined ? (config.whiteIp || '') : String(body.whiteIp).trim().replace(/^\w+:\/\//, '').split(/[/:]/)[0].slice(0, 60).replace(/[^a-z0-9.:-]/gi, ''),
+        directAccess: typeof body.directAccess === 'boolean' ? body.directAccess : config.directAccess === true,
         tunnelProvider: ['auto', ...Object.keys(ТУННЕЛИ)].includes(body.tunnelProvider) ? body.tunnelProvider : (config.tunnelProvider || 'auto'),
         // Только адрес одной из карт этого ПК — чужое значение не пройдёт.
+        routeAuto: body.remoteBindAddress === undefined ? config.routeAuto : body.remoteBindAddress === '__auto',
         remoteBindAddress: body.remoteBindAddress === undefined ? (config.remoteBindAddress || '')
           : сетевыеКарты().some(карта => карта.address === body.remoteBindAddress) ? body.remoteBindAddress : '',
         remoteBindName: body.remoteBindAddress === undefined ? (config.remoteBindName || '')
@@ -7710,7 +8141,7 @@ const server = http.createServer(async (req, res) => {
         // Раньше половина полей падала в значение по умолчанию, и любой
         // частичный запрос молча сбрасывал выбранный монитор, окно и звук.
         quality: ['480p', '720p', '1080p'].includes(body.quality) ? body.quality : (config.quality || '720p'),
-        fps: body.fps === 60 ? 60 : (body.fps === 30 ? 30 : (config.fps || 30)),
+        fps: [30, 60].includes(Number(body.fps)) ? Number(body.fps) : (config.fps || 30),
         captureMode: ['desktop', 'monitor', 'window', 'region'].includes(body.captureMode) ? body.captureMode : (config.captureMode || 'monitor'),
         captureMonitorId: String(body.captureMonitorId ?? config.captureMonitorId ?? '').slice(0, 180),
         captureWindowHandle: String(body.captureWindowHandle ?? config.captureWindowHandle ?? '').replace(/\D/g, '').slice(0, 24),
@@ -7728,7 +8159,7 @@ const server = http.createServer(async (req, res) => {
         muteDevice: body.muteDevice === undefined ? String(config.muteDevice || '') : String(body.muteDevice || '').slice(0, 300),
         mediaVolume: Math.max(0, Math.min(4, Number(body.mediaVolume ?? config.mediaVolume ?? 1))),
         mediaQuality: ['480p', '720p', '1080p'].includes(body.mediaQuality) ? body.mediaQuality : (config.mediaQuality || '720p'),
-        mediaFps: body.mediaFps === 60 ? 60 : (body.mediaFps === 30 ? 30 : (config.mediaFps || 30)),
+        mediaFps: [30, 60].includes(Number(body.mediaFps)) ? Number(body.mediaFps) : (config.mediaFps || 30),
         // Тема окна — её же берёт пульт в браузере телефона.
         theme: /^[a-z-]{1,24}$/.test(body.theme || '') ? body.theme : (config.theme || ''),
         uiLang: ['auto', 'ru', 'en'].includes(body.uiLang) ? body.uiLang : (config.uiLang || 'auto'),
@@ -7752,30 +8183,55 @@ const server = http.createServer(async (req, res) => {
           writeFileSync(probe, 'ok'); rmSync(probe, { force: true });
         } catch { return json(res, 400, { error: `Не удаётся писать в ${target}. Выберите другой диск.` }); }
       }
-      if (!process.env.VRCAST_PORT && next.port !== PORT && !(await portIsFree(next.port))) return json(res, 400, { error: `Порт ${next.port} занят другой программой` });
+      if (!process.env.VRCAST_PORT && next.port !== PORT) {
+        let ошибкаПорта = await portIsFree(next.port, next.lanAccess ? '0.0.0.0' : HOST);
+        if (!ошибкаПорта && !next.lanAccess) {
+          const ошибкаВсехАдресов = await portIsFree(next.port, '0.0.0.0');
+          if (ошибкаВсехАдресов?.code === 'EADDRINUSE') ошибкаПорта = ошибкаВсехАдресов;
+        }
+        if (ошибкаПорта) return json(res, 400, { error: ошибкаПорта.code === 'EADDRINUSE' ? `Порт ${next.port} занят другой программой` : `Не удалось проверить порт ${next.port}: ${ошибкаПорта.code || ошибкаПорта.message}` });
+        if (перепривязкаИдёт) return json(res, 409, { error: 'Настройки сети ещё применяются. Повторите сохранение.' });
+      }
+      const меняетсяПорт = !process.env.VRCAST_PORT && next.port !== PORT;
+      const меняетсяАдрес = Boolean(previousConfig.lanAccess) !== next.lanAccess;
       saveConfig(next);
+      if (меняетсяПорт || меняетсяАдрес) перепривязкаИдёт = true;
+      if (directAccess(previousConfig) !== directAccess(config)) {
+        if (!directAccess(config)) restartMediaMtx();
+        else if (!меняетсяПорт) перезапуститьMtxКогдаМожно('Прямая ссылка');
+      }
       // Что поменяли — в подробный журнал: «перестало работать после того, как…»
       // видно по времени. Только простые значения; ключи, пароли и списки — нет.
       const изменения = Object.keys(config).filter(ключ => !/key|pin|secret|token|password|deviceId/i.test(ключ)
         && ['string', 'number', 'boolean'].includes(typeof config[ключ]) && config[ключ] !== previousConfig[ключ])
         .map(ключ => `${ключ}: ${JSON.stringify(previousConfig[ключ] ?? null)} → ${JSON.stringify(config[ключ])}`);
-      if (изменения.length) logDetail(`[настройки] ${изменения.join(' · ')}`);
-      if (next.port !== previousConfig.port || next.port !== PORT) res.once('finish', () => setTimeout(applyPortChange, 80));
-      if (Boolean(previousConfig.lanAccess) !== config.lanAccess || (config.lanAccess && (previousConfig.deviceName || '') !== config.deviceName)) res.once('finish', () => setTimeout(applyLanAccess, 50));
-      // Сниженный под затор битрейт относится к конкретному каналу до сервера.
-      if (previousOutput !== config.outputMode || previousConfig.activeServerId !== config.activeServerId
-        || previousConfig.videoBitrate !== config.videoBitrate) remoteBudgetKbps = 0;
-      if (previousOutput !== config.outputMode || previousConfig.activeServerId !== config.activeServerId) remoteCapacityKbps = 0;
+      // Важные настройки (вывод, кодировщик, порт, качество, сеть) — в основной журнал,
+      // оформление и прочее — только в подробный.
+      const важные = изменения.filter(строка => /^(outputMode|encoderMode|port|tunnelProvider|cacheRoot|quality|fps|mediaQuality|mediaFps|videoBitrate|remoteBindAddress|activeServerId|lanAccess)\b/.test(строка));
+      if (важные.length) logEvent('info', 'настройки', 'CFG_CHANGE', важные.join(' · '));
+      const прочие = изменения.filter(строка => !важные.includes(строка));
+      if (прочие.length) logger.write('debug', 'настройки', 'CFG_MINOR', прочие.join(' · '));
+      if (меняетсяПорт) res.once('close', () => setTimeout(applyPortChange, 80));
+      if (Boolean(previousConfig.lanAccess) !== config.lanAccess || (config.lanAccess && (previousConfig.deviceName || '') !== config.deviceName)) {
+        // Адрес прослушивания меняем до ответа: окно шлёт следующие запросы
+        // (lan-info, pair/pin) только после него, и они не попадают в момент
+        // переоткрытия слушателя. Само соединение с ответом при этом не рвётся.
+        if (!меняетсяПорт) applyLanAccess();
+      }
       // Сменили карту — поток переподключается через неё, замер канала заново.
-      if ((previousConfig.remoteBindAddress || '') !== config.remoteBindAddress) {
+      const routeChanged = previousConfig.routeAuto !== config.routeAuto || (previousConfig.remoteBindAddress || '') !== config.remoteBindAddress;
+      if (routeChanged) {
+        routeRevision++;
+        serverRoutes.clear();
+        vpnRoute = '';
+        remoteChannelLive = false;
+        remoteReachable = null;
+        probeAllServers();
         remoteCapacityKbps = 0; remoteBudgetKbps = 0;
-        log(config.remoteBindAddress ? `Поток на свой сервер — через сетевую карту ${config.remoteBindAddress}` : 'Поток на свой сервер — как решит система');
+        log(config.routeAuto ? 'Сетевая карта для сервера и туннелей — Авто'
+          : config.remoteBindAddress ? 'Для сервера и туннелей выбрана сетевая карта вручную' : 'Сетевая карта для сервера и туннелей — Как в системе');
         if (relayProcess) syncRtspPush();
       }
-      // Свой сервер выбран, сменился или пошёл через другую карту — сразу меряем канал.
-      const каналСменился = previousOutput !== config.outputMode || previousConfig.activeServerId !== config.activeServerId
-        || (previousConfig.remoteBindAddress || '') !== config.remoteBindAddress;
-      if (config.outputMode === 'remote' && каналСменился) setTimeout(() => замеритьКаналСервера('сменился путь').catch(() => {}), 2000);
       const encoderChanged = previousEncoderMode !== config.encoderMode;
       if (encoderChanged && !activeKind) {
         encoder = pickEncoder(config.encoderMode);
@@ -7804,7 +8260,7 @@ const server = http.createServer(async (req, res) => {
       // берём выбранную без перезапуска. Сменили карту — ссылки пойдут другим
       // путём, поднимаем их заново.
       if (previousTunnelProvider !== config.tunnelProvider && config.outputMode === 'tunnel' && previousOutput === config.outputMode) сменаСервиса();
-      const картаСменилась = (previousConfig.remoteBindAddress || '') !== config.remoteBindAddress && config.outputMode === 'tunnel';
+      const картаСменилась = routeChanged && config.outputMode === 'tunnel';
       if (previousOutput !== config.outputMode || картаСменилась) {
         clearTimeout(tunnelSwitchTimer);
         tunnelSwitchTimer = setTimeout(() => {
@@ -7820,13 +8276,7 @@ const server = http.createServer(async (req, res) => {
       }
       if (applyLive && activeKind) {
         const formatFields = ['quality', 'fps', 'mediaQuality', 'mediaFps', 'encoderMode'];
-        // Битрейт меняется на лету: перезапускается только источник, стык
-        // проходит как смена трека, зрители не отключаются.
-        if (previousConfig.videoBitrate !== config.videoBitrate) {
-          log(`Битрейт эфира: ${config.videoBitrate ? `${config.videoBitrate} кбит/с` : 'авто'} — применяю сразу`);
-          if (activeKind === 'queue' && activeProcess && !queuePaused) transitionQueue('seek', currentSourcePosition());
-          else if (activeKind === 'screen') await startScreen();
-        }
+        if (activeProcess && activeProcess.videoKbps !== bitrateKbps(sessionProfile())) scheduleBitrateUpdate();
         const sourceFields = ['captureMode', 'captureMonitorId', 'captureWindowHandle', 'regionX', 'regionY',
           'regionWidth', 'regionHeight'];
         const audioSourceFields = ['audioMode', 'captureAudioDevice', 'audioOutputId', 'audioProcessId', 'muteDevice'];
@@ -7855,30 +8305,19 @@ const server = http.createServer(async (req, res) => {
             await applyMediaLive(async () => {
               if (previousConfig.playbackSpeed !== config.playbackSpeed) await hotMediaSpeed(config.playbackSpeed);
               if (previousConfig.mediaVolume !== config.mediaVolume) await hotMediaVolume(config.mediaVolume);
-            }, position);
+            }, position, previousConfig.playbackSpeed !== config.playbackSpeed);
           }
         }
       }
       return json(res, 200, status());
     }
-    if (req.method === 'POST' && url.pathname === '/api/start/screen') { phoneSource = false; requireReadyOutput(); await startScreen(); takeLead(req); return json(res, 200, status()); }
-    if (req.method === 'POST' && url.pathname === '/api/start/phone') {
-      requireReadyOutput();
-      const info = await probePhoneStream();
-      if (!info.video) throw new Error('Устройство ещё не передаёт экран. Нажмите «Транслировать экран» в приложении.');
-      phoneSource = true; phoneHasAudio = info.audio;
-      log(`Эфир с экрана устройства${info.audio ? ' со звуком' : ' без звука'}`);
-      try { await startScreen(); } catch (error) { phoneSource = false; throw error; }
-      takeLead(req);
-      return json(res, 200, status());
-    }
+    if (req.method === 'POST' && url.pathname === '/api/start/screen') { requireReadyOutput(); await startScreen(); return json(res, 200, status()); }
     if (req.method === 'POST' && url.pathname === '/api/start/queue') {
       const body = await readBody(req).catch(() => ({}));
       requireReadyOutput();
       const индекс = body.id ? queue.findIndex(item => item.id === String(body.id)) : 0;
       log(`Старт эфира очереди с «${queue[индекс < 0 ? 0 : индекс]?.title || 'первого видео'}» (всего ${queue.length})`);
       startQueue(индекс < 0 ? 0 : индекс);
-      takeLead(req);
       return json(res, 200, status());
     }
     // Локальный предпросмотр: отдаём файл трека прямо браузеру, без эфира.
@@ -7892,27 +8331,19 @@ const server = http.createServer(async (req, res) => {
       return void serveRangeMp4(req, res, item.sourceUrl);
     }
     if (req.method === 'POST' && url.pathname === '/api/skip') { transitionQueue('next'); return json(res, 200, status()); }
-    if (req.method === 'POST' && url.pathname === '/api/playback') { const body = await readBody(req); const reply = await playbackCommand(body); if (body.action === 'jump') takeLead(req); return json(res, 200, reply); }
-    if (req.method === 'POST' && url.pathname === '/api/stop') { phoneSource = false; if (activeKind) log(activeKind === 'screen' ? 'Эфир остановлен: захват экрана выключен' : 'Эфир остановлен по кнопке'); stopActive(); return json(res, 200, status()); }
+    if (req.method === 'POST' && url.pathname === '/api/playback') { const body = await readBody(req); const reply = await playbackCommand(body); return json(res, 200, reply); }
+    if (req.method === 'POST' && url.pathname === '/api/stop') { причинаОстановки = 'нажата кнопка «Стоп»'; stopActive(); return json(res, 200, status()); }
     if (req.method === 'POST' && url.pathname === '/api/shutdown') {
       shuttingDown = true;
       // Без этой строки штатный выход в журнале не отличить от падения.
       log('Программа закрывается');
       if (hlsHealthTimer) clearInterval(hlsHealthTimer);
-      stopUnityBuild();
-      if (unityCaptureProcess) { try { unityCaptureProcess.stdin.write('q\n'); } catch {} }
-      stopActive(true, true, false); stopPublicTunnel(); stopMediaMtx(); unpublishService(); json(res, 200, { ok: true });
+      причинаОстановки = 'выход из программы'; stopActive(true, true, false); stopPublicTunnel(); stopMediaMtx(); json(res, 200, { ok: true });
       // Перед выходом обязательно возвращаем звук приложениям, уведённым
       // «не слышать у себя». Раньше выход был через 100 мс, лаунчер тут же
       // гасил всё дерево процессов вместе с помощником — и Spotify оставался
       // без звука. Даём помощнику секунду закрыться штатно и добиваем возврат сами.
-      setTimeout(() => {
-        const helper = join(ROOT, 'tools', 'VRCast.AudioCapture.exe');
-        if (existsSync(helper) && existsSync(join(DATA_DIR, 'routed-apps.txt'))) {
-          try { spawnSync(helper, ['--unroute-pending'], { windowsHide: true, stdio: 'ignore', timeout: 3000 }); } catch {}
-        }
-        server.close(() => process.exit(0));
-      }, 1000);
+      setTimeout(finishShutdown, 1000);
       return;
     }
     // Проверка, что через публичную ссылку отвечаем именно мы, а не заглушка сервиса.
@@ -7921,8 +8352,14 @@ const server = http.createServer(async (req, res) => {
       return void res.end('vrcast');
     }
     if (req.method === 'GET' && url.pathname === '/stream/speedtest.bin') {
-      res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': SPEEDTEST.length, 'Cache-Control': 'no-store' });
-      return void res.end(SPEEDTEST);
+      // Зрителям тестовый файл не нужен. Принимаем только одноразовый
+      // запрос, который сейчас выполняет наш замер через эту ссылку.
+      if ((publicTunnelHost || fromNetwork) && !pendingSamples.delete(url.search)) {
+        return json(res, 404, { error: 'Нет активного замера.' });
+      }
+      const block = url.searchParams.get('sample') === '1' ? SHORT_SPEEDTEST : SPEEDTEST;
+      res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': block.length, 'Cache-Control': 'no-store' });
+      return void res.end(block);
     }
     if ((req.method === 'GET' || req.method === 'HEAD') && url.pathname.startsWith('/stream/')) {
       const head = req.method === 'HEAD';
@@ -7931,89 +8368,87 @@ const server = http.createServer(async (req, res) => {
       // антивирус, проверяющий свежий файл, растягивает до десятков мс) каждый
       // раз останавливало event loop, через который идёт поток.
       const живой = url.pathname === '/stream/live.m3u8' || url.pathname === '/stream/preview.m3u8'
-        ? await readFile(join(HLS_DIR, 'live.m3u8'), 'utf8').catch(() => null) : null;
+        ? await readFile(livePlaylist, 'utf8').catch(() => null) : null;
       if (живой !== null) {
         const preview = url.pathname === '/stream/preview.m3u8';
-        // ponytail: локальное окно 4×1с — минимальная задержка для AVPro на этом
-        // же ПК; публичное окно шире, потому что туннель добавляет джиттер.
-        const liveWindow = publicTunnelHost ? TUNNEL_WINDOW : 4;
-        const liveOffset = publicTunnelHost ? TUNNEL_START_OFFSET : 1.5;
-        const playlist = prepareLivePlaylist(живой, preview ? 60 : liveWindow, preview ? 2 : liveOffset);
+        const { limit, offset } = publicTunnelHost
+          ? segmentWindow(tunnelBudgetKbps, активнаяЗапись()?.ttfbMs) : { limit: 4, offset: 1.5 };
+        const playlist = prepareLivePlaylist(живой, preview ? 60 : limit, preview ? 2 : offset);
         res.writeHead(200, { 'Content-Type': mime['.m3u8'], 'Cache-Control': 'no-cache, no-store, must-revalidate',
           'CDN-Cache-Control': 'no-store', 'Cloudflare-CDN-Cache-Control': 'no-store', 'Surrogate-Control': 'no-store',
           'Pragma': 'no-cache', 'Expires': '0', ...общийДоступ(publicTunnelHost) });
         res.end(head ? undefined : playlist); return;
       }
-      if (serveFile(res, HLS_DIR, url.pathname.slice(8), false, publicTunnelHost, head)) return; return json(res, 404, { error: 'Поток ещё запускается.' });
-    }
-    if ((req.method === 'GET' || req.method === 'HEAD') && /^\/media\/[^/]+\.mp4$/.test(url.pathname)) {
-      const id = decodeURIComponent(url.pathname.slice('/media/'.length, -'.mp4'.length));
-      if (serveUnityMedia(req, res, id, publicTunnelHost)) return;
-      return json(res, 404, { error: 'Для Unity доступен только локальный MP4-файл с H.264/AAC.' });
+      if (await serveFile(res, HLS_DIR, url.pathname.slice(8), false, publicTunnelHost, head)) {
+        if (publicTunnelHost && !head && requestHost === tunnelHost) void checkTunnelDemand(url.pathname, req.headers['user-agent']);
+        return;
+      }
+      return json(res, 404, { error: 'Поток ещё запускается.' });
     }
     if (req.method === 'GET' && url.pathname.startsWith('/thumbs/')) {
-      if (serveFile(res, THUMB_DIR, url.pathname.slice(8), true)) return; return json(res, 404, { error: 'Превью ещё создаётся.' });
+      if (await serveFile(res, THUMB_DIR, url.pathname.slice(8), true)) return; return json(res, 404, { error: 'Превью ещё создаётся.' });
     }
     if (req.method === 'GET') {
       // /m — мобильная страница управления: открывается в браузере телефона по QR-коду, без приложения.
-      const relative = url.pathname === '/' ? 'index.html' : (url.pathname === '/m' || url.pathname === '/m/') ? 'm/index.html' : url.pathname.slice(1);
+      const relative = url.pathname === '/' ? 'index.html' : url.pathname === '/watch' ? 'watch.html' : (url.pathname === '/m' || url.pathname === '/m/') ? 'm/index.html' : url.pathname.slice(1);
       // Версию в адресах стилей и скриптов подставляем на лету: иначе WebView2
       // отдаёт файлы прошлой версии из кеша и обновлённый интерфейс не виден.
-      if (relative === 'index.html') {
+      if (relative === 'index.html' || relative === 'm/index.html') {
         // Метка = версия + время изменения файлов: при одинаковой версии
         // WebView брал из кеша старые app.js и styles.css, и новый интерфейс
         // не появлялся после обновления.
-        const метка = `${APP_VERSION}-${['app.js', 'styles.css', 'm/themes.css', 'm/en.js', 'm/i18n.js'].map(name => { try { return Math.round(statSync(join(PUBLIC_DIR, name)).mtimeMs).toString(36); } catch { return '0'; } }).join('')}`;
-        const html = readFileSync(join(PUBLIC_DIR, 'index.html'), 'utf8').replace(/\?v=[0-9.]+/g, `?v=${метка}`);
+        const метка = assetVersion;
+        const html = readFileSync(join(PUBLIC_DIR, relative), 'utf8').replaceAll('?v=__V__', `?v=${метка}`);
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
         res.end(html);
         return;
       }
-      if (serveFile(res, PUBLIC_DIR, relative, false)) return;
+      if (await serveFile(res, PUBLIC_DIR, relative, false)) return;
     }
     json(res, 404, { error: 'Не найдено' });
   } catch (error) {
     // Пока кодировщик качается, каждая попытка кадра давала «spawn ffmpeg ENOENT»
     // и журнал забивался сотней одинаковых строк.
     const скачивается = /spawn ffmpeg ENOENT/i.test(String(error.message)) && !tools.ffmpeg;
-    if (!скачивается) log(`Ошибка: ${error.message}`);
+    if (!скачивается) logEvent(Number(error.statusCode) >= 500 ? 'error' : 'warn', 'сервер', 'API_ERROR', `${req.method} ${String(req.url || '').split('?')[0]}: ${error.message}`);
     json(res, Number(error.statusCode) || 400, { error: скачивается ? 'Кодировщик ещё скачивается, подождите' : error.message,
       code: error.code || undefined });
   }
 });
+server.on('connection', сокет => { соединенияСервера.add(сокет); сокет.once('close', () => соединенияСервера.delete(сокет)); });
 
 слушаемАдрес = config.lanAccess === true ? '0.0.0.0' : HOST;
 server.listen(PORT, слушаемАдрес, () => {
-  if (config.lanAccess === true) publishService({ port: PORT, version: APP_VERSION, log, name: deviceName() });
   restoreRoutedApps();
-  joinGroup.resume();
   startRemoteBridge();
-  // Запустились в режиме своего сервера — меряем канал, пока нет эфира.
-  if (config.outputMode === 'remote') setTimeout(() => замеритьКаналСервера('запуск программы').catch(() => {}), 6000);
   vpnInterface = detectVpn();
-  if (vpnInterface) log(`Включён VPN (${vpnInterface}) — проверю, идёт ли поток через него или по правилу мимо`);
   setInterval(() => { vpnInterface = detectVpn(); }, 30000).unref?.();
   setInterval(() => { проверитьМаршрут().catch(() => {}); }, 10000).unref?.();
   setInterval(поднятьБюджет, 5000).unref?.();
-  log(`VRCast Bridge открыт: http://${HOST}:${PORT}`);
-  log(`Кодировщик: ${encoder.label} · FFmpeg: ${tools.ffmpeg ? 'готов' : 'не найден'} · yt-dlp: ${tools.ytdlp ? 'готов' : 'не найден'}`);
-  logDetail(`=== запуск VRCast Bridge ${APP_VERSION} · ffmpeg: ${tools.ffmpeg ? 'есть' : 'нет'} · yt-dlp: ${ytdlpPath()} · кодировщик: ${encoder.label} ===`);
-  // Через 5 с: к этому времени уже известны VPN и карты.
-  setTimeout(() => записатьСистему().catch(error => logDetail(`Сведения о системе: ${error.message}`)), 5000).unref?.();
+  logEvent('info', 'система', 'SESSION_START', `=== запуск VRCast Bridge ${APP_VERSION} (pid ${process.pid}) · http://${HOST}:${PORT} · кодировщик ${encoder.label} · ffmpeg ${tools.ffmpeg ? 'есть' : 'НЕТ'} · yt-dlp ${tools.ytdlp ? 'есть' : 'НЕТ'} ===`);
+  if (vpnInterface) logEvent('info', 'сеть', 'NET_VPN', `Включён VPN (${vpnInterface}) — проверю, идёт ли поток через него или по правилу мимо`);
+  // Подробная шапка (ОС, железо, версии инструментов, сеть) — когда уже известны VPN и карты.
+  setTimeout(запланироватьСведения, 2500).unref?.();
   startHlsHealthMonitor();
   watchFreeSpace();
   watchRemoteServer();
+  волчок.start();
+  setInterval(проверитьЗапасные, 60000).unref?.();
+  if (!process.env.VRCAST_NO_TOOL_DOWNLOAD) планОбновленияCloudflared();
   ensureCacheDir();
   cleanupStorage();
-  setInterval(cleanupStorage, 10 * 60 * 1000).unref();
+  setInterval(() => {
+    if (!activeKind && !shuttingDown) cleanupStorage();
+  }, 10 * 60 * 1000).unref();
   // Свои кадры серий аниме — в фоне, когда программа уже запустилась.
   // Уже известное время серий из списков — тоже в кеш по ссылке.
-  for (const item of [...queue, ...templates.flatMap(list => list.items || [])]) if (item.anime && item.duration && !сведенияОСериях.has(item.sourceUrl)) сведенияОСериях.set(item.sourceUrl, { duration: item.duration });
-  setTimeout(() => кадрыДляСерий([...queue, ...templates.flatMap(list => list.items || [])]), 15000).unref?.();
+  for (const item of queue) if (item.anime && item.duration && !сведенияОСериях.has(item.sourceUrl)) сведенияОСериях.set(item.sourceUrl, { duration: item.duration });
+  setTimeout(() => восстановитьПревью(queue), 15000).unref?.();
+  setTimeout(() => { восстановитьОбложки().catch(() => {}); }, 40000).unref?.();
   // Скачанный установщик после перезапуска уже не нужен — это 200 МБ на диске.
   try { rmSync(UPDATE_DIR, { recursive: true, force: true }); } catch {}
-  refreshYtdlp();
-  ensureTools();
+  if (!process.env.VRCAST_NO_TOOL_DOWNLOAD) { refreshYtdlp(); ensureTools(); }
+  else probeFfmpegFeatures();
   // Первые ролики списка держим наготове с самого запуска: переход «экран →
   // видео» и первый запуск тогда идут из готового файла, без ожидания сети.
   setTimeout(() => { prefetchQueue(0).catch(() => {}); }, 5000);
@@ -8027,25 +8462,33 @@ server.listen(PORT, слушаемАдрес, () => {
   if (tools.mediamtx) { startMediaMtx(); log(`Мгновенный канал RTSP: rtspt://127.0.0.1:${RTSP_PORT}/live`); }
   if (tools.ffmpeg) ensureRelay(профильКанала());
   if (config.outputMode === 'tunnel') setTimeout(startPublicTunnel, 250);
+  // Тестовый запуск (VRCAST_PORT) сам ничего не поднимает и не ходит в интернет.
+  if (!process.env.VRCAST_PORT) {
+    setTimeout(applyAutoDelivery, 3500).unref?.();
+    setInterval(applyAutoDelivery, 5000).unref?.();
+  }
+  if (!process.env.VRCAST_PORT) setTimeout(() => { runParsersCheck().catch(error => logDetail(`[аниме] самопроверка: ${error.message}`)); }, 6000).unref?.();
 });
 server.on('error', error => {
   // Занятый порт смертелен только при запуске; при смене порта на ходу откатываемся (перепривязать).
-  if (error.code === 'EADDRINUSE' && !server.listening && !первыйЗапускПрошёл) { console.error(`Порт ${PORT} уже занят.`); process.exit(1); }
-  log(`Сервер программы: ${error.message}`);
+  if (error.code === 'EADDRINUSE' && !server.listening && !первыйЗапускПрошёл) { console.error(`Порт ${PORT} уже занят.`); logEvent('error', 'сервер', 'PORT_BUSY', `Порт ${PORT} уже занят другой программой или второй копией VRCast — запуск прекращён`, 'VRC-PRT-001'); process.exit(1); }
+  logEvent('error', 'сервер', 'SRV_LISTEN_ERROR', `Сервер программы: ${error.message}`);
 });
 let первыйЗапускПрошёл = false;
 server.once('listening', () => { первыйЗапускПрошёл = true; });
-// Необработанная ошибка не должна уносить весь сервер: окно остаётся живым,
-// а страница молча теряет связь с ним — это и был тот самый «Failed to fetch».
-// Записываем причину и продолжаем работать; действительно смертельное всё
-// равно свалит процесс, но одиночный сбой пушера или таймера — нет.
+// После необработанного исключения состояние очереди и дочерних процессов
+// неизвестно. Восстанавливаем звук и сообщаем оболочке об аварийном выходе.
 process.on('uncaughtException', error => {
-  logDetail(`Непойманная ошибка: ${error?.stack || error}`);
-  log(`Внутренняя ошибка обработана: ${String(error?.message || error).slice(0, 160)}`);
+  process.exitCode = 1;
+  setTimeout(() => process.exit(1), 7000).unref();
+  logEvent('error', 'сервер', 'UNCAUGHT', `Аварийное завершение: ${String(error?.message || error).slice(0, 160)} ⏎ ${String(error?.stack || '').split('\n').slice(1, 5).join(' ⏎ ')}`, 'VRC-SYS-001');
+  завершитьПоСигналу();
 });
 process.on('unhandledRejection', reason => {
-  logDetail(`Необработанный промис: ${reason?.stack || reason}`);
+  logEvent('error', 'сервер', 'UNHANDLED_REJECTION', `Необработанный промис: ${String(reason?.message || reason).slice(0, 160)} ⏎ ${String(reason?.stack || '').split('\n').slice(1, 5).join(' ⏎ ')}`, 'VRC-SYS-001');
 });
+// Остаток очереди записи журнала — на диск перед выходом (единственное место, где запись синхронная).
+process.on('exit', () => logger.flushSync());
 
 // Последний рубеж: перед выходом синхронно валим все дочерние процессы, кого
 // ещё видим. Оболочка держит их в группе процессов Windows и добьёт даже при
@@ -8053,12 +8496,29 @@ process.on('unhandledRejection', reason => {
 // этого relay/ffmpeg успевали пережить закрытие на секунды и жрали процессор.
 function killAllChildren() {
   const дети = [activeProcess, activeAuxProcess, activeWindowProcess, relayProcess, standbyProcess,
-    pauseFrameProcess, mediaMtxProcess, tunnelProcess, unityBuildProcess, previewProcess, windowWatcher,
+    pauseFrameProcess, mediaMtxProcess, tunnelProcess, previewProcess, windowWatcher,
     // mediaCacheProcesses хранит процесс в ключе (значение — id трека): раньше
     // здесь брались значения, и загрузки yt-dlp переживали выход программы.
-    ...rtspPushProcesses.values(), ...mediaCacheProcesses.keys(), ...tunnelCandidates, ...previewChildren];
+    ...rtspPushProcesses.values(), ...mediaCacheProcesses.keys(), ...tunnelCandidates, ...процессыЗамеров, ...previewChildren];
   for (const child of дети) { try { child?.kill('SIGKILL'); } catch {} }
 }
 process.on('exit', killAllChildren);
-process.on('SIGINT', () => { shuttingDown = true; if (hlsHealthTimer) clearInterval(hlsHealthTimer); stopActive(true, true, false); stopPublicTunnel(); stopMediaMtx(); killAllChildren(); server.close(() => process.exit(0)); });
-process.on('SIGTERM', () => { shuttingDown = true; if (hlsHealthTimer) clearInterval(hlsHealthTimer); stopActive(true, true, false); stopPublicTunnel(); stopMediaMtx(); killAllChildren(); server.close(() => process.exit(0)); });
+function finishShutdown() {
+  const helper = helperPath('VRCast.AudioCapture.exe');
+  if (existsSync(helper) && existsSync(join(DATA_DIR, 'routed-apps.txt'))) {
+    try { spawnSync(helper, ['--unroute-pending'], { windowsHide: true, stdio: 'ignore', timeout: 3000 }); } catch {}
+  }
+  закрытьСерверИВыйти();
+}
+
+function завершитьПоСигналу() {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  if (hlsHealthTimer) clearInterval(hlsHealthTimer);
+  const hadAudio = Boolean(activeAuxProcess);
+  причинаОстановки = 'выход из программы'; stopActive(true, true, false); stopPublicTunnel(); stopMediaMtx();
+  if (hadAudio) setTimeout(finishShutdown, 1000);
+  else finishShutdown();
+}
+process.on('SIGINT', завершитьПоСигналу);
+process.on('SIGTERM', завершитьПоСигналу);

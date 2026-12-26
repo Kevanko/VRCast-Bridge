@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VRCast — смотреть эфир</title>
+<style>
+  :root { --bg:#0f1115; --card:#181b22; --text:#e8eaf0; --muted:#98a0b3; --ok:#3ecf8e; --bad:#ff6b6b; --warn:#f5b84b; --line:#2a2f3a; }
+  @media (prefers-color-scheme: light) { :root { --bg:#f3f5f9; --card:#fff; --text:#161a22; --muted:#5b6475; --line:#dde2ec; } }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:15px/1.45 system-ui, "Segoe UI", sans-serif; }
+  main { max-width:960px; margin:0 auto; padding:16px; display:grid; gap:14px; }
+  h1 { font-size:18px; margin:0; }
+  .player { background:#000; border-radius:12px; overflow:hidden; aspect-ratio:16/9; position:relative; }
+  video { width:100%; height:100%; display:block; background:#000; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:14px; }
+  .status { display:flex; align-items:center; gap:10px; font-weight:600; }
+  .dot { width:12px; height:12px; border-radius:50%; background:var(--muted); flex:none; }
+  .dot.ok { background:var(--ok); } .dot.bad { background:var(--bad); } .dot.warn { background:var(--warn); }
+  dl { display:grid; grid-template-columns:auto 1fr; gap:6px 14px; margin:12px 0 0; }
+  dt { color:var(--muted); } dd { margin:0; word-break:break-word; }
+  ul { margin:8px 0 0; padding-left:20px; } li { margin:4px 0; }
+  button { font:inherit; padding:8px 14px; border-radius:8px; border:1px solid var(--line); background:var(--card); color:var(--text); cursor:pointer; }
+  code { background:rgba(128,128,128,.18); padding:1px 5px; border-radius:4px; word-break:break-all; }
+</style>
+</head>
+<body>
+<main>
+  <h1>VRCast — эфир</h1>
+  <div class="player"><video id="v" controls playsinline muted autoplay></video></div>
+  <section class="card">
+    <div class="status"><span id="dot" class="dot"></span><span id="state">Проверяю поток…</span></div>
+    <dl>
+      <dt>Задержка</dt><dd id="lat">—</dd>
+      <dt>Качество</dt><dd id="res">—</dd>
+      <dt>Ссылка</dt><dd><code id="link"></code></dd>
+    </dl>
+    <p><button id="retry" type="button">Проверить снова</button></p>
+  </section>
+  <section class="card">
+    <strong>Если в VRChat не открывается</strong>
+    <ul id="tips">
+      <li>Вставьте ссылку выше в видеоплеер мира. Для HTTPS HLS-ссылки подходит и Quest; ссылки <code>rtspt://</code> Quest не играет.</li>
+      <li>Если плеер пишет «Untrusted URL» — в VRChat включите «Allow Untrusted URLs» (Настройки → Безопасность). Домен этой ссылки не входит в список доверенных.</li>
+      <li>Видно здесь, но не видно в мире — проверьте, что ссылка в плеере целиком, без пробелов, и что эфир сейчас идёт.</li>
+    </ul>
+  </section>
+</main>
+<script src="/vendor/hls.min.js"></script>
+<script>
+(() => {
+  const src = new URL('/stream/live.m3u8', location.href).toString();
+  const $ = id => document.getElementById(id);
+  const video = $('v'); let hls = null;
+  $('link').textContent = src;
+
+  function show(kind, text) { $('dot').className = 'dot ' + kind; $('state').textContent = text; }
+
+  async function probe() {
+    try {
+      const r = await fetch(src, { cache: 'no-store' });
+      const t = await r.text();
+      if (r.ok && t.includes('#EXTM3U')) return { ok: true, text: t };
+      return { ok: false, reason: r.ok ? 'по ссылке не плейлист' : 'эфир не идёт (ответ ' + r.status + ')' };
+    } catch (e) { return { ok: false, reason: 'нет связи с источником' }; }
+  }
+
+  function startPlayer() {
+    if (hls) { hls.destroy(); hls = null; }
+    if (window.Hls && Hls.isSupported()) {
+      hls = new Hls({ liveSyncDurationCount: 3, lowLatencyMode: false });
+      hls.on(Hls.Events.MANIFEST_PARSED, () => video.play().catch(() => {}));
+      hls.on(Hls.Events.LEVEL_LOADED, (_, d) => {
+        const lv = hls.levels[d.level];
+        if (lv && lv.width) $('res').textContent = lv.width + '×' + lv.height + (lv.bitrate ? ', ' + Math.round(lv.bitrate / 1000) + ' кбит/с' : '');
+      });
+      hls.on(Hls.Events.ERROR, (_, d) => { if (d.fatal) { show('bad', 'Плеер остановился: ' + d.details); setTimeout(refresh, 4000); } });
+      hls.loadSource(src); hls.attachMedia(video);
+    } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
+      video.src = src; video.play().catch(() => {});
+    } else show('bad', 'Этот браузер не умеет играть HLS');
+  }
+
+  let playing = false;
+  async function refresh() {
+    const p = await probe();
+    if (!p.ok) { playing = false; show('bad', 'Поток не идёт: ' + p.reason); $('lat').textContent = '—'; return; }
+    show('ok', 'Поток идёт');
+    if (!playing) { playing = true; startPlayer(); }
+  }
+
+  setInterval(() => {
+    if (hls && Number.isFinite(hls.latency)) $('lat').textContent = hls.latency.toFixed(1) + ' с';
+    else if (video.buffered.length && !video.paused) $('lat').textContent = Math.max(0, video.buffered.end(video.buffered.length - 1) - video.currentTime).toFixed(1) + ' с (буфер)';
+    if (playing && video.readyState < 3 && !video.paused) show('warn', 'Поток идёт, но плеер буферизует');
+  }, 1000);
+  setInterval(refresh, 10000);
+  $('retry').onclick = () => { playing = false; refresh(); };
+  video.addEventListener('playing', () => { if (playing) show('ok', 'Поток идёт'); });
+  refresh();
+})();
+</script>
+</body>
+</html>

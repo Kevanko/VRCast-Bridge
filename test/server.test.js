@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
+import { createServer as createTcpServer } from 'node:net';
 import { createServer as createHttpServer, request as httpRequest } from 'node:http';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { mkdtemp, readdir, rm, stat } from 'node:fs/promises';
@@ -11,6 +12,7 @@ import { join } from 'node:path';
 // Порты тестов — ниже 49152: выше динамический диапазон Windows, где Hyper-V
 // резервирует блоки («listen EACCES»), и тесты падали случайно.
 const port = Number(process.env.VRCAST_TEST_PORT || 38717);
+const noCapture = process.env.VRCAST_NO_GPU === '1' && 'захват отключён через VRCAST_NO_GPU';
 let server;
 let dataDirectory;
 
@@ -46,8 +48,20 @@ test.before(async () => {
   await waitForServer();
 });
 
+async function closeTestServer() {
+  if (!server || server.exitCode !== null || server.signalCode !== null) return;
+  const exited = once(server, 'exit');
+  const timeout = setTimeout(() => server.kill(), 8000);
+  try {
+    await fetch(`http://127.0.0.1:${port}/api/shutdown`, {
+      method: 'POST', body: '{}', signal: AbortSignal.timeout(2000),
+    }).then(response => response.body?.cancel()).catch(() => {});
+    await exited;
+  } finally { clearTimeout(timeout); }
+}
+
 test.after(async () => {
-  server?.kill();
+  await closeTestServer();
   for (let attempt = 0; attempt < 5; attempt++) {
     try { await rm(dataDirectory, { recursive: true, force: true }); break; }
     catch { await new Promise(resolve => setTimeout(resolve, 500)); }
@@ -62,8 +76,28 @@ test('возвращает состояние инструментов и адр
   assert.equal(state.localPlaybackUrl, `http://127.0.0.1:${port}/stream/live.m3u8`);
   assert.match(state.playbackUrl, /^(rtsp:\/\/127\.0\.0\.1:\d+\/live|http:\/\/127\.0\.0\.1:\d+\/stream\/live\.m3u8)$/);
   assert.deepEqual(state.queue, []);
-  assert.deepEqual(state.templates, []);
   assert.deepEqual(state.playback, { paused: false, busy: false, buffering: false, revision: 0, speed: 1, loopMode: 'once', canSeek: false });
+});
+
+test('localhost отдаёт скрипт своему источнику и отклоняет чужой источник', async () => {
+  const statusFor = origin => new Promise((resolve, reject) => {
+    const req = httpRequest({
+      hostname: '127.0.0.1', port, path: '/app.js',
+      headers: { Host: `localhost:${port}`, Origin: origin },
+    }, response => { response.resume(); resolve(response.statusCode); });
+    req.on('error', reject);
+    req.end();
+  });
+  assert.equal(await statusFor(`http://localhost:${port}`), 200);
+  assert.equal(await statusFor('http://example.invalid'), 403);
+});
+
+test('VRCAST_NO_GPU не запускает предпросмотр захвата', { skip: process.env.VRCAST_NO_GPU !== '1' }, async () => {
+  const response = await fetch(`http://127.0.0.1:${port}/api/capture-preview`, { method: 'POST' });
+  assert.equal(response.status, 200);
+  const preview = await response.json();
+  assert.equal(preview.unavailable, true);
+  assert.match(preview.reason, /VRCAST_NO_GPU/);
 });
 
 test('готовит рабочую ссылку до выбора источника', async () => {
@@ -80,11 +114,27 @@ test('готовит рабочую ссылку до выбора источн�
   assert.ok(((await playlist.text()).match(/#EXTINF/g) || []).length >= 3);
 });
 
+test('короткий замер туннеля отдаёт только первые 64 КиБ контрольного блока', async () => {
+  const speed = 'http://127.0.0.1:' + port + '/stream/speedtest.bin';
+  const full = Buffer.from(await (await fetch(speed)).arrayBuffer());
+  const short = await fetch(speed + '?sample=1&123');
+  assert.equal(full.length, 384 * 1024);
+  assert.equal(short.headers.get('cache-control'), 'no-store');
+  assert.equal(Number(short.headers.get('content-length')), 65536);
+  assert.ok(Buffer.from(await short.arrayBuffer()).equals(full.subarray(0, 65536)));
+});
+
 test('отдаёт интерфейс и отклоняет неправильную ссылку', async () => {
   const page = await fetch(`http://127.0.0.1:${port}/`);
   assert.equal(page.status, 200);
   const html = await page.text();
   assert.match(html, /VRCast Bridge/);
+  // Версия в адресах стилей и скриптов подставляется сервером: по метке WebView
+  // понимает, что после обновления файлы новые.
+  assert.ok(!html.includes('__V__'), 'метка версии подставлена');
+  assert.match(html, /\/app\.js\?v=\d+\.\d+\.\d+-\w+"/);
+  assert.match(html, /\/styles\.css\?v=\d+\.\d+\.\d+-\w+"/);
+  assert.equal(page.headers.get('cache-control'), 'no-store');
   assert.match(html, /id="seekBar"/);
   assert.match(html, /id="speedSelect"/);
   assert.match(html, /id="loopSelect"/);
@@ -94,7 +144,8 @@ test('отдаёт интерфейс и отклоняет неправильн
   assert.match(html, /id="captureVolume"/);
   assert.match(html, /id="encoderMode"/);
   assert.match(html, /id="applyCapture"/);
-  assert.match(html, /id="templateList"/);
+  assert.match(html, /id="exportQueue"/);
+  assert.match(html, /id="importQueue"/);
   assert.match(html, /data-output="tunnel"/);
 
   const response = await fetch(`http://127.0.0.1:${port}/api/queue`, {
@@ -135,28 +186,35 @@ test('публичный адрес не открывает панель упр�
   assert.equal(statusCode, 404);
 });
 
-test('очередь и её шаблон переживают перезапуск', async () => {
+test('очередь переживает перезапуск, экспорт в файл и импорт добавляют ролики в конец', async () => {
   const mediaFile = join(dataDirectory, 'saved-queue.wav');
   const generated = spawnSync('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000', '-t', '0.5', '-y', mediaFile], { windowsHide: true });
   assert.equal(generated.status, 0);
   const added = await fetch(`http://127.0.0.1:${port}/api/queue/local`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ paths: [mediaFile] }) });
   assert.equal(added.status, 201);
-  const saved = await fetch(`http://127.0.0.1:${port}/api/templates`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'Тестовый шаблон' }) });
-  assert.equal(saved.status, 201);
-  const templateId = (await saved.json()).id;
 
-  server.kill(); await once(server, 'exit');
+  await closeTestServer();
   server = launchServer(); await waitForServer();
   let state = await fetch(`http://127.0.0.1:${port}/api/status`).then(response => response.json());
   assert.equal(state.queue.length, 1);
-  assert.equal(state.templates.length, 1);
 
+  const exported = await fetch(`http://127.0.0.1:${port}/api/queue/export`);
+  assert.equal(exported.status, 200);
+  assert.match(exported.headers.get('content-disposition') || '', /attachment; filename="vrcast-queue-[\d-]+\.json"/);
+  const file = await exported.json();
+  assert.equal(file.items.length, 1);
+  assert.equal(file.items[0].sourceUrl, state.queue[0].sourceUrl);
+
+  // Импорт добавляет к очереди, а не заменяет её; мусор в файле не принимается.
+  const imported = await fetch(`http://127.0.0.1:${port}/api/queue/import`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(file) });
+  assert.equal(imported.status, 200);
+  const result = await imported.json();
+  assert.equal(result.added, 1);
+  assert.equal(result.status.queue.length, 2);
+  assert.notEqual(result.status.queue[1].id, result.status.queue[0].id);
+  const broken = await fetch(`http://127.0.0.1:${port}/api/queue/import`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ items: 'нет' }) });
+  assert.equal(broken.status >= 400, true);
   await fetch(`http://127.0.0.1:${port}/api/queue`, { method: 'DELETE' });
-  const restored = await fetch(`http://127.0.0.1:${port}/api/templates/${templateId}/load`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
-  assert.equal(restored.status, 200);
-  state = await restored.json();
-  assert.equal(state.queue.length, 1);
-  assert.notEqual(state.queue[0].id, (await added.json()).added?.[0]?.id);
 });
 
 test('аудиопоток и HLS-сегменты идут без многосекундных провалов', async () => {
@@ -186,55 +244,31 @@ test('аудиопоток и HLS-сегменты идут без многос�
   const wallSeconds = (Date.now() - startedAt) / 1000;
   assert.equal(audioClient.status, 0, audioClient.stderr);
   assert.ok(wallSeconds < 12, `8 секунд звука не должны растягиваться из-за зависаний: ${wallSeconds.toFixed(2)} с`);
-  const hlsDirectory = join(dataDirectory, 'VRCastBridge', 'hls');
-  const segments = (await readdir(hlsDirectory)).filter(name => /^segment-\d+\.ts$/i.test(name));
-  const recent = (await Promise.all(segments.map(async name => ({ name, modified: (await stat(join(hlsDirectory, name))).mtimeMs }))))
-    .sort((left, right) => left.modified - right.modified).slice(-10);
+  const hlsDirectory = join(dataDirectory, 'VRCastBridge', 'run', 'hls');
+  // В каталоге могут оставаться сегменты предыдущего релея. Проверяем
+  // порядок текущего плейлиста, не скрывая перестановку сортировкой по mtime.
+  const url = `http://127.0.0.1:${port}/stream/`;
+  const manifest = await fetch(url + 'preview.m3u8').then(r => r.text());
+  const segments = manifest.split(/\r?\n/).filter(name => /^segment-\d+\.ts$/i.test(name)).slice(-10);
+  const recent = await Promise.all(segments.map(async name => ({ name, modified: (await stat(join(hlsDirectory, name))).mtimeMs })));
   const gaps = recent.slice(1).map((entry, index) => (entry.modified - recent[index].modified) / 1000);
   assert.ok(recent.length >= 8, 'должно быть достаточно сегментов для проверки ритма');
-  assert.ok(Math.max(...gaps) < 2.5, `между HLS-сегментами не должно быть пауз по 5 секунд: ${Math.max(...gaps).toFixed(2)} с`);
+  assert.ok(gaps.every(gap => gap >= 0 && gap < 2.5),
+    `интервалы HLS вне [0, 2.5) с, первый ${segments[0]}, интервалы ${gaps.map(x => x.toFixed(3))}, клиент ${wallSeconds} с`);
+  const segment = url + segments.at(-1);
+  const [head, get] = await Promise.all([fetch(segment, { method: 'HEAD' }), fetch(segment)]);
+  assert.equal(head.status, 200);
+  assert.equal(get.status, 200);
+  const bytes = (await get.arrayBuffer()).byteLength;
+  assert.ok(bytes > 0 && bytes % 188 === 0);
+  assert.equal(head.headers.get('content-length'), String(bytes));
+  assert.equal(get.headers.get('content-length'), String(bytes));
+  assert.equal((await head.arrayBuffer()).byteLength, 0);
+  assert.equal((await fetch(url + 'segment-0.ts')).status, 404);
   await fetch(`http://127.0.0.1:${port}/api/stop`, { method: 'POST' });
 });
 
-test('Unity готовит только выбранный трек и не конкурирует с эфиром', async () => {
-  await fetch(`http://127.0.0.1:${port}/api/queue`, { method: 'DELETE' });
-  const first = join(dataDirectory, 'unity-first.mp4'), second = join(dataDirectory, 'unity-second.mp4');
-  for (const [file, duration, color] of [[first, '1', 'blue'], [second, '2', 'purple']]) {
-    const generated = spawnSync('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', `color=c=${color}:s=640x360:r=30:d=${duration}`,
-      '-f', 'lavfi', '-i', `sine=frequency=550:duration=${duration}`, '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-shortest', '-y', file],
-    { windowsHide: true, timeout: 30000 });
-    assert.equal(generated.status, 0);
-  }
-  const addedResponse = await fetch(`http://127.0.0.1:${port}/api/queue/local`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ paths: [first, second] }) });
-  assert.equal(addedResponse.status, 201);
-  const items = (await addedResponse.json()).added;
-  await fetch(`http://127.0.0.1:${port}/api/start/queue`, { method: 'POST' });
-  const rejected = await fetch(`http://127.0.0.1:${port}/api/unity/queue/build`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ id: items[1].id }) });
-  assert.equal(rejected.status, 400, 'Unity-кодирование не должно запускаться параллельно эфиру');
-  assert.match((await rejected.json()).error, /остановите|остановить/i);
-  await fetch(`http://127.0.0.1:${port}/api/stop`, { method: 'POST' });
-  const accepted = await fetch(`http://127.0.0.1:${port}/api/unity/queue/build`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ id: items[1].id }) });
-  assert.equal(accepted.status, 202);
-  let state;
-  const deadline = Date.now() + 30000;
-  while (Date.now() < deadline) {
-    state = await fetch(`http://127.0.0.1:${port}/api/status`).then(response => response.json());
-    if (['ready', 'error'].includes(state.compatibility.unity.queue.state)) break;
-    await new Promise(resolve => setTimeout(resolve, 200));
-  }
-  assert.equal(state.compatibility.unity.queue.state, 'ready', state.compatibility.unity.queue.message);
-  assert.equal(state.compatibility.unity.queue.itemId, items[1].id);
-  assert.match(state.compatibility.unity.queue.message, /unity-second/i);
-  const unityFile = join(dataDirectory, 'VRCastBridge', 'unity', 'queue.mp4');
-  const probe = spawnSync('ffprobe', ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=nw=1:nk=1', unityFile], { encoding: 'utf8', windowsHide: true });
-  assert.equal(probe.status, 0);
-  assert.ok(Number(probe.stdout.trim()) > 1.8 && Number(probe.stdout.trim()) < 2.3, 'Unity-файл должен содержать выбранный второй трек, а не всю очередь');
-});
-
-test('серия обратных перемоток не останавливает эфир и HLS', async () => {
+test('серия обратных перемоток не останавливает эфир и HLS', async t => {
   await fetch(`http://127.0.0.1:${port}/api/queue`, { method: 'DELETE' });
   const mediaFile = join(dataDirectory, 'seek-stress.mp4');
   const generated = spawnSync('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=640x360:rate=30', '-f', 'lavfi', '-i', 'sine=frequency=660:sample_rate=48000', '-t', '12', '-c:v', 'libx264', '-preset', 'ultrafast', '-c:a', 'aac', '-y', mediaFile], { windowsHide: true, timeout: 30000 });
@@ -251,11 +285,13 @@ test('серия обратных перемоток не останавлива
   }
   let clientProgress = '';
   const liveClient = spawn('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-i', `http://127.0.0.1:${port}/stream/live.m3u8`, '-map', '0:v:0', '-f', 'null', '-', '-progress', 'pipe:1'], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  t.after(() => liveClient.kill('SIGTERM'));
   liveClient.stdout.setEncoding('utf8');
   liveClient.stdout.on('data', chunk => { clientProgress = (clientProgress + chunk).slice(-12000); });
   const latestClientTime = () => Number([...clientProgress.matchAll(/out_time_us=(\d+)/g)].at(-1)?.[1] || 0);
   let visualOutput = '';
   const visualClient = spawn('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-i', `http://127.0.0.1:${port}/stream/live.m3u8`, '-map', '0:v:0', '-vf', 'fps=2,scale=64:36', '-f', 'framemd5', 'pipe:1'], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  t.after(() => visualClient.kill('SIGTERM'));
   visualClient.stdout.setEncoding('utf8'); visualClient.stdout.on('data', chunk => { visualOutput = (visualOutput + chunk).slice(-30000); });
   const frameHashes = () => [...visualOutput.matchAll(/,\s*([a-f0-9]{32})\s*$/gim)].map(match => match[1]);
   const clientReadyDeadline = Date.now() + 10000;
@@ -280,11 +316,12 @@ test('серия обратных перемоток не останавлива
   assert.ok(frameHashes().slice(-8).some(hash => hash !== frozenHash), 'непрерывный клиент должен снова получать меняющиеся кадры после продолжения');
   const rapidPause = await fetch(`http://127.0.0.1:${port}/api/playback`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'pause' }) });
   assert.equal(rapidPause.status, 200);
+  assert.ok((await rapidPause.json()).progress.elapsed > 4, 'пауза без позиции сохраняет ход ролика');
   const rapidResume = await fetch(`http://127.0.0.1:${port}/api/playback`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'resume' }) });
   assert.equal(rapidResume.status, 200);
   const seekBeforePause = await fetch(`http://127.0.0.1:${port}/api/playback`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'seek', position: 7 }) });
   assert.equal(seekBeforePause.status, 200);
-  const pausePendingSeek = await fetch(`http://127.0.0.1:${port}/api/playback`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'pause', position: 7 }) });
+  const pausePendingSeek = await fetch(`http://127.0.0.1:${port}/api/playback`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'pause' }) });
   assert.equal(pausePendingSeek.status, 200);
   const combinedState = await pausePendingSeek.json();
   assert.equal(combinedState.playback.paused, true);
@@ -294,10 +331,10 @@ test('серия обратных перемоток не останавлива
   assert.ok(latestClientTime() - beforeCombinedPause > 1000000, 'эфир должен продолжаться на стоп-кадре после комбинации перемотка → пауза');
   const resumePendingSeek = await fetch(`http://127.0.0.1:${port}/api/playback`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'resume' }) });
   assert.equal(resumePendingSeek.status, 200);
-  for (const position of [8, 2, 6, 1]) {
+  for (const position of [8, 2, 6, 1, 7]) {
     const response = await fetch(`http://127.0.0.1:${port}/api/playback`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'seek', position }) });
     assert.equal(response.status, 200);
-    await new Promise(resolve => setTimeout(resolve, 90));
+    if (position !== 1) await new Promise(resolve => setTimeout(resolve, 90));
   }
   const deadline = Date.now() + 10000;
   let state;
@@ -309,28 +346,31 @@ test('серия обратных перемоток не останавлива
   assert.equal(state.running, true);
   assert.equal(state.activeKind, 'queue');
   assert.equal(state.playback.busy, false);
+  assert.ok(state.progress.elapsed >= 7, 'из двух быстрых перемоток применяется последняя');
   assert.equal(liveClient.exitCode, null, 'клиент не должен отключаться после перемоток');
-  const beforeSourceSwitch = latestClientTime();
-  const captureConfig = await fetch(`http://127.0.0.1:${port}/api/config`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ outputMode: 'local', quality: '720p', fps: 30, captureMode: 'region', regionX: 0, regionY: 0, regionWidth: 320, regionHeight: 240, audioMode: 'none' }) });
-  assert.equal(captureConfig.status, 200);
-  const screenStarted = await fetch(`http://127.0.0.1:${port}/api/start/screen`, { method: 'POST' });
-  assert.equal(screenStarted.status, 200);
-  await new Promise(resolve => setTimeout(resolve, 2500));
-  const afterSourceSwitch = latestClientTime();
-  state = await fetch(`http://127.0.0.1:${port}/api/status`).then(response => response.json());
-  assert.equal(state.activeKind, 'screen');
-  assert.equal(liveClient.exitCode, null, 'клиент не должен отключаться при смене медиа на захват');
-  assert.ok(afterSourceSwitch - beforeSourceSwitch > 800000, 'HLS должен продолжаться после смены источника');
-  const beforeLiveReconfigure = latestClientTime();
-  const reconfigured = await fetch(`http://127.0.0.1:${port}/api/config`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ outputMode: 'local', quality: '720p', fps: 60, captureMode: 'region', regionX: 10, regionY: 10, regionWidth: 320, regionHeight: 240, audioMode: 'none', applyLive: true }) });
-  assert.equal(reconfigured.status, 200);
-  await new Promise(resolve => setTimeout(resolve, 2500));
-  const afterLiveReconfigure = latestClientTime();
-  assert.equal(liveClient.exitCode, null, 'клиент не должен отключаться при живой смене области и FPS');
-  assert.ok(afterLiveReconfigure - beforeLiveReconfigure > 800000, 'HLS должен продолжаться после живой перенастройки захвата');
-  // Живая смена FPS осознанно перезапускает релей (новый формат сессии) — даём
-  // новому плейлисту отрасти дальше live-окна перед проверкой предпросмотра.
-  await new Promise(resolve => setTimeout(resolve, 4500));
+  await t.test('смена источника и области захвата', { skip: noCapture }, async () => {
+    const beforeSourceSwitch = latestClientTime();
+    const captureConfig = await fetch(`http://127.0.0.1:${port}/api/config`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ outputMode: 'local', quality: '720p', fps: 30, captureMode: 'region', regionX: 0, regionY: 0, regionWidth: 320, regionHeight: 240, audioMode: 'none' }) });
+    assert.equal(captureConfig.status, 200);
+    const screenStarted = await fetch(`http://127.0.0.1:${port}/api/start/screen`, { method: 'POST' });
+    assert.equal(screenStarted.status, 200);
+    await new Promise(resolve => setTimeout(resolve, 2500));
+    const afterSourceSwitch = latestClientTime();
+    state = await fetch(`http://127.0.0.1:${port}/api/status`).then(response => response.json());
+    assert.equal(state.activeKind, 'screen');
+    assert.equal(liveClient.exitCode, null, 'клиент не должен отключаться при смене медиа на захват');
+    assert.ok(afterSourceSwitch - beforeSourceSwitch > 800000, 'HLS должен продолжаться после смены источника');
+    const beforeLiveReconfigure = latestClientTime();
+    const reconfigured = await fetch(`http://127.0.0.1:${port}/api/config`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ outputMode: 'local', quality: '720p', fps: 60, captureMode: 'region', regionX: 10, regionY: 10, regionWidth: 320, regionHeight: 240, audioMode: 'none', applyLive: true }) });
+    assert.equal(reconfigured.status, 200);
+    await new Promise(resolve => setTimeout(resolve, 2500));
+    const afterLiveReconfigure = latestClientTime();
+    assert.equal(liveClient.exitCode, null, 'клиент не должен отключаться при живой смене области и FPS');
+    assert.ok(afterLiveReconfigure - beforeLiveReconfigure > 800000, 'HLS должен продолжаться после живой перенастройки захвата');
+    // Живая смена FPS осознанно перезапускает релей (новый формат сессии) — даём
+    // новому плейлисту отрасти дальше live-окна перед проверкой предпросмотра.
+    await new Promise(resolve => setTimeout(resolve, 4500));
+  });
   const playlist = await fetch(`http://127.0.0.1:${port}/stream/live.m3u8`);
   assert.equal(playlist.status, 200);
   const playlistText = await playlist.text();
@@ -347,11 +387,6 @@ test('серия обратных перемоток не останавлива
   assert.ok((previewPlaylist.match(/#EXTINF/g) || []).length > (playlistText.match(/#EXTINF/g) || []).length, 'предпросмотр сохраняет задержанное окно');
   state = await fetch(`http://127.0.0.1:${port}/api/status`).then(response => response.json());
   assert.ok(state.performance.realtimeRatio >= 0.8, `эфир должен идти в реальном времени, получено ${state.performance.realtimeRatio}`);
-  const localItem = state.queue.find(item => item.local && item.unityCompatible);
-  assert.ok(localItem, 'локальный H.264/AAC MP4 должен определяться как совместимый с Unity');
-  const unityHead = await fetch(`http://127.0.0.1:${port}/media/${localItem.id}.mp4`, { method: 'HEAD', headers: { Range: 'bytes=0-1023' } });
-  assert.equal(unityHead.status, 206);
-  assert.equal(unityHead.headers.get('accept-ranges'), 'bytes');
   // Мелкие поправки на микросекунды релей делает сам, и они не слышны.
   // Ломает AVPro другое — крупный разрыв шкалы (когда-то он достигал 95000 с),
   // поэтому проверяем величину скачка, а не сам факт предупреждения.
@@ -359,8 +394,6 @@ test('серия обратных перемоток не останавлива
     .map(match => Math.abs(Number(match[1]) - Number(match[2])));
   const worstJump = dtsJumps.length ? Math.max(...dtsJumps) : 0;
   assert.ok(worstJump < 90000, `шкала эфира не должна рваться больше чем на секунду, получено ${(worstJump / 90000).toFixed(2)} с`);
-  liveClient.kill('SIGTERM');
-  visualClient.kill('SIGTERM');
   await fetch(`http://127.0.0.1:${port}/api/stop`, { method: 'POST' });
 });
 
@@ -424,7 +457,7 @@ test('формат TS-потока не меняется при смене ис�
   spawnSync('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=720x576:rate=25',
     '-f', 'lavfi', '-i', 'sine=frequency=500:sample_rate=44100', '-t', '40', '-vf', 'setsar=16/11',
     '-c:v', 'libx264', '-preset', 'ultrafast', '-ac', '6', '-c:a', 'aac', '-y', weird], { windowsHide: true });
-  const hlsDirectory = join(dataDirectory, 'VRCastBridge', 'hls');
+  const hlsDirectory = join(dataDirectory, 'VRCastBridge', 'run', 'hls');
   const probeLatest = async () => {
     const names = (await readdir(hlsDirectory)).filter(name => /^segment-\d+\.ts$/.test(name));
     const dated = [];
@@ -553,8 +586,9 @@ function serverChildren() {
       .map(m => ({ pid: Number(m[1]), name: m[2], commandLine: m[3] }));
   }
   const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
-    `Get-CimInstance Win32_Process -Filter "ParentProcessId=${server.pid}" | ForEach-Object { "$($_.ProcessId)|$($_.Name)|$($_.CommandLine)" }`],
+    `Get-CimInstance Win32_Process -Filter "ParentProcessId=${server.pid}" -ErrorAction Stop | ForEach-Object { "$($_.ProcessId)|$($_.Name)|$($_.CommandLine)" }`],
   { windowsHide: true, encoding: 'utf8', timeout: 20000 });
+  assert.equal(result.status, 0, 'Не удалось получить дочерние процессы тестового сервера через Get-CimInstance');
   return String(result.stdout || '').split(/\r?\n/).filter(Boolean).map(line => {
     const [pid, name, ...rest] = line.split('|');
     return { pid: Number(pid), name, commandLine: rest.join('|') };
@@ -565,7 +599,7 @@ const api = (path, body) => fetch(`http://127.0.0.1:${port}${path}`, { method: '
   body: body === undefined ? undefined : JSON.stringify(body) });
 const currentStatus = () => fetch(`http://127.0.0.1:${port}/api/status`).then(response => response.json());
 
-test('«Стоп» во время запуска захвата не поднимает захват поверх остановки', { skip: process.platform === 'linux' && !process.env.DISPLAY && 'нужен X11-дисплей (DISPLAY)' }, async () => {
+test('«Стоп» во время запуска захвата не поднимает захват поверх остановки', { skip: noCapture || process.platform === 'linux' && !process.env.DISPLAY && 'нужен X11-дисплей (DISPLAY)' }, async () => {
   // Монитор: запуск ждёт список мониторов от PowerShell — именно в это окно
   // раньше проваливался «Стоп», и захват всё равно выходил в эфир.
   await api('/api/config', { outputMode: 'local', quality: '480p', fps: 30, captureMode: 'monitor', audioMode: 'none' });
@@ -580,7 +614,7 @@ test('«Стоп» во время запуска захвата не подни
   await api('/api/stop');
 });
 
-test('живая перенастройка захвата не убивает помощника системного звука', { skip: !existsSync(new URL('../tools/VRCast.AudioCapture.exe', import.meta.url)) }, async () => {
+test('живая перенастройка захвата не убивает помощника системного звука', { skip: noCapture || !existsSync(new URL('../tools/VRCast.AudioCapture.exe', import.meta.url)) }, async () => {
   // Область запускается без ожидания PowerShell: новый ffmpeg стартует раньше,
   // чем приходит close старого, и тот раньше гасил перецепленного помощника.
   const settings = { outputMode: 'local', quality: '480p', fps: 30, captureMode: 'region', regionX: 0, regionY: 0, regionWidth: 320, regionHeight: 240, audioMode: 'system' };
@@ -636,7 +670,9 @@ test('«Стоп» на паузе возвращает заставку вме�
   await new Promise(resolve => setTimeout(resolve, 2000));
   const children = serverChildren();
   assert.ok(!children.some(child => /pause-frame\.png/.test(child.commandLine)), 'после «Стоп» стоп-кадр трека не должен оставаться в эфире');
-  assert.ok(children.some(child => /standby\.png|color=c=0x17121f/.test(child.commandLine)), 'после «Стоп» в эфире заставка ожидания');
+  // Заставка должна оставаться живой без повторного кодирования каждого кадра.
+  assert.ok(children.some(child => /standby\.mp4/.test(child.commandLine) && /-c:v copy/.test(child.commandLine)),
+    'после «Стоп» повторяется готовая заставка без перекодирования');
 });
 
 test('Range «bytes=-N» отдаёт последние N байт файла', async () => {
@@ -784,7 +820,7 @@ test('упавший продюсер локального ролика прод
   }
 });
 
-test('упавший захват экрана поднимается сам, а после «Стоп» — нет', { skip: process.platform === 'linux' && !process.env.DISPLAY && 'нужен X11-дисплей (DISPLAY)' }, async () => {
+test('упавший захват экрана поднимается сам, а после «Стоп» — нет', { skip: noCapture || process.platform === 'linux' && !process.env.DISPLAY && 'нужен X11-дисплей (DISPLAY)' }, async () => {
   const settings = { outputMode: 'local', quality: '480p', fps: 30, captureMode: 'region', regionX: 0, regionY: 0, regionWidth: 320, regionHeight: 240, audioMode: 'none' };
   await api('/api/config', settings);
   const capture = () => serverChildren().find(child => /gdigrab|ddagrab|x11grab/.test(child.commandLine));
@@ -813,16 +849,26 @@ test('упавший захват экрана поднимается сам, а
   }
 });
 
+// Очередь живёт в активной коллекции: <данные>/collections/<id>.json.
+const activeQueueFile = () => {
+  const folder = join(dataDirectory, 'VRCastBridge', 'collections');
+  return join(folder, `${JSON.parse(readFileSync(join(folder, 'index.json'), 'utf8')).active}.json`);
+};
+const writeActiveQueue = items => {
+  const file = activeQueueFile();
+  writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, 'utf8')), items }), 'utf8');
+};
+
 test('пропавший локальный файл остаётся в очереди недоступным, а не удаляется', async () => {
   await fetch(`http://127.0.0.1:${port}/api/queue`, { method: 'DELETE' });
   const present = join(dataDirectory, 'seek-stress.mp4');
   const missing = join(dataDirectory, 'нет-диска', 'unplugged.mp4');
-  server.kill(); await once(server, 'exit');
-  const queueFile = join(dataDirectory, 'VRCastBridge', 'queue.json');
-  writeFileSync(queueFile, JSON.stringify([
+  await closeTestServer();
+  const queueFile = activeQueueFile();
+  writeActiveQueue([
     { id: 'missing-1', title: 'unplugged.mp4', sourceUrl: missing, local: true, duration: 10 },
     { id: 'present-1', title: 'seek-stress.mp4', sourceUrl: present, local: true },
-  ]), 'utf8');
+  ]);
   server = launchServer(); await waitForServer();
   let state = await currentStatus();
   const пропавший = state.queue.find(item => item.id === 'missing-1');
@@ -830,7 +876,7 @@ test('пропавший локальный файл остаётся в оче�
   assert.equal(пропавший.unavailable, true, 'он помечен недоступным');
   // Любое изменение очереди сохраняет файл — трек обязан пережить и это.
   await api('/api/queue/local', { paths: [present] });
-  const saved = JSON.parse(readFileSync(queueFile, 'utf8'));
+  const saved = JSON.parse(readFileSync(queueFile, 'utf8')).items;
   assert.ok(saved.some(item => item.id === 'missing-1'), 'сохранение очереди не должно стирать недоступный трек');
   assert.ok(!existsSync(`${queueFile}.tmp`), 'временный файл после сохранения не остаётся');
   // Эфир пропускает недоступный трек и играет следующий.
@@ -855,12 +901,12 @@ test('при повторе всей очереди недоступный тр�
   const made = spawnSync('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000', '-t', '2', '-y', short], { windowsHide: true });
   assert.equal(made.status, 0);
   await api('/api/config', { outputMode: 'local', loopMode: 'all' });
-  server.kill(); await once(server, 'exit');
+  await closeTestServer();
   // Хвост очереди: пропавший файл и файл, который не прочитал ffprobe.
-  writeFileSync(join(dataDirectory, 'VRCastBridge', 'queue.json'), JSON.stringify([
+  writeActiveQueue([
     { id: 'loop-ok', title: 'loop-short.wav', sourceUrl: short, local: true, duration: 2, probed: true, hasVideo: false, hasAudio: true },
     { id: 'loop-missing', title: 'gone.wav', sourceUrl: join(dataDirectory, 'нет-диска', 'gone.wav'), local: true, duration: 5 },
-  ]), 'utf8');
+  ]);
   server = launchServer(); await waitForServer();
   try {
     assert.equal((await api('/api/start/queue')).status, 200);
@@ -870,13 +916,44 @@ test('при повторе всей очереди недоступный тр�
     const state = await currentStatus();
     assert.equal(state.activeKind, 'queue', 'эфир не должен останавливаться');
     assert.ok(!state.logs.some(line => /не осталось доступных треков/.test(line)), 'рабочий трек в начале очереди должен найтись');
-    const запусков = state.logs.filter(line => /Сейчас играет: loop-short\.wav/.test(line)).length;
+    // Одинаковые записи журнала склеиваются в одну со счётчиком (×N), поэтому считаем по счётчику.
+    const журнал = await (await fetch(`http://127.0.0.1:${port}/api/logs?level=all&limit=500`)).json();
+    const запусков = журнал.entries.filter(e => /Сейчас играет: loop-short\.wav/.test(e.message)).reduce((сумма, e) => сумма + e.count, 0);
     assert.ok(запусков >= 2, `рабочий трек должен повторяться по кругу (запусков: ${запусков})`);
   } finally {
     await api('/api/stop');
     await api('/api/config', { outputMode: 'local', loopMode: 'once' });
     await fetch(`http://127.0.0.1:${port}/api/queue`, { method: 'DELETE' });
   }
+});
+
+// Сервер должен подтвердить протокол. Добавление и удаление не прерывают локальный эфир.
+test('подключение своего сервера проверяет RTSP и сохраняет локальный канал', async t => {
+  const sockets = new Set();
+  let valid = false;
+  const origin = createTcpServer(socket => {
+    sockets.add(socket);
+    socket.once('close', () => sockets.delete(socket));
+    socket.on('error', () => {});
+    socket.once('data', data => socket.end(valid && data.toString().startsWith('OPTIONS ')
+      ? 'RTSP/1.0 200 OK\r\nCSeq: 1\r\n\r\n' : 'HTTP/1.1 200 OK\r\n\r\n'));
+  });
+  origin.listen(0, '127.0.0.1');
+  await once(origin, 'listening');
+  t.after(() => { for (const socket of sockets) socket.destroy(); origin.close(); });
+  const body = { host: '127.0.0.1', rtspPort: origin.address().port, key: 'test-only' };
+  await api('/api/config', { outputMode: 'local', deliveryAuto: false, remoteBindAddress: '' });
+  const before = await currentStatus();
+  const bad = await api('/api/servers/attach', body);
+  assert.match((await bad.json()).error, /RTSP/);
+  assert.equal((await currentStatus()).config.servers.length, before.config.servers.length);
+  valid = true;
+  const added = await api('/api/servers/attach', body);
+  assert.equal(added.status, 201);
+  const { server: entry, status } = await added.json();
+  assert.equal(status.config.activeServerId, entry.id);
+  assert.equal(status.rtsp.available, before.rtsp.available);
+  assert.equal((await api(`/api/servers/${entry.id}/remove`, {})).status, 200);
 });
 
 test('пароль из адреса не попадает в журналы', async () => {
@@ -887,8 +964,8 @@ test('пароль из адреса не попадает в журналы', a
     const адрес = `http://vrcast:тайный-ключ-123@127.0.0.1:${заглушка.address().port}/clip.mp4`;
     const response = await api('/api/queue', { url: адрес });
     assert.notEqual(response.status, 201);
-    const журналы = ['vrcast.log', 'vrcast-errors.log']
-      .map(name => join(dataDirectory, 'VRCastBridge', name))
+    const журналы = ['vrcast.log', 'vrcast-debug.log']
+      .map(name => join(dataDirectory, 'VRCastBridge', 'logs', name))
       .filter(file => existsSync(file)).map(file => readFileSync(file, 'utf8')).join('\n');
     assert.ok(журналы.includes('//***@127.0.0.1'), 'адрес должен попасть в журнал со скрытым паролем');
     assert.ok(!журналы.includes('тайный-ключ-123'), 'пароль не должен оказаться в журнале');

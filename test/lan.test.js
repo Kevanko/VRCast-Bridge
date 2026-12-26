@@ -6,7 +6,15 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir, networkInterfaces, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { isLoopbackAddress, isPrivateAddress, lanHostAllowed, lanRouteAllowed } from '../src/lan.js';
+import { allowedPhoneUrl, isLoopbackAddress, isPrivateAddress, lanHostAllowed, lanRouteAllowed } from '../src/lan.js';
+
+test('пульт проверяет все адреса источника и отклоняет внутренние сети', async () => {
+  const mixed = async () => [{ address: '1.1.1.1' }, { address: '192.168.1.2' }];
+  for (const url of ['http://localhost.', 'http://127.1/', 'http://[::1]/', 'http://[::ffff:127.0.0.1]/',
+    'https://169.254.169.254', 'http://[fd01::1]/', 'file:///C:/test.mp4', 'https://example.org'])
+    assert.equal(await allowedPhoneUrl(url, mixed), false, url);
+  assert.equal(await allowedPhoneUrl('https://example.org', async () => [{ address: '1.1.1.1' }]), true);
+});
 
 test('адреса: свои, частные и чужие', () => {
   assert.ok(isLoopbackAddress('127.0.0.1') && isLoopbackAddress('::1') && isLoopbackAddress('::ffff:127.0.0.1'));
@@ -28,7 +36,7 @@ test('маршруты для сети: управление можно, нас�
     ['POST', '/api/playback'], ['POST', '/api/start/queue'], ['POST', '/api/stop'], ['POST', '/api/queue'], ['DELETE', '/api/queue/abc'], ['HEAD', '/stream/live.m3u8']])
     assert.ok(lanRouteAllowed(method, path), `${method} ${path}`);
   for (const [method, path] of [['POST', '/api/shutdown'], ['POST', '/api/config'], ['GET', '/api/servers'], ['POST', '/api/servers/1/key'],
-    ['POST', '/api/update/apply'], ['POST', '/api/logs/open'], ['POST', '/api/cache/clear'], ['POST', '/api/templates'], ['GET', '/api/windows'], ['GET', '/']])
+    ['POST', '/api/update/apply'], ['POST', '/api/logs/open'], ['POST', '/api/cache/clear'], ['GET', '/api/queue/export'], ['POST', '/api/queue/import'], ['GET', '/api/windows'], ['GET', '/']])
     assert.ok(!lanRouteAllowed(method, path), `${method} ${path}`);
 });
 
@@ -155,43 +163,6 @@ test('загрузка с телефона: файл попадает в оче�
   assert.equal(readdirSync(folder).length, 0, 'удалённые из очереди файлы стираются');
 });
 
-test('экран телефона: поток с телефона становится эфиром, обрыв потока останавливает эфир', { skip: !lanIp && 'нет сетевого интерфейса', timeout: 150000 }, async () => {
-  const host = `${lanIp}:${port}`;
-  // Публиковать экран можно только с паролем, который выдают привязанному устройству.
-  const auth = JSON.parse((await call(host, '/api/lan-info')).text).phonePublishAuth;
-  assert.ok(auth, 'привязанному устройству выдаётся пароль публикации');
-  const [user, pass] = Buffer.from(auth.replace(/^Basic /, ''), 'base64').toString().split(':');
-  const sleep = ms => new Promise(r => setTimeout(r, ms));
-  const publish = () => spawn('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-re', '-f', 'lavfi', '-i', 'testsrc2=size=360x640:rate=30', '-f', 'lavfi', '-i', 'sine=frequency=500',
-    '-c:v', 'libx264', '-preset', 'ultrafast', '-tune', 'zerolatency', '-g', '30', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-t', '120', '-f', 'rtsp', '-rtsp_transport', 'tcp',
-    `rtsp://${user}:${pass}@127.0.0.1:${port + 1}/phone`], { stdio: 'ignore' });
-  let publisher = publish();
-  try {
-    // MediaMTX докачивается и перезапускается при включении пульта — пробуем, пока не поднимется.
-    let started = null, lastReply = '';
-    for (let i = 0; i < 40 && !started; i++) {
-      await sleep(2500);
-      if (publisher.exitCode !== null) publisher = publish();
-      const r = await call(host, '/api/start/phone', { method: 'POST', body: {} }).catch(() => null);
-      lastReply = r ? `${r.status} ${r.text}` : 'нет ответа';
-      if (r?.status === 200) started = r;
-    }
-    assert.ok(started, `эфир с экрана телефона должен запуститься; последний ответ: ${lastReply}`);
-    const state = JSON.parse((await local('/api/status?logs=0')).text);
-    assert.equal(state.running, true);
-    assert.equal(state.activeKind, 'screen');
-    assert.equal(state.phoneSource, true);
-    let playlist = '';
-    for (let i = 0; i < 30 && !/#EXTINF/.test(playlist); i++) { await sleep(500); playlist = (await call(host, '/stream/live.m3u8')).text; }
-    assert.match(playlist, /#EXTINF/, 'HLS-эфир строится из потока телефона');
-    publisher.kill('SIGKILL');
-    let stopped = false;
-    for (let i = 0; i < 40 && !stopped; i++) { await sleep(500); stopped = JSON.parse((await local('/api/status?logs=0')).text).running === false; }
-    assert.ok(stopped, 'обрыв потока телефона останавливает эфир');
-    assert.equal(JSON.parse((await local('/api/status?logs=0')).text).phoneSource, false);
-  } finally { publisher.kill('SIGKILL'); await local('/api/stop', { method: 'POST', body: {} }).catch(() => {}); }
-});
-
 test('привязка телефона: настройки эфира только по коду, лишнего в настройках не меняется', { skip: !lanIp && 'нет сетевого интерфейса' }, async () => {
   const host = `${lanIp}:${port}`;
   netToken = ''; // этот тест сам проверяет запросы без привязки
@@ -214,46 +185,45 @@ test('привязка телефона: настройки эфира толь�
   assert.equal((await post('/api/pair', { code: pin })).status, 403, 'после привязки код меняется');
 
   const auth = { 'X-VRCast-Token': token };
+  assert.equal((await call(host, '/thumbs/test.jpg')).status, 401);
+  assert.equal((await call(host, '/thumbs/test.jpg', { headers: auth })).status, 404);
+  assert.equal((await call(host, '/stream/speedtest.bin?sample=1')).status, 404);
+  for (const path of ['/m', '/m/', '/m/index.html']) {
+    const phonePage = await call(host, path);
+    assert.equal(phonePage.status, 200);
+    assert.match(phonePage.text, /m\/m\.js\?v=\d+\.\d+\.\d+-\w+/, path);
+    assert.ok(!phonePage.text.includes('__V__'));
+  }
   assert.equal((await call(host, '/api/pair/check', { headers: auth })).status, 200);
   assert.equal((await call(host, '/api/pair/check', { headers: { 'X-VRCast-Token': 'wrong-token' } })).status, 401);
-  const changed = await post('/api/config', { fps: 60, quality: '1080p', port: 5999, cacheRoot: '/tmp/evil', lanAccess: false, whiteIp: '203.0.113.7', applyLive: true }, auth);
+  const changed = await post('/api/config', { fps: '60', mediaFps: '60', quality: '1080p', port: 5999, cacheRoot: '/tmp/evil', lanAccess: false, whiteIp: '203.0.113.7', applyLive: true }, auth);
   assert.equal(changed.status, 200, changed.text);
   const config = JSON.parse(changed.text).config;
   assert.equal(config.fps, 60);
+  assert.equal(config.mediaFps, 60);
   assert.equal(config.quality, '1080p');
-  assert.equal(config.whiteIp, '203.0.113.7');
+  assert.equal(config.whiteIp, '', 'открыть прямой доступ с пульта нельзя');
+  assert.deepEqual(JSON.parse(changed.text).rtsp.lanUrls, []);
+  assert.equal((await post('/api/queue', { url: 'http://127.0.0.1/video.mp4' }, auth)).status, 403);
   assert.notEqual(config.port, 5999, 'порт с телефона не меняется');
   assert.notEqual(config.cacheRoot, '/tmp/evil', 'папка кеша с телефона не меняется');
   assert.equal(config.lanAccess, true, 'отключить доступ с телефона нельзя');
   assert.equal(config.pairedPhones, undefined, 'список привязок в сеть не уходит');
   assert.equal((await post('/api/shutdown', {}, auth)).status, 403, 'выход из программы и с токеном недоступен');
 
-  // Свои серверы для работы без ПК: ключ получает только привязанный телефон, в общем статусе его нет.
-  assert.equal((await call(host, '/api/servers/export')).status, 401, 'без привязки серверы не выдаются');
-  const exported = JSON.parse((await call(host, '/api/servers/export', { headers: auth })).text).servers;
-  assert.deepEqual(exported, [{ id: 's1', name: 'Тестовый сервер', host: '203.0.113.9', rtspPort: 8554, publishKey: 'secret-key' }]);
+  // Ключ и адрес своего сервера в общем статусе не светятся; выдача серверов телефону (export/import) убрана вместе с удалённым приложением.
+  assert.equal((await call(host, '/api/servers/export', { headers: auth })).status, 403);
+  assert.equal((await post('/api/servers/import', { servers: [] }, auth)).status, 403);
   const shared = (await call(host, '/api/status?logs=0', { headers: auth })).text;
   assert.ok(!shared.includes('secret-key') && !shared.includes('203.0.113.9'), 'ни ключа, ни адреса сервера в общем статусе');
   assert.deepEqual(JSON.parse(shared).config.servers.map(item => item.name), ['Тестовый сервер'], 'привязанным в сети видны только названия серверов');
-
-  // Обратная сторона: серверы телефона попадают на ПК (без привязки нельзя), ключ обновляется, активный сервер не меняется.
-  const phoneList = { servers: [{ name: 'Сервер с телефона', host: '198.51.100.20', rtspPort: 9554, publishKey: 'phone-key' },
-    { name: 'Тестовый сервер', host: '203.0.113.9', rtspPort: 8554, publishKey: 'rotated-key' }, { host: 'плохой адрес!', publishKey: 'x' }, { host: '198.51.100.21' }] };
-  const activeBefore = JSON.parse((await local('/api/status?logs=0')).text).config.activeServerId;
-  assert.equal((await post('/api/servers/import', phoneList)).status, 401, 'без привязки серверы на ПК не добавляются');
-  const imported = await post('/api/servers/import', phoneList, auth);
-  assert.deepEqual(JSON.parse(imported.text), { added: 1, updated: 1 }, 'новый добавлен, у известного обновлён ключ, мусор отброшен');
-  const again = JSON.parse((await post('/api/servers/import', phoneList, auth)).text);
-  assert.deepEqual(again, { added: 0, updated: 0 }, 'повторный импорт ничего не дублирует');
-  const after = JSON.parse((await call(host, '/api/servers/export', { headers: auth })).text).servers;
-  assert.equal(after.length, 2);
-  assert.equal(after.find(item => item.id === 's1').publishKey, 'rotated-key');
-  assert.equal(after.find(item => item.host === '198.51.100.20').rtspPort, 9554);
-  assert.equal(JSON.parse((await local('/api/status?logs=0')).text).config.activeServerId, activeBefore, 'активный сервер и режим эфира не меняются');
   assert.equal((await call(host, '/api/servers', { headers: auth })).status, 403);
 
   await local('/api/config', { method: 'POST', body: { fps: 30, quality: '720p', whiteIp: '' } });
   assert.equal(JSON.parse((await local('/api/pair/pin')).text).phones, 1);
+  assert.equal((await post('/api/pair/forget', { id: 'ignored' }, auth)).status, 200);
+  assert.equal((await call(host, '/api/pair/check', { headers: auth })).status, 401);
+  assert.equal(JSON.parse((await local('/api/pair/pin')).text).phones, 0);
   await local('/api/pair/clear', { method: 'POST', body: {} });
   assert.equal((await call(host, '/api/pair/check', { headers: auth })).status, 401, 'отвязанный телефон теряет доступ');
 });
