@@ -14,6 +14,7 @@ env:
   VRCAST_NO_TOOL_DOWNLOAD: "1"
   VRCAST_NO_OPEN: "1"
   VRCAST_NO_GPU: "1"
+  VRCAST_NO_PREFETCH: "1"
 jobs:
   reference:
     runs-on: ubuntu-24.04
@@ -102,3 +103,6 @@ jobs:
           key: ${{ steps.cache.outputs.cache-primary-key }}
       - name: Native tests
         run: cargo test --locked --all-targets
+      - name: Synthetic media import and probing
+        if: runner.os == 'Linux'
+        run: cargo test --locked --lib library::tests::synthetic_media_pipeline -- --ignored --nocapture

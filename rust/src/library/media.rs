@@ -1,0 +1,265 @@
+//! Bounded, cancellable media inspection and thumbnail extraction.
+
+use super::config::{number, truncate};
+use super::queue::{media_file, safe_id, valid_style, web_url};
+use super::storage::{Layout, id};
+use anyhow::{Context, Result, bail, ensure};
+use regex::Regex;
+use serde_json::{Value, json};
+use std::path::Path;
+use std::process::Stdio;
+use std::sync::LazyLock;
+use std::time::Duration;
+use tokio::io::AsyncReadExt;
+use tokio::process::Command;
+use tokio::time::timeout;
+
+pub(super) async fn output(
+    command: &mut Command,
+    seconds: u64,
+    max_bytes: u64,
+    failure: &'static str,
+) -> Result<Vec<u8>> {
+    let mut child = command.stdout(Stdio::piped()).stderr(Stdio::null()).spawn().context(failure)?;
+    timeout(Duration::from_secs(seconds), async move {
+        let mut bytes = Vec::new();
+        let stdout = child.stdout.take().context(failure)?;
+        stdout.take(max_bytes + 1).read_to_end(&mut bytes).await?;
+        ensure!(bytes.len() as u64 <= max_bytes, "Ответ компонента слишком велик.");
+        ensure!(child.wait().await?.success(), "{failure}");
+        Ok(bytes)
+    }).await.context("Истекло время ожидания компонента.")?
+}
+
+fn truth(value: &Value) -> bool {
+    value == true || value.as_i64().is_some_and(|n| n != 0)
+}
+
+pub(super) fn parse_info(data: &Value) -> Value {
+    const TEXT: &[&str] = &[
+        "subrip", "srt", "ass", "ssa", "webvtt", "mov_text", "text", "microdvd",
+        "subviewer", "sami", "jacosub", "realtext", "stl", "vplayer", "ttml",
+    ];
+    let mut audio = Vec::new();
+    let mut subtitles = Vec::new();
+    let mut video = None;
+    for stream in data["streams"].as_array().into_iter().flatten() {
+        let kind = stream["codec_type"].as_str().unwrap_or_default();
+        if kind == "video" && !truth(&stream["disposition"]["attached_pic"]) {
+            video.get_or_insert(stream);
+            continue;
+        }
+        let tracks = match kind {
+            "audio" => &mut audio,
+            "subtitle" => &mut subtitles,
+            _ => continue,
+        };
+        if tracks.len() >= 64 { continue; }
+        let tags = &stream["tags"];
+        let lang = tags["language"].as_str().or_else(|| tags["LANGUAGE"].as_str()).unwrap_or_default();
+        let title = tags["title"].as_str().or_else(|| tags["TITLE"].as_str()).unwrap_or_default();
+        let codec = stream["codec_name"].as_str().unwrap_or_default();
+        let mut track = json!({
+            "index": tracks.len(), "streamIndex": stream["index"],
+            "lang": truncate(&lang.to_lowercase(), 40), "title": truncate(title, 250),
+            "codec": codec, "default": truth(&stream["disposition"]["default"])
+        });
+        if kind == "subtitle" { track["bitmap"] = json!(!TEXT.contains(&codec)); }
+        tracks.push(track);
+    }
+    let duration = number(&data["format"]["duration"]).filter(|n| *n > 0.);
+    json!({
+        "duration": duration,
+        "hasVideo": video.is_some(), "hasAudio": !audio.is_empty(),
+        "videoCodec": video.and_then(|s| s["codec_name"].as_str()).unwrap_or_default(),
+        "audioCodec": audio.first().and_then(|s| s["codec"].as_str()).unwrap_or_default(),
+        "height": video.and_then(|s| s["height"].as_u64()).unwrap_or(0),
+        "fileTitle": data["format"]["tags"]["title"].as_str().unwrap_or_default(),
+        "audioTracks": audio, "subTracks": subtitles
+    })
+}
+
+pub(super) async fn probe(layout: &Layout, source: &str, remote: bool) -> Result<Value> {
+    let mut cmd = layout.command("ffprobe")?;
+    cmd.args(["-v", "error", "-threads", "1"]);
+    if remote {
+        ensure!(web_url(source).is_some(), "Некорректная ссылка.");
+        cmd.args(["-rw_timeout", "15000000", "-protocol_whitelist", "http,https,tls,tcp,httpproxy,crypto"]);
+    } else {
+        ensure!(Path::new(source).is_absolute(), "Нужен полный путь к файлу.");
+        cmd.args(["-protocol_whitelist", "file,pipe"]);
+    }
+    cmd.args([
+        "-show_entries",
+        "format=duration,format_name:format_tags=title:stream=index,codec_type,codec_name,height:stream_tags=language,title:stream_disposition=attached_pic,default",
+        "-of", "json", "-i", source,
+    ]);
+    let bytes = output(&mut cmd, if remote { 40 } else { 20 }, 2 * 1024 * 1024, "FFprobe не смог прочитать файл.").await?;
+    Ok(parse_info(&serde_json::from_slice(&bytes)?))
+}
+
+pub(super) async fn start_at(layout: &Layout, path: &Path) -> f64 {
+    let Ok(mut cmd) = layout.command("ffprobe") else { return 0.0 };
+    cmd.args(["-v", "quiet", "-protocol_whitelist", "file", "-select_streams", "V:0",
+        "-read_intervals", "%+8", "-show_entries", "packet=pts_time,flags", "-of", "csv=p=0", "-i"]).arg(path);
+    let Ok(bytes) = output(&mut cmd, 8, 262144, "Нет данных о ключевых кадрах.").await else { return 0.0 };
+    String::from_utf8_lossy(&bytes).lines().find(|line| line.contains(",K"))
+        .and_then(|s| s.split(',').next()?.parse::<f64>().ok())
+        .filter(|t| *t > 0.3 && *t < 8.).unwrap_or(0.0)
+}
+
+fn sidecar_entry(base: &str, name: &str, path: &Path) -> Option<(usize, String, Value)> {
+    static LANGUAGE: LazyLock<Regex> = LazyLock::new(||
+        Regex::new(r"^(?:[a-zа-я]{2,3}(?:-[a-z]{2})?|russian|english)$").unwrap());
+    const EXT: &[&str] = &[".srt", ".ass", ".ssa", ".vtt"];
+    let lower = name.to_lowercase();
+    let format = EXT.iter().position(|ext| lower.ends_with(*ext))?;
+    let rest = lower.strip_suffix(EXT[format])?.strip_prefix(base)?;
+    if !rest.is_empty() && !rest.starts_with('.') { return None; }
+    let lang = rest.split('.').find(|s| LANGUAGE.is_match(s)).unwrap_or_default();
+    let rank = match lang {
+        "ru" | "rus" | "russian" | "ru-ru" | "рус" | "русский" => 0,
+        "" => 1,
+        _ => 2,
+    };
+    Some((rank * 10 + format, name.to_lowercase(),
+        json!({"path": path, "name": name, "ext": EXT[format], "lang": lang})))
+}
+
+pub(super) async fn sidecars(file: &Path) -> Vec<Value> {
+    let Some(base) = file.file_stem().and_then(|n| n.to_str()).map(str::to_lowercase) else { return vec![] };
+    let Some(parent) = file.parent() else { return vec![] };
+    let Ok(mut entries) = tokio::fs::read_dir(parent).await else { return vec![] };
+    let mut found = Vec::new();
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let name = entry.file_name();
+        if let Some(name) = name.to_str()
+            && let Some(data) = sidecar_entry(&base, name, &entry.path())
+            && entry.file_type().await.is_ok_and(|t| t.is_file())
+        {
+            found.push(data);
+        }
+    }
+    found.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    found.into_iter().map(|(_, _, row)| row).collect()
+}
+
+pub(super) fn update_info(item: &mut Value, info: &Value) {
+    for key in ["duration", "hasVideo", "hasAudio", "videoCodec", "audioCodec", "audioTracks", "subTracks"] {
+        if key == "duration" && info[key].is_null() { continue; }
+        item[key] = info[key].clone();
+    }
+    item["probed"] = json!(true);
+    item["missing"] = json!(false);
+    item["unavailable"] = json!(info["hasAudio"] != true && info["hasVideo"] != true);
+}
+
+pub(super) async fn local_files(layout: &Layout, paths: &[Value]) -> Result<Vec<Value>> {
+    let mut added = Vec::new();
+    // Serial probing bounds disk work and subprocess count even for folder imports.
+    for raw in paths.iter().take(100).filter_map(Value::as_str) {
+        let Ok(file) = std::path::absolute(raw) else { continue };
+        if !media_file(&file) || !tokio::fs::metadata(&file).await.is_ok_and(|m| m.is_file()) { continue; }
+        let filename = file.file_name().unwrap_or_default().to_string_lossy();
+        let Some(path) = file.to_str() else { continue };
+        let mut entry = json!({
+            "id": id(), "title": truncate(&filename, 500), "sourceUrl": path,
+            "thumbnail": "", "local": true, "probed": true, "unavailable": true,
+            "hasAudio": false, "hasVideo": false, "missing": false,
+            "duration": null, "direct": false, "live": false, "anime": false
+        });
+        if let Ok(info) = probe(layout, path, false).await {
+            if info["hasAudio"] != true && info["hasVideo"] != true { continue; }
+            update_info(&mut entry, &info);
+            if let Some(best) = sidecars(&file).await.first() {
+                entry["subtitle"] = json!({"kind": "external", "path": best["path"]});
+            }
+        }
+        added.push(entry);
+    }
+    ensure!(!added.is_empty(), "Не найдено поддерживаемых видео или аудиофайлов.");
+    Ok(added)
+}
+
+pub(super) fn tracks_view(item: &Value, external: &[Value]) -> Value {
+    let audio = item["audioTracks"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let subtitles = item["subTracks"].as_array().map(Vec::as_slice).unwrap_or_default();
+    json!({
+        "id": item["id"], "audio": audio, "subtitles": subtitles, "external": external,
+        "audioTrack": item["audioTrack"].as_u64().unwrap_or(0), "subtitle": item["subtitle"],
+        "subStyle": item["subStyle"].as_str().unwrap_or("normal")
+    })
+}
+
+pub(super) fn set_tracks(item: &mut Value, ext: &[Value], body: &Value) -> Result<()> {
+    if let Some(audio) = body.get("audioTrack") {
+        let available = item["audioTracks"].as_array().map(Vec::len).unwrap_or_default().max(1);
+        let index = number(audio).map(f64::floor).filter(|n| *n >= 0. && *n < available as f64)
+            .context("Такой звуковой дорожки нет.")? as usize;
+        if index == 0 { item.as_object_mut().unwrap().remove("audioTrack"); }
+        else { item["audioTrack"] = json!(index); }
+    }
+    if let Some(style) = body.get("subStyle") {
+        ensure!(valid_style(style), "Выберите размер субтитров.");
+        item["subStyle"] = style.clone();
+    }
+    if let Some(sub) = body.get("subtitle") {
+        if sub.is_null() {
+            item.as_object_mut().unwrap().remove("subtitle");
+        } else if sub["kind"] == "external" {
+            let path = &sub["path"];
+            ensure!(item["local"] == true && path.is_string() && ext.iter().any(|entry| &entry["path"] == path),
+                "Файл субтитров не найден или имеет неподдерживаемый тип.");
+            item["subtitle"] = json!({"kind": "external", "path": path});
+        } else if sub["kind"] == "embedded" {
+            let index = sub["index"].as_u64().filter(|n| *n < 64).context("Такой встроенной дорожки субтитров нет.")? as usize;
+            let track = &item["subTracks"][index];
+            ensure!(item["local"] == true && track.is_object(), "Такой встроенной дорожки субтитров нет.");
+            let mut selected = json!({"kind": "embedded", "index": index});
+            if track["bitmap"] == true { selected["bitmap"] = json!(true); }
+            item["subtitle"] = selected;
+        } else {
+            bail!("Укажите встроенную дорожку или файл субтитров.");
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn thumbnail(layout: &Layout, item: &Value, source: &Path) -> Result<String> {
+    let id = item["id"].as_str().filter(|id| safe_id(id)).context("Некорректный номер ролика.")?;
+    let dir = layout.data.join("thumbs");
+    let file = tempfile::Builder::new().suffix(".jpg").tempfile_in(&dir)?.into_temp_path();
+    let mut cmd = layout.command("ffmpeg")?;
+    cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-threads", "1", "-filter_threads", "1",
+        "-protocol_whitelist", "file,pipe"]);
+    let video = item["hasVideo"] != false;
+    if video {
+        let at = number(&item["duration"]).filter(|v| *v > 0.).map_or(0.0, |time| (time / 3.).min(1.));
+        cmd.args(["-ss", &format!("{at:.3}")]);
+    }
+    cmd.arg("-i").arg(source)
+        .args(["-an", "-map", if video { "0:V:0" } else { "0:v:0" }, "-frames:v", "1", "-vf", "scale=320:-2",
+            "-threads", "1", "-q:v", "4", "-y"])
+        .arg(&file);
+    output(&mut cmd, 16, 1024, "Нет доступной обложки.").await?;
+    ensure!(tokio::fs::metadata(&file).await?.len() > 0, "Превью пустое.");
+    file.persist(dir.join(format!("{id}.jpg"))).map_err(|e| e.error)?;
+    Ok(format!("/thumbs/{id}.jpg?v={}", chrono::Utc::now().timestamp_millis()))
+}
+
+pub(super) fn combined(item: &Value, source: &str, cached: bool) -> Value {
+    let mut media = json!({
+        "title": item["title"], "duration": item["duration"],
+        "combinedUrl": source, "videoUrl": null, "audioUrl": null,
+        "hasVideo": item["hasVideo"] != false, "hasAudio": item["hasAudio"] != false,
+        "headers": null, "live": item["live"] == true, "cached": cached
+    });
+    controls(item, &mut media);
+    media
+}
+
+pub(super) fn controls(item: &Value, target: &mut Value) {
+    for key in ["audioTrack", "subtitle", "subStyle"] {
+        target[key] = item[key].clone();
+    }
+}

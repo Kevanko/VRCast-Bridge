@@ -1,0 +1,315 @@
+//! Public catalogue metadata, direct streams and playlist confirmation.
+//! No application credentials or browser profile are sent to extractors.
+
+use super::anime;
+use super::config::{number, truncate};
+use super::media::{self, output};
+use super::queue::{MAX_ITEMS, anime_host, media_file, normalize, web_url};
+use super::storage::{Layout, id};
+use anyhow::{Context, Result, bail, ensure};
+use percent_encoding::percent_decode_str;
+use regex::Regex;
+use reqwest::{Client, RequestBuilder};
+use serde_json::{Value, json};
+use std::collections::HashSet;
+use std::path::Path;
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
+use url::Url;
+
+const ASK_OVER: usize = 10;
+const PAGE_LIMIT: usize = 8 * 1024 * 1024;
+
+pub(super) struct Pending {
+    url: String,
+    at: Instant,
+    items: Vec<Value>,
+}
+
+pub(super) enum Addition {
+    Ask(Value),
+    Items(Vec<Value>),
+}
+
+pub(super) async fn page(request: RequestBuilder) -> Result<Vec<u8>> {
+    let mut response = request.timeout(Duration::from_secs(20)).send().await
+        .map_err(|_| anyhow::anyhow!("Сайт не ответил."))?;
+    ensure!(response.status().is_success(), "Сайт ответил {}.", response.status().as_u16());
+    let mut data = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| anyhow::anyhow!("Ответ сайта прервался."))? {
+        ensure!(data.len() + chunk.len() <= PAGE_LIMIT, "Ответ сайта слишком велик.");
+        data.extend_from_slice(&chunk);
+    }
+    Ok(data)
+}
+
+pub(super) fn direct_title(url: &Url, info: &Value) -> String {
+    static BORING: LazyLock<Regex> = LazyLock::new(||
+        Regex::new(r"(?i)^(?:\d{3,4}p?|video|movie|index|master|playlist|stream|out|file|media)$").unwrap());
+    let title = info["fileTitle"].as_str().unwrap_or_default().trim();
+    if !title.is_empty() && !BORING.is_match(title) { return truncate(title, 200); }
+    let filename = url.path_segments().and_then(|mut s| s.next_back()).unwrap_or_default();
+    let filename = percent_decode_str(filename).decode_utf8_lossy();
+    let base = filename.rsplit_once('.').map_or(filename.as_ref(), |p| p.0);
+    if !base.is_empty() && !BORING.is_match(base) { return truncate(&filename, 200); }
+    let host = url.host_str().unwrap_or_default().trim_start_matches("www.");
+    let site = host.rsplit_once('.').map_or(host, |(left, _)| left);
+    let quality = info["height"].as_u64().filter(|n| *n > 0).map(|height| format!("{height}p"))
+        .unwrap_or_else(|| base.to_owned());
+    truncate(format!("Видео с {site} {quality}").trim_end(), 200)
+}
+
+pub(super) fn spotify_links(raw: &str) -> Vec<(String, String)> {
+    static LINK: LazyLock<Regex> = LazyLock::new(||
+        Regex::new(r"(?:open\.spotify\.com/(?:intl-[a-z-]+/)?(?:embed/)?|spotify:)(track|album|playlist)[/:]([A-Za-z0-9]{22})").unwrap());
+    let mut seen = HashSet::new();
+    LINK.captures_iter(raw).filter_map(|m| {
+        let pair = (m[1].to_owned(), m[2].to_owned());
+        seen.insert(pair.clone()).then_some(pair)
+    }).collect()
+}
+
+fn last_cover(entries: &Value) -> Option<&str> {
+    let url = entries.as_array()?.last()?["url"].as_str()?;
+    (url.starts_with("https://") && web_url(url).is_some()).then_some(url)
+}
+
+pub(super) fn spotify_page(html: &str) -> Result<(String, Vec<Value>)> {
+    static EMBED: LazyLock<Regex> = LazyLock::new(||
+        Regex::new(r#"(?s)<script[^>]*\bid=["']__NEXT_DATA__["'][^>]*>(.*?)</script>"#).unwrap());
+    let payload = EMBED.captures(html).and_then(|m| m.get(1)).map(|m| m.as_str())
+        .context("Spotify не отдал список треков. Возможно, ссылка закрыта или неверна.")?;
+    let data: Value = serde_json::from_str(payload)?;
+    let entity = data.pointer("/props/pageProps/state/data/entity")
+        .context("Spotify не отдал список треков. Возможно, ссылка закрыта или неверна.")?;
+    let title = entity["name"].as_str().or_else(|| entity["title"].as_str()).unwrap_or_default().to_owned();
+    let cover = if entity["type"] == "playlist" { "" } else {
+        last_cover(&entity["coverArt"]["sources"]).or_else(|| last_cover(&entity["visualIdentity"]["image"])).unwrap_or_default()
+    };
+    let one = entity["type"] == "track";
+    let rows = if one { std::slice::from_ref(entity) } else {
+        entity["trackList"].as_array().map(Vec::as_slice).unwrap_or_default()
+    };
+    let tracks = rows.iter().filter_map(|track| {
+        if track["isPlayable"] == false { return None; }
+        let track_id = track["uri"].as_str()?.rsplit(':').next()?;
+        if track_id.len() != 22 || !track_id.bytes().all(|n| n.is_ascii_alphanumeric()) { return None; }
+        let name = if one { &title } else { track["title"].as_str()? };
+        if name.trim().is_empty() { return None; }
+        let artist = if one {
+            track["artists"].as_array().into_iter().flatten().filter_map(|a| a["name"].as_str())
+                .collect::<Vec<_>>().join(", ")
+        } else {
+            track["subtitle"].as_str().unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ")
+        };
+        let duration = number(&track["duration"]).filter(|n| *n > 0.).map(|n| (n / 1000.).round() as u64);
+        let full = if artist.is_empty() { name.to_owned() } else { format!("{artist} — {name}") };
+        let query = if artist.is_empty() { name.to_owned() } else { format!("{artist} - {name}") };
+        Some(json!({
+            "id": id(), "title": truncate(&full, 500), "search": truncate(&query, 300),
+            "sourceUrl": format!("https://open.spotify.com/track/{track_id}"),
+            "duration": duration, "thumbnail": cover, "local": false, "hasVideo": true, "hasAudio": true
+        }))
+    }).collect();
+    Ok((title, tracks))
+}
+
+async fn spotify(client: &Client, links: Vec<(String, String)>) -> Result<(String, Vec<Value>)> {
+    ensure!(links.len() <= MAX_ITEMS, "За один раз можно добавить до {MAX_ITEMS} треков.");
+    let mut seen = HashSet::new();
+    let mut tracks = Vec::new();
+    let mut title = String::new();
+    for (kind, link_id) in &links {
+        let request = client.get(format!("https://open.spotify.com/embed/{kind}/{link_id}"));
+        let bytes = page(request).await?;
+        let (name, rows) = spotify_page(std::str::from_utf8(&bytes)?)?;
+        if links.len() == 1 { title = name; }
+        for item in rows {
+            if seen.insert(item["sourceUrl"].as_str().unwrap_or_default().to_owned()) {
+                tracks.push(item);
+                ensure!(tracks.len() <= MAX_ITEMS, "За один раз можно добавить до {MAX_ITEMS} треков.");
+            }
+        }
+    }
+    ensure!(!tracks.is_empty(), "В этой ссылке Spotify нет доступных треков.");
+    Ok((title, tracks))
+}
+
+pub(super) async fn spotify_cover(client: &Client, source: &str) -> Option<String> {
+    let track_id = source.strip_prefix("https://open.spotify.com/track/")?;
+    if track_id.len() != 22 || !track_id.bytes().all(|c| c.is_ascii_alphanumeric()) { return None; }
+    let request = client.get("https://open.spotify.com/oembed").query(&[("url", source)]);
+    let data: Value = serde_json::from_slice(&page(request).await.ok()?).ok()?;
+    let thumb = data["thumbnail_url"].as_str()?;
+    (thumb.starts_with("https://") && web_url(thumb).is_some()).then(|| thumb.to_owned())
+}
+
+async fn extractor(layout: &Layout, args: &[&str], url: &str) -> Result<Value> {
+    ensure!(web_url(url).is_some(), "Вставьте полную ссылку с http:// или https://");
+    let mut cmd = layout.command("yt-dlp")?;
+    cmd.args(["--ignore-config", "--no-warnings", "--no-progress", "--dump-single-json",
+        "--socket-timeout", "18", "--playlist-end", "2001"]).args(args).arg("--").arg(url);
+    let data = output(&mut cmd, 75, 32 * 1024 * 1024, "Не удалось получить сведения о видео. Попробуйте прямую ссылку на файл.").await?;
+    serde_json::from_slice(&data).context("Не удалось прочитать ответ загрузчика видео.")
+}
+
+pub(super) fn playlist(flat: &Value, url: &Url) -> Result<Vec<Value>> {
+    let mut candidates = flat["entries"].as_array().into_iter().flatten().filter(|e| e.is_object()).collect::<Vec<_>>();
+    if candidates.is_empty() { candidates.push(flat); }
+    ensure!(candidates.len() <= MAX_ITEMS, "За один раз можно добавить до {MAX_ITEMS} видео.");
+    let youtube = url.host_str().is_some_and(|host| host == "youtu.be" || host == "youtube.com" || host.ends_with(".youtube.com"));
+    let mut rows = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        let mut source = candidate["webpage_url"].as_str().or_else(|| candidate["url"].as_str()).unwrap_or(url.as_str()).to_owned();
+        if web_url(&source).is_none() && youtube
+            && let Some(video) = candidate["id"].as_str().filter(|s| super::queue::safe_id(s))
+        {
+            source = format!("https://www.youtube.com/watch?v={video}");
+        }
+        let title = candidate["title"].as_str().or_else(|| flat["title"].as_str()).unwrap_or(&source);
+        let thumbnail = candidate["thumbnail"].as_str().or_else(|| last_cover(&candidate["thumbnails"])).unwrap_or_default();
+        if let Some(item) = normalize(&json!({
+            "sourceUrl": source, "title": title, "duration": candidate["duration"], "thumbnail": thumbnail
+        }), true) {
+            rows.push(item);
+        }
+    }
+    ensure!(!rows.is_empty(), "В ссылке не нашлось подходящих роликов.");
+    Ok(rows)
+}
+
+pub(super) async fn add(layout: &Layout, client: &Client, body: &Value, pending: &Mutex<Option<Pending>>) -> Result<Addition> {
+    let raw = body["url"].as_str().unwrap_or_default().trim();
+    let confirmation = body["confirm"].as_str();
+    if confirmation == Some("all") {
+        let mut guard = pending.lock().unwrap();
+        if guard.as_ref().is_some_and(|p| p.url == raw && p.at.elapsed() < Duration::from_secs(600))
+            && let Some(saved) = guard.take()
+        {
+            return Ok(Addition::Items(saved.items));
+        }
+    }
+    let links = spotify_links(raw);
+    let (title, items, single) = if links.is_empty() {
+        let url = web_url(raw).context("Вставьте полную ссылку с http:// или https://")?;
+        let host = url.host_str().unwrap_or_default();
+        ensure!(host != "open.spotify.com", "Это не трек, альбом или плейлист Spotify.");
+        if anime_host(host) {
+            let items = anime::list(client, &url, &body["anime"]).await?;
+            return Ok(Addition::Items(items));
+        }
+        let name = url.path().to_ascii_lowercase();
+        let live = name.ends_with(".m3u8") || name.ends_with(".mpd");
+        if live || media_file(Path::new(&name)) {
+            let info = if live { Value::Null } else { media::probe(layout, raw, true).await? };
+            ensure!(live || info["hasVideo"] == true || info["hasAudio"] == true, "В файле нет видео или звука.");
+            let mut item = json!({
+                "id": id(), "sourceUrl": raw, "title": direct_title(&url, &info),
+                "duration": info["duration"], "thumbnail": "", "local": false,
+                "hasAudio": live || info["hasAudio"] == true, "hasVideo": live || info["hasVideo"] == true,
+                "direct": true, "live": live
+            });
+            if !live { media::update_info(&mut item, &info); }
+            return Ok(Addition::Items(vec![item]));
+        }
+        let single = url.query_pairs().any(|(key, value)| key == "v" && !value.is_empty());
+        let mut args = vec!["--flat-playlist"];
+        if single && confirmation == Some("single") {
+            args.push("--no-playlist");
+        }
+        let flat = match extractor(layout, &args, raw).await {
+            Ok(flat) => flat,
+            Err(_) => extractor(layout, &["--force-generic-extractor"], raw).await?,
+        };
+        (flat["title"].as_str().unwrap_or_default().to_owned(), playlist(&flat, &url)?, single)
+    } else {
+        let (title, items) = spotify(client, links).await?;
+        (title, items, false)
+    };
+    if items.len() > ASK_OVER && !matches!(confirmation, Some("all" | "single")) {
+        let ask = json!({"title": title, "count": items.len(), "single": single});
+        *pending.lock().unwrap() = Some(Pending { url: raw.to_owned(), at: Instant::now(), items });
+        return Ok(Addition::Ask(ask));
+    }
+    Ok(Addition::Items(items))
+}
+
+pub(super) fn height(config: &Value) -> u16 {
+    match config["mediaQuality"].as_str() {
+        Some("480p") => 480,
+        Some("1080p") => 1080,
+        _ => 720,
+    }
+}
+
+fn playable_url(item: &Value) -> Result<&str> {
+    if let Some(found) = item["foundUrl"].as_str().filter(|s| web_url(s).is_some()) {
+        return Ok(found);
+    }
+    let source = item["sourceUrl"].as_str().context("Источник не найден.")?;
+    if item["search"].is_string() || source.starts_with("https://open.spotify.com/") {
+        bail!("Для этого трека доступна только карточка Spotify. Добавьте аудиофайл из своей медиатеки.");
+    }
+    Ok(source)
+}
+
+pub(super) async fn address(client: &Client, item: &Value) -> Result<String> {
+    let link = playable_url(item)?;
+    if item["anime"] == true {
+        let url = web_url(link).context("Неверная ссылка на серию.")?;
+        return anime::resolve(client, &url).await;
+    }
+    Ok(link.to_owned())
+}
+
+fn active_codec(value: &Value) -> bool {
+    value.as_str().is_some_and(|codec| !codec.is_empty() && codec != "none")
+}
+
+fn safe_headers(value: &Value) -> Value {
+    let mut headers = serde_json::Map::new();
+    for (name, value) in value.as_object().into_iter().flatten() {
+        if matches!(name.to_ascii_lowercase().as_str(), "user-agent" | "referer" | "origin" | "accept" | "accept-language")
+            && let Some(text) = value.as_str().filter(|s| s.len() <= 2048 && !s.chars().any(|c| c.is_control()))
+        {
+            headers.insert(name.to_owned(), json!(text));
+        }
+    }
+    if headers.is_empty() { Value::Null } else { Value::Object(headers) }
+}
+
+pub(super) fn format_media(data: &Value, item: &Value) -> Result<Value> {
+    let formats = data["requested_formats"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let video = formats.iter().find(|f| active_codec(&f["vcodec"]));
+    let audio = formats.iter().find(|f| active_codec(&f["acodec"]));
+    let url = |v: &Value| v["url"].as_str().filter(|s| web_url(s).is_some()).map(str::to_owned);
+    let combined = formats.is_empty().then(|| url(data)).flatten();
+    let video_url = video.and_then(url);
+    let audio_url = audio.and_then(url);
+    ensure!(combined.is_some() || video_url.is_some() || audio_url.is_some(), "Нет доступной ссылки на поток.");
+    let headers = video.and_then(|v| v.get("http_headers")).or_else(|| audio.and_then(|a| a.get("http_headers")))
+        .unwrap_or(&data["http_headers"]);
+    let mut media = json!({
+        "title": data.get("title").unwrap_or(&item["title"]),
+        "duration": data.get("duration").filter(|v| !v.is_null()).unwrap_or(&item["duration"]),
+        "combinedUrl": combined, "videoUrl": video_url, "audioUrl": audio_url,
+        "hasVideo": video_url.is_some() || active_codec(&data["vcodec"]),
+        "hasAudio": audio_url.is_some() || active_codec(&data["acodec"]),
+        "headers": safe_headers(headers), "cached": false, "live": data["is_live"] == true
+    });
+    media::controls(item, &mut media);
+    Ok(media)
+}
+
+pub(super) async fn resolve(layout: &Layout, client: &Client, item: &Value, config: &Value) -> Result<Value> {
+    let source = address(client, item).await?;
+    if item["direct"] == true || item["anime"] == true {
+        return Ok(media::combined(item, &source, false));
+    }
+    let h = height(config);
+    let fps = if config["mediaFps"] == 30 { 30 } else { 60 };
+    let filter = format!("[height<={h}][fps<={fps}]");
+    let pref = format!("bestvideo[vcodec^=avc1]{filter}+bestaudio[acodec^=mp4a]/bestvideo[vcodec^=avc1]{filter}+bestaudio/bestvideo{filter}+bestaudio/bestvideo[vcodec^=avc1][height<={h}]+bestaudio/bestvideo[height<={h}]+bestaudio/best[height<={h}]/best");
+    let data = extractor(layout, &["--no-playlist", "-f", &pref], &source).await?;
+    format_media(&data, item)
+}

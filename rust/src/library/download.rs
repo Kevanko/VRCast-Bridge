@@ -1,0 +1,277 @@
+//! Fetch pinned GitHub release assets, resume only the same strong ETag and
+//! install only the selected binaries after validating the published digest.
+
+use super::media::output;
+use super::sources::page;
+use super::storage::{Layout, command, default_data_dir, executable, read_json, suffixed, write_json};
+use anyhow::{Context, Result, bail, ensure};
+use fs2::FileExt;
+use reqwest::{Client, StatusCode, header};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::fs::{File, OpenOptions};
+use std::io::{BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use url::Url;
+
+const MAX_DOWNLOAD: u64 = 512 * 1024 * 1024;
+const MAX_BINARY: u64 = 512 * 1024 * 1024;
+
+#[derive(Clone)]
+struct Component {
+    repo: &'static str,
+    release: &'static str,
+    asset: String,
+    tools: &'static [&'static str],
+    archive: bool,
+}
+
+fn components() -> Vec<Component> {
+    let win = cfg!(windows);
+    let arm = cfg!(target_arch = "aarch64");
+    let arch = if arm && !win { "arm64" } else { "amd64" };
+    let platform = if win { "windows" } else { "linux" };
+    let ff = if win { "win64" } else if arm { "linuxarm64" } else { "linux64" };
+    let ff_ext = if win { "zip" } else { "tar.xz" };
+    let mtx_ext = if win { "zip" } else { "tar.gz" };
+    vec![
+        Component {
+            repo: "FFmpeg-Builds/FFmpeg-Builds", release: "tags/latest",
+            asset: format!("ffmpeg-master-latest-{ff}-gpl.{ff_ext}"),
+            tools: &["ffmpeg", "ffprobe"], archive: true,
+        },
+        Component {
+            repo: "bluenviron/mediamtx", release: "tags/v1.20.1",
+            asset: format!("mediamtx_v1.20.1_{platform}_{arch}.{mtx_ext}"),
+            tools: &["mediamtx"], archive: true,
+        },
+        Component {
+            repo: "yt-dlp/yt-dlp", release: "latest",
+            asset: if win { "yt-dlp.exe" } else if arm { "yt-dlp_linux_aarch64" } else { "yt-dlp_linux" }.to_owned(),
+            tools: &["yt-dlp"], archive: false,
+        },
+        Component {
+            repo: "cloudflare/cloudflared", release: "latest",
+            asset: format!("cloudflared-{platform}-{arch}{}", std::env::consts::EXE_SUFFIX),
+            tools: &["cloudflared"], archive: false,
+        },
+    ]
+}
+
+fn asset_info(component: &Component, release: &Value) -> Result<(Url, String)> {
+    let asset = release["assets"].as_array().into_iter().flatten().find(|row| row["name"] == component.asset)
+        .context("GitHub не отдал требуемый компонент.")?;
+    let digest = asset["digest"].as_str().and_then(|s| s.strip_prefix("sha256:"))
+        .filter(|s| s.len() == 64 && s.bytes().all(|n| n.is_ascii_hexdigit()))
+        .context("GitHub не отдал контрольную сумму SHA-256.")?;
+    let url = Url::parse(asset["browser_download_url"].as_str().context("Нет адреса компонента.")?)?;
+    let prefix = format!("/{}/releases/download/", component.repo);
+    let asset_path = url.path().strip_prefix(&prefix).and_then(|path| path.split_once('/'));
+    ensure!(url.scheme() == "https" && url.host_str() == Some("github.com")
+        && url.username().is_empty() && url.password().is_none() && url.port().is_none()
+        && url.query().is_none() && url.fragment().is_none()
+        && asset_path.is_some_and(|(tag, name)| !tag.is_empty() && name == component.asset
+            && component.release.strip_prefix("tags/").is_none_or(|expected| tag == expected)),
+        "Не удалось проверить источник компонента.");
+    Ok((url, digest.to_ascii_lowercase()))
+}
+
+fn strong_tag(tag: &str) -> bool {
+    tag.len() > 2 && tag.len() < 1024 && tag.starts_with('"') && tag.ends_with('"')
+        && !tag[1..tag.len() - 1].contains(['"', '\r', '\n'])
+}
+
+fn verify(path: &Path, expected: &str) -> Result<()> {
+    let mut file = BufReader::new(File::open(path)?);
+    let mut hash = Sha256::new();
+    let mut bytes = vec![0u8; 128 * 1024];
+    loop {
+        let n = file.read(&mut bytes)?;
+        if n == 0 { break; }
+        hash.update(&bytes[..n]);
+    }
+    ensure!(format!("{:x}", hash.finalize()) == expected, "Контрольная сумма файла не совпадает.");
+    Ok(())
+}
+
+pub(super) fn resume_from(meta: &Value, key: &str, size: u64) -> Option<(u64, u64, String)> {
+    let total = meta["total"].as_u64()?;
+    let tag = meta["tag"].as_str()?;
+    (meta["key"] == key && strong_tag(tag) && size > 0 && size < total && total <= MAX_DOWNLOAD)
+        .then(|| (size, total, tag.to_owned()))
+}
+
+async fn attempt(client: &Client, url: &Url, target: &Path, digest: &str) -> Result<()> {
+    let key = format!("{:x}", Sha256::digest(format!("{url}\n{digest}").as_bytes()));
+    let meta = suffixed(target, ".meta");
+    let state = read_json(&meta)?.unwrap_or(Value::Null);
+    let size = match tokio::fs::symlink_metadata(target).await {
+        Ok(info) => {
+            ensure!(info.is_file(), "Недопустимый путь к загружаемому файлу.");
+            info.len()
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => return Err(e.into()),
+    };
+    let resume = resume_from(&state, &key, size);
+    let mut request = client.get(url.clone()).header(header::ACCEPT_ENCODING, "identity")
+        .timeout(Duration::from_secs(600));
+    if let Some((offset, _, tag)) = &resume {
+        request = request.header(header::RANGE, format!("bytes={offset}-")).header(header::IF_RANGE, tag);
+    }
+    let mut response = request.send().await.map_err(|_| anyhow::anyhow!("Не удалось скачать компонент."))?;
+    let hdr = |name| response.headers().get(name).and_then(|v| v.to_str().ok()).unwrap_or_default();
+    let encoding = hdr(header::CONTENT_ENCODING);
+    ensure!(encoding.is_empty() || encoding.eq_ignore_ascii_case("identity"), "Неподдерживаемое сжатие компонента.");
+    let tag = hdr(header::ETAG);
+    let length = response.content_length().unwrap_or_default();
+    let (mut received, total) = match response.status() {
+        StatusCode::PARTIAL_CONTENT => {
+            let (offset, full, saved_tag) = resume.context("Сервер неожиданно вернул часть файла.")?;
+            let range = format!("bytes {offset}-{}/{full}", full - 1);
+            if tag != saved_tag || hdr(header::CONTENT_RANGE) != range || (length != 0 && length != full - offset) {
+                let _ = tokio::fs::remove_file(&meta).await;
+                bail!("Сервер вернул другую версию файла или неверный диапазон.");
+            }
+            (offset, full)
+        }
+        StatusCode::OK => {
+            ensure!(length <= MAX_DOWNLOAD, "Размер компонента больше допустимого.");
+            if meta.try_exists()? { tokio::fs::remove_file(&meta).await?; }
+            // Drop old bytes before persisting a strong validator for the new version.
+            if size > 0 { tokio::fs::remove_file(target).await?; }
+            if length > 0 && strong_tag(tag) {
+                write_json(&meta, &json!({"key": key, "total": length, "tag": tag}))?;
+            }
+            (0, length)
+        }
+        status => {
+            if status == StatusCode::RANGE_NOT_SATISFIABLE { let _ = tokio::fs::remove_file(&meta).await; }
+            bail!("GitHub ответил {}.", status.as_u16());
+        }
+    };
+    let mut file = tokio::fs::OpenOptions::new().create(true).append(true).open(target).await?;
+    ensure!(file.metadata().await?.len() == received, "Размер частичного файла изменился.");
+    while let Some(chunk) = response.chunk().await.map_err(|_| anyhow::anyhow!("Загрузка прервалась."))? {
+        received += chunk.len() as u64;
+        ensure!(received <= MAX_DOWNLOAD && (total == 0 || received <= total), "Размер файла больше ожидаемого.");
+        file.write_all(&chunk).await?;
+    }
+    file.flush().await?;
+    file.sync_all().await?;
+    drop(file);
+    ensure!(received > 0 && (total == 0 || received == total), "Файл скачался не полностью.");
+    let _ = tokio::fs::remove_file(&meta).await;
+    let path = target.to_owned();
+    let expected = digest.to_owned();
+    tokio::task::spawn_blocking(move || verify(&path, &expected)).await?
+}
+
+fn archive_reader() -> Result<PathBuf> {
+    #[cfg(windows)]
+    let path = PathBuf::from(std::env::var_os("SystemRoot").context("Не найден каталог Windows.")?)
+        .join("System32/tar.exe");
+    #[cfg(not(windows))]
+    let path = PathBuf::from("/usr/bin/tar");
+    ensure!(path.is_file(), "Для распаковки компонентов требуется tar.");
+    Ok(path)
+}
+
+pub(super) fn archive_entry<'a>(list: &'a str, tool: &str) -> Result<&'a str> {
+    let mut names = list.lines().filter(|name| {
+        !name.is_empty() && !name.starts_with(['-', '/', '\\']) && !name.contains(['\\', ':', '\0'])
+            && !name.split('/').any(|p| p == "..") && name.rsplit('/').next() == Some(tool)
+    });
+    let entry = names.next().context("Утилита отсутствует в архиве.")?;
+    ensure!(names.next().is_none(), "В архиве несколько копий утилиты.");
+    Ok(entry)
+}
+
+async fn unpack(archive: &Path, entry: &str, output: &Path) -> Result<()> {
+    let mut child = command(archive_reader()?).arg("-xOf").arg(archive).arg(entry)
+        .stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+    let mut pipe = child.stdout.take().context("Не удалось прочитать архив.")?.take(MAX_BINARY + 1);
+    let mut file = tokio::fs::File::create(output).await?;
+    let n = tokio::io::copy(&mut pipe, &mut file).await?;
+    ensure!((1..=MAX_BINARY).contains(&n), "Некорректный размер распакованного компонента.");
+    ensure!(child.wait().await?.success(), "Не удалось распаковать компонент.");
+    file.flush().await?;
+    file.sync_all().await?;
+    Ok(())
+}
+
+async fn install(layout: &Layout, client: &Client, spec: &Component, dir: &Path) -> Result<()> {
+    let api = format!("https://api.github.com/repos/{}/releases/{}", spec.repo, spec.release);
+    let release = page(client.get(api)).await?;
+    let (url, digest) = asset_info(spec, &serde_json::from_slice(&release)?)?;
+    let part = dir.join(format!("{}.part", spec.asset));
+    for n in 1..=4 {
+        match attempt(client, &url, &part, &digest).await {
+            Ok(()) => break,
+            Err(error) if n == 4 => return Err(error),
+            Err(_) => tokio::time::sleep(Duration::from_millis(n * 1500)).await,
+        }
+    }
+    let names = if spec.archive {
+        let mut tar = command(archive_reader()?);
+        tar.arg("-tf").arg(&part);
+        let bytes = output(&mut tar, 90, 2 * 1024 * 1024, "Не удалось проверить архив.").await?;
+        String::from_utf8(bytes)?
+    } else { String::new() };
+    let mut staged = Vec::new();
+    for tool in spec.tools {
+        if layout.find_tool(tool).is_some() { continue; }
+        let name = executable(tool);
+        let tmp = tempfile::NamedTempFile::new_in(&layout.tools)?.into_temp_path();
+        if spec.archive {
+            let entry = archive_entry(&names, &name)?;
+            tokio::time::timeout(Duration::from_secs(120), unpack(&part, entry, &tmp))
+                .await.context("Распаковка компонента заняла слишком много времени.")??;
+        } else {
+            tokio::fs::copy(&part, &tmp).await?;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            tokio::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).await?;
+        }
+        staged.push((tmp, layout.tools.join(name)));
+    }
+    for (tmp, path) in staged {
+        tmp.persist_noclobber(path).map_err(|e| e.error)?;
+    }
+    let _ = tokio::fs::remove_file(part).await;
+    Ok(())
+}
+
+pub fn tools_status(data: &Path, tools: &Path) -> Value {
+    let layout = Layout { data: data.to_owned(), tools: tools.to_owned() };
+    let present = |name| layout.find_tool(name).is_some();
+    json!({
+        "ffmpeg": present("ffmpeg"), "ffprobe": present("ffprobe"), "ytdlp": present("yt-dlp"),
+        "cloudflared": present("cloudflared"), "mediamtx": present("mediamtx"), "plink": present("plink")
+    })
+}
+
+pub async fn prepare_tools(tools_dir: &Path) -> Result<()> {
+    let layout = Layout::new(default_data_dir(), tools_dir.to_owned())?;
+    let missing = components().into_iter().filter(|spec| spec.tools.iter().any(|tool| layout.find_tool(tool).is_none()))
+        .collect::<Vec<_>>();
+    if missing.is_empty() || std::env::var_os("VRCAST_NO_TOOL_DOWNLOAD").is_some() { return Ok(()); }
+    let downloads = layout.tools.join(".downloads");
+    tokio::fs::create_dir_all(&downloads).await?;
+    let guard = OpenOptions::new().create(true).read(true).write(true).truncate(false).open(downloads.join("install.lock"))?;
+    FileExt::try_lock_exclusive(&guard).context("Установка компонентов уже выполняется.")?;
+    let client = Client::builder().user_agent("VRCast-Bridge").https_only(true).build()?;
+    let mut errors = Vec::new();
+    for component in missing {
+        if let Err(error) = install(&layout, &client, &component, &downloads).await {
+            errors.push(format!("{} — {error}", component.tools.join(", ")));
+        }
+    }
+    ensure!(errors.is_empty(), "{}", errors.join(". "));
+    Ok(())
+}

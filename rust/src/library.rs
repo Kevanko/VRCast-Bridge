@@ -1,0 +1,544 @@
+//! Native VRCast library. UI reads immutable snapshots. A single blocking
+//! writer serializes profile mutations, independently of probes and downloads.
+
+mod anime;
+mod cache;
+mod collections;
+mod config;
+mod download;
+mod media;
+mod queue;
+mod sources;
+mod storage;
+mod workers;
+#[cfg(test)]
+mod tests;
+
+pub use download::{prepare_tools, tools_status};
+pub use storage::{default_data_dir, default_tools_dir};
+
+use anyhow::{Context, Result, bail, ensure};
+use collections::Collections;
+use reqwest::Client;
+use serde_json::{Value, json};
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock, atomic::AtomicU64};
+use std::time::{Duration, Instant};
+use storage::{Layout, write_json};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::sync::{Mutex as AsyncMutex, broadcast};
+use tokio_util::sync::CancellationToken;
+
+struct Store {
+    layout: Layout,
+    config: Value,
+    lists: Collections,
+    _profile: File,
+}
+
+impl Store {
+    fn snapshot(&self) -> Snapshot {
+        let keys = self.lists.queue.iter().map(|row| {
+            let item_id = row["id"].as_str().unwrap_or_default().to_owned();
+            let key = (row["local"] != true).then(|| cache::key(row["sourceUrl"].as_str().unwrap_or_default()));
+            (item_id, key)
+        }).collect();
+        Snapshot {
+            config: self.config.clone(),
+            public_config: config::public(&self.config),
+            collections: self.lists.view(false),
+            queue: self.lists.queue.clone(),
+            keys,
+        }
+    }
+
+    fn set_config(&mut self, patch: &Value) -> Result<()> {
+        let next = config::patch(&self.config, patch)?;
+        if self.config == next { return Ok(()); }
+        if next["cacheRoot"] != self.config["cacheRoot"] {
+            storage::check_writable(&self.layout.cache(&next))?;
+        }
+        let path = self.layout.data.join("config.json");
+        write_json(&path, &next)?;
+        if next["loopMode"] != self.config["loopMode"]
+            && let Err(error) = self.lists.save(self.lists.queue.as_ref().clone(), &next["loopMode"])
+        {
+            write_json(&path, &self.config)?;
+            return Err(error);
+        }
+        self.config = next;
+        Ok(())
+    }
+
+    fn sync_mode(&mut self) -> Result<()> {
+        if let Some(mode) = self.lists.mode()
+            && mode != &self.config["loopMode"]
+        {
+            self.config["loopMode"] = mode.clone();
+            write_json(&self.layout.data.join("config.json"), &self.config)?;
+        }
+        Ok(())
+    }
+
+    fn append(&mut self, rows: Vec<Value>, expected: &str) -> Result<()> {
+        ensure!(self.lists.active == expected, "Коллекция сменилась во время добавления. Повторите в нужной коллекции.");
+        self.lists.append(rows, &self.config["loopMode"])
+    }
+
+    fn edit_queue(&mut self, edit: impl FnOnce(&mut Vec<Value>) -> Result<()>) -> Result<()> {
+        let mut next = self.lists.queue.as_ref().clone();
+        edit(&mut next)?;
+        if next != *self.lists.queue {
+            self.lists.save(next, &self.config["loopMode"])?;
+        }
+        Ok(())
+    }
+}
+
+struct Snapshot {
+    config: Value,
+    public_config: Value,
+    collections: Value,
+    queue: Arc<Vec<Value>>,
+    keys: Vec<(String, Option<String>)>,
+}
+
+impl Snapshot {
+    fn active(&self) -> &str {
+        self.collections["active"].as_str().unwrap_or_default()
+    }
+
+    fn item(&self, id: &str) -> Result<Value> {
+        Ok(self.queue[queue::position(&self.queue, id)?].clone())
+    }
+}
+
+struct Shared {
+    layout: Layout,
+    store: Mutex<Store>,
+    snapshot: RwLock<Arc<Snapshot>>,
+    events: broadcast::Sender<()>,
+    client: Client,
+    tools: Mutex<Value>,
+    parsers: Mutex<Value>,
+    pending: Mutex<Option<sources::Pending>>,
+    cache: Arc<Mutex<cache::State>>,
+    scan: Arc<AsyncMutex<()>>,
+    upload: AsyncMutex<()>,
+    probe: Arc<AsyncMutex<()>>,
+    download: Arc<AsyncMutex<()>>,
+    repair_generation: Arc<AtomicU64>,
+    warm_generation: Arc<AtomicU64>,
+    cancel: CancellationToken,
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+#[derive(Clone)]
+pub struct Library(Arc<Shared>);
+
+impl Library {
+    pub fn open(data_dir: PathBuf, tools_dir: PathBuf) -> Result<Self> {
+        let layout = Layout::new(data_dir, tools_dir)?;
+        let profile = layout.prepare()?;
+        let mut config = config::load(&layout)?;
+        let lists = Collections::open(&layout.data, &config["loopMode"])?;
+        if let Some(mode) = lists.mode() { config["loopMode"] = mode.clone(); }
+        let store = Store { layout: layout.clone(), config, lists, _profile: profile };
+        let snapshot = Arc::new(store.snapshot());
+        let client = Client::builder().user_agent("VRCast-Bridge")
+            .connect_timeout(Duration::from_secs(8))
+            .timeout(Duration::from_secs(25))
+            .pool_idle_timeout(Duration::from_secs(30))
+            .build()?;
+        let tools = tools_status(&layout.data, &layout.tools);
+        let library = Self(Arc::new(Shared {
+            layout, store: Mutex::new(store), snapshot: RwLock::new(snapshot),
+            events: broadcast::channel(16).0, client, tools: Mutex::new(tools),
+            parsers: Mutex::new(json!({"message": "Проверка аниме-сайтов ещё не выполнялась."})),
+            pending: Mutex::new(None), cache: Arc::new(Mutex::new(cache::State::default())),
+            scan: Arc::new(AsyncMutex::new(())), upload: AsyncMutex::new(()),
+            probe: Arc::new(AsyncMutex::new(())), download: Arc::new(AsyncMutex::new(())),
+            repair_generation: Arc::new(AtomicU64::new(0)), warm_generation: Arc::new(AtomicU64::new(0)),
+            cancel: CancellationToken::new(),
+        }));
+        if tokio::runtime::Handle::try_current().is_ok() {
+            library.scan_storage(false);
+            library.schedule_repair();
+        }
+        Ok(library)
+    }
+
+    fn snapshot(&self) -> Arc<Snapshot> {
+        self.0.snapshot.read().unwrap().clone()
+    }
+
+    fn notify(&self) {
+        let _ = self.0.events.send(());
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<()> {
+        self.0.events.subscribe()
+    }
+
+    pub fn config(&self) -> Value {
+        self.snapshot().config.clone()
+    }
+
+    pub fn status(&self) -> Value {
+        let snap = self.snapshot();
+        let (disk, cache) = {
+            let state = self.0.cache.lock().unwrap();
+            (state.disk.free_space(), state.status(&self.0.layout, &snap.config, &snap.keys))
+        };
+        let mut status = json!({
+            "config": snap.public_config, "collections": snap.collections, "cache": cache, "disk": disk,
+            "tools": &*self.0.tools.lock().unwrap(), "toolDownloads": {},
+            "parsers": &*self.0.parsers.lock().unwrap()
+        });
+        status["queue"] = Value::Array(snap.queue.as_ref().clone());
+        status
+    }
+
+    pub fn refresh_tools(&self) {
+        let tools = tools_status(&self.0.layout.data, &self.0.layout.tools);
+        *self.0.tools.lock().unwrap() = tools;
+        self.notify();
+        self.schedule_repair();
+    }
+
+    async fn change<T: Send + 'static>(
+        &self, apply: impl FnOnce(&mut Store) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let shared = self.0.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut store = shared.store.lock().unwrap();
+            let before = store.lists.revision;
+            let result = apply(&mut store);
+            if before != store.lists.revision || shared.snapshot.read().unwrap().config != store.config {
+                let snapshot = Arc::new(store.snapshot());
+                *shared.snapshot.write().unwrap() = snapshot;
+                let _ = shared.events.send(());
+            }
+            result
+        }).await?
+    }
+
+    pub async fn configure(&self, patch: Value) -> Result<()> {
+        let old = self.config();
+        self.change(move |store| store.set_config(&patch)).await?;
+        let new = self.config();
+        if old["cacheRoot"] != new["cacheRoot"] || old["cacheLimitGb"] != new["cacheLimitGb"] {
+            self.scan_storage(false);
+        }
+        if old["mediaQuality"] != new["mediaQuality"] || old["mediaFps"] != new["mediaFps"] {
+            self.0.cache.lock().unwrap().resolved.clear();
+        }
+        Ok(())
+    }
+
+    pub fn set_playing(&self, id: Option<String>) {
+        let snap = self.snapshot();
+        let mut cache = self.0.cache.lock().unwrap();
+        if cache.playing.as_ref().map(|p| &p.0) == id.as_ref() { return; }
+        cache.playing = id.map(|id| {
+            let key = snap.keys.iter().find(|row| row.0 == id).and_then(|row| row.1.clone()).unwrap_or_default();
+            (id, key)
+        });
+        let active = cache.playing.is_some();
+        drop(cache);
+        if active { self.warm_queue(); } else { self.scan_storage(false); }
+    }
+
+    async fn add(&self, active: String, items: Vec<Value>) -> Result<Value> {
+        let rows = items.clone();
+        self.change(move |store| store.append(rows, &active)).await?;
+        self.schedule_repair();
+        self.warm_queue();
+        Ok(json!({"added": items, "status": self.status()}))
+    }
+
+    async fn collections(&self, method: &str, path: &str, body: Value) -> Result<Value> {
+        if (method == "GET" && path == "folder") || (method == "POST" && path == "open-folder") {
+            let folder = self.0.layout.data.join("collections");
+            if method == "POST" && std::env::var_os("VRCAST_NO_OPEN").is_none() {
+                let opener = if cfg!(windows) { "explorer.exe" } else { "xdg-open" };
+                storage::command(opener.into()).arg(&folder).kill_on_drop(false).spawn()?;
+            }
+            return Ok(json!({"ok": true, "path": folder}));
+        }
+        let (id, action) = path.split_once('/').unwrap_or((path, ""));
+        let id = id.to_owned();
+        let action = action.to_owned();
+        let method = method.to_owned();
+        let (mut view, with_status, changed, removed) = self.change(move |store| {
+            let lists = &mut store.lists;
+            let previous = lists.active.clone();
+            let old_queue = lists.queue.clone();
+            let name = body["name"].as_str().unwrap_or_default();
+            let mut removed = false;
+            let status = match (method.as_str(), id.as_str(), action.as_str()) {
+                ("GET", "", "") => false,
+                ("POST", "", "") => { lists.create(name, vec![], &store.config["loopMode"])?; true }
+                ("POST", id, "activate") => { lists.activate(id)?; true }
+                ("POST", id, "clear") => { removed = id == previous; lists.clear(id)?; true }
+                ("POST", id, "duplicate") => { lists.duplicate(id)?; false }
+                ("PATCH", id, "") => { lists.rename(id, name)?; false }
+                ("DELETE", id, "") => { removed = id == previous; lists.remove(id)?; true }
+                _ => bail!("Неизвестная команда коллекции."),
+            };
+            let changed = previous != lists.active || removed;
+            if changed { store.sync_mode()?; }
+            let discarded = if removed { Some(old_queue) } else { None };
+            Ok((store.lists.view(true), status, changed, discarded))
+        }).await?;
+        if changed {
+            self.schedule_repair();
+            self.warm_queue();
+        }
+        if let Some(queue) = removed { self.drop_uploads(&queue).await; }
+        if with_status { view["status"] = self.status(); }
+        Ok(view)
+    }
+
+    async fn tracks(&self, id: &str, update: Option<Value>) -> Result<Value> {
+        let snap = self.snapshot();
+        let mut item = snap.item(id)?;
+        let mut ext = Vec::new();
+        if item["local"] == true && item["unavailable"] != true {
+            let _slot = self.0.probe.lock().await;
+            let source = item["sourceUrl"].as_str().unwrap_or_default().to_owned();
+            if let Ok(info) = media::probe(&self.0.layout, &source, false).await {
+                item["audioTracks"] = info["audioTracks"].clone();
+                item["subTracks"] = info["subTracks"].clone();
+            }
+            ext = media::sidecars(Path::new(&source)).await;
+        }
+        let Some(update) = update else { return Ok(media::tracks_view(&item, &ext)) };
+        let id = id.to_owned();
+        self.change(move |store| {
+            ensure!(store.lists.active == snap.active(), "Другая коллекция уже открыта.");
+            let index = queue::position(&store.lists.queue, &id)?;
+            store.edit_queue(|items| {
+                let target = &mut items[index];
+                ensure!(target["sourceUrl"] == item["sourceUrl"], "Ролик в очереди изменился.");
+                for field in ["audioTracks", "subTracks"] {
+                    if item[field].is_array() { target[field] = item[field].clone(); }
+                }
+                media::set_tracks(target, &ext, &update)
+            })?;
+            Ok(media::tracks_view(&store.lists.queue[index], &ext))
+        }).await
+    }
+
+    pub async fn request(&self, method: &str, path: &str, body: Value) -> Result<Value> {
+        let path = path.split('?').next().unwrap_or_default().trim_end_matches('/');
+        let active = self.snapshot().active().to_owned();
+        match (method, path) {
+            (_, "/api/collections") => self.collections(method, "", body).await,
+            (_, path) if path.starts_with("/api/collections/") => {
+                self.collections(method, &path["/api/collections/".len()..], body).await
+            }
+            ("GET", "/api/queue/export") => Ok(queue::export(&self.snapshot().queue)),
+            ("POST", "/api/queue/inspect") => {
+                anime::inspect(&self.0.client, body["url"].as_str().unwrap_or_default().trim()).await
+            }
+            ("POST", "/api/queue") => {
+                match sources::add(&self.0.layout, &self.0.client, &body, &self.0.pending).await? {
+                    sources::Addition::Ask(ask) => Ok(json!({"ask": ask})),
+                    sources::Addition::Items(items) => self.add(active, items).await,
+                }
+            }
+            ("POST", "/api/queue/local") => {
+                let paths = body["paths"].as_array().context("Выберите файлы.")?;
+                let added = {
+                    let _slot = self.0.probe.lock().await;
+                    media::local_files(&self.0.layout, paths).await?
+                };
+                self.add(active, added).await
+            }
+            ("POST", "/api/queue/import") => {
+                let count = self.change(move |store| {
+                    let rows = queue::imported(&body)?;
+                    let count = rows.len();
+                    if body["asCollection"] == true {
+                        let name = body["name"].as_str().filter(|s| !s.is_empty()).unwrap_or("Импорт");
+                        store.lists.create(name, rows, &store.config["loopMode"])?;
+                    } else {
+                        store.append(rows, &active)?;
+                    }
+                    Ok(count)
+                }).await?;
+                self.schedule_repair();
+                Ok(json!({"added": count, "status": self.status()}))
+            }
+            ("POST", "/api/queue/move") => {
+                self.change(move |store| store.edit_queue(|items| {
+                    let from = queue::position(items, body["id"].as_str().unwrap_or_default())?;
+                    let to = (config::number(&body["to"]).unwrap_or(0.).round() as usize).min(items.len() - 1);
+                    if from != to { let item = items.remove(from); items.insert(to, item); }
+                    Ok(())
+                })).await?;
+                self.warm_queue();
+                Ok(self.status())
+            }
+            ("GET" | "POST", path) if path.starts_with("/api/queue/") && path.ends_with("/tracks") => {
+                let id = path.strip_prefix("/api/queue/").and_then(|tail| tail.strip_suffix("/tracks"))
+                    .context("Ролик не найден в очереди.")?;
+                self.tracks(id, (method == "POST").then_some(body)).await
+            }
+            ("DELETE", path) if path == "/api/queue" || path.starts_with("/api/queue/") => {
+                let id = path.strip_prefix("/api/queue/").map(str::to_owned);
+                let removed = self.change(move |store| {
+                    ensure!(store.lists.active == active, "Другая коллекция уже открыта.");
+                    let mut removed = Vec::new();
+                    store.edit_queue(|items| {
+                        if let Some(id) = id {
+                            if let Ok(index) = queue::position(items, &id) { removed.push(items.remove(index)); }
+                        } else {
+                            removed = std::mem::take(items);
+                        }
+                        Ok(())
+                    })?;
+                    Ok(removed)
+                }).await?;
+                self.drop_uploads(&removed).await;
+                self.warm_queue();
+                Ok(self.status())
+            }
+            ("POST", "/api/cache/clear") => {
+                self.refresh_storage(true).await?;
+                Ok(self.status())
+            }
+            ("POST", "/api/parsers/check") => {
+                let data = anime::check(&self.0.client).await;
+                *self.0.parsers.lock().unwrap() = data.clone();
+                self.notify();
+                Ok(data)
+            }
+            _ => bail!("Неизвестная команда медиатеки."),
+        }
+    }
+
+    pub async fn resolve(&self, id: &str) -> Result<Value> {
+        let snap = self.snapshot();
+        let mut item = snap.item(id)?;
+        let source = item["sourceUrl"].as_str().context("Ролик не найден.")?.to_owned();
+        if item["local"] == true {
+            let path = Path::new(&source);
+            ensure!(tokio::fs::metadata(path).await.is_ok_and(|m| m.is_file()),
+                "Файл не найден. Проверьте подключение диска.");
+            if item["missing"] == true || item["unavailable"] == true || item["probed"] != true {
+                let info = media::probe(&self.0.layout, &source, false).await?;
+                media::update_info(&mut item, &info);
+                ensure!(item["unavailable"] != true, "В файле нет звука и видео.");
+                self.commit_repairs(snap.active().to_owned(), vec![item.clone()]).await?;
+            }
+            if item["subtitle"]["kind"] == "external"
+                && !media::sidecars(path).await.iter().any(|e| e["path"] == item["subtitle"]["path"])
+            {
+                item.as_object_mut().unwrap().remove("subtitle");
+            }
+            return Ok(media::combined(&item, &source, false));
+        }
+        if item["live"] == true { return Ok(media::combined(&item, &source, false)); }
+        let key = cache::key(&source);
+        let root = self.0.layout.cache(&snap.config);
+        let file_key = key.clone();
+        let local = tokio::task::spawn_blocking(move || cache::media_path(&root, &file_key)).await?;
+        if let Some(path) = local
+            && let Some(file) = path.to_str()
+        {
+            let (info, start) = tokio::join!(
+                media::probe(&self.0.layout, file, false),
+                media::start_at(&self.0.layout, &path),
+            );
+            if let Ok(info) = info
+                && (info["hasAudio"] == true || info["hasVideo"] == true)
+            {
+                media::update_info(&mut item, &info);
+                let mut media = media::combined(&item, file, true);
+                media["startAt"] = json!(start);
+                return Ok(media);
+            }
+        }
+        if item["direct"] == true { return Ok(media::combined(&item, &source, false)); }
+        if let Some((at, previous)) = self.0.cache.lock().unwrap().resolved.get(&key)
+            && at.elapsed() < Duration::from_secs(720)
+        {
+            let mut media = previous.clone();
+            media::controls(&item, &mut media);
+            return Ok(media);
+        }
+        let media = sources::resolve(&self.0.layout, &self.0.client, &item, &snap.config).await?;
+        self.0.cache.lock().unwrap().remember(key, media.clone());
+        Ok(media)
+    }
+
+    pub async fn upload(
+        &self, name: &str, content_length: Option<u64>, mut reader: impl AsyncRead + Unpin,
+    ) -> Result<Value> {
+        let _slot = self.0.upload.try_lock().context("Дождитесь окончания загрузки предыдущего файла.")?;
+        let active = self.snapshot().active().to_owned();
+        let name = upload_name(name)?;
+        let dir = self.0.layout.data.join("uploads");
+        tokio::fs::create_dir_all(&dir).await?;
+        ensure!(dir.symlink_metadata()?.is_dir(), "Неверная папка загрузки.");
+        let max = fs2::available_space(&dir)?.saturating_sub(2 * cache::GIB);
+        ensure!(content_length.is_none_or(|n| n <= max), "На компьютере не хватает места для этого файла.");
+        let target = dir.join(format!("{}-{name}", &storage::id()[..8]));
+        let ext = Path::new(&name).extension().unwrap_or_default().to_string_lossy();
+        let tmp = tempfile::Builder::new().prefix(".upload-").suffix(&format!(".{ext}")).tempfile_in(&dir)?;
+        let mut file = tokio::fs::File::from_std(tmp.reopen()?);
+        let mut buf = vec![0u8; 128 * 1024];
+        let mut received = 0u64;
+        loop {
+            let n = tokio::time::timeout(Duration::from_secs(60), reader.read(&mut buf))
+                .await.context("Передача файла прервалась.")??;
+            if n == 0 { break; }
+            received += n as u64;
+            ensure!(received <= max, "На компьютере не хватает места для этого файла.");
+            ensure!(content_length.is_none_or(|expected| received <= expected), "Размер файла больше ожидаемого.");
+            file.write_all(&buf[..n]).await?;
+        }
+        ensure!(received > 0 && content_length.is_none_or(|n| n == received), "Файл пришёл не полностью, попробуйте ещё раз.");
+        file.flush().await?;
+        file.sync_all().await?;
+        drop(file);
+        let mut items = {
+            let _probe = self.0.probe.lock().await;
+            media::local_files(&self.0.layout, &[json!(tmp.path())]).await?
+        };
+        ensure!(items[0]["unavailable"] != true, "Файл не удалось прочитать. Это не видео и не звук.");
+        items[0]["title"] = json!(name);
+        items[0]["sourceUrl"] = json!(target);
+        let added = items.clone();
+        self.change(move |store| {
+            let _saved = tmp.persist_noclobber(&target).map_err(|e| e.error)?;
+            if let Err(error) = store.append(items, &active) {
+                drop(_saved);
+                let _ = std::fs::remove_file(target);
+                return Err(error);
+            }
+            Ok(())
+        }).await?;
+        self.schedule_repair();
+        Ok(json!({"added": added, "status": self.status()}))
+    }
+}
+
+fn upload_name(raw: &str) -> Result<String> {
+    let last = raw.rsplit(['/', '\\']).next().unwrap_or_default();
+    let safe = last.replace(|c: char| c.is_control() || "<>:\"|?*".contains(c), "_");
+    let mut name = safe.trim();
+    while name.encode_utf16().count() > 120 {
+        name = &name[name.chars().next().unwrap().len_utf8()..];
+    }
+    ensure!(queue::media_file(Path::new(name)), "Нужен видео- или аудиофайл (mp4, mkv, webm, mov, mp3 и т. п.).");
+    Ok(name.to_owned())
+}

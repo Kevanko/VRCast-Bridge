@@ -1,0 +1,350 @@
+//! GPUI primitives shared by the desktop surfaces. No document, embedded
+//! browser, JS runtime or pre-rendered screen is needed to draw a frame.
+use crate::artwork::{self, Palette};
+use crate::geometry::{Rect, rect};
+use gpui::{
+    App, Background, BorderStyle, BoxShadow, ContentMask, FontWeight, RenderImage, Rgba,
+    ShapedLine, TextAlign, TextRun, TransformationMatrix, Window, WindowTextSystem,
+    font, linear_color_stop, linear_gradient, point, px, quad, rgb, rgba,
+};
+use std::{rc::Rc, sync::Arc};
+
+pub fn gradient(a: Rgba, b: Rgba) -> Background {
+    linear_gradient(180.,linear_color_stop(a,0.),linear_color_stop(b,1.))
+}
+pub fn mix(a:Rgba, b:Rgba, t:f32) -> Rgba {
+    let c = |x:f32,y:f32| x + (y-x)*t;
+    Rgba { r:c(a.r,b.r), g:c(a.g,b.g), b:c(a.b,b.b), a:c(a.a,b.a) }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Role {
+    Button, Input, Slider, Scroll, Dismiss, Block, Row,
+}
+
+#[derive(Debug,Clone)]
+pub struct Hit {
+    pub id:String,
+    pub area:Rect,
+    pub role:Role,
+    pub enabled:bool,
+    pub tip:String,
+}
+
+impl Hit {
+    pub fn focusable(&self) -> bool {
+        self.enabled && matches!(self.role,Role::Button|Role::Input|Role::Slider|Role::Row)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Transition {
+    pub anchor: Rect,
+    pub zoom: f32,
+    pub dy: f32,
+    pub alpha: f32,
+}
+
+impl Transition {
+    pub fn rest() -> Self {
+        Self { zoom:1., alpha:1., ..Self::default() }
+    }
+    fn map(self, r:Rect) -> Rect {
+        if self.zoom==1. && self.dy==0. {r} else {r.zoom(self.anchor,self.zoom,self.dy)}
+    }
+}
+
+enum Primitive {
+    Box(Rect, f32, Background, f32, Rgba, BorderStyle),
+    Shadow(Rect, f32, BoxShadow),
+    Label(Rect, ShapedLine, TextAlign),
+    Vector(Rect, &'static str, Rgba),
+    Image(Rect, Rect, f32, Arc<RenderImage>),
+}
+
+pub struct Frame {
+    pub palette:Palette,
+    pub theme:String,
+    pub font:&'static str,
+    pub scale:f32,
+    pub transform:Transition,
+    pub clip:Rect,
+    pub hits:Vec<Hit>,
+    pub focus:String,
+    pub hover:String,
+    pub pressed:String,
+    pub window:Rect,
+    pub keyboard:bool,
+    pub edit_line:Option<(Rect,ShapedLine)>,
+    pub marks:std::collections::BTreeMap<String,Rect>,
+    system: Rc<WindowTextSystem>,
+    commands:Vec<(Rect,Primitive)>,
+}
+
+impl Frame {
+    pub fn new(window:&Window,theme:&str,face:&str,scale:f32) -> Self {
+        let dim=window.viewport_size();
+        let bounds=rect(0.,0.,dim.width.into(),dim.height.into());
+        let family=match face {
+            "golos"=>"Golos Text", "unbounded"=>"Unbounded", "exo"=>"Exo 2",
+            "rubik"=>"Rubik", "comfortaa"=>"Comfortaa", "serif"=>"Playfair Display",
+            "lora"=>"Lora","mono"=>"JetBrains Mono","pixel"=>"VT323",
+            _=>match theme {
+                "terminal"|"matrix"=>"JetBrains Mono",
+                "minimal"|"minimal-light"=>"Geist",
+                _=>"Golos Text",
+            },
+        };
+        let boost=match face { "pixel"=>1.3, "comfortaa"=>1.03, "unbounded"=>0.9, _=>1. };
+        Self {
+            palette:artwork::theme(theme), theme:theme.to_owned(), font:family,
+            scale:scale.clamp(0.75,1.5)*boost, transform:Transition::rest(),
+            clip:bounds, hits:Vec::with_capacity(48), window:bounds,
+            hover:String::new(),pressed:String::new(),focus:String::new(),keyboard:false,
+            system:window.text_system().clone(),commands:Vec::with_capacity(200),
+            edit_line:None,marks:Default::default(),
+        }
+    }
+
+    pub fn paint(self,win:&mut Window,cx:&mut App) {
+        for (clip,op) in self.commands {
+            win.with_content_mask(Some(ContentMask{bounds:clip.bounds()}), |w| {
+                match op {
+                    Primitive::Box(r,radius,bg,width,edge,style)=>{
+                        w.paint_quad(quad(r.bounds(),px(radius),bg,px(width),edge,style));
+                    },
+                    Primitive::Shadow(r,radius,s)=>{
+                        let corners=px(radius).into();
+                        if s.inset { w.paint_inset_shadows(r.bounds(),corners,&[s]); }
+                        else { w.paint_drop_shadows(r.bounds(),corners,&[s]); }
+                    },
+                    Primitive::Label(r,line,align)=>{
+                        let _ = line.paint(r.bounds().origin,px(r.h),align,Some(px(r.w)),w,cx);
+                    },
+                    Primitive::Vector(r,name,color)=>{
+                        let _ = w.paint_svg(r.bounds(),name.into(),None,TransformationMatrix::unit(),color.into(),cx);
+                    },
+                    Primitive::Image(r,img,radius,data)=>{
+                        let _ = w.paint_image(r.bounds(),img.bounds(),px(radius).into(),data,0,false);
+                    },
+                }
+            });
+        }
+    }
+
+    pub fn midnight(&self) -> bool { self.theme=="midnight" }
+    pub fn mark(&mut self,id:&str,r:Rect) {
+        let mapped=self.transform.map(r);
+        self.marks.insert(id.to_string(),mapped);
+    }
+    pub fn hit(&mut self,id:&str,area:Rect,role:Role,enabled:bool,tip:&str) {
+        self.mark(id,area);
+        let clipped=self.transform.map(area.intersect(self.clip));
+        if !clipped.visible() { return; }
+        self.hits.push(Hit{id:id.to_owned(),area:clipped,role,enabled,tip:tip.to_owned()});
+        if self.keyboard && self.focus==id && enabled {
+            self.border(area.inset(-3.,-3.),9.,2.,self.palette.accent_strong);
+        }
+    }
+    pub fn target(&mut self,id:&str,r:Rect) {
+        self.hit(id,r,Role::Button,true,"");
+    }
+    pub fn focus_zoom(&self,id:&str,r:Rect) -> Rect {
+        if self.pressed==id { r.zoom(r,0.96,0.) } else {r}
+    }
+    fn push(&mut self,op:Primitive){
+        if self.clip.visible() && self.transform.alpha>0. {
+            self.commands.push((self.transform.map(self.clip),op));
+        }
+    }
+
+    pub fn plate(&mut self,r:Rect,radius:f32,bg:impl Into<Background>,width:f32,edge:Rgba) {
+        self.shape(r,radius,bg.into(),width,edge,BorderStyle::Solid);
+    }
+    fn shape(&mut self,r:Rect,radius:f32,bg:Background,width:f32,edge:Rgba,style:BorderStyle) {
+        if !r.intersect(self.clip).visible(){return;}
+        let tr=self.transform;
+        self.push(Primitive::Box(tr.map(r),radius*tr.zoom,bg.opacity(tr.alpha),
+            width,edge.opacity(tr.alpha),style));
+    }
+    pub fn dashed(&mut self,r:Rect,radius:f32,bg:Rgba,edge:Rgba) {
+        self.shape(r,radius,bg.into(),1.,edge,BorderStyle::Dashed);
+    }
+    pub fn fill(&mut self,r:Rect,radius:f32,bg:impl Into<Background>){
+        self.plate(r,radius,bg,0.,rgba(0));
+    }
+    pub fn border(&mut self,r:Rect,radius:f32,width:f32,edge:Rgba){
+        self.plate(r,radius,rgba(0),width,edge);
+    }
+    pub fn shadow(&mut self,r:Rect,radius:f32,dy:f32,blur:f32,spread:f32,color:Rgba) {
+        self.add_shadow(r,radius,BoxShadow{
+            offset:point(px(0.),px(dy)),blur_radius:px(blur),spread_radius:px(spread),
+            color:color.opacity(self.transform.alpha).into(),inset:false,
+        });
+    }
+    fn add_shadow(&mut self,r:Rect,radius:f32,s:BoxShadow) {
+        self.push(Primitive::Shadow(self.transform.map(r),radius,s));
+    }
+    pub fn hair(&mut self,r:Rect,radius:f32,strong:bool){
+        let (edge,top)=if strong {(rgba(0xc8d6ff29),rgba(0xecf0ff2e))}else{(rgba(0xc4d4ff17),rgba(0xe8eeff1c))};
+        self.border(r,radius,1.,edge);
+        self.add_shadow(r,radius,BoxShadow{
+            offset:point(px(0.),px(1.)),blur_radius:px(0.),spread_radius:px(0.),
+            color:top.opacity(self.transform.alpha).into(),inset:true,
+        });
+    }
+    pub fn glass(&mut self,r:Rect,radius:f32) {
+        let p=self.palette;
+        if self.midnight(){
+            self.shadow(r,radius,30.,60.,-30.,rgba(0x000000cc));
+            self.fill(r,radius,gradient(rgba(0x9eacff11),rgba(0x9eacff06)));
+            self.hair(r,radius,false);
+        } else {
+            self.plate(r,radius,p.surface,1.,p.edge);
+        }
+    }
+    pub fn icon(&mut self,r:Rect,name:&'static str,side:f32,color:Rgba){
+        if !name.is_empty() && r.intersect(self.clip).visible() {
+            self.push(Primitive::Vector(self.transform.map(r.square(side)),name,color.opacity(self.transform.alpha)));
+        }
+    }
+    pub fn image(&mut self,r:Rect,radius:f32,image:Arc<RenderImage>,cover:bool) {
+        let size=image.size(0);
+        let w=i32::from(size.width) as f32;
+        let h=i32::from(size.height) as f32;
+        if w.max(h)<=0. || !r.visible() {return;}
+        let scale=if cover{(r.w/w).max(r.h/h)}else{(r.w/w).min(r.h/h)};
+        let img=r.centered(w*scale,h*scale);
+        self.push(Primitive::Image(self.transform.map(r),self.transform.map(img),radius,image));
+    }
+    pub fn line(&self,text:&str,face:&'static str,size:f32,weight:f32,color:Rgba) -> ShapedLine {
+        let text=if text.contains(['\n','\r']) {text.replace(['\n','\r']," ")} else {text.to_owned()};
+        let mut f=font(face);
+        f.weight=FontWeight(weight);
+        let run=TextRun{len:text.len(),font:f,color:color.opacity(self.transform.alpha).into(),..Default::default()};
+        self.system.shape_line(text.into(),px(size*self.scale*self.transform.zoom),&[run],None)
+    }
+    pub fn edit(&mut self, r:Rect, line:ShapedLine) {
+        self.push(Primitive::Label(self.transform.map(r),line.clone(),TextAlign::Left));
+        self.edit_line=Some((r,line));
+    }
+    pub fn measure(&self,text:&str,size:f32,weight:f32)->f32{
+        let width:f32=self.line(text,self.font,size,weight,self.palette.text).width.into();
+        width/self.transform.zoom
+    }
+    pub fn wrapped(&self,text:&str,max:f32,size:f32,weight:f32)->Vec<String>{
+        let mut out=Vec::new();
+        for paragraph in text.split('\n') {
+            let mut line=String::new();
+            for word in paragraph.split_whitespace(){
+                if line.is_empty(){line.push_str(word);continue;}
+                let mut next=line.clone();
+                next.push(' ');
+                next.push_str(word);
+                if self.measure(&next,size,weight)<=max {line=next;} else {
+                    out.push(line);
+                    line=word.to_owned();
+                }
+            }
+            out.push(line);
+        }
+        out
+    }
+    pub fn text(&mut self,r:Rect,text:&str,size:f32,weight:f32,color:Rgba) {
+        self.label(r,text,self.font,size,weight,color,TextAlign::Left);
+    }
+    pub fn center(&mut self,r:Rect,text:&str,size:f32,weight:f32,color:Rgba) {
+        self.label(r,text,self.font,size,weight,color,TextAlign::Center);
+    }
+    pub fn label(&mut self,r:Rect,text:&str,family:&'static str,size:f32,weight:f32,color:Rgba,align:TextAlign) {
+        if text.is_empty() || !r.intersect(self.clip).visible(){return;}
+        let mut line=self.line(text,family,size,weight,color);
+        let target=self.transform.map(r);
+        if f32::from(line.width)>target.w+1. {
+            let dots=f32::from(self.line("…",family,size,weight,color).width);
+            let mut end=line.index_for_x(px((target.w-dots).max(0.))).unwrap_or(line.text.len());
+            while !line.text.is_char_boundary(end){end-=1;}
+            line=self.line(&format!("{}…",&line.text[..end]),family,size,weight,color);
+        }
+        self.push(Primitive::Label(target,line,align));
+    }
+    pub fn paragraph(&mut self,r:Rect,text:&str,size:f32,weight:f32,height:f32,color:Rgba,center:bool)->f32{
+        let lines=self.wrapped(text,r.w,size,weight);
+        let mut y=0.;
+        for line in lines{
+            if y+height > r.h+0.5 { break; }
+            let row=r.row(y,height);
+            if center { self.center(row,&line,size,weight,color); } else { self.text(row,&line,size,weight,color); }
+            y+=height;
+        }
+        y
+    }
+    pub fn symbol_text(&mut self,r:Rect,icon:&'static str,side:f32,text:&str,size:f32,weight:f32,color:Rgba,ink:Rgba){
+        let gap=if text.is_empty() || icon.is_empty(){0.}else{8.};
+        let full=(self.measure(text,size,weight)+gap+side).min(r.w);
+        let row=r.centered(full,r.h);
+        self.icon(row.left(side),icon,side,ink);
+        self.text(row.skip(side+gap),text,size,weight,color);
+    }
+
+    pub fn field_bg(&mut self,r:Rect,radius:f32,hot:bool,focused:bool){
+        let p=self.palette;
+        if self.midnight(){
+            if focused {self.border(r.inset(-2.,-2.),radius+2.,4.,rgba(0x8a5cff2e));}
+            self.fill(r,radius,rgba(0x9eacff0a));
+            if focused{self.border(r,radius,1.,p.accent);} else {self.hair(r,radius,hot);}
+        } else {
+            self.plate(r,radius,p.bg,1.,if focused {p.accent} else if hot {mix(p.edge_strong,p.accent,0.45)} else {p.edge_strong});
+        }
+    }
+    pub fn button_bg(&mut self,r:Rect,radius:f32,hot:bool){
+        let p=self.palette;
+        if self.midnight(){
+            self.fill(r,radius,if hot {rgba(0x9eacff17)}else{rgba(0x9eacff0a)});
+            self.hair(r,radius,hot);
+        }else{
+            self.plate(r,radius,if hot{p.raise}else{rgba(0)},1.,if hot{p.edge_strong}else{p.edge});
+        }
+    }
+    pub fn primary_bg(&mut self,r:Rect,radius:f32,hot:bool){
+        let p=self.palette;
+        if self.midnight(){
+            self.shadow(r,radius,if hot {14.} else {10.},if hot {40.} else {30.},-8.,p.accent.opacity(if hot {0.85}else{0.7}));
+            self.fill(r,radius,if hot{gradient(rgb(0xab89ff),rgb(0x8152ff))}else{gradient(rgb(0x9b74ff),rgb(0x7444f5))});
+            self.border(r,radius,1.,rgba(0xd2c3ff59));
+        } else {
+            self.fill(r,radius,if hot{p.accent_strong}else{p.accent});
+        }
+    }
+    pub fn button(&mut self,id:&str,r:Rect,icon:&'static str,text:&str,style:Button,enabled:bool,tip:&str){
+        self.hit(id,r,Role::Button,enabled,tip);
+        let r=self.focus_zoom(id,r);
+        let hot=enabled && self.hover==id;
+        let p=self.palette;
+        let alpha=self.transform.alpha;
+        if !enabled{self.transform.alpha*=0.5;}
+        let (color,weight)=match style{
+            Button::Plain=>{
+                if hot{self.fill(r,8.,p.raise);}
+                (if hot{p.text}else{p.soft},500.)
+            },
+            Button::Normal=>{
+                self.button_bg(r,8.,hot);
+                (if hot{p.text}else{p.soft},500.)
+            },
+            Button::Primary=>{
+                self.primary_bg(r,8.,hot);
+                (p.on_accent,700.)
+            },
+            Button::Danger=>{
+                self.plate(r,8.,p.live.opacity(if hot{0.18}else{0.1}),1.,p.live.opacity(if hot{1.}else{0.5}));
+                (p.live_text,600.)
+            },
+        };
+        self.symbol_text(r,icon,if icon.is_empty(){0.}else{16.},text,13.,weight,color,color);
+        self.transform.alpha=alpha;
+    }
+}
+
+#[derive(Copy,Clone)]
+pub enum Button { Plain, Normal, Primary, Danger }

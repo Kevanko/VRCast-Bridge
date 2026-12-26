@@ -1,0 +1,220 @@
+use serde::{Deserialize,Serialize};
+use serde_json::{Value,json};
+use std::collections::{BTreeMap,BTreeSet};
+use std::time::Instant;
+
+pub fn string<'a>(v:&'a Value,default:&'a str)->&'a str{
+    v.as_str().filter(|s|!s.is_empty()).unwrap_or(default)
+}
+pub fn decimal(n:f64)->String{
+    format!("{}",(n*100.).round()/100.).replace('.',",")
+}
+pub fn elapsed(seconds:f64)->String{
+    let seconds=seconds.max(0.) as u64;
+    let (h,m,s)=(seconds/3600,seconds/60%60,seconds%60);
+    if h>0{format!("{h}:{m:02}:{s:02}")}else{format!("{m}:{s:02}")}
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Tab { #[default] Queue, Screen }
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Panel {
+    #[default] None,
+    Quality, Delivery, Collections, Settings, Logs, Add, Confirm, Update,
+    Speed, Loop, Server, Select, Check, Tracks,
+}
+
+impl Panel {
+    pub fn dialog(self)->bool{
+        matches!(self,Self::Settings|Self::Logs|Self::Add|Self::Confirm|Self::Server|Self::Update)
+    }
+}
+
+#[derive(Clone,Debug,Deserialize,Serialize)]
+#[serde(default,rename_all="camelCase")]
+pub struct Preferences {
+    pub theme:String, pub font:String,pub scale:f32,pub lang:String,
+    pub ambient:bool,pub preview:bool,pub muted:bool,pub hide_hint:bool,
+    pub bounds:Option<[f32;4]>,pub maximized:bool,
+}
+
+impl Default for Preferences {
+    fn default()->Self{
+        Self{
+            theme:"midnight".into(),font:String::new(),scale:1., lang:"auto".into(),
+            ambient:false,preview:false,muted:true,hide_hint:false,bounds:None,maximized:false,
+        }
+    }
+}
+
+#[derive(PartialEq,Eq,Clone,Copy,Debug)]
+pub struct Quality {
+    pub height:u64, pub fps:u64, pub kbps:u64,
+}
+
+impl Quality {
+    pub fn read(c:&Value)->Self{
+        let resolution=|v:&Value| v.as_str().unwrap_or("720p").trim_end_matches('p').parse::<u64>().unwrap_or(720);
+        Self{
+            height:resolution(&c["quality"]).max(resolution(&c["mediaQuality"])),
+            fps:c["fps"].as_u64().unwrap_or(30).max(c["mediaFps"].as_u64().unwrap_or(30)),
+            kbps:c["videoBitrate"].as_u64().unwrap_or(0),
+        }
+    }
+    pub const PRESETS:[(&'static str,Self,&'static str);3]=[
+        ("auto",Self{height:720,fps:30,kbps:0},"720p, 30 кадров/с. Битрейт зависит от скорости канала."),
+        ("eco",Self{height:480,fps:30,kbps:1500},"480p, 30 кадров/с, 1,5 Мбит/с. Для медленного интернета."),
+        ("max",Self{height:1080,fps:60,kbps:8000},"1080p, 60 кадров/с, 8 Мбит/с. Для быстрого канала."),
+    ];
+    pub fn preset(self)->(&'static str,&'static str) {
+        Self::PRESETS.iter().find(|r|r.1==self).map(|r|(r.0,r.2))
+            .unwrap_or(("custom","Общие настройки для видео и экрана."))
+    }
+    pub fn patch(id:&str)->Option<Value> {
+        if let Some((_,q,_))=Self::PRESETS.iter().find(|r|r.0==id){
+            let h=format!("{}p",q.height);
+            return Some(json!({"quality":h,"mediaQuality":h,"fps":q.fps,"mediaFps":q.fps,"videoBitrate":q.kbps}));
+        }
+        if let Some(h @ ("480p"|"720p"|"1080p"))=id.strip_prefix("quality"){
+            return Some(json!({"quality":h,"mediaQuality":h}));
+        }
+        if let Some(f @ (30|60))=id.strip_prefix("fps").and_then(|v|v.parse::<u64>().ok()){
+            return Some(json!({"fps":f,"mediaFps":f}));
+        }
+        let b=id.strip_prefix("videoBitrate")?.parse::<u64>().ok()?;
+        matches!(b,0|1500|2500|4500|8000).then(||json!({"videoBitrate":b}))
+    }
+}
+
+#[derive(Default,Debug)]
+pub struct Ui {
+    pub status:Value,
+    pub prefs:Preferences,
+    pub tab:Tab,
+    pub panel:Panel,
+    pub panel_since:Option<Instant>,
+    pub closing:bool,
+    pub section:String,
+    pub expand:BTreeSet<String>,
+    pub scroll:BTreeMap<String,f32>,
+    pub selected:String,
+    pub local_preview:String,
+    pub hover:String,
+    pub pressed:String,
+    pub focus:String,
+    pub keyboard:bool,
+    pub hover_since:Option<Instant>,
+    pub notification:Option<(String,bool,Instant)>,
+    pub pending_config:Value,
+    pub config_revision:u64,
+    pub config_at:Option<Instant>,
+    pub sources:Value,
+    pub data:Value,
+    pub busy:bool,
+    pub animation_ms:Option<f32>,
+}
+
+impl Ui {
+    pub fn running(&self)->bool { self.status["running"]==true }
+    pub fn queue(&self)->&[Value] { self.status["queue"].as_array().map(Vec::as_slice).unwrap_or_default() }
+    pub fn first(&self)->bool{
+        self.tab==Tab::Queue && !self.running() && self.local_preview.is_empty() && self.queue().is_empty()
+    }
+    pub fn transport(&self)->bool{
+        self.tab==Tab::Queue && !self.first() &&
+            ((self.running() && self.status["activeKind"]=="queue") || (!self.running() && !self.local_preview.is_empty()))
+    }
+    pub fn config(&self)->&Value { &self.status["config"] }
+    pub fn quality(&self)->Quality{Quality::read(self.config())}
+    pub fn link(&self)->&str{
+        let s=&self.status;
+        match self.config()["outputMode"].as_str(){
+            Some("remote") if s["rtsp"]["remote"]["configured"]==true => string(&s["rtsp"]["remote"]["url"],""),
+            Some("remote")=>"",
+            Some("tunnel") if s["tunnel"]["ready"]==true => string(&s["tunnel"]["url"],""),
+            Some("tunnel")=>"",
+            _=>string(&s["playbackUrl"],""),
+        }
+    }
+    pub fn ready(&self)->bool{self.status["linkReady"]==true && !self.link().is_empty()}
+    pub fn on_status(&mut self,mut status:Value){
+        if let (Some(patch),Some(config))=(self.pending_config.as_object(),status["config"].as_object_mut()){
+            config.extend(patch.clone());
+        }
+        self.status=status;
+        if !self.selected.is_empty() && !self.queue().iter().any(|row| row["id"]==self.selected) {
+            self.selected.clear();
+        }
+    }
+    pub fn choose(&mut self,patch:Value){
+        if !self.pending_config.is_object(){self.pending_config=json!({});}
+        if let Some(patch)=patch.as_object(){
+            self.pending_config.as_object_mut().unwrap().extend(patch.clone());
+            if let Some(config)=self.status["config"].as_object_mut(){config.extend(patch.clone());}
+            self.config_revision+=1;
+            self.config_at=Some(Instant::now());
+        }
+    }
+    pub fn notice(&mut self,text:impl Into<String>,error:bool){
+        self.notification=Some((text.into(),error,Instant::now()));
+    }
+    pub fn open(&mut self,panel:Panel){
+        self.panel=panel;
+        self.panel_since=Some(Instant::now());
+        self.closing=false;
+        self.focus.clear();
+        self.pressed.clear();
+        self.hover.clear();
+        if self.section.is_empty(){self.section="setNet".into();}
+        self.scroll.remove("panel");
+    }
+    pub fn close(&mut self){
+        if self.panel.dialog() && !self.closing && self.animation_ms.is_none(){
+            self.closing=true;
+            self.panel_since=Some(Instant::now());
+        } else {
+            self.open(Panel::None);
+        }
+    }
+    pub fn toggle(&mut self,id:&str){
+        if !self.expand.remove(id){self.expand.insert(id.into());}
+    }
+    pub fn toggle_panel(&mut self,panel:Panel) {
+        if self.panel==panel {self.close();} else {self.open(panel);}
+    }
+    pub fn panel_elapsed(&self)->f32{
+        self.animation_ms.unwrap_or_else(||self.panel_since.map(|i|i.elapsed().as_secs_f32()*1000.).unwrap_or(1000.))
+    }
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn quality_changes_only_the_chosen_field_and_synchronizes_sources(){
+        for value in [0,1500,2500,4500,8000]{
+            assert_eq!(Quality::patch(&format!("videoBitrate{value}")),Some(json!({"videoBitrate":value})));
+        }
+        assert!(Quality::patch("videoBitrate3333").is_none());
+        assert_eq!(Quality::patch("fps60"),Some(json!({"fps":60,"mediaFps":60})));
+        for (id,q,_) in Quality::PRESETS{assert_eq!(Quality::read(&Quality::patch(id).unwrap()),q);}
+    }
+    #[test]
+    fn stale_status_cannot_undo_pending_quality_changes(){
+        let status=json!({"config":{"mediaQuality":"720p","quality":"720p","fps":60,"videoBitrate":0}});
+        let mut ui=Ui::default();
+        ui.on_status(status.clone());
+        ui.choose(Quality::patch("eco").unwrap());
+        ui.choose(Quality::patch("videoBitrate2500").unwrap());
+        ui.on_status(status);
+        assert_eq!(ui.quality(),Quality{height:480,fps:30,kbps:2500});
+    }
+    #[test]
+    fn a_tunnel_address_alone_is_not_a_ready_viewer_link(){
+        let mut ui=Ui::default();
+        ui.on_status(json!({"config":{"outputMode":"tunnel"},"tunnel":{"ready":false,"url":"https://example.test/stream/live.m3u8"},"linkReady":false}));
+        assert_eq!(ui.link(),"");
+        assert!(!ui.ready());
+    }
+}

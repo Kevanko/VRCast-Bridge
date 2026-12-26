@@ -1,0 +1,178 @@
+//! Queue interchange and validation. Local files can disappear with a removable drive.
+
+use super::config::{number, truncate};
+use super::storage::{id, now};
+use anyhow::{Result, ensure};
+use percent_encoding::percent_decode_str;
+use serde_json::{Value, json};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use url::Url;
+
+pub(super) const MAX_ITEMS: usize = 2000;
+pub(super) const MEDIA_EXTENSIONS: &[&str] = &[
+    "mp4", "mkv", "webm", "mov", "avi", "m4v", "ts", "mp3", "m4a", "aac", "flac", "wav", "ogg", "opus",
+];
+
+pub(super) fn media_file(path: &Path) -> bool {
+    path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext|
+        MEDIA_EXTENSIONS.iter().any(|entry| entry.eq_ignore_ascii_case(ext)))
+}
+
+pub(super) fn web_url(raw: &str) -> Option<Url> {
+    if raw.chars().any(|ch| ch.is_control()) {
+        return None;
+    }
+    Url::parse(raw).ok().filter(|url| matches!(url.scheme(), "http" | "https")
+        && url.has_host() && url.username().is_empty() && url.password().is_none())
+}
+
+pub(super) fn anime_host(host: &str) -> bool {
+    [
+        "animelib.org", "animelib.me", "anilib.me", "kodik.com", "kodik.info",
+        "kodik.cc", "kodik.biz", "kodikplayer.com", "kodikplayer.info",
+        "kodikplayer.cc", "kodikplayer.biz", "aniqit.com",
+    ].iter().any(|domain| host == *domain || host.strip_suffix(*domain).is_some_and(|s| s.ends_with('.')))
+}
+
+pub(super) fn thumb_file(data: &Path, thumb: &str) -> Option<PathBuf> {
+    let name = thumb.strip_prefix("/thumbs/")?.split(['?', '#']).next()?;
+    let name = percent_decode_str(name).decode_utf8().ok()?;
+    if name.is_empty() || name.len() > 200 || name.starts_with('.')
+        || name.contains(['/', '\\', ':', '\0'])
+    {
+        return None;
+    }
+    let ext = name.rsplit_once('.')?.1;
+    if !["jpg", "jpeg", "webp", "png"].iter().any(|s| s.eq_ignore_ascii_case(ext)) {
+        return None;
+    }
+    Some(data.join("thumbs").join(name.as_ref()))
+}
+
+pub(super) fn valid_thumb(data: &Path, thumb: &str) -> bool {
+    web_url(thumb).is_some()
+        || thumb_file(data, thumb).is_some_and(|path| path.symlink_metadata().is_ok_and(|m| m.is_file()))
+}
+
+pub(super) fn safe_id(raw: &str) -> bool {
+    !raw.is_empty() && raw.len() <= 128 &&
+        raw.bytes().all(|n| n.is_ascii_alphanumeric() || matches!(n, b'-' | b'_'))
+}
+
+pub(super) fn valid_style(value: &Value) -> bool {
+    matches!(value.as_str(), Some("small" | "normal" | "large"))
+}
+
+pub(super) fn valid_loop(value: &Value) -> bool {
+    matches!(value.as_str(), Some("one" | "once" | "all"))
+}
+
+pub(super) fn normalize(raw: &Value, fresh: bool) -> Option<Value> {
+    let source = raw["sourceUrl"].as_str()?.trim();
+    if source.is_empty() || source.contains('\0') {
+        return None;
+    }
+    let local = raw["local"] == true;
+    let (source, filename, missing, anime) = if local {
+        let path = std::path::absolute(source).ok()?;
+        let missing = match path.metadata() {
+            Ok(meta) if !meta.is_file() => return None,
+            Ok(_) => false,
+            Err(_) => true,
+        };
+        let filename = path.file_name()?.to_string_lossy().to_string();
+        (path.to_str()?.to_owned(), filename, missing, false)
+    } else {
+        let url = web_url(source)?;
+        let anime = url.host_str().is_some_and(anime_host);
+        (source.to_owned(), source.to_owned(), false, anime)
+    };
+    let entry_id = raw["id"].as_str().filter(|s| !fresh && safe_id(s)).map(str::to_owned).unwrap_or_else(id);
+    let title = raw["title"].as_str().filter(|s| !s.is_empty()).unwrap_or(&filename);
+    let duration = number(&raw["duration"]).filter(|n| *n > 0.);
+    let thumbnail = raw["thumbnail"].as_str().filter(|s|
+        web_url(s).is_some() || (!fresh && thumb_file(Path::new(""), s).is_some())).unwrap_or("");
+    let mut entry = json!({
+        "id": entry_id, "sourceUrl": source, "title": truncate(title, 500),
+        "thumbnail": truncate(thumbnail, 2000), "duration": duration,
+        "local": local, "anime": anime || raw["anime"] == true,
+        "direct": raw["direct"] == true, "live": raw["live"] == true,
+        "hasVideo": raw["hasVideo"] != false, "hasAudio": raw["hasAudio"] != false,
+        "videoCodec": raw["videoCodec"].as_str().unwrap_or(""),
+        "audioCodec": raw["audioCodec"].as_str().unwrap_or(""),
+        "unavailable": missing || (raw["unavailable"] == true && raw["missing"] != true),
+        "probed": raw["probed"] == true, "missing": missing
+    });
+    if let Some(q) = raw["search"].as_str().filter(|s| !s.is_empty()) {
+        entry["search"] = json!(truncate(q, 300));
+    }
+    if let Some(link) = raw["foundUrl"].as_str().filter(|s| web_url(s).is_some()) {
+        entry["foundUrl"] = json!(link);
+    }
+    if let Some(track) = number(&raw["audioTrack"]).filter(|n| (1.0..64.0).contains(n)) {
+        entry["audioTrack"] = json!(track.floor() as u8);
+    }
+    if valid_style(&raw["subStyle"]) {
+        entry["subStyle"] = raw["subStyle"].clone();
+    }
+    for key in ["audioTracks", "subTracks"] {
+        if let Some(list) = raw[key].as_array() {
+            entry[key] = Value::Array(list.iter().take(64).filter(|t| t.is_object()).cloned().collect());
+        }
+    }
+    let sub = &raw["subtitle"];
+    if local && sub["kind"] == "embedded" && sub["index"].as_u64().is_some_and(|n| n < 64) {
+        entry["subtitle"] = json!({"kind": "embedded", "index": sub["index"]});
+        if sub["bitmap"] == true {
+            entry["subtitle"]["bitmap"] = json!(true);
+        }
+    } else if local && !fresh && sub["kind"] == "external"
+        && let Some(path) = sub["path"].as_str().filter(|s| !s.is_empty())
+    {
+        // A saved choice is checked against the source directory again at playback.
+        entry["subtitle"] = json!({"kind": "external", "path": path});
+    }
+    Some(entry)
+}
+
+pub(super) fn normalize_list(items: &[Value], fresh: bool) -> Vec<Value> {
+    let mut seen = HashSet::new();
+    items.iter().filter_map(|raw| {
+        let mut item = normalize(raw, fresh)?;
+        if !seen.insert(item["id"].as_str()?.to_owned()) {
+            item["id"] = json!(id());
+        }
+        Some(item)
+    }).collect()
+}
+
+pub(super) fn imported(body: &Value) -> Result<Vec<Value>> {
+    let raw = body.as_array().or_else(|| body["items"].as_array())
+        .ok_or_else(|| anyhow::anyhow!("В файле нет списка роликов. Нужен файл, сохранённый кнопкой «Экспорт»."))?;
+    let restored = normalize_list(raw, true);
+    ensure!(!restored.is_empty(), "В файле не нашлось подходящих роликов.");
+    ensure!(restored.len() <= MAX_ITEMS, "Слишком много роликов в файле. Максимум {MAX_ITEMS}.");
+    Ok(restored)
+}
+
+pub(super) fn export(queue: &[Value]) -> Value {
+    let items = queue.iter().map(|item| {
+        let mut fields = serde_json::Map::new();
+        for field in [
+            "title", "sourceUrl", "duration", "thumbnail", "local", "hasVideo", "hasAudio",
+            "direct", "live", "anime", "search", "foundUrl",
+        ] {
+            if let Some(value) = item.get(field) {
+                fields.insert(field.to_owned(), value.clone());
+            }
+        }
+        Value::Object(fields)
+    }).collect::<Vec<_>>();
+    json!({"app": "VRCast Bridge", "kind": "queue", "version": 1, "exportedAt": now(), "items": items})
+}
+
+pub(super) fn position(queue: &[Value], id: &str) -> Result<usize> {
+    queue.iter().position(|item| item["id"] == id)
+        .ok_or_else(|| anyhow::anyhow!("Ролик не найден в очереди."))
+}

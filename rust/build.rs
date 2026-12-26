@@ -30,6 +30,7 @@ fn main() {
         let svg = format!("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" fill=\"none\" stroke=\"black\" stroke-width=\"{weight}\" stroke-linecap=\"round\" stroke-linejoin=\"round\"{data}</svg>").replace("currentColor", "black");
         assert!(sprites.insert(id, svg).is_none());
     }
+    sprites.insert("brand", r#"<svg xmlns="http://www.w3.org/2000/svg" width="34" height="34" viewBox="0 0 512 512"><path d="M156 52H356A116 116 0 0 1 472 168V280A116 116 0 0 1 356 396H246L132 474L150 396A116 116 0 0 1 40 280V168A116 116 0 0 1 156 52Z"/></svg>"#.to_string());
     let mut generated = String::new();
     writeln!(generated, "pub const ICONS: &[(&str, &str)] = &[").unwrap();
     for (name, data) in sprites {

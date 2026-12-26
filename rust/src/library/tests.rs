@@ -1,0 +1,461 @@
+//! Synthetic profiles only. No browser, user profile or external services.
+
+use super::*;
+use std::fs;
+use tempfile::TempDir;
+
+fn fixture() -> TempDir {
+    tempfile::tempdir().unwrap()
+}
+
+fn open(dir: &TempDir) -> Library {
+    Library::open(dir.path().to_owned(), dir.path().join("tools")).unwrap()
+}
+
+fn row(index: usize) -> Value {
+    json!({
+        "id": format!("id-{index}"), "sourceUrl": format!("https://example.invalid/{index}.mp4"),
+        "title": format!("Ролик {index}"), "duration": 60, "local": false, "direct": true
+    })
+}
+
+fn profile(dir: &TempDir, name: &str, data: Value) {
+    fs::write(dir.path().join(name), serde_json::to_vec_pretty(&data).unwrap()).unwrap();
+}
+
+fn disk_value(file: impl AsRef<Path>) -> Value {
+    serde_json::from_slice(&fs::read(file).unwrap()).unwrap()
+}
+
+async fn call(lib: &Library, method: &str, path: &str, body: Value) -> Value {
+    lib.request(method, path, body).await.unwrap()
+}
+
+#[test]
+fn old_profile_keeps_its_route_and_bitrate_level() {
+    let dir = fixture();
+    assert_eq!(open(&dir).config()["routeAuto"], true);
+    profile(&dir, "config.json", json!({
+        "outputMode": "remote", "videoBitrate": 1800, "captureWindowHandle": "112233",
+        "accessPin": "1234", "deviceId": "fixture-device", "futureField": "sensitive-extension",
+        "servers": [{"name": "local", "publishKey": "synthetic-publish-key"}],
+        "pairedPhones": [{"id": "test", "hash": "synthetic-pair-token"}]
+    }));
+    let app = open(&dir);
+    assert_eq!(app.config()["videoBitrate"], 1500);
+    assert_eq!(app.config()["routeAuto"], false);
+    assert_eq!(app.config()["deliveryAuto"], false);
+    assert_eq!(app.config()["futureField"], "sensitive-extension");
+    let public = app.status()["config"].clone();
+    assert_eq!(public["accessPinSet"], true);
+    assert!(public.get("accessPin").is_none());
+    assert!(public.get("deviceId").is_none());
+    assert!(public.get("futureField").is_none());
+    assert!(public["servers"][0].get("publishKey").is_none());
+    assert!(public["pairedPhones"][0].get("hash").is_none());
+}
+
+#[tokio::test]
+async fn partial_settings_do_not_reset_capture_or_accept_bad_values() {
+    let dir = fixture();
+    let app = open(&dir);
+    app.configure(json!({
+        "captureMode":"window", "captureWindowHandle":"2-6", "captureAudioDevice":"device1",
+        "loopMode":"all", "videoBitrate":6500, "closeToTray": false, "port":5555,
+        "uiFont":"mono", "uiScale":1.1, "mediaQuality":"1080p", "mediaVolume":10,
+        "outputMode":"tunnel", "remoteBindAddress":"__auto"
+    })).await.unwrap();
+    let mut changed = app.subscribe();
+    app.configure(json!({
+        "accessPin":"abc", "mediaVolume":1.3, "fps":12, "port":80, "uiScale":5,
+        "closeToTray":"false", "captureMode":"bad", "uiFont":"other", "theme":"midnight"
+    })).await.unwrap();
+    changed.try_recv().unwrap();
+    let config = app.config();
+    assert_eq!(config["port"], 5555);
+    assert_eq!(config["mediaVolume"], 1.3);
+    assert_eq!(config["loopMode"], "all");
+    assert_eq!(config["videoBitrate"], 8000);
+    assert_eq!(config["captureMode"], "window");
+    assert_eq!(config["captureAudioDevice"], "device1");
+    assert_eq!(config["captureWindowHandle"], "26");
+    assert_eq!(config["closeToTray"], false);
+    assert_eq!(config["uiFont"], "mono");
+    assert_eq!(config["uiScale"], 1.1);
+    assert_eq!(config["mediaQuality"], "1080p");
+    assert_eq!(config["theme"], "midnight");
+    assert_eq!(config["routeAuto"], true);
+    assert_eq!(config["deliveryAuto"], false);
+    assert_eq!(config["fps"], 60);
+    assert_eq!(config["accessPin"], "");
+    assert_eq!(disk_value(dir.path().join("config.json")), config);
+    drop(app);
+    let restored = open(&dir);
+    assert_eq!(restored.config(), config);
+}
+
+#[test]
+fn names_follow_ui_utf16_limit() {
+    assert_eq!(collections::clean_name("   my\t\n         playlist\u{0080}  ").unwrap(), "my playlist");
+    assert!(collections::clean_name(&"🎞".repeat(30)).is_ok());
+    assert!(collections::clean_name(&"🎞".repeat(31)).is_err());
+    assert!(collections::clean_name("\r\n\u{2028}").is_err());
+    assert_eq!(config::truncate("a🎞b", 2), "a");
+}
+
+#[test]
+fn migrate_legacy_queue_and_templates_once() {
+    let dir = fixture();
+    profile(&dir, "queue.json", json!([row(1), row(2)]));
+    profile(&dir, "templates.json", json!([
+        {"id":"p1", "name":"Фильмы", "items":[row(5)], "settings":{"loopMode":"one"},
+            "createdAt":"2026-01-02T03:04:05.000Z"},
+        {"id":"p1","name":"Дубль по id","items":[row(9)]},
+        {"id":"p2","name":"Фильмы","items":[row(5)]},
+        {"id":"p3","name":"Фильмы","items":[row(6)]},
+        {"name":"Пусто","items":[]},
+        {"name":"Ещё","items":[null, 1, {"sourceUrl":" "}, row(5)]}
+    ]));
+    let app = open(&dir);
+    let first = app.status();
+    assert_eq!(first["queue"].as_array().unwrap().len(), 2);
+    let entries = first["collections"]["collections"].as_array().unwrap();
+    let names = entries.iter().map(|e| e["name"].as_str().unwrap()).collect::<Vec<_>>();
+    assert_eq!(names, ["Основная", "Фильмы", "Фильмы 2", "Ещё"]);
+    assert_eq!(first["collections"]["active"], entries[0]["id"]);
+    let second = dir.path().join(format!("collections/{}.json", entries[1]["id"].as_str().unwrap()));
+    assert_eq!(disk_value(second)["loopMode"], "one");
+    assert!(dir.path().join("queue.json.migrated").is_file());
+    assert!(dir.path().join("templates.json.migrated").is_file());
+    drop(app);
+    assert_eq!(open(&dir).status()["collections"], first["collections"]);
+}
+
+#[test]
+fn migration_after_interrupted_index_commit_preserves_unrelated_files() {
+    let dir = fixture();
+    profile(&dir, "queue.json", json!([row(1)]));
+    profile(&dir, "templates.json", json!([{"name":"Кино", "items":[row(4)]}]));
+    let before = open(&dir).status();
+    let lists = dir.path().join("collections");
+    fs::remove_file(lists.join("index.json")).unwrap();
+    for file in ["queue.json", "templates.json"] {
+        fs::rename(dir.path().join(format!("{file}.migrated")), dir.path().join(file)).unwrap();
+    }
+    fs::write(lists.join("other.json"), b"keep").unwrap();
+    let after = open(&dir).status();
+    assert_eq!(before["collections"], after["collections"]);
+    assert_eq!(fs::read(lists.join("other.json")).unwrap(), b"keep");
+}
+
+#[test]
+fn corrupt_index_and_partial_removal_recover_on_startup() {
+    let dir = fixture();
+    profile(&dir, "queue.json", json!([row(1)]));
+    let before = open(&dir).status();
+    let active = before["collections"]["active"].as_str().unwrap();
+    let lists = dir.path().join("collections");
+    let path = lists.join(format!("{active}.json"));
+    fs::rename(&path, storage::suffixed(&path, ".removed")).unwrap();
+    assert_eq!(open(&dir).status()["queue"], before["queue"]);
+    fs::write(lists.join("index.json"), b"{").unwrap();
+    fs::write(lists.join("index.json.bad"), b"earlier").unwrap();
+    assert_eq!(open(&dir).status()["queue"], before["queue"]);
+    assert_eq!(fs::read(lists.join("index.json.bad")).unwrap(), b"earlier");
+    assert!(fs::read_dir(lists).unwrap().flatten().any(|e| {
+        let name = e.file_name().to_string_lossy().to_string();
+        name.starts_with("index.json.") && name.ends_with(".bad") && name != "index.json.bad"
+    }));
+}
+
+#[tokio::test]
+async fn failed_index_writes_rollback_create_copy_and_delete() {
+    let dir = fixture();
+    let app = open(&dir);
+    let old = app.status()["collections"].clone();
+    let active = old["active"].as_str().unwrap();
+    let lists = dir.path().join("collections");
+    let index = lists.join("index.json");
+    fs::rename(&index, lists.join("original-index")).unwrap();
+    fs::create_dir(&index).unwrap();
+    let route = format!("/api/collections/{active}");
+    for (verb, path) in [
+        ("POST", "/api/collections".to_owned()), ("POST", format!("{route}/duplicate")),
+        ("DELETE", route),
+    ] {
+        assert!(app.request(verb, &path, json!({"name":"Кино"})).await.is_err());
+        assert_eq!(app.status()["collections"], old);
+        assert!(lists.join(format!("{active}.json")).is_file());
+        assert_eq!(fs::read_dir(&lists).unwrap().count(), 3);
+    }
+}
+
+#[tokio::test]
+async fn ordinary_io_failure_is_not_corruption() {
+    let dir = fixture();
+    let app = open(&dir);
+    let status = app.status();
+    let active = status["collections"]["active"].as_str().unwrap();
+    let path = dir.path().join(format!("collections/{active}.json"));
+    fs::rename(&path, storage::suffixed(&path, ".backup")).unwrap();
+    fs::create_dir(&path).unwrap();
+    assert!(app.request("POST", "/api/queue/import", json!([row(1)])).await.is_err());
+    assert!(path.is_dir());
+    assert!(!storage::suffixed(&path, ".bad").exists());
+    assert_eq!(app.status()["queue"], json!([]));
+}
+
+#[tokio::test]
+async fn concurrent_imports_merge_and_collection_loops_survive_restart() {
+    let dir = fixture();
+    let app = open(&dir);
+    app.configure(json!({"loopMode":"all"})).await.unwrap();
+    let main = app.snapshot().active().to_owned();
+    let a = app.clone();
+    let b = app.clone();
+    let (a, b) = tokio::join!(
+        tokio::spawn(async move { a.request("POST", "/api/queue/import", json!([row(1)])).await }),
+        tokio::spawn(async move { b.request("POST", "/api/queue/import", json!([row(2)])).await })
+    );
+    a.unwrap().unwrap();
+    b.unwrap().unwrap();
+    let queue = app.status()["queue"].clone();
+    assert_eq!(queue.as_array().unwrap().len(), 2);
+    assert_ne!(queue[0]["id"], queue[1]["id"]);
+    let result = call(&app, "POST", "/api/collections", json!({"name":"Кино"})).await;
+    let second = result["active"].as_str().unwrap();
+    app.configure(json!({"loopMode":"one"})).await.unwrap();
+    call(&app, "POST", &format!("/api/collections/{main}/activate"), json!({})).await;
+    assert_eq!(app.config()["loopMode"], "all");
+    assert_eq!(app.status()["queue"], queue);
+    call(&app, "POST", &format!("/api/collections/{second}/activate"), json!({})).await;
+    drop(app);
+    let restored = open(&dir);
+    assert_eq!(restored.config()["loopMode"], "one");
+    assert_eq!(restored.snapshot().active(), second);
+}
+
+#[tokio::test]
+async fn export_import_move_tracks_and_remove_last_collection() {
+    let dir = fixture();
+    let app = open(&dir);
+    let response = call(&app, "POST", "/api/queue/import", json!({"items":[row(1), row(2)]})).await;
+    assert_eq!(response["added"], 2);
+    let first = response["status"]["queue"][0]["id"].as_str().unwrap();
+    assert_ne!(first, "id-1");
+    let after = call(&app, "POST", "/api/queue/move", json!({"id":first, "to":8})).await;
+    assert_eq!(after["queue"][1]["id"], first);
+    let export = call(&app, "GET", "/api/queue/export", Value::Null).await;
+    assert_eq!(export["kind"], "queue");
+    assert_eq!(export["version"], 1);
+    assert!(export["items"][0].get("id").is_none());
+    assert_eq!(export["items"][0]["title"], "Ролик 2");
+    let id = app.snapshot().active().to_owned();
+    let info = call(&app, "POST", &format!("/api/collections/{id}/duplicate"), Value::Null).await;
+    assert_eq!(info["active"], id);
+    assert_eq!(info["collections"][1]["name"], "Основная копия");
+    let other = info["collections"][1]["id"].as_str().unwrap();
+    call(&app, "POST", &format!("/api/collections/{other}/clear"), Value::Null).await;
+    assert_eq!(app.snapshot().queue.len(), 2);
+    call(&app, "DELETE", &format!("/api/collections/{other}"), Value::Null).await;
+    let last = call(&app, "DELETE", &format!("/api/collections/{id}"), Value::Null).await;
+    assert_ne!(last["active"], id);
+    assert_eq!(last["collections"][0]["name"], "Основная");
+    assert!(app.snapshot().queue.is_empty());
+}
+
+#[test]
+fn missing_local_files_can_return_but_directories_and_bad_urls_are_rejected() {
+    let dir = fixture();
+    let file = dir.path().join("Отсутствует.mp4");
+    let raw = json!({"sourceUrl":file,"id":"track","local":true});
+    let missing = queue::normalize(&raw, false).unwrap();
+    assert_eq!(missing["missing"], true);
+    assert_eq!(missing["unavailable"], true);
+    fs::write(file, b"synthetic").unwrap();
+    assert_eq!(queue::normalize(&missing, false).unwrap()["unavailable"], false);
+    assert!(queue::normalize(&json!({"local":true,"sourceUrl":dir.path()}), false).is_none());
+    assert!(queue::normalize(&json!({"sourceUrl":"file:///not-an-http-url"}), true).is_none());
+    assert!(queue::thumb_file(dir.path(), "/thumbs/%2e%2e%2fother.jpg").is_none());
+    assert!(queue::thumb_file(dir.path(), "/thumbs/picture.jpg?v=1").is_some());
+}
+
+#[test]
+fn audio_cover_is_not_a_video_and_track_types_are_preserved() {
+    let data = json!({
+        "format":{"duration":"42.4"},
+        "streams":[
+            {"index":0,"codec_type":"video","codec_name":"mjpeg","disposition":{"attached_pic":1}},
+            {"index":1,"codec_type":"audio","codec_name":"aac","tags":{"LANGUAGE":"RUS"},"disposition":{"default":1}},
+            {"index":2,"codec_type":"subtitle","codec_name":"ass"},
+            {"index":3,"codec_type":"subtitle","codec_name":"hdmv_pgs_subtitle"}
+        ]
+    });
+    let info = media::parse_info(&data);
+    assert_eq!(info["hasVideo"], false);
+    assert_eq!(info["hasAudio"], true);
+    assert_eq!(info["audioTracks"][0]["lang"], "rus");
+    assert_eq!(info["audioTracks"][0]["default"], true);
+    assert_eq!(info["subTracks"][0]["bitmap"], false);
+    assert_eq!(info["subTracks"][1]["bitmap"], true);
+    assert_eq!(info["duration"], 42.4);
+}
+
+#[tokio::test]
+async fn sidecars_are_ranked_and_external_paths_belong_to_the_movie() {
+    let dir = fixture();
+    for name in ["Фильм.en.srt", "Фильм.ru.forced.srt", "Фильм.srt", "Фильм2.srt", "Фильм.mp4"] {
+        fs::write(dir.path().join(name), b"synthetic").unwrap();
+    }
+    let found = media::sidecars(&dir.path().join("Фильм.mp4")).await;
+    assert_eq!(found.len(), 3);
+    assert_eq!(found[0]["name"], "Фильм.ru.forced.srt");
+    assert_eq!(found[1]["name"], "Фильм.srt");
+    let mut item = json!({"local":true, "audioTracks":[{},{}], "subTracks":[{"bitmap":true}]});
+    assert!(media::set_tracks(&mut item, &found, &json!({"audioTrack":2})).is_err());
+    assert!(media::set_tracks(&mut item, &found, &json!({
+        "subtitle":{"kind":"external","path":dir.path().join("Фильм2.srt")}
+    })).is_err());
+    media::set_tracks(&mut item, &found, &json!({
+        "audioTrack":1,"subtitle":{"kind":"embedded","index":0},"subStyle":"large"
+    })).unwrap();
+    assert_eq!(item["subtitle"]["bitmap"], true);
+    assert_eq!(item["audioTrack"], 1);
+    media::set_tracks(&mut item, &found, &json!({"audioTrack":0,"subtitle":null})).unwrap();
+    assert!(item.get("subtitle").is_none());
+    assert!(item.get("audioTrack").is_none());
+}
+
+#[test]
+fn safe_uploads_keep_the_extension_and_reject_other_file_types() {
+    assert_eq!(upload_name(r"..\..\path/тест:1.mp4").unwrap(), "тест_1.mp4");
+    assert!(upload_name("other.exe").is_err());
+    assert!(upload_name("../").is_err());
+    assert!(upload_name(&format!("{}.mkv", "🎞".repeat(500))).unwrap().encode_utf16().count() <= 120);
+}
+
+#[tokio::test]
+async fn truncated_upload_leaves_no_files_or_queue_items() {
+    let dir = fixture();
+    let app = open(&dir);
+    let source = &b"short"[..];
+    assert!(app.upload("sample.mp4", Some(100), source).await.is_err());
+    assert!(app.snapshot().queue.is_empty());
+    assert_eq!(fs::read_dir(dir.path().join("uploads")).unwrap().count(), 0);
+}
+
+#[test]
+fn cache_clear_preserves_playing_file_and_unrelated_paths() {
+    assert_eq!(cache::key("abc"), "ua9993e364706816aba3e2571");
+    let dir = fixture();
+    let old = cache::key("old");
+    let busy = cache::key("busy");
+    for key in [&old, &busy] {
+        let folder = dir.path().join(key);
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("source.mp4"), vec![1u8; 2048]).unwrap();
+        fs::write(folder.join("user.txt"), b"keep").unwrap();
+    }
+    let protected = std::collections::HashSet::from([busy.clone()]);
+    let disk = cache::scan(dir.path().to_owned(), &json!({}), &[], &protected, true);
+    assert!(dir.path().join(&busy).join("source.mp4").is_file());
+    assert!(dir.path().join(&old).join("user.txt").is_file());
+    assert!(!dir.path().join(&old).join("source.mp4").exists());
+    assert_eq!(disk.ready, protected);
+    assert_eq!(disk.size, 2048);
+}
+
+#[test]
+fn resume_requires_same_source_strong_validator_and_complete_expected_range() {
+    let meta = json!({"key":"same","tag":"\"version\"","total":1024});
+    assert_eq!(download::resume_from(&meta, "same", 128), Some((128, 1024, "\"version\"".to_string())));
+    assert!(download::resume_from(&meta, "other", 128).is_none());
+    assert!(download::resume_from(&meta, "same", 1024).is_none());
+    let weak = json!({"key":"same","tag":"W/\"weak\"","total":1024});
+    assert!(download::resume_from(&weak, "same", 128).is_none());
+    assert_eq!(download::archive_entry("some/bin/ffmpeg\n", "ffmpeg").unwrap(), "some/bin/ffmpeg");
+    assert!(download::archive_entry("../ffmpeg\n", "ffmpeg").is_err());
+    assert!(download::archive_entry("a/ffmpeg\nb/ffmpeg\n", "ffmpeg").is_err());
+}
+
+#[test]
+fn spotify_pages_only_extract_public_metadata_and_ignore_unplayable_rows() {
+    let track = "A".repeat(22);
+    let list = "B".repeat(22);
+    let raw = format!("https://open.spotify.com/intl-de/track/{track}spotify:playlist:{list} spotify:track:{track}");
+    assert_eq!(sources::spotify_links(&raw).len(), 2);
+    let entity = json!({"type":"playlist","name":"Synthetic","trackList":[
+        {"uri":format!("spotify:track:{track}"),"title":"Fixture","subtitle":"Test     artist","duration":198840},
+        {"uri":format!("spotify:track:{list}"),"title":"Private","isPlayable":false}
+    ]});
+    let data = json!({"props":{"pageProps":{"state":{"data":{"entity":entity}}}}});
+    let page = format!(r#"<script id="__NEXT_DATA__" type="application/json">{data}</script>"#);
+    let (name, tracks) = sources::spotify_page(&page).unwrap();
+    assert_eq!(name, "Synthetic");
+    assert_eq!(tracks.len(), 1);
+    assert_eq!(tracks[0]["search"], "Test artist - Fixture");
+    assert_eq!(tracks[0]["duration"], 199);
+    assert!(!cache::eligible(&tracks[0]));
+    assert!(sources::spotify_page("<html/>").is_err());
+}
+
+#[test]
+fn voice_tracks_prefer_exact_team_then_translation() {
+    let players = vec![
+        json!({"team":{"id":7},"translation_type":{"id":2},"video":{"quality":[{}]}}),
+        json!({"team":{"id":8},"translation_type":{"id":5},"video":{"quality":[{}]}}),
+        json!({"team":{"id":8},"translation_type":{"id":2},"video":{"quality":[{}]}}),
+    ];
+    assert_eq!(anime::select(&players, "8", "2").unwrap(), &players[2]);
+    assert_eq!(anime::select(&players, "8", "9").unwrap(), &players[1]);
+    assert_eq!(anime::select(&players, "9", "2").unwrap(), &players[0]);
+}
+
+#[test]
+fn extracted_headers_are_limited_to_public_request_metadata() {
+    let media = sources::format_media(&json!({
+        "requested_formats":[
+            {"url":"https://example.invalid/video.mp4", "vcodec":"h264", "acodec":"none",
+                "http_headers":{"Referer":"https://example.invalid/","Cookie":"fixture","User-Agent":"bad\r\nvalue"}},
+            {"url":"https://example.invalid/audio.aac","vcodec":"none","acodec":"aac"}
+        ]
+    }), &row(0)).unwrap();
+    assert_eq!(media["hasVideo"], true);
+    assert_eq!(media["hasAudio"], true);
+    assert_eq!(media["headers"], json!({"Referer":"https://example.invalid/"}));
+}
+
+#[tokio::test]
+#[ignore = "requires FFmpeg and ffprobe on the isolated CI runner"]
+async fn synthetic_media_pipeline() {
+    let dir = fixture();
+    let app = open(&dir);
+    let movie = dir.path().join("Фильм с пробелами.mkv");
+    let sidecar = dir.path().join("Фильм с пробелами.ru.srt");
+    fs::write(&sidecar, "1\n00:00:00,000 --> 00:00:01,000\nПривет\n").unwrap();
+    let mut cmd = app.0.layout.command("ffmpeg").unwrap();
+    cmd.args(["-v", "error", "-f", "lavfi", "-i", "color=c=black:s=160x90:r=10:d=2",
+        "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
+        "-f", "lavfi", "-i", "sine=frequency=880:duration=2", "-i"]).arg(&sidecar)
+        .args(["-map", "0:v", "-map", "1:a", "-map", "2:a", "-map", "3",
+            "-c:v", "mpeg4", "-c:a", "aac", "-c:s", "srt", "-metadata:s:a:1", "language=rus"]).arg(&movie);
+    media::output(&mut cmd, 30, 4096, "FFmpeg fixture failed").await.unwrap();
+    let response = call(&app, "POST", "/api/queue/local", json!({"paths":[movie]})).await;
+    let item = &response["added"][0];
+    assert_eq!(item["unavailable"], false);
+    assert_eq!(item["subtitle"]["path"], json!(sidecar));
+    let id = item["id"].as_str().unwrap();
+    let route = format!("/api/queue/{id}/tracks");
+    let info = call(&app, "GET", &route, Value::Null).await;
+    assert_eq!(info["audio"].as_array().unwrap().len(), 2);
+    assert_eq!(info["audio"][1]["lang"], "rus");
+    assert_eq!(info["subtitles"][0]["bitmap"], false);
+    call(&app, "POST", &route, json!({"audioTrack":1,"subtitle":{"kind":"embedded","index":0},"subStyle":"large"})).await;
+    let media = app.resolve(id).await.unwrap();
+    assert_eq!(media["combinedUrl"], json!(movie));
+    assert_eq!(media["audioTrack"], 1);
+    assert_eq!(media["subtitle"], json!({"kind":"embedded","index":0}));
+    assert_eq!(media["subStyle"], "large");
+    let img = media::thumbnail(&app.0.layout, item, &movie).await.unwrap();
+    assert!(queue::valid_thumb(dir.path(), &img));
+}
