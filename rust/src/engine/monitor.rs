@@ -17,11 +17,14 @@ use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
 use serde_json::{Value, json};
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    io::AsyncWriteExt,
+    process::ChildStdout,
     runtime::Handle,
     sync::broadcast,
     time::{sleep, timeout},
 };
+#[cfg(any(not(windows),test))]
+use tokio::io::{AsyncRead,AsyncReadExt};
 use tokio_util::task::AbortOnDropHandle;
 
 use super::{Event, PreviewUpdate, ffmpeg::{self, Tools}, screen::{self, Visibility}};
@@ -33,6 +36,7 @@ const SIZE: usize = WIDTH as usize * HEIGHT as usize * 4;
 /// Read directly into spare capacity. A zero-fill before every frame is
 /// unnecessary. Limit the reader so a partial read can never eat the first
 /// pixels of the next frame, even when the allocator reserved extra space.
+#[cfg(any(not(windows),test))]
 async fn picture<R:AsyncRead+Unpin>(reader:&mut R, size:usize) -> io::Result<Bytes> {
     let mut frame=Vec::with_capacity(size);
     let mut input=reader.take(size as u64);
@@ -42,6 +46,51 @@ async fn picture<R:AsyncRead+Unpin>(reader:&mut R, size:usize) -> io::Result<Byt
         }
     }
     Ok(Bytes::from(frame))
+}
+
+struct Pictures {
+    #[cfg(not(windows))]
+    input:ChildStdout,
+    #[cfg(windows)]
+    input:Option<std::fs::File>,
+}
+
+impl Pictures {
+    fn new(input:ChildStdout) -> io::Result<Self> {
+        #[cfg(windows)]
+        let input=Some(std::fs::File::from(input.into_owned_handle()?));
+        Ok(Self{input})
+    }
+
+    #[cfg(not(windows))]
+    async fn next(&mut self, size:usize) -> io::Result<Bytes> {
+        picture(&mut self.input,size).await
+    }
+
+    #[cfg(windows)]
+    async fn next(&mut self, size:usize) -> io::Result<Bytes> {
+        // A 1.44 MB frame can require hundreds of reads from an anonymous
+        // Windows pipe. Dispatch a single blocking task per complete picture.
+        // Dropping the owner kills the child, waking a pending read at EOF.
+        let mut input=self.input.take().ok_or_else(||io::Error::from(io::ErrorKind::BrokenPipe))?;
+        let (input,frame)=tokio::task::spawn_blocking(move || {
+            let frame=read_picture(&mut input,size);
+            (input,frame)
+        }).await.map_err(io::Error::other)?;
+        self.input=Some(input);
+        frame
+    }
+}
+
+#[cfg(any(windows,test))]
+fn read_picture(reader:&mut impl io::Read,size:usize) -> io::Result<Bytes> {
+    use std::io::Read;
+    let mut buffer=Vec::with_capacity(size);
+    match reader.take(size as u64).read_to_end(&mut buffer) {
+        Ok(n) if n==size=>Ok(Bytes::from(buffer)),
+        Err(e) if e.kind()!=io::ErrorKind::BrokenPipe=>Err(e),
+        _=>Err(io::ErrorKind::UnexpectedEof.into()),
+    }
 }
 
 #[derive(Clone)]
@@ -409,10 +458,10 @@ impl Decoder {
             let (mut child, _guards) = screen::preview_stream(&self.tools,settings).await?;
             #[cfg(test)]
             self.update(|p| { p.source_pid = child.id(); false });
-            let mut pipe = child.stdout.take().context("Нет входа предпросмотра.")?;
+            let mut pipe = Pictures::new(child.stdout.take().context("Нет входа предпросмотра.")?)?;
             let receive = async {
                 loop {
-                    let pixels=timeout(Duration::from_secs(5),picture(&mut pipe,(W*H*4) as usize)).await??;
+                    let pixels=timeout(Duration::from_secs(5),pipe.next((W*H*4) as usize)).await??;
                     self.update(|p| {
                         let changed = !p.ready;
                         p.image = Some((W,H,pixels));
@@ -536,7 +585,7 @@ impl Decoder {
         }
         let mut child = command.spawn()?;
         let stdin = child.stdin.take();
-        let stdout = child.stdout.take();
+        let stdout = child.stdout.take().map(Pictures::new).transpose()?;
         let stderr = child.stderr.take();
         let feed = async {
             if let (Some(mut input), Some(mut stdin)) = (input, stdin) {
@@ -567,7 +616,7 @@ impl Decoder {
             if let Some(mut out) = stdout {
                 let mut first = true;
                 loop {
-                    let result = timeout(Duration::from_secs(8),picture(&mut out,SIZE)).await?;
+                    let result = timeout(Duration::from_secs(8),out.next(SIZE)).await?;
                     match result {
                         Ok(frame) => self.present(Some(frame)),
                         Err(e) if !first && e.kind() == std::io::ErrorKind::UnexpectedEof => break,
@@ -648,5 +697,13 @@ mod tests {
             assert_eq!(picture(&mut input,8).await.unwrap_err().kind(),io::ErrorKind::UnexpectedEof);
         };
         tokio::join!(write,read);
+    }
+
+    #[test]
+    fn synchronous_reader_never_crosses_a_picture_boundary() {
+        let mut input=&b"abcdefghij"[..];
+        assert_eq!(&read_picture(&mut input,4).unwrap()[..],b"abcd");
+        assert_eq!(&read_picture(&mut input,4).unwrap()[..],b"efgh");
+        assert_eq!(read_picture(&mut input,4).unwrap_err().kind(),io::ErrorKind::UnexpectedEof);
     }
 }

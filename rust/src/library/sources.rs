@@ -11,7 +11,7 @@ use percent_encoding::percent_decode_str;
 use regex::Regex;
 use reqwest::{Client, RequestBuilder};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::Path;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -20,10 +20,53 @@ use url::Url;
 const ASK_OVER: usize = 10;
 const PAGE_LIMIT: usize = 8 * 1024 * 1024;
 
-pub(super) struct Pending {
+struct PendingList {
     url: String,
     at: Instant,
     items: Vec<Value>,
+}
+
+/// A phone and the desktop may each be waiting for confirmation. Retain
+/// their independent choices for ten minutes, with a bounded memory cost.
+#[derive(Default)]
+pub(super) struct Pending(VecDeque<PendingList>);
+
+impl Pending {
+    fn take(&mut self, url: &str) -> Option<Vec<Value>> {
+        self.0.retain(|p| p.at.elapsed() < Duration::from_secs(600));
+        let index = self.0.iter().position(|p| p.url == url)?;
+        self.0.remove(index).map(|p| p.items)
+    }
+
+    fn remember(&mut self, url: &str, items: Vec<Value>) {
+        self.take(url);
+        while !self.0.is_empty() && (self.0.len() >= 4
+            || self.0.iter().map(|p| p.items.len()).sum::<usize>() + items.len() > MAX_ITEMS * 2)
+        {
+            self.0.pop_front();
+        }
+        self.0.push_back(PendingList { url: url.to_owned(), at: Instant::now(), items });
+    }
+}
+
+fn video_id(url: &Url) -> Option<String> {
+    let query = url.query_pairs().find(|(k, v)| k == "v" && super::queue::safe_id(v));
+    if let Some((_, id)) = query { return Some(id.into_owned()); }
+    let mut path = url.path_segments()?;
+    let id = match url.host_str()? {
+        "youtu.be" => path.next()?,
+        host if host == "youtube.com" || host.ends_with(".youtube.com") => {
+            if !matches!(path.next()?, "shorts" | "embed" | "live") { return None; }
+            path.next()?
+        }
+        _ => return None,
+    };
+    super::queue::safe_id(id).then(|| id.to_owned())
+}
+
+fn single_row(items: Vec<Value>, target: &str) -> Option<Value> {
+    items.into_iter().find(|row| row["sourceUrl"].as_str().and_then(web_url)
+        .and_then(|url| video_id(&url)).as_deref() == Some(target))
 }
 
 pub(super) enum Addition {
@@ -167,7 +210,9 @@ async fn extractor(layout: &Layout, args: &[&str], url: &str) -> Result<Value> {
 
 pub(super) fn playlist(flat: &Value, url: &Url) -> Result<Vec<Value>> {
     let mut candidates = flat["entries"].as_array().into_iter().flatten().filter(|e| e.is_object()).collect::<Vec<_>>();
-    let list = flat["entries"].is_array();
+    let list = flat["entries"].is_array()
+        && !(candidates.is_empty() && flat["_type"] != "playlist"
+            && (flat["url"].as_str().and_then(web_url).is_some() || flat["formats"].is_array()));
     if !list { candidates.push(flat); }
     ensure!(candidates.len() <= MAX_ITEMS, "За один раз можно добавить до {MAX_ITEMS} видео.");
     let youtube = url.host_str().is_some_and(|host| host == "youtu.be" || host == "youtube.com" || host.ends_with(".youtube.com"));
@@ -199,15 +244,17 @@ pub(super) fn playlist(flat: &Value, url: &Url) -> Result<Vec<Value>> {
     Ok(rows)
 }
 
-pub(super) async fn add(layout: &Layout, client: &Client, body: &Value, pending: &Mutex<Option<Pending>>) -> Result<Addition> {
+pub(super) async fn add(layout: &Layout, client: &Client, body: &Value, pending: &Mutex<Pending>) -> Result<Addition> {
     let raw = body["url"].as_str().unwrap_or_default().trim();
     let confirmation = body["confirm"].as_str();
-    if confirmation == Some("all") {
-        let mut guard = pending.lock().unwrap();
-        if guard.as_ref().is_some_and(|p| p.url == raw && p.at.elapsed() < Duration::from_secs(600))
-            && let Some(saved) = guard.take()
-        {
-            return Ok(Addition::Items(saved.items));
+    let target = if confirmation == Some("single") {
+        Some(web_url(raw).and_then(|url| video_id(&url)).context("В ссылке не указан отдельный ролик.")?)
+    } else { None };
+    let saved = pending.lock().unwrap().take(raw);
+    if let Some(items) = saved {
+        if confirmation == Some("all") { return Ok(Addition::Items(items)); }
+        if let Some(id) = &target && let Some(row) = single_row(items, id) {
+            return Ok(Addition::Items(vec![row]));
         }
     }
     let links = spotify_links(raw);
@@ -233,7 +280,7 @@ pub(super) async fn add(layout: &Layout, client: &Client, body: &Value, pending:
             if !live { media::update_info(&mut item, &info); }
             return Ok(Addition::Items(vec![item]));
         }
-        let single = url.query_pairs().any(|(key, value)| key == "v" && !value.is_empty());
+        let single = video_id(&url).is_some();
         let mut args = vec!["--flat-playlist"];
         if single && confirmation == Some("single") {
             args.push("--no-playlist");
@@ -252,9 +299,15 @@ pub(super) async fn add(layout: &Layout, client: &Client, body: &Value, pending:
         let (title, items) = spotify(client, links).await?;
         (title, items, false)
     };
-    if items.len() > ASK_OVER && !matches!(confirmation, Some("all" | "single")) {
-        let ask = json!({"title": title, "count": items.len(), "single": single});
-        *pending.lock().unwrap() = Some(Pending { url: raw.to_owned(), at: Instant::now(), items });
+    if let Some(id) = target {
+        // Some extractors ignore --no-playlist. Never append an entire
+        // playlist, or an arbitrary first entry, after "only this video".
+        let row = single_row(items, &id).context("Указанный ролик не найден в списке.")?;
+        return Ok(Addition::Items(vec![row]));
+    }
+    if items.len() > ASK_OVER && confirmation != Some("all") {
+        let ask = json!({"title": truncate(&title, 200), "count": items.len(), "single": single});
+        pending.lock().unwrap().remember(raw, items);
         return Ok(Addition::Ask(ask));
     }
     Ok(Addition::Items(items))
@@ -405,4 +458,54 @@ pub(super) async fn resolve(layout: &Layout, client: &Client, item: &Value, conf
     let pref = format!("bestvideo[vcodec^=avc1]{filter}+bestaudio[acodec^=mp4a]/bestvideo[vcodec^=avc1]{filter}+bestaudio/bestvideo{filter}+bestaudio/bestvideo[vcodec^=avc1][height<={h}]+bestaudio/bestvideo[height<={h}]+bestaudio/best[height<={h}]/best");
     let data = extractor(layout, &["--no-playlist", "-f", &pref], &source).await?;
     format_media(&data, item)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn independent_confirmations_reuse_the_right_selection_without_a_network_request() {
+        let first = "https://www.youtube.com/watch?list=fixture&v=second";
+        let other = "https://example.invalid/list";
+        let rows = playlist(&json!({"entries":[{"id":"first"},{"id":"second"},{"id":"third"}]}), &Url::parse(first).unwrap()).unwrap();
+        let pending = Mutex::new(Pending::default());
+        {
+            let mut queue = pending.lock().unwrap();
+            queue.remember(first, rows);
+            queue.remember(other, vec![json!({"title":"Unrelated"})]);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(dir.path().into(), dir.path().join("tools")).unwrap();
+        let client = Client::new();
+        let pick = json!({"url":first,"confirm":"single"});
+        let Addition::Items(rows) = add(&layout, &client, &pick, &pending).await.unwrap() else { panic!() };
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["sourceUrl"], "https://www.youtube.com/watch?v=second");
+        let all = json!({"url":other,"confirm":"all"});
+        let Addition::Items(rows) = add(&layout, &client, &all, &pending).await.unwrap() else { panic!() };
+        assert_eq!(rows, vec![json!({"title":"Unrelated"})]);
+        assert!(pending.lock().unwrap().0.is_empty());
+    }
+
+    #[test]
+    fn playlist_selection_handles_empty_metadata_stale_confirmations_and_large_lists() {
+        let url = Url::parse("https://youtu.be/second?list=fixture").unwrap();
+        assert_eq!(video_id(&url).as_deref(), Some("second"));
+        let result = playlist(&json!({"entries":[],"url":"https://example.invalid/transient"}), &url).unwrap();
+        assert!(single_row(result.clone(), "absent").is_none());
+        assert_eq!(single_row(result, "second").unwrap()["sourceUrl"], url.as_str());
+        assert!(playlist(&json!({"_type":"playlist","entries":[],"url":"https://example.invalid/list"}), &url).is_err());
+        let mut pending = Pending::default();
+        for n in 0..6 { pending.remember(&n.to_string(), vec![json!(n)]); }
+        assert_eq!(pending.0.len(), 4);
+        assert!(pending.take("0").is_none());
+        pending.0[0].at -= Duration::from_secs(620);
+        assert!(pending.take("2").is_none());
+        for n in 0..3 {
+            pending.remember(&format!("list-{n}"), vec![Value::Null; MAX_ITEMS]);
+        }
+        assert_eq!(pending.0.len(), 2);
+        assert!(pending.take("list-0").is_none());
+    }
 }

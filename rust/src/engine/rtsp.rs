@@ -359,6 +359,7 @@ async fn publish(endpoint: &Endpoint, input: &mut Receiver<Bytes>, state: &State
     let mut sampled_units = 0_u32;
     let mut sampled_pts = origin;
     let mut units_per_second = 80.;
+    let mut batch=0;
     loop {
         let f = match next.take() {
             Some(frame) => frame,
@@ -384,7 +385,7 @@ async fn publish(endpoint: &Endpoint, input: &mut Receiver<Bytes>, state: &State
         };
         let track = if f.video { &mut video } else { &mut audio };
         let time = track.timestamp(f.pts);
-        out.clear();
+        if batch==0 {out.clear();}
         if f.video { track.picture(&mut out, time, f.as_ref()); }
         else { track.audio(&mut out, time, f.as_ref())?; }
         last_pts = transport::unwrap(f.pts, last_pts);
@@ -393,6 +394,12 @@ async fn publish(endpoint: &Endpoint, input: &mut Receiver<Bytes>, state: &State
         // Both sender reports use one origin; network jitter must not become
         // permanent AV skew in the viewer.
         track.sender_report(&mut out, time, wall, last_pts-origin);
+        // Standby publishes a short burst of pictures and silent AAC on
+        // each wake. Coalesce only already queued units. Never start a
+        // timer or wait for a future picture just to fill a TCP write.
+        batch+=1;
+        if batch<6 && out.len()<48*1024 && (1..=6).contains(&input.len()) { continue; }
+        batch=0;
         // A fully blocked socket cannot reach the periodic backlog sample.
         // Record the stall while the original write is still pending. Pin
         // that future so a partially written RTP packet is never duplicated.

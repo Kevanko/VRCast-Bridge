@@ -103,7 +103,7 @@ pub(super) async fn check(opts: &Options, status: &Value) -> Result<Value> {
             "Нажмите «Показать в VRChat» и дождитесь статуса «Готово».", false));
         false
     } else {
-        match media::video(&opts.client, hls).await {
+        match media::video(&opts.client, hls, opts.latest_segment()).await {
             Ok(_) => {
                 checks.push(item("reachable", true, "Плейлист и видеосегмент отдаются.", "", false));
                 true

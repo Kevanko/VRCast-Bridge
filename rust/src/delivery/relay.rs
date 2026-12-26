@@ -13,7 +13,7 @@ use reqwest::Client;
 use serde_json::json;
 use std::{
     io, path::Path,
-    sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst}},
+    sync::{Arc, Mutex, atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst}},
 };
 use tokio::{
     net::TcpListener,
@@ -25,6 +25,8 @@ struct Relay {
     origin: String,
     upstream: Client,
     interrupted: AtomicBool,
+    stale: AtomicBool,
+    cached: Mutex<Option<Bytes>>,
     segments: AtomicUsize,
     dropped: AtomicUsize,
     overlap: Barrier,
@@ -43,11 +45,18 @@ async fn forward(State(relay): State<Arc<Relay>>, uri: Uri, headers: HeaderMap) 
     let index = if segment { relay.segments.fetch_add(1, SeqCst) } else { 0 };
     if segment && index < 2 { relay.overlap.wait().await; }
     sleep(ms([35, 75, 110][index % 3])).await;
+    if path == "/stream/live.m3u8" && relay.stale.load(SeqCst)
+        && let Some(data) = relay.cached.lock().unwrap().clone() {
+        return Response::builder().status(200).body(Body::from(data)).unwrap();
+    }
     let upstream = relay.upstream.get(format!("{}{path}", relay.origin))
         .header(header::USER_AGENT, headers[header::USER_AGENT].clone())
         .send().await.unwrap();
     let status = upstream.status();
     let bytes = upstream.bytes().await.unwrap();
+    if path == "/stream/live.m3u8" && status.is_success() {
+        *relay.cached.lock().unwrap() = Some(bytes.clone());
+    }
     let len = bytes.len();
     let body = if segment && status.is_success() && relay.interrupted.load(SeqCst) {
         relay.dropped.fetch_add(1, SeqCst);
@@ -100,6 +109,7 @@ async fn exercise(service: &Service, file: &Path) -> Result<()> {
     let relay = Arc::new(Relay {
         origin: format!("http://127.0.0.1:{}", service.origin_port()),
         upstream: client("relay")?, interrupted: AtomicBool::new(false),
+        stale: AtomicBool::new(false), cached: Mutex::new(None),
         segments: AtomicUsize::new(0), dropped: AtomicUsize::new(0), overlap: Barrier::new(2),
     });
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -134,6 +144,7 @@ async fn exercise(service: &Service, file: &Path) -> Result<()> {
     let (a, b) = tokio::try_join!(latest(&viewers[0], &url), latest(&viewers[1], &url))?;
     ensure!(a.abs_diff(b) <= 1, "initial viewer positions diverged");
     let first = a.min(b);
+    pool.opts.latest.send_replace((first,0));
     let started = Instant::now();
     let mut bytes = pair(&viewers, &url, first).await?;
     ensure!(started.elapsed() >= ms(70), "relay latency was skipped");
@@ -164,8 +175,36 @@ async fn exercise(service: &Service, file: &Path) -> Result<()> {
     let after = engine.status();
     ensure!(after["currentId"] == "synthetic" && after["running"] == true
         && after["playback"]["revision"] == state["playback"]["revision"]);
-    println!("RELAY viewers=2 delay_ms=35..110 dropped=4 recovered_ms={} identical_segments={} bytes_per_viewer={} edge_delta_segments={} unchanged_url=true",
-        recovery.elapsed().as_millis(), a.min(b) - first + 1, bytes, a.abs_diff(b));
+    let recovered_ms = recovery.elapsed().as_millis();
+
+    // A cached manifest can keep returning 200 and a valid TS even when the
+    // audience is falling behind. Check the actual moving publisher position,
+    // without examining any host clock or issuing an extra production fetch.
+    relay.stale.store(true, SeqCst);
+    let frozen = latest(&viewers[0],&url).await?;
+    let origin = timeout(secs(9), async {
+        loop {
+            let current = latest(&viewers[0],&relay.origin).await?;
+            if current.saturating_sub(frozen) >= 4 { break Ok::<_,anyhow::Error>(current); }
+            sleep(ms(150)).await;
+        }
+    }).await.context("waiting for the live edge to overtake a cached manifest")??;
+    pool.opts.latest.send_replace((origin,0));
+    ensure!(pair(&viewers,&url,frozen).await? > 0);
+    ensure!(media::ping(&pool.opts.client,&url,None).await.is_ok());
+    let count = relay.segments.load(SeqCst);
+    pull(&mut pool,&mut rx).await;
+    pull(&mut pool,&mut rx).await;
+    ensure!(pool.status.serves == Some(false) && pool.status.error.contains("плейлист"));
+    ensure!(relay.segments.load(SeqCst) == count, "wasted bandwidth fetching a known stale segment");
+    relay.stale.store(false, SeqCst);
+    pull(&mut pool,&mut rx).await;
+    ensure!(pool.status.serves == Some(true) && pool.active_epoch == epoch && pool.status.base == url);
+    let (fresh_a,fresh_b) = tokio::try_join!(latest(&viewers[0],&url), latest(&viewers[1],&url))?;
+    ensure!(fresh_a.min(fresh_b) >= origin && fresh_a.abs_diff(fresh_b) <= 1);
+    ensure!(pair(&viewers,&url,fresh_a.min(fresh_b)).await? > 0);
+    println!("RELAY viewers=2 delay_ms=35..110 dropped=4 recovered_ms={recovered_ms} identical_segments={} bytes_per_viewer={} edge_delta_segments={} unchanged_url=true cached_lag={} stale_ts_fetches=0",
+        a.min(b) - first + 1, bytes, a.abs_diff(b), origin-frozen);
     Ok(())
 }
 

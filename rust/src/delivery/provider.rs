@@ -57,7 +57,13 @@ pub(super) struct Session {
 
 impl Session {
     pub async fn wait(&mut self) { let _ = self.child.wait().await; }
-    pub async fn stop(&mut self) { let _ = self.child.kill().await; }
+    pub async fn stop(&mut self) {
+        let _ = self.child.kill().await;
+        if self.child.id().is_some() { let _ = timeout(Duration::from_secs(2), self.child.wait()).await; }
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub fn reaped(&mut self) -> bool { self.child.try_wait().is_ok_and(|s| s.is_some()) }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -200,7 +206,6 @@ pub(super) async fn launch(opts: &Options, provider: Provider, bind: Route, quic
     Ok(Session { child, base, metrics_port, _streams: streams, _bridge: bridge })
 }
 
-#[cfg(all(test, target_os = "linux"))]
 pub(super) fn transport_category(error: &reqwest::Error) -> &'static str {
     // Never return the error text. Both the top-level error and its causes
     // can include the complete public URL, network addresses or headers.
@@ -213,6 +218,9 @@ pub(super) fn transport_category(error: &reqwest::Error) -> &'static str {
         if ["certificate", "tls", "handshake", "invalid peer"]
             .iter().any(|needle| detail.contains(needle)) { return "tls"; }
         if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            // Winsock resolver errors are localized, including their messages.
+            #[cfg(windows)]
+            if matches!(io.raw_os_error(), Some(11001..=11004)) { return "dns"; }
             use std::io::ErrorKind;
             match io.kind() {
                 ErrorKind::ConnectionRefused => return "refused",
@@ -227,21 +235,40 @@ pub(super) fn transport_category(error: &reqwest::Error) -> &'static str {
     if error.is_connect() { "connect" } else if error.is_body() { "body" } else { "transport" }
 }
 
-pub(super) async fn verify(opts: &Options, session: &mut Session) -> Result<(), Error> {
+#[derive(Default)]
+struct PendingName(u8);
+
+impl PendingName {
+    fn observed(&mut self, local_ready: bool, dns: bool) {
+        self.0 = if local_ready && dns { self.0.saturating_add(1) } else { 0 };
+    }
+
+    fn extra(&self) -> Duration {
+        if self.0 >= 2 { Duration::from_secs(50) } else { Duration::ZERO }
+    }
+}
+
+pub(super) async fn verify(opts: &Options, session: &mut Session, mut waiting: impl FnMut()) -> Result<(), Error> {
     let standard = tokio::time::Instant::now() + Duration::from_secs(40);
+    let mut name = PendingName::default();
+    let mut notified = false;
     #[cfg(all(test, target_os = "linux"))]
-    let (mut attempt, mut consecutive_dns) = (0u8, 0u8);
+    let mut attempt = 0u8;
     loop {
-        let (until, message) = (standard, "Ссылка не открылась за 40 с");
-        // The optional hosted marker guest can retain a negative DNS answer
-        // for longer than the ordinary link deadline. Only a confirmed public
-        // lookup failure with an independently healthy connector qualifies.
-        // Normal apps, offline tests and any other failure keep the same cap.
-        #[cfg(all(test, target_os = "linux"))]
-        let (until, message) = if opts.marker_stop.is_some() && consecutive_dns >= 2 {
-            (standard + Duration::from_secs(35), "Публичное имя не стало доступно за 75 с")
-        } else { (until, message) };
-        #[cfg(all(test, target_os = "linux"))]
+        // A newly allocated hostname may return a cached negative answer
+        // for a minute. Keep this single registered process alive only if
+        // the local connector is ready AND the system resolver is waiting.
+        let until = standard + name.extra();
+        let now = tokio::time::Instant::now();
+        if now >= standard && now < until && !notified {
+            notified = true;
+            waiting();
+            #[cfg(all(test, target_os = "linux"))]
+            if opts.marker_stop.is_some() { println!("CF-PING dns_grace_seconds=50"); }
+        }
+        let message = if notified { "Публичное имя туннеля не открылось вовремя" }
+            else { "Ссылка не открылась за 40 с" };
+        if now >= until { return Err(Error {message, retry:true, startup:false}); }
         let (mut ready, mut dns) = (false, false);
         #[cfg(all(test, target_os = "linux"))]
         { attempt += 1; }
@@ -249,19 +276,18 @@ pub(super) async fn verify(opts: &Options, session: &mut Session) -> Result<(), 
             _ = session.child.wait() => return Err(Error {
                 message:"Процесс туннеля отключился во время проверки", retry:true, startup:false }),
             _ = tokio::time::sleep_until(until) => return Err(Error { message, retry:true, startup:false }),
-            result = media::check_ping(&opts.client, &session.base, session.metrics_port, true, |_step, _result| {
-                #[cfg(all(test, target_os = "linux"))]
-                if opts.marker_stop.is_some() {
-                    match _result {
-                        Ok(status) => {
-                            if _step == "ready" { ready = status == 200; }
-                            println!("CF-PING attempt={attempt} step={_step} http={status}");
-                        }
-                        Err(error) => {
-                            let category = transport_category(error);
-                            dns = _step == "public" && category == "dns";
-                            println!("CF-PING attempt={attempt} step={_step} failure={category}");
-                        }
+            result = media::check_ping(&opts.client, &session.base, session.metrics_port, true, |step, result| {
+                match result {
+                    Ok(status) => {
+                        if step == "ready" { ready = status == 200; }
+                        #[cfg(all(test, target_os = "linux"))]
+                        if opts.marker_stop.is_some() { println!("CF-PING attempt={attempt} step={step} http={status}"); }
+                    }
+                    Err(error) => {
+                        let category = transport_category(error);
+                        dns = step == "public" && category == "dns";
+                        #[cfg(all(test, target_os = "linux"))]
+                        if opts.marker_stop.is_some() { println!("CF-PING attempt={attempt} step={step} failure={category}"); }
                     }
                 }
             }) => {
@@ -273,20 +299,34 @@ pub(super) async fn verify(opts: &Options, session: &mut Session) -> Result<(), 
                 }
             }
         }
-        #[cfg(all(test, target_os = "linux"))]
-        {
-            consecutive_dns = if ready && dns { consecutive_dns.saturating_add(1) } else { 0 };
-            if consecutive_dns == 2 { println!("CF-PING dns_grace_seconds=35"); }
-        }
+        name.observed(ready, dns);
         let now = tokio::time::Instant::now();
         let interval = if now >= standard { 4 } else { 2 };
-        sleep(Duration::from_secs(interval).min(until.saturating_duration_since(now))).await;
+        let wake = if notified { standard + name.extra() } else { standard };
+        sleep(Duration::from_secs(interval).min(wake.saturating_duration_since(now))).await;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_registered_healthy_connector_waits_for_late_dns() {
+        let mut name = PendingName::default();
+        for _ in 0..5 { name.observed(false, true); }
+        assert_eq!(name.extra(),Duration::ZERO);
+        name.observed(true, true);
+        assert_eq!(name.extra(),Duration::ZERO);
+        name.observed(true, true);
+        assert_eq!(name.extra(),Duration::from_secs(50));
+        name.observed(true, false);
+        assert_eq!(name.extra(),Duration::ZERO);
+        for _ in 0..300 { name.observed(true, true); }
+        assert_eq!(name.extra(),Duration::from_secs(50));
+        name.observed(false, true);
+        assert_eq!(name.extra(),Duration::ZERO);
+    }
 
     #[tokio::test]
     async fn cloudflare_requires_service_domain_and_registration_not_just_any_url() {

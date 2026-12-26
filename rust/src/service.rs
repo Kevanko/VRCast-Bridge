@@ -3,6 +3,7 @@
 use crate::{
     delivery::Delivery,
     engine::{Engine,Event},
+    journal::{Filter,Journal,Observer},
     library::{self,Library},
     model::string,
 };
@@ -10,7 +11,6 @@ use anyhow::{Context,Result,bail,ensure};
 use axum::{Router,body::Body,extract::Request,http::{Method,header},middleware::{self,Next},response::Response};
 use serde_json::{Value,json};
 use std::{
-    collections::VecDeque,
     net::{Ipv4Addr,SocketAddr},path::{Path,PathBuf},
     sync::{Arc,Mutex as StdMutex,atomic::{AtomicBool,AtomicU64,AtomicU16,Ordering}},time::Duration,
 };
@@ -36,7 +36,7 @@ struct Inner{
     generation:AtomicU64,
     prefetch:StdMutex<Option<JoinHandle<()>>>,
     playlist:StdMutex<Option<(u64,String)>>,
-    logs:StdMutex<VecDeque<String>>,
+    logs:Journal,
     downloading:StdMutex<Value>,
     local_server:Mutex<Option<Listener>>,
     phone:crate::phone::Phone,
@@ -155,12 +155,13 @@ impl Service{
         let settings=effective(&saved,delivery.engine_overrides(),port);
         let engine=Engine::new(data.clone(),tools.clone(),settings.clone())?;
         let phone=crate::phone::Phone::new(library.clone(),port);
+        let logs=Journal::new(data.clone());
         let app=Self(Arc::new(Inner{
             library,engine,delivery,data,tools:tools.clone(),port:AtomicU16::new(port),public_port,
             events:broadcast::channel(16).0,shutdown:CancellationToken::new(),
             settings:Mutex::new(Settings{saved,engine:settings,measurement_error:None}),
             transport:Mutex::new(()),updating:AtomicBool::new(false),generation:AtomicU64::new(0),
-            prefetch:StdMutex::new(None),playlist:StdMutex::new(None),logs:StdMutex::new(VecDeque::with_capacity(150)),
+            prefetch:StdMutex::new(None),playlist:StdMutex::new(None),logs,
             downloading:StdMutex::new(json!({})),local_server:Mutex::new(None),
             phone,configuration:Mutex::new(()),
         }));
@@ -169,7 +170,8 @@ impl Service{
         // cancellation token is a child of this service's lifetime.
         *app.0.local_server.lock().await=Some(Listener::start(local,app.local_routes(lan_enabled(&app.library().config())),&app.0.shutdown)?);
         app.connect();
-        app.note("Программа запущена");
+        app.0.logs.info("программа","SESSION_START","Программа запущена");
+        app.0.logs.debug("сервер","LISTEN","Служба управления готова");
         if !offline() && std::env::var("VRCAST_NO_TOOL_DOWNLOAD").as_deref()!=Ok("1"){
             let state=app.0.library.status_summary();
             if ["ffmpeg","ffprobe","mediamtx","ytdlp","cloudflared"].iter().any(|k|state["tools"][*k]!=true){
@@ -201,11 +203,15 @@ impl Service{
     pub fn subscribe(&self)->broadcast::Receiver<()>{self.0.events.subscribe()}
     pub fn changed(&self){let _=self.0.events.send(());}
     pub async fn capture_preview(&self)->Result<Vec<u8>>{self.engine().capture_preview().await}
-    pub fn note(&self,message:&str){
-        let now=chrono::Local::now();
-        let mut logs=self.0.logs.lock().unwrap();
-        if logs.len()==150{logs.pop_front();}
-        logs.push_back(format!("[{}] {message}",now.format("%H:%M:%S")));
+    pub fn log_view(&self,filter:Filter,english:bool)->Value{
+        self.0.logs.snapshot(filter,english,300)
+    }
+
+    pub async fn save_report(&self,english:bool)->Result<String>{
+        let text=self.0.logs.report(&self.summary(),self.library().queue().len(),english);
+        let result=self.0.logs.save_report(self.data_dir(),text).await?;
+        self.changed();
+        Ok(result)
     }
 
     fn local_routes(&self,lan:bool)->Router{
@@ -251,7 +257,7 @@ impl Service{
                     progress.changed();
                 })=>{
                     let report=if result.is_err(){
-                        v.note("Не удалось установить часть компонентов");
+                        v.0.logs.warn("программа","TOOLS_MISSING","Не удалось установить часть компонентов","");
                         json!({"tools":{"state":"error","label":"Проверьте доступ к источнику загрузки"}})
                     }else{json!({})};
                     *v.0.downloading.lock().unwrap()=report;
@@ -276,7 +282,10 @@ impl Service{
         let mut library=self.library().subscribe();
         let app=self.clone();
         tokio::spawn(async move{
-            let mut queue=app.library().queue();
+            let mut revision=app.library().playlist_revision();
+            let mut observer=Observer::default();
+            observer.library(&app.0.logs,&app.library().status_summary());
+            observer.delivery(&app.0.logs,&app.0.delivery.status());
             app.0.delivery.on_engine_status(app.engine().status());
             loop{
                 tokio::select!{
@@ -284,13 +293,14 @@ impl Service{
                     _=app.0.shutdown.cancelled()=>break,
                     msg=engine.recv()=>{
                         let state=app.engine().status();
+                        observer.engine(&app.0.logs,&state);
                         app.0.delivery.on_engine_status(state.clone());
                         let active=state["currentId"].as_str().filter(|s|!s.is_empty());
                         app.library().set_broadcast_active(state["running"]==true);
                         app.library().set_playing(active.map(str::to_owned));
                         match msg{
                             Ok(Event::Advanced(id)) if active==Some(id.as_str())=>{
-                                app.note("Следующий ролик в эфире");
+                                app.0.logs.info("источник","SRC_PLAY","Следующий ролик в эфире");
                                 let mut intent=app.0.playlist.lock().unwrap();
                                 if let Some((_,previous))=intent.as_mut(){previous.clone_from(&id);}
                                 drop(intent);
@@ -299,20 +309,22 @@ impl Service{
                             Ok(Event::Ended(id))=>{
                                 if active.is_none(){app.resolve_successor(&id,true);}
                             }
-                            Ok(Event::Failed(_, _))=>app.note("Ошибка источника эфира"),
+                            Ok(Event::Failed(_, _))=>app.0.logs.warn("источник","SRC_ERROR","Ошибка источника эфира",""),
                             Err(broadcast::error::RecvError::Closed)=>break,
                             _=>{}
                         }
                     }
                     msg=delivery.recv()=>{
                         if matches!(msg,Err(broadcast::error::RecvError::Closed)){break;}
-                        if app.sync(false).await.is_err(){app.note("Не удалось применить настройки канала");}
+                        observer.delivery(&app.0.logs,&app.0.delivery.status());
+                        if app.sync(false).await.is_err(){app.0.logs.warn("канал","DLV_FAILED","Не удалось применить настройки канала","");}
                     }
                     msg=library.recv()=>{
                         if matches!(msg,Err(broadcast::error::RecvError::Closed)){break;}
-                        let updated=app.library().queue();
-                        if !Arc::ptr_eq(&queue,&updated){
-                            queue=updated;
+                        let updated=app.library().playlist_revision();
+                        observer.library(&app.0.logs,&app.library().status_summary());
+                        if revision!=updated{
+                            revision=updated;
                             let state=app.engine().status();
                             if let Some(id)=state["currentId"].as_str().filter(|id|!id.is_empty()){
                                 app.schedule_next(id);
@@ -350,19 +362,19 @@ impl Service{
             let (id,media)=match app.library().resolve_next(&current).await{
                 Ok(Some(next))=>next,
                 Ok(None)=>return,
-                Err(_)=>{app.note("Не удалось подготовить следующий ролик");return;}
+                Err(_)=>{app.0.logs.warn("источник","SRC_PREPARE","Не удалось подготовить следующий ролик","");return;}
             };
             let _lock=app.0.transport.lock().await;
             if token!=app.0.generation.load(Ordering::Acquire) || app.may_start().is_err(){return;}
             let state=app.engine().status();
             if ended && state["running"]!=true{
                 if app.engine().play(id.clone(),media,0.).await.is_err(){
-                    app.note("Следующий ролик не запустился");
+                    app.0.logs.warn("источник","SRC_FAILED","Следующий ролик не запустился","");
                     return;
                 }
                 *app.0.playlist.lock().unwrap()=Some((token,id.clone()));
                 app.library().set_playing(Some(id.clone()));
-                app.note("Следующий ролик в эфире");
+                app.0.logs.info("источник","SRC_PLAY","Следующий ролик в эфире");
                 app.schedule_next(&id);
             }else if !ended && state["currentId"]==current{
                 let ready=media["cached"]==true;
@@ -423,7 +435,7 @@ impl Service{
                 Ok(_)=>settings.measurement_error=None,
                 Err(_)=>{
                     settings.measurement_error=Some(std::time::Instant::now());
-                    self.note("Не удалось сохранить результат замера скорости. Эфир продолжается.");
+                    self.0.logs.warn("канал","SAMPLE_SAVE","Не удалось сохранить результат замера скорости.","");
                 }
             }
             current=self.library().config();
@@ -496,7 +508,6 @@ impl Service{
             self.sync(true).await?;
             return Err(error);
         }
-        if patch.get("loopMode").is_some() && let Some(id)=self.engine().status()["currentId"].as_str(){self.schedule_next(id);}
         self.changed();
         Ok(())
     }
@@ -511,7 +522,7 @@ impl Service{
         *self.0.playlist.lock().unwrap()=Some((generation,id.to_owned()));
         self.library().set_playing(Some(id.to_owned()));
         self.schedule_next(id);
-        self.note("Запуск ролика");
+        self.0.logs.info("источник","SRC_PLAY","Запуск ролика");
         Ok(())
     }
     fn interrupt(&self)->u64{
@@ -534,7 +545,7 @@ impl Service{
         let _guard=self.0.transport.lock().await;
         self.engine().stop().await?;
         self.library().set_playing(None);
-        self.note("Показ остановлен");
+        self.0.logs.info("эфир","AIR_STOP","Показ остановлен");
         Ok(())
     }
     async fn playback(&self,body:Value)->Result<()>{
@@ -575,14 +586,15 @@ impl Service{
                 ensure!(["servers","pairedPhones","deviceId","remotePushUrl"].iter()
                     .all(|k|body.get(*k).is_none()),"Параметр доступен только внутренней службе.");
                 self.configure(body).await?;
-                if !lan_enabled(&self.library().config()){self.note("Настройки сохранены");}
+                if !lan_enabled(&self.library().config()){self.0.logs.info("программа","CFG_CHANGE","Настройки сохранены");}
                 None
             },
             ("GET","/api/capture-sources")=>return self.engine().sources().await,
             ("GET","/api/windows")=>return self.engine().windows().await,
             ("GET","/api/logs")=>{
-                let logs=self.0.logs.lock().unwrap();
-                return Ok(json!({"lines":logs.iter().collect::<Vec<_>>()}));
+                let filter=Filter::from_name(string(&body["level"],"important"));
+                let limit=body["limit"].as_u64().unwrap_or(300).min(1000) as usize;
+                return Ok(self.0.logs.snapshot(filter,body["lang"]=="en",limit));
             },
             ("POST","/api/start/queue"|"/api/start/screen")=>{
                 self.may_start()?;
@@ -594,7 +606,7 @@ impl Service{
                     self.may_start()?;
                     ensure!(generation==self.0.generation.load(Ordering::Acquire),"Выбран другой источник.");
                     self.engine().screen().await?;
-                    self.note("Запуск показа экрана");
+                    self.0.logs.info("эфир","AIR_START","Запуск показа экрана");
                 }else{
                     let list=self.library().queue();
                     let wanted=string(&body["id"],"");
@@ -679,6 +691,8 @@ impl Service{
         self.interrupt();
         if let Some(listener)=self.0.local_server.lock().await.take(){listener.stop().await;}
         let _=tokio::join!(self.engine().shutdown(),self.0.delivery.shutdown());
+        self.0.logs.info("программа","SESSION_STOP","Программа закрыта");
+        let _=tokio::time::timeout(Duration::from_secs(2),self.0.logs.flush()).await;
     }
 }
 

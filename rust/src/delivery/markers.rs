@@ -183,7 +183,8 @@ async fn cloudflare_two_viewers() -> Result<()> {
         data_dir: home.path().to_owned(), tools_dir: home.path().to_owned(),
         port: listener.local_addr()?.port(), offline: false,
         tools: Tools { cloudflared: Some(binary), ..Tools::default() },
-        client: state.client()?, samples: speed::Samples::default(), marker_stop: Some(state.stop.clone()),
+        client: state.client()?, samples: speed::Samples::default(), latest:tokio::sync::watch::channel((0,0)).0,
+        marker_stop: Some(state.stop.clone()),
     };
     let router = Router::new().fallback(serve).with_state(state.clone());
     let _origin = Task(tokio::spawn(async move { let _ = axum::serve(listener, router).await; }));

@@ -141,6 +141,177 @@ fn unsupported_appearance_uses_visible_defaults_without_changing_original_data()
     assert_eq!(disk_value(dir.path().join("config.json")), saved);
 }
 
+#[tokio::test]
+async fn complete_legacy_temp_files_recover_once_with_order_and_original_bytes() {
+    let dir = fixture();
+    let folder = dir.path().join("collections");
+    fs::create_dir(&folder).unwrap();
+    let one = storage::id();
+    let two = storage::id();
+    let stale = storage::id();
+    profile(&dir, "config.json.tmp", json!({
+        "servers":[],"outputMode":"local","quality":"1080p","loopMode":"all","theme":"midnight","future":42
+    }));
+    profile(&dir, "collections/index.json.tmp", json!({"active":two, "order":[one,two], "future":43}));
+    profile(&dir, &format!("collections/{one}.json"), json!({"id":one,"name":"First","items":[row(1)]}));
+    profile(&dir, &format!("collections/{one}.json.tmp"), json!({"id":one,"name":"Stale","items":[row(8)]}));
+    profile(&dir, &format!("collections/{stale}.json.tmp"), json!({"id":stale,"name":"Deleted","items":[]}));
+    let second = folder.join(format!("{two}.json"));
+    let pending = storage::suffixed(&second, ".tmp");
+    let mut bytes = vec![0xef,0xbb,0xbf];
+    bytes.extend(serde_json::to_vec(&json!({"id":two,"name":"Second","items":[row(2)],"future":44})).unwrap());
+    fs::write(&pending, &bytes).unwrap();
+    let lib = open(&dir);
+    assert_eq!(lib.config()["quality"], "1080p");
+    assert_eq!(lib.config()["loopMode"], "all");
+    assert_eq!(lib.config()["future"], 42);
+    assert_eq!(lib.queue()[0]["id"], "id-2");
+    assert_eq!(fs::read(&second).unwrap(), bytes);
+    assert!(!pending.exists());
+    assert_eq!(disk_value(folder.join("index.json")), json!({"active":two, "order":[one,two], "future":43}));
+    assert_eq!(disk_value(folder.join(format!("{one}.json")))["name"], "First");
+    assert!(folder.join(format!("{one}.json.tmp")).is_file());
+    assert!(folder.join(format!("{stale}.json.tmp")).is_file());
+    assert!(!folder.join(format!("{stale}.json")).exists());
+    drop(lib);
+    let reopened = open(&dir);
+    assert_eq!(reopened.queue().len(), 1);
+    assert_eq!(reopened.queue()[0]["id"], "id-2");
+}
+
+#[tokio::test]
+async fn interrupted_legacy_temp_files_never_replace_a_valid_document_or_an_undo() {
+    let dir = fixture();
+    let folder = dir.path().join("collections");
+    fs::create_dir(&folder).unwrap();
+    let active = storage::id();
+    let broken = storage::id();
+    let wrong = storage::id();
+    let missing = storage::id();
+    profile(&dir, "config.json", json!({"theme":"original"}));
+    profile(&dir, "config.json.tmp", json!({"servers":[],"outputMode":"local","quality":"480p","loopMode":"once","theme":"old"}));
+    profile(&dir, "collections/index.json", json!({"active":active, "order":[active,broken,wrong,missing]}));
+    profile(&dir, &format!("collections/{active}.json.removed"), json!({"id":active,"name":"Undo","items":[row(1)]}));
+    profile(&dir, &format!("collections/{active}.json.tmp"), json!({"id":active,"name":"Stale","items":[row(2)]}));
+    fs::write(folder.join(format!("{broken}.json.tmp")), b"{").unwrap();
+    profile(&dir, &format!("collections/{wrong}.json.tmp"), json!({"id":active,"name":"Wrong","items":[row(3)]}));
+    profile(&dir, &format!("collections/{missing}.json.tmp"), json!({"id":missing,"name":"Partial","items":[{}]}));
+    let lib = open(&dir);
+    assert_eq!(lib.config()["theme"], "original");
+    assert_eq!(lib.queue()[0]["id"], "id-1");
+    assert_eq!(disk_value(folder.join("index.json"))["order"], json!([active]));
+    for id in [&broken, &wrong, &missing] {
+        assert!(folder.join(format!("{id}.json.tmp")).is_file());
+        assert!(!folder.join(format!("{id}.json")).exists());
+    }
+}
+
+#[tokio::test]
+async fn recover_first_orphaned_list_and_quarantine_invalid_committed_json_before_promotion() {
+    let dir = fixture();
+    let folder = dir.path().join("collections");
+    fs::create_dir(&folder).unwrap();
+    let id = storage::id();
+    let path = folder.join(format!("{id}.json"));
+    let staged = format!("collections/{id}.json.tmp");
+    profile(&dir, &staged, json!({"id":id,"name":"First","items":[row(4)]}));
+    assert_eq!(open(&dir).queue()[0]["id"], "id-4");
+    fs::write(&path, b"{").unwrap();
+    profile(&dir, &staged, json!({"id":id,"name":"Recovered","items":[row(5)]}));
+    assert_eq!(open(&dir).queue()[0]["id"], "id-5");
+    assert_eq!(fs::read(storage::suffixed(&path, ".bad")).unwrap(), b"{");
+}
+
+#[tokio::test]
+async fn playlist_revision_keeps_preloaded_media_across_cosmetic_repairs() {
+    let dir = fixture();
+    profile(&dir, "queue.json", json!([row(1),row(2)]));
+    let lib = open(&dir);
+    let initial = lib.snapshot();
+    let revision = lib.playlist_revision();
+    lib.change(|store| store.edit_queue(|items| {
+        items[1]["title"] = json!("Edited title");
+        items[1]["thumbnail"] = json!("https://example.invalid/fixture.webp");
+        items[1]["duration"] = json!(61);
+        items[1]["audioTracks"] = json!([{"label":"A"},{"label":"B"}]);
+        items[1]["probed"] = json!(true);
+        Ok(())
+    })).await.unwrap();
+    lib.configure(json!({"uiScale":1.1,"tunnelSpeeds":{"cloudflare":2300}})).await.unwrap();
+    let updated = lib.snapshot();
+    assert!(!Arc::ptr_eq(&initial.queue, &updated.queue));
+    assert!(Arc::ptr_eq(&initial.keys, &updated.keys));
+    assert!(updated.same_play_order(&initial));
+    assert_eq!(lib.playlist_revision(), revision);
+    for (field, value) in [
+        ("audioTrack",json!(1)), ("subtitle",json!({"kind":"embedded","index":1})),
+        ("subStyle",json!("large")), ("foundUrl",json!("https://example.invalid/choice")),
+        ("sourceUrl",json!("https://example.invalid/replacement.mp4")),
+    ] {
+        let before = lib.snapshot();
+        lib.change(move |store| store.edit_queue(move |items| {
+            items[1][field] = value;
+            Ok(())
+        })).await.unwrap();
+        assert_ne!(before.revisions.playlist, lib.playlist_revision(), "{field}");
+        assert!(!lib.snapshot().same_play_order(&before));
+    }
+    for field in ["missing", "unavailable"] {
+        let before = lib.snapshot();
+        lib.change(move |store| store.edit_queue(move |items| {
+            items[1][field] = json!(true);
+            Ok(())
+        })).await.unwrap();
+        assert_ne!(before.revisions.playlist, lib.playlist_revision());
+        assert!(lib.snapshot().same_play_order(&before));
+    }
+    for patch in [json!({"loopMode":"all"}), json!({"mediaQuality":"1080p"}), json!({"mediaFps":30})] {
+        let before = lib.playlist_revision();
+        lib.configure(patch.clone()).await.unwrap();
+        let revision = lib.playlist_revision();
+        assert_ne!(revision, before);
+        lib.configure(patch).await.unwrap();
+        assert_eq!(lib.playlist_revision(), revision);
+    }
+}
+
+#[tokio::test]
+async fn playlist_revision_detects_collection_changes_even_with_reused_ids_and_empty_queues() {
+    let dir = fixture();
+    fs::create_dir(dir.path().join("collections")).unwrap();
+    let ids = [storage::id(), storage::id(), storage::id(), storage::id()];
+    profile(&dir, "collections/index.json", json!({"active":ids[0], "order":ids}));
+    for (index, id) in ids.iter().enumerate() {
+        let items = if index < 2 { vec![row(7),row(8)] } else { vec![] };
+        profile(&dir, &format!("collections/{id}.json"), json!({"id":id,"name":format!("List {index}"),"items":items}));
+    }
+    let lib = open(&dir);
+    let initial = lib.snapshot();
+    for index in [1,2,3,0] {
+        let before = lib.playlist_revision();
+        call(&lib, "POST", &format!("/api/collections/{}/activate", ids[index]), json!({})).await;
+        assert_ne!(lib.playlist_revision(), before);
+        assert_eq!(lib.queue().len(), if index < 2 {2} else {0});
+    }
+    assert_eq!(lib.queue(), initial.queue);
+    assert!(!initial.same_play_order(&lib.snapshot()));
+    let before = lib.playlist_revision();
+    lib.change(|s| s.edit_queue(|q| { q.swap(0, 1); Ok(()) })).await.unwrap();
+    assert_ne!(lib.playlist_revision(), before);
+    let restored = lib.snapshot();
+    let removed = lib.change(|s| {
+        let mut removed = Value::Null;
+        s.edit_queue(|q| { removed = q.remove(1); Ok(()) })?;
+        Ok(removed)
+    }).await.unwrap();
+    let missing = lib.playlist_revision();
+    assert_ne!(missing, restored.revisions.playlist);
+    lib.change(move |s| s.edit_queue(move |q| { q.push(removed); Ok(()) })).await.unwrap();
+    assert_eq!(lib.queue(), restored.queue);
+    assert_ne!(lib.playlist_revision(), missing);
+    assert!(!restored.same_play_order(&lib.snapshot()));
+}
+
 #[test]
 fn old_profile_keeps_its_route_and_bitrate_level() {
     let dir = fixture();
@@ -1345,6 +1516,28 @@ fn public_metadata_never_leaks_signed_streams_or_replaces_user_fields() {
     let saved = json!({"title":"My custom title", "duration":60, "thumbnail":"https://img.example.org/custom.png",
         "hasVideo":true,"hasAudio":true});
     assert!(sources::supplement(&saved, &data).is_empty());
+}
+
+#[test]
+fn interrupted_cache_migration_only_retries_an_empty_destination() {
+    for occupied in [false, true] {
+        let root = fixture();
+        let id = storage::id();
+        let old = root.path().join(&id);
+        fs::create_dir(&old).unwrap();
+        fs::write(old.join("source.mp4"), [4u8; 2048]).unwrap();
+        let mut entry = row(3);
+        entry["id"] = json!(id);
+        let key = cache::key(entry["sourceUrl"].as_str().unwrap());
+        let destination = root.path().join(&key);
+        fs::create_dir(&destination).unwrap();
+        if occupied { fs::write(destination.join("keep.txt"), b"user").unwrap(); }
+        let disk = cache::scan(root.path().to_owned(), &json!({}), &[entry], &Default::default(), false);
+        assert_eq!(disk.ready.contains(&key), !occupied);
+        assert_eq!(old.join("source.mp4").exists(), occupied);
+        assert_eq!(destination.join("source.mp4").is_file(), !occupied);
+        if occupied { assert_eq!(fs::read(destination.join("keep.txt")).unwrap(), b"user"); }
+    }
 }
 
 #[test]

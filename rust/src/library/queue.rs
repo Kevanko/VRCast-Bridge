@@ -10,6 +10,44 @@ use std::path::{Path, PathBuf};
 use url::Url;
 
 pub(super) const MAX_ITEMS: usize = 2000;
+
+#[derive(Default)]
+pub(super) struct PlaybackChange {
+    pub sources: bool,
+    pub selection: bool,
+    pub availability: bool,
+}
+
+/// Compute once on the blocking writer, never in the render or event loop.
+/// A metadata-only repair can reuse both the ordered source hashes and
+/// the cache view. Resolve a local track match again if its inputs change.
+pub(super) fn playback_change(
+    before: &std::sync::Arc<Vec<Value>>, after: &std::sync::Arc<Vec<Value>>,
+) -> PlaybackChange {
+    if std::sync::Arc::ptr_eq(before, after) { return PlaybackChange::default(); }
+    let replaced = || PlaybackChange { sources: true, selection: true, availability: true };
+    if before.len() != after.len() { return replaced(); }
+    let mut change = PlaybackChange::default();
+    let mut matching_input = false;
+    for (a, b) in before.iter().zip(after.iter()) {
+        if a["id"] != b["id"] || a["sourceUrl"] != b["sourceUrl"] || (a["local"] == true) != (b["local"] == true) {
+            return replaced();
+        }
+        if change.selection { continue; }
+        if a == b { continue; }
+        change.selection = ["audioTrack", "subtitle", "subStyle", "foundUrl", "search"].iter()
+            .any(|k| a[*k] != b[*k])
+            || ["direct", "anime", "live"].iter().any(|k| (a[*k] == true) != (b[*k] == true));
+        change.availability |= ["missing", "unavailable"].iter().any(|k| (a[*k] == true) != (b[*k] == true))
+            || ["hasAudio", "hasVideo"].iter().any(|k| (a[*k] == false) != (b[*k] == false));
+        matching_input |= (a["local"] == true && (a["title"] != b["title"] || a["duration"] != b["duration"]))
+            || (a["search"].is_string() && a["duration"] != b["duration"]);
+    }
+    if matching_input && after.iter().any(|row| row["search"].is_string() && row["foundUrl"].is_null()) {
+        change.availability = true;
+    }
+    change
+}
 pub(super) const MEDIA_EXTENSIONS: &[&str] = &[
     "mp4", "mkv", "webm", "mov", "avi", "m4v", "ts", "mp3", "m4a", "aac", "flac", "wav", "ogg", "opus",
 ];

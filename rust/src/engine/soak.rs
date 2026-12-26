@@ -173,6 +173,42 @@ fn numbered_source() -> String {
     source
 }
 
+const COUNTER_FILTER:&str="crop=iw*288/854:ih/20:0:0,scale=12:2:flags=area,format=gray";
+
+fn source_number(pixels:&[u8]) -> Option<i32> {
+    if pixels.len()!=24 || pixels[0]<=180 || pixels[1]>=75 {return None;}
+    let n=pixels[2..12].iter().enumerate().fold(0_i32,
+        |n,(bit,v)|n | (i32::from(*v>128)<<bit));
+    (n<720).then_some(n)
+}
+
+/// Isolate the actual production video graph before encoding, changing
+/// only the intermediate time base in the reference arm of the comparison.
+async fn cadence_trial(tools:&Tools) -> Result<()> {
+    let config=settings(4717);
+    let profile=profile::Profile::from_settings(&config,profile::Encoder::Cpu,profile::Limits::default());
+    let media=json!({"combinedUrl":"https://example.test/unused","live":true,"hasVideo":true,"hasAudio":true});
+    let args=ffmpeg::queue(&config,&media,profile,0.,ffmpeg::Features::default(),None)?;
+    let graph=&args.windows(2).find(|a|a[0]=="-vf").context("missing video filter")?[1];
+    let baseline=graph.replace(&format!("settb=expr=1/{}",ffmpeg::MEDIA_TICKS),"settb=AVTB");
+    ensure!(baseline!=*graph,"missing frame timescale");
+    for (name,filter) in [("AVTB",&baseline),("exact",graph)] {
+        let mut cmd=tools.ffmpeg();
+        cmd.args(ffmpeg::base()).args(["-f","lavfi","-i",&numbered_source(),
+            "-vf",&format!("{filter},{COUNTER_FILTER}"),"-frames:v","90","-fps_mode","passthrough",
+            "-threads","1","-pix_fmt","gray","-f","rawvideo","pipe:1"]);
+        let output=ffmpeg::collect(cmd,None,8).await?;
+        ensure!(output.status.success() && output.stdout.len()==90*24,"counter filter failed");
+        let numbers=output.stdout.chunks_exact(24).map(source_number).collect::<Option<Vec<_>>>()
+            .context("invalid frame counter")?;
+        let gaps=numbers.windows(2).map(|p|p[1]-p[0]).collect::<Vec<_>>();
+        let uneven=gaps.iter().filter(|n|**n!=2).count();
+        println!("DECIMATE 60_to_30 clock={name} irregular={uneven}/{} first_steps={:?}",gaps.len(),&gaps[..12]);
+        if name=="exact" {ensure!(uneven==0,"uneven sampling of a constant-rate input");}
+    }
+    Ok(())
+}
+
 struct Motion {
     file: tempfile::NamedTempFile,
     start:f64,
@@ -202,7 +238,7 @@ impl Motion {
     async fn check(self,tools:&Tools,tag:&str,fps:u32) -> Result<()> {
         let mut cmd=tools.ffmpeg();
         cmd.args(ffmpeg::base()).args(["-threads","2","-f","mpegts","-i"]).arg(self.file.path())
-            .args(["-an","-vf","crop=iw*288/854:ih/20:0:0,scale=12:2:flags=area,format=gray",
+            .args(["-an","-vf",COUNTER_FILTER,
                 "-fps_mode","passthrough","-pix_fmt","gray","-f","rawvideo","pipe:1"]);
         let output=ffmpeg::collect(cmd,None,40).await?;
         ensure!(output.status.success() && output.stdout.len()==self.frames*24,
@@ -215,13 +251,12 @@ impl Motion {
         let mut longest=0;
         let mut backward=0;
         let mut step=0;
+        let mut uneven=0;
         for (i,pixels) in output.stdout.chunks_exact(24).enumerate() {
-            ensure!(pixels[0]>180 && pixels[1]<75,"missing source guard in {tag} picture {i}");
-            let current=pixels[2..12].iter().enumerate().fold(0_i32,
-                |n,(bit,v)|n | (i32::from(*v>128)<<bit));
-            ensure!(current<720,"damaged source number {current} in {tag} picture {i}");
+            let current=source_number(pixels).with_context(||format!("missing source guard in {tag} picture {i}"))?;
             if let Some(last)=previous.replace(current) {
                 let delta=(current-last).rem_euclid(720);
+                if current>=last && delta!=60/fps as i32 { uneven+=1; }
                 if delta>360 {
                     backward=backward.max(720-delta);
                 } else {
@@ -231,9 +266,10 @@ impl Motion {
                 if delta==0 { repeats+=1; held+=1; longest=longest.max(held); } else {held=0;}
             }
         }
-        println!("MOTION {tag} window_s={:.1}-{:.1} decoded={} wraps={wraps} repeated={repeats} longest_repeat_ms={:.2} max_backward_frames={backward} max_forward_frames={step}",
+        println!("MOTION {tag} window_s={:.1}-{:.1} decoded={} wraps={wraps} repeated={repeats} longest_repeat_ms={:.2} max_backward_frames={backward} max_forward_frames={step} non_unit_speed_steps={uneven}",
             self.start,self.end,self.frames,f64::from(longest)*1000./f64::from(fps));
         ensure!(longest<=1 && backward<=2 && step<=6,"missing or repeated motion in {tag}");
+        if self.start>25. {ensure!(uneven==0,"uneven motion after speed and profile changes in {tag}");}
         Ok(())
     }
 }

@@ -150,11 +150,14 @@ impl Status {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Stage { Starting, Verifying, Ready, Failed }
+enum Stage { Starting, Verifying, AwaitingDns, Ready, Failed }
 
 impl Stage {
     fn name(self) -> &'static str {
-        match self { Self::Starting => "starting", Self::Verifying => "verifying", Self::Ready => "ready", Self::Failed => "failed" }
+        match self {
+            Self::Starting => "starting", Self::Verifying | Self::AwaitingDns => "verifying",
+            Self::Ready => "ready", Self::Failed => "failed"
+        }
     }
 }
 
@@ -192,6 +195,7 @@ impl Slot {
 
 enum Event {
     Verifying(Provider, u64),
+    AwaitingDns(Provider, u64),
     Ready(Provider, u64, String, Option<u16>),
     RouteReady(Provider, u64, String, Option<u16>, Air, Sample),
     Failed(Provider, u64, provider::Error),
@@ -263,13 +267,27 @@ impl Pool {
             let open = async {
                 let mut session = provider::launch(&opts, p, bind, quic, fallback).await?;
                 let _ = tx.send(Event::Verifying(p, serial)).await;
-                if let Err(error) = provider::verify(&opts, &mut session).await {
+                let waiting = || { let _ = tx.try_send(Event::AwaitingDns(p, serial)); };
+                #[cfg(all(test, target_os = "linux"))]
+                let verification = if let Some(stop) = &opts.marker_stop {
+                    tokio::select! {
+                        _ = stop.cancelled() => {
+                            session.stop().await;
+                            assert!(session.reaped());
+                            return Ok(());
+                        }
+                        result = provider::verify(&opts, &mut session, waiting) => result
+                    }
+                } else { provider::verify(&opts, &mut session, waiting).await };
+                #[cfg(not(all(test, target_os = "linux")))]
+                let verification = provider::verify(&opts, &mut session, waiting).await;
+                if let Err(error) = verification {
                     session.stop().await;
                     return Err(error);
                 }
                 let ready = if trial {
                     let url = format!("{}/stream/live.m3u8", session.base);
-                    let Ok(sample) = media::video(&opts.client, &url).await else {
+                    let Ok(sample) = media::video(&opts.client, &url, opts.latest_segment()).await else {
                         session.stop().await;
                         return Err(provider::Error {
                             message:"На новом маршруте видео не открылось", retry:false, startup:false });
@@ -285,6 +303,8 @@ impl Pool {
                         _ = stop.cancelled() => session.stop().await,
                         _ = session.wait() => {},
                     }
+                    assert!(session.reaped());
+                    println!("CF-CLEANUP child_reaped=true");
                 } else { session.wait().await; }
                 #[cfg(not(all(test, target_os = "linux")))]
                 session.wait().await;
@@ -349,7 +369,7 @@ impl Pool {
     fn ensure_fallback(&mut self) {
         if !self.slots.contains_key(&Provider::Pinggy)
             && (self.settings.preferred == Some(Provider::Pinggy)
-                || self.slots.values().all(|slot| slot.stage == Stage::Failed)) {
+                || self.slots.values().all(|slot| matches!(slot.stage, Stage::Failed | Stage::AwaitingDns))) {
             self.start(Provider::Pinggy, self.settings.routes[0]);
         }
     }
@@ -400,7 +420,7 @@ impl Pool {
                 self.manual_switch = false;
                 return;
             }
-            if slot.stage != Stage::Failed { self.deadline = None; return; }
+            if !matches!(slot.stage, Stage::Failed | Stage::AwaitingDns) { self.deadline = None; return; }
         }
         self.manual_switch = false;
         if self.status.provider.is_some() { return; }
@@ -658,7 +678,8 @@ impl Pool {
                 return;
             }
             Event::RouteReady(..) => {}
-            Event::Verifying(p, serial) | Event::Ready(p, serial, ..) | Event::Failed(p, serial, _)
+            Event::Verifying(p, serial) | Event::AwaitingDns(p, serial)
+            | Event::Ready(p, serial, ..) | Event::Failed(p, serial, _)
             | Event::Speed(p, serial, _) | Event::Ping(p, serial, _) => {
                 if self.slots.get(p).is_none_or(|s| s.serial != *serial || s.stage == Stage::Failed) { return; }
             }
@@ -671,6 +692,11 @@ impl Pool {
                 self.commit_route(p, serial, base, port, sampled, sample),
             Event::Verifying(p, _) => {
                 if let Some(slot) = self.slots.get_mut(&p) { slot.stage = Stage::Verifying; }
+            }
+            Event::AwaitingDns(p, _) => {
+                if let Some(slot) = self.slots.get_mut(&p) && slot.stage == Stage::Verifying {
+                    slot.stage = Stage::AwaitingDns;
+                }
             }
             Event::Ready(p, _, base, port) => {
                 if let Some(slot) = self.slots.get_mut(&p) {
@@ -798,8 +824,9 @@ impl Pool {
             if self.video_job.is_none() {
                 let (client, tx, air, epoch) = (self.opts.client.clone(), self.tx.clone(), self.air.clone(), self.active_epoch);
                 let hls = format!("{}/stream/live.m3u8", self.status.base);
+                let origin = self.opts.latest_segment();
                 self.video_job = Some(Task(tokio::spawn(async move {
-                    let result = media::video(&client, &hls).await;
+                    let result = media::video(&client, &hls, origin).await;
                     let _ = tx.send(Event::Video(epoch, air, result)).await;
                 })));
             }
@@ -852,7 +879,7 @@ async fn test_one(opts: Options, p: Provider, routes: Vec<Route>) -> (Provider, 
     let limit = if p == Provider::Cloudflare { 2 } else { 1 };
     for bind in routes.into_iter().take(limit) {
         let Ok(mut session) = provider::launch(&opts, p, bind, false, limit == 2).await else { continue };
-        if provider::verify(&opts, &mut session).await.is_err() { continue; }
+        if provider::verify(&opts, &mut session, || {}).await.is_err() { continue; }
         if let Ok(speed) = speed::measure(&opts, &session.base).await && speed.kbps > 50 {
             return (p, Some(speed));
         }
@@ -910,6 +937,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pending_dns_cannot_defer_a_ready_backup_or_outlive_the_pool() {
+        let mut pool = pool();
+        pool.deactivate("selected");
+        pool.previous = None;
+        let primary = Provider::Cloudflare;
+        let slot = pool.slots.get_mut(&primary).unwrap();
+        let serial = slot.serial;
+        let (worker, dropped) = tokio::sync::oneshot::channel::<()>();
+        slot.process = Some(Task(tokio::spawn(async move {
+            let _guard = worker;
+            std::future::pending::<()>().await;
+        })));
+        slot.stage = Stage::Verifying;
+        pool.choose();
+        assert!(pool.status.provider.is_none());
+        assert!(pool.deadline.unwrap() <= Instant::now()+secs(10));
+        pool.handle(Event::AwaitingDns(primary, serial));
+        pool.choose();
+        assert_eq!(pool.status.provider, Some(Provider::Serveo));
+        assert!(pool.slots[&primary].process.is_some());
+        pool.handle(Event::Ready(primary,serial,"https://guest.invalid".into(),None));
+        pool.choose();
+        assert_eq!(pool.status.provider, Some(Provider::Serveo));
+        assert_eq!(pool.slots[&primary].serial,serial);
+        drop(pool);
+        assert!(tokio::time::timeout(secs(2),dropped).await.unwrap().is_err());
+    }
+
+    #[tokio::test]
     async fn moving_a_live_route_keeps_the_old_channel_until_loopback_video_passes() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -961,7 +1017,7 @@ mod tests {
         }));
         assert_eq!(pool.status.base, original);
         assert_eq!(pool.status.watch["routeChange"], "checking");
-        let sample = media::video(&pool.opts.client, &format!("{base}/stream/live.m3u8")).await.unwrap();
+        let sample = media::video(&pool.opts.client, &format!("{base}/stream/live.m3u8"), 9).await.unwrap();
         pool.handle(Event::RouteReady(serving, accepted, base.clone(), None, pool.air.clone(), sample));
         assert_eq!(pool.status.base, base);
         assert_eq!(pool.status.bind, Some(std::net::Ipv4Addr::LOCALHOST));

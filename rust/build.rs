@@ -16,11 +16,38 @@ fn rgba(raw: &str) -> u32 {
         | (parts[3] * 255.).round() as u32
 }
 
+// Read the bilingual literals only. Never run the JavaScript matching
+// rules or feed runtime text into generated Rust.
+fn diagnostic_catalog(source:&str)->String{
+    let mut generated=String::from("const CATALOG:&[(&str,[[&str;2];3])]=&[\n");
+    for row in source.split("d('VRC-").skip(1){
+        let (tail,row)=row.split_once('\'').expect("diagnostic code");
+        let mut fields=Vec::<String>::new();
+        let mut chars=row.chars();
+        while fields.len()<6 {
+            let quote=chars.find(|ch|matches!(*ch,'\''|'"')).expect("diagnostic string");
+            let mut field=String::new();
+            loop {
+                let ch=chars.next().expect("terminated diagnostic string");
+                if ch==quote{break;}
+                field.push(if ch=='\\'{chars.next().expect("escaped diagnostic character")}else{ch});
+            }
+            fields.push(field);
+        }
+        writeln!(generated,"({:?},[{:?},{:?},{:?}]),",format!("VRC-{tail}"),&fields[..2],&fields[2..4],&fields[4..]).unwrap();
+    }
+    generated.push_str("];\n");
+    generated
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=../public/index.html");
     println!("cargo:rerun-if-changed=../public/m/themes.css");
     println!("cargo:rerun-if-changed=../public/m/en.js");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    println!("cargo:rerun-if-changed=../src/diagnostics.js");
+    let diagnostics=fs::read_to_string("../src/diagnostics.js").unwrap();
+    fs::write(out.join("diagnostics.rs"),diagnostic_catalog(&diagnostics)).unwrap();
     // Extract the shipped data only. No script is evaluated during the build
     // or when switching languages in the native desktop.
     let english=fs::read_to_string("../public/m/en.js").unwrap();

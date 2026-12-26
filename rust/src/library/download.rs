@@ -3,7 +3,7 @@
 
 use super::media::output;
 use super::sources::page;
-use super::storage::{Layout, check_file, command, default_data_dir, executable, ordinary_dir, read_json, suffixed, write_json};
+use super::storage::{Layout, check_file, command, default_data_dir, executable, ordinary_dir, profile_hint, read_json, suffixed, write_json};
 use anyhow::{Context, Result, bail, ensure};
 use fs2::FileExt;
 use reqwest::{Client, StatusCode, header};
@@ -271,6 +271,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn legacy_install_continues_at_the_last_byte_and_reuses_verified_complete_parts() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("tool.exe.part");
+        let old_meta = suffixed(&old, ".meta");
+        let target = dir.path().join("release.part");
+        let paths = std::slice::from_ref(&old);
+        let digest = format!("{:x}", Sha256::digest(b"abcdef"));
+        let (url, task) = serve(b"HTTP/1.1 206 Partial Content\r\nETag: \"v1\"\r\nContent-Length: 3\r\nContent-Range: bytes 3-5/6\r\nConnection: close\r\n\r\ndef").await;
+        let key = format!("{:x}", Sha256::digest(url.as_str().as_bytes()));
+        std::fs::write(&old, b"abc").unwrap();
+        for state in [
+            json!({"key":"other", "total":6, "tag":"\"v1\""}),
+            json!({"key":key, "total":7, "tag":"\"v1\""}),
+            json!({"key":key, "total":6, "tag":"W/\"v1\""}),
+        ] {
+            write_json(&old_meta, &state).unwrap();
+            assert!(!recover_download(paths, &target, &url, &digest, 6).unwrap());
+            assert!(!target.exists());
+        }
+        write_json(&old_meta, &json!({"key":key, "total":6, "tag":"\"v1\""})).unwrap();
+        assert!(!recover_download(paths, &target, &url, &digest, 6).unwrap());
+        assert_eq!(std::fs::read(&target).unwrap(), b"abc");
+        let mut progress = Progress::new(&|_| {});
+        let client = Client::builder().no_proxy().build().unwrap();
+        attempt(&client, &url, &target, &digest, 6, &mut progress).await.unwrap();
+        let request = task.await.unwrap();
+        assert!(request.contains("range: bytes=3-") && request.contains("if-range: \"v1\""));
+        assert_eq!(std::fs::read(&old).unwrap(), b"abc");
+        assert!(old_meta.is_file());
+        assert!(recover_download(paths, &target, &url, &digest, 6).unwrap());
+        std::fs::remove_file(&target).unwrap();
+        std::fs::remove_file(&old_meta).unwrap();
+        std::fs::write(&old, b"abcdef").unwrap();
+        assert!(recover_download(paths, &target, &url, &digest, 6).unwrap());
+        assert_eq!(std::fs::read(&target).unwrap(), b"abcdef");
+        std::fs::write(&target, b"aaaaaa").unwrap();
+        assert!(!recover_download(paths, &target, &url, &digest, 6).unwrap());
+        std::fs::remove_file(&target).unwrap();
+        std::fs::write(&old, b"xxxxxx").unwrap();
+        assert!(!recover_download(paths, &target, &url, &digest, 6).unwrap());
+        assert!(!target.exists());
+    }
+
+    #[tokio::test]
     async fn interrupted_download_resumes_only_the_same_etag_and_digest() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("part");
@@ -417,11 +461,62 @@ pub(super) fn resume_from(meta: &Value, key: &str, size: u64) -> Option<(u64, u6
         .then(|| (size, total, tag.to_owned()))
 }
 
+fn transfer_key(url: &Url, digest: &str) -> String {
+    format!("{:x}", Sha256::digest(format!("{url}\n{digest}").as_bytes()))
+}
+
+/// A stopped 0.62.x installer left <tool>.part next to the executable,
+/// keyed only by URL. Import at most one matching partial into our own
+/// staging directory and retain the original untouched for a rollback.
+/// A complete file is reusable only after checking the published digest.
+fn recover_download(
+    legacy: &[PathBuf], target: &Path, url: &Url, digest: &str, expected: u64,
+) -> Result<bool> {
+    check_file(target)?;
+    let meta = suffixed(target, ".meta");
+    check_file(&meta)?;
+    let folder = target.parent().context("Не указана папка загрузки.")?;
+    ensure!(ordinary_dir(folder), "Неверная папка загрузки компонентов.");
+    if target.try_exists()? {
+        let len = target.symlink_metadata()?.len();
+        return Ok(len > 0 && len <= MAX_DOWNLOAD && len == expected && verify(target, digest).is_ok());
+    }
+    let old_key = format!("{:x}", Sha256::digest(url.as_str().as_bytes()));
+    for path in legacy {
+        if !path.parent().is_some_and(ordinary_dir) || check_file(path).is_err() { continue; }
+        let Ok(file) = path.symlink_metadata() else { continue; };
+        let len = file.len();
+        if len == 0 || len > MAX_DOWNLOAD || (expected > 0 && len > expected) { continue; }
+        let resume = if len == expected {
+            None
+        } else {
+            let Some(state) = profile_hint(&suffixed(path, ".meta"), 8192)
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()) else { continue; };
+            let Some((_, total, tag)) = resume_from(&state, &old_key, len)
+                .filter(|(_, total, _)| expected == 0 || *total == expected) else { continue; };
+            Some(json!({"key":transfer_key(url, digest), "total":total, "tag":tag}))
+        };
+        let Ok(source) = File::open(path) else { continue; };
+        let mut tmp = tempfile::NamedTempFile::new_in(folder)?;
+        if std::io::copy(&mut source.take(len + 1), tmp.as_file_mut())? != len { continue; }
+        tmp.as_file().sync_all()?;
+        if resume.is_none() && verify(tmp.path(), digest).is_err() { continue; }
+        if meta.try_exists()? { std::fs::remove_file(&meta)?; }
+        tmp.persist_noclobber(target).map_err(|e| e.error)?;
+        if let Some(state) = resume {
+            write_json(&meta, &state)?;
+            return Ok(false);
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 async fn attempt(
     client: &Client, url: &Url, target: &Path, digest: &str, expected_size: u64,
     progress: &mut Progress<'_>,
 ) -> Result<()> {
-    let key = format!("{:x}", Sha256::digest(format!("{url}\n{digest}").as_bytes()));
+    let key = transfer_key(url, digest);
     let meta = suffixed(target, ".meta");
     check_file(target)?;
     let state = read_json(&meta)?.unwrap_or(Value::Null);
@@ -537,11 +632,23 @@ async fn install(
     let release = page(client.get(api)).await?;
     let (url, digest, size) = asset_info(spec, &serde_json::from_slice(&release)?)?;
     let part = dir.join(format!("{}.part", spec.asset));
-    for n in 1..=4 {
-        match attempt(client, &url, &part, &digest, size, progress).await {
-            Ok(()) => break,
-            Err(error) if n == 4 => return Err(error),
-            Err(_) => tokio::time::sleep(Duration::from_millis(n * 1500)).await,
+    let name = format!("{}.part", executable(spec.tools[0]));
+    let mut legacy = vec![layout.tools.join(&name), layout.data.join("tools").join(&name)];
+    legacy.dedup();
+    let (path, address, hash) = (part.clone(), url.clone(), digest.clone());
+    let complete = tokio::task::spawn_blocking(move ||
+        recover_download(&legacy, &path, &address, &hash, size)).await??;
+    if complete {
+        progress.transfer(size, size, Instant::now());
+        progress.flush(99).await;
+        let _ = tokio::fs::remove_file(suffixed(&part, ".meta")).await;
+    } else {
+        for n in 1..=4 {
+            match attempt(client, &url, &part, &digest, size, progress).await {
+                Ok(()) => break,
+                Err(error) if n == 4 => return Err(error),
+                Err(_) => tokio::time::sleep(Duration::from_millis(n * 1500)).await,
+            }
         }
     }
     let names = if spec.archive {

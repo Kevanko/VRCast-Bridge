@@ -256,13 +256,19 @@ fn cache_keys(root: &Path, queue: &[Value]) -> HashSet<String> {
         let Some(source) = item["sourceUrl"].as_str() else { continue };
         let name = key(source);
         let to = root.join(&name);
-        if !keys.contains(&name) && !to.exists()
+        // A crash between mkdir and rename leaves an empty managed
+        // directory. Retry only when it is still empty and not redirected.
+        let existing = keys.contains(&name);
+        let available = if existing {
+            ordinary_dir(&to) && fs::read_dir(&to).is_ok_and(|mut dir| dir.next().is_none())
+        } else { !to.exists() };
+        if available
             && let Some(file) = checked_media_path(root, id)
             && let Some(filename) = file.file_name()
-            && fs::create_dir(&to).is_ok()
+            && (existing || fs::create_dir(&to).is_ok())
         {
             if fs::rename(&file, to.join(filename)).is_err() {
-                let _ = fs::remove_dir(&to);
+                if !existing { let _ = fs::remove_dir(&to); }
                 continue;
             }
             // Only our media file moves. Unknown siblings in a legacy

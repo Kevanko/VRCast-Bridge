@@ -104,6 +104,7 @@ struct Options {
     port: u16,
     client: reqwest::Client,
     samples: speed::Samples,
+    latest: watch::Sender<(u64, i64)>,
     offline: bool,
     #[cfg(all(test, target_os = "linux"))]
     marker_stop: Option<tokio_util::sync::CancellationToken>,
@@ -121,7 +122,7 @@ impl Options {
             data_dir, port, client, offline,
             tools: if offline { Tools::default() } else { Tools::detect(&tools_dir) },
             tools_dir,
-            samples: speed::Samples::default(),
+            samples: speed::Samples::default(), latest: watch::channel((0,0)).0,
             #[cfg(all(test, target_os = "linux"))]
             marker_stop: None,
         })
@@ -147,6 +148,8 @@ impl Options {
         }
         changed
     }
+
+    fn latest_segment(&self) -> u64 { self.latest.borrow().0 }
 }
 
 /// Keep hot UI updates (clock, audio levels, queue and logs) out of the
@@ -232,7 +235,6 @@ struct Handle {
     options: Options,
     actions: mpsc::Sender<Action>,
     air: watch::Sender<Air>,
-    latest: watch::Sender<(u64, i64)>,
     demand: watch::Sender<Demand>,
     current: watch::Receiver<Snapshot>,
     changed: broadcast::Sender<()>,
@@ -253,13 +255,12 @@ impl Delivery {
         let (actions, inbox) = mpsc::channel(16);
         let (air, air_rx) = watch::channel(Air::default());
         let (demand, demand_rx) = watch::channel(Demand::default());
-        let (latest, _) = watch::channel((0, 0));
         let (changed, _) = broadcast::channel(16);
         let runner = Runner::new(options.clone(), config, air_rx, demand_rx);
         let (output, current) = watch::channel(runner.snapshot());
         let task = tokio::spawn(runner.run(inbox, output, changed.clone()));
         Ok(Self(Arc::new(Handle {
-            options, actions, air, latest, demand, current, changed, task: Mutex::new(Some(task)),
+            options, actions, air, demand, current, changed, task: Mutex::new(Some(task)),
         })))
     }
 
@@ -300,13 +301,17 @@ impl Delivery {
             .and_then(|s| s.strip_prefix("segment-"))
             .and_then(|s| s.strip_suffix(".ts")).and_then(|s| s.parse().ok()).unwrap_or(0);
         let updated = status["stream"]["updatedAt"].as_i64().unwrap_or_default();
-        self.0.latest.send_replace((latest, updated));
+        self.0.options.latest.send_if_modified(|previous| {
+            if *previous == (latest, updated) { return false; }
+            *previous = (latest, updated);
+            true
+        });
     }
 
     /// Input from the public listener, excluding our own probes. No viewer IP,
     /// cookies or device identifiers are retained.
     pub fn on_segment(&self, id: u64) {
-        let (latest, updated_at) = *self.0.latest.borrow();
+        let (latest, updated_at) = *self.0.options.latest.borrow();
         if self.0.air.borrow().running && latest >= id && latest - id < 12 {
             self.0.demand.send_replace(Demand { id, observed_at: now_ms(), latest, updated_at });
         }

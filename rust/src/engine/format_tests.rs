@@ -184,6 +184,7 @@ async fn switches(tools:&Tools,file:&Path) -> Result<()> {
 pub(crate) async fn check() -> Result<()> {
     let dir=tempfile::tempdir()?;
     let tools=Tools{data:dir.path().to_path_buf(),directory:dir.path().join("tools")};
+    cadence_trial(&tools).await?;
     let file=dir.path().join("base.mp4");
     timed_fixture(&tools,&file).await?;
     let features=ffmpeg::Features::detect(&tools).await;

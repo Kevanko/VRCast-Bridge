@@ -112,7 +112,10 @@ impl Bridge{
                 visible:!hidden && w.is_visible(),active:!hidden && w.is_window_active(),
                 software:self.software,
                 preview:self.ui.prefs.preview,screen:self.ui.tab==Tab::Screen,
-                sound:!self.ui.prefs.muted,log:self.ui.panel==Panel::Logs,
+                sound:!self.ui.prefs.muted,
+                log:(self.ui.panel==Panel::Logs).then(||(
+                    vrcast_bridge::journal::Filter::from_name(string(&self.ui.data["level"],"important")),
+                    crate::language::english(&self.ui.prefs.lang))),
             };
             desktop.view.send_if_modified(|old|if *old==view{false}else{*old=view;true});
             desktop.preferences.send_if_modified(|old|if *old==self.ui.prefs{false}else{old.clone_from(&self.ui.prefs);true});
@@ -172,7 +175,8 @@ impl Bridge{
             }
         }
         if running!=self.ui.running(){
-            self.replace_image(None,cx);
+            // PreviewUpdate owns frame invalidation. A paused frame can be
+            // delivered before its coalesced status update and never repeat.
             self.started=Instant::now();
             if !self.ui.running(){
                 self.checks.reset();
@@ -251,7 +255,6 @@ impl Bridge{
             }
             "/api/capture-sources"=>self.ui.sources=result,
             "/api/windows"=>self.ui.sources["windows"]=result,
-            "/api/logs"=>self.ui.data["logs"]=result["lines"].clone(),
             "/api/report"=>{
                 let text=string(&result["text"],"");
                 if !text.is_empty(){

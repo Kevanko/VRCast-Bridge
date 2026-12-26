@@ -34,7 +34,7 @@ pub struct View {
     pub preview:bool,
     pub screen:bool,
     pub sound:bool,
-    pub log:bool,
+    pub log:Option<(vrcast_bridge::journal::Filter,bool)>,
 }
 pub struct Desktop {
     pub tray:crate::tray::Live,
@@ -315,8 +315,8 @@ async fn snapshots(service:Service,updater:Updater,mut view:watch::Receiver<View
         }
         let active=state["running"]==true || state["localPreview"]["paused"]==false && current.active;
         let cadence=clock_interval(current,&state);
-        if current.log && let Ok(logs)=service.request("GET","/api/logs",Value::Null).await{
-            state["logs"]=logs["lines"].clone();
+        if let Some((filter,english))=current.log{
+            state["logs"]=service.log_view(filter,english);
         }
         let snapshot=Snapshot{state,queue:service.library().queue()};
         if out.force_send(snapshot).is_err(){break;}
@@ -489,27 +489,14 @@ async fn run_command(service:&Service,images:&Sender<Option<Arc<RenderImage>>>,m
             Ok(json!({"ok":true}))
         }
         "/api/logs/open"=>{
-            open_folder(&service.data_dir().join("logs"))?;
+            let data=service.data_dir().to_owned();
+            let logs=tokio::task::spawn_blocking(move||vrcast_bridge::journal::directory(&data)).await??;
+            open_folder(&logs)?;
             Ok(Value::Null)
         }
         "/api/report"=>{
-            // A support bundle contains diagnostic state only. It must not
-            // include links, filenames, account names, PINs or server keys.
-            let state=service.summary();
-            let report=json!({
-                "version":env!("CARGO_PKG_VERSION"),"os":std::env::consts::OS,
-                "arch":std::env::consts::ARCH,"created":chrono::Utc::now().to_rfc3339(),
-                "tools":state["tools"],"running":state["running"],"activeKind":state["activeKind"],
-                "ready":state["linkReady"],"outputMode":state["config"]["outputMode"],
-                "height":state["config"]["quality"],"fps":state["config"]["fps"],
-                "videoBitrate":state["config"]["videoBitrate"],"queueLength":service.library().queue().len(),
-                "encoderMode":state["config"]["encoderMode"],
-            });
-            let logs=service.data_dir().join("logs");
-            let text=serde_json::to_string_pretty(&report)?;
-            let path=logs.join("vrcast-report.txt");
-            tokio::task::spawn_blocking(move||write(&path,&report)).await??;
-            open_folder(&logs)?;
+            let text=service.save_report(crate::language::english(string(&body["lang"],"auto"))).await?;
+            if body["open"]==true {open_folder(&service.data_dir().join("logs"))?;}
             Ok(json!({"ok":true,"text":text}))
         }
         "/native/select-local"=>{

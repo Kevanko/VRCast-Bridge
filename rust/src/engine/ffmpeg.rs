@@ -16,6 +16,10 @@ use super::{
 
 pub(super) const STANDBY: &[u8] = include_bytes!("../../../public/standby.png");
 pub(super) const SILENCE: &str = "anullsrc=channel_layout=stereo:sample_rate=48000";
+// Exact ticks for 24/25/30/50/60, 24000/1001, 30000/1001 and 60000/1001.
+// AVTB alternates which side of a half-frame boundary it lands on when
+// converting 60 to 30 fps. This makes motion uneven despite perfect CFR PTS.
+pub(super) const MEDIA_TICKS:i64=3_600_000;
 
 #[derive(Clone)]
 pub(super) struct Tools {
@@ -377,7 +381,7 @@ pub(super) fn queue(
     // source frame, which cannot represent fractional playback speeds.
     // Quantise once in the filter graph rather than relying on the output
     // muxer's late-frame duplication heuristic.
-    let mut tail = format!("settb=AVTB,setpts@media_pts='{}',fps=fps={}:round=near",
+    let mut tail = format!("settb=expr=1/{MEDIA_TICKS},setpts@media_pts='{}',fps=fps={}:round=near",
         pts_expression(tempo),p.fps);
     // At nominal speed WSOLA can still shorten leading silence and offset
     // the first cue. Keep it only for non-unit speed or hot tempo commands.
@@ -409,7 +413,8 @@ pub(super) fn queue(
             if position > 0.0 {
                 // Render at file time, then restore the incoming timeline.
                 // STARTPTS would erase a legitimate late video track.
-                vf.push_str(&format!(",settb=AVTB,setpts=PTS+{position:.6}/TB,{filter},setpts=PTS-{position:.6}/TB"));
+                let offset=(position*MEDIA_TICKS as f64).round() as i64;
+                vf.push_str(&format!(",settb=expr=1/{MEDIA_TICKS},setpts=PTS+{offset},{filter},setpts=PTS-{offset}"));
             } else {
                 vf.push_str(&format!(",{filter}"));
             }
@@ -488,12 +493,12 @@ mod tests {
             "subtitle":{"kind":"external","path":"C:\\Tom's [v1], file.srt"}}), p);
         assert!(args.contains(&"0:a:2".to_owned()));
         let filter = option(&args, "-vf");
-        assert!(filter.contains("settb=AVTB,setpts@media_pts"));
+        assert!(filter.contains("settb=expr=1/3600000,setpts@media_pts"));
         assert!(filter.contains("fps=fps=60:round=near,realtime=limit=8"));
         assert!(option(&args,"-af").ends_with(",arealtime=limit=8"));
         assert!(filter.contains(r"C\\:/Tom\\\'s \[v1\]\, file.srt"));
-        assert!(filter.contains("setpts=PTS+2.500000/TB"));
-        assert!(filter.contains("setpts=PTS-2.500000/TB"));
+        assert!(filter.contains("setpts=PTS+9000000,"));
+        assert!(filter.contains("setpts=PTS-9000000,"));
         let args = make(json!({"combinedUrl":"https://example.test/a","subtitle":{"kind":"embedded","index":1,"bitmap":true}}), p);
         assert!(option(&args, "-filter_complex").contains("[0:s:1]"));
         let args = make(json!({"audioUrl":"https://example.test/a","hasVideo":false}), p);

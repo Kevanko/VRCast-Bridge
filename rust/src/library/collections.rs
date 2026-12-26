@@ -305,15 +305,33 @@ impl Collections {
     }
 
     fn fill_episodes(&self, rows: &mut [Value]) {
+        if !rows.iter().any(|row| row["anime"] == true) { return; }
+        let mut known = HashMap::new();
+        for item in self.queue.iter().filter(|row| row["anime"] == true) {
+            if let Some(source) = item["sourceUrl"].as_str() { known.insert(source, item); }
+        }
         for item in rows.iter_mut().filter(|row| row["anime"] == true) {
-            let missing_cover = item["thumbnail"].as_str().unwrap_or_default().is_empty();
-            if !missing_cover && !item["duration"].is_null() { continue; }
+            let Some(source) = item["sourceUrl"].as_str() else { continue; };
+            let previous = known.get(source).copied();
+            let cover = item["thumbnail"].as_str().unwrap_or_default();
+            let missing_cover = cover.is_empty() || (cover.starts_with("/thumbs/") && !valid_thumb(&self.data, cover));
+            let missing_duration = number(&item["duration"]).is_none_or(|d| d <= 0.);
+            if !missing_cover && !missing_duration { continue; }
             let episodes = self.episodes.get_or_init(|| legacy_episodes(&self.data).unwrap_or_default());
-            let Some(found) = item["sourceUrl"].as_str().and_then(|url| episodes.get(url)) else { continue };
-            if item["duration"].is_null() && let Some(duration) = found.duration {
+            let legacy = episodes.get(source);
+            if missing_duration && let Some(duration) = previous.and_then(|row| number(&row["duration"]))
+                .filter(|value| *value > 0.).or_else(|| legacy.and_then(|entry| entry.duration))
+            {
                 item["duration"] = json!(duration);
             }
-            if missing_cover && let Some(cover) = &found.thumbnail && valid_thumb(&self.data, cover) {
+            // A per-episode still is more specific than the generic series
+            // poster. Preserve an explicitly imported duration and artwork.
+            if let Some(cover) = [
+                previous.and_then(|row| row["thumbnail"].as_str()),
+                legacy.and_then(|entry| entry.thumbnail.as_deref()),
+            ].into_iter().flatten().find(|url| {
+                (missing_cover || (missing_duration && url.starts_with("/thumbs/"))) && valid_thumb(&self.data, url)
+            }) {
                 item["thumbnail"] = json!(cover);
             }
         }

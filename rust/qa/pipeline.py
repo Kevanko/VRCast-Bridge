@@ -250,7 +250,21 @@ def run():
         app.ready()
         app.wait('profile after restart',lambda f,s: s['queue'] == 2 and s['kbps'] == 1500 and not s['running'])
         app.click('showLogsBar')
-        app.wait('real logs panel',lambda f,s:f['panel'] == 'Logs')
+        app.wait('important log filter',lambda f,s:f['panel'] == 'Logs' and s['logLevel']=='important' and s['logCount']>0)
+        important = app.frame()['state']['logCount']
+        app.click('all')
+        app.wait('full log filter',lambda f,s:s['logLevel']=='all' and s['logCount']>=important)
+        ordinary = app.frame()['state']['logCount']
+        app.click('debug')
+        app.wait('debug details',lambda f,s:s['logLevel']=='debug' and s['logCount']>ordinary)
+        app.click('saveReport')
+        report = PROFILE/'logs'/'vrcast-report.txt'
+        app.wait('support report',lambda f,s:report.is_file())
+        text=report.read_text('utf-8')
+        assert 'VRCast Bridge' in text and 'SESSION_START' in text
+        assert all(v not in text for v in ('clip.mp4','next.mp4',str(PROFILE),'://'))
+        app.click('important')
+        app.wait('important log filter restored',lambda f,s:s['logLevel']=='important')
         app.click('closeLogs')
         app.wait('logs dismissed',lambda f,s:f['panel'] == 'None')
         app.click('playerSettings')

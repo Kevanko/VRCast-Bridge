@@ -103,6 +103,7 @@ impl Bridge{
         let info=json!({"running":self.ui.running(),"ready":self.ui.ready(),"busy":self.ui.busy,
             "renders":probe.renders,"updates":probe.updates,"software":self.software,
             "linkVerified":self.checks.passed(),"checking":self.checks.pending(),"linkCopied":copied,
+            "logLevel":s["logs"]["level"],"logCount":s["logs"]["entries"].as_array().map(Vec::len),
             "queue":self.ui.queue().len(),"frame":self.preview.is_some(),"preview":self.ui.prefs.preview,
             "hasLocal":!self.ui.local_preview.is_empty(),"paused":s["playback"]["paused"],
             "track":self.ui.data["tracks"]["audioTrack"],"subtitles":self.ui.data["tracks"]["subtitle"]["kind"],

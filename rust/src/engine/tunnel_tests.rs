@@ -7,7 +7,7 @@ use axum::{
     Router,
     body::Body,
     extract::{Path as Route, State},
-    http::{StatusCode, header},
+    http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::get,
 };
@@ -36,7 +36,7 @@ fn index(name: &str) -> Option<u64> {
     name.strip_prefix("segment-")?.strip_suffix(".ts")?.parse().ok()
 }
 
-async fn forward(State(link):State<Shape>,Route(name):Route<String>) -> Response {
+async fn forward(State(link):State<Shape>,Route(name):Route<String>,headers:HeaderMap) -> Response {
     let n = index(&name);
     if name != "live.m3u8" && n.is_none() { return StatusCode::NOT_FOUND.into_response(); }
     let Ok(result) = link.client.get(format!("{}/{}",link.origin,name)).send().await else {
@@ -51,10 +51,13 @@ async fn forward(State(link):State<Shape>,Route(name):Route<String>) -> Response
     sleep(Duration::from_millis(link.delay_ms+jitter)).await;
     let size = data.len();
     let start = Instant::now();
+    let scale=match headers.get("x-fixture-pace").and_then(|v|v.to_str().ok()) {
+        Some("2")=>2.,Some("3")=>3.,_=>1.,
+    };
     let paced = stream::unfold((data,0_usize),move |(bytes,at)| async move {
         if at >= bytes.len() { return None; }
         let end = (at+PIECE).min(bytes.len());
-        let delta = Duration::from_secs_f64(end as f64 * 8. / (1000.*f64::from(link.kbps)));
+        let delta = Duration::from_secs_f64(end as f64 * 8. * scale / (1000.*f64::from(link.kbps)));
         sleep_until((start+delta).into()).await;
         Some((Ok::<_,Infallible>(bytes.slice(at..end)),(bytes,end)))
     });
@@ -70,6 +73,7 @@ fn client() -> Result<reqwest::Client> {
 
 struct Edge {
     base: String,
+    kbps:u32,
     _task: AbortOnDropHandle<()>,
 }
 
@@ -83,10 +87,10 @@ impl Edge {
         let task = tokio::spawn(async move {
             let _ = axum::serve(listener,router).await;
         });
-        Ok(Self { base, _task:AbortOnDropHandle::new(task) })
+        Ok(Self { base, kbps, _task:AbortOnDropHandle::new(task) })
     }
 
-    async fn receive(self, duration:u64, capture:bool) -> Result<Playback> {
+    async fn receive(self, duration:u64, capture:bool, bursts:bool) -> Result<Playback> {
         let start = Instant::now();
         let http = client()?;
         let mut read = Playback::default();
@@ -111,7 +115,18 @@ impl Edge {
             let newest = available.last().unwrap().1;
             for (name,i,pdt,len) in available {
                 if read.hls.last.map_or(i < newest,|last|i <= last) { continue; }
-                let data = http.get(format!("{}/{}",self.base,name)).send().await?.error_for_status()?.bytes().await?;
+                let pace=match (bursts,read.hls.segments) {
+                    (true,3)=>2_u32,(true,8)=>3,_=>1,
+                };
+                let before=Instant::now();
+                let data = http.get(format!("{}/{}",self.base,name)).header("x-fixture-pace",pace)
+                    .send().await?.error_for_status()?.bytes().await?;
+                if pace>1 {
+                    let expected=data.len() as f64*8.*f64::from(pace)/(1000.*f64::from(self.kbps));
+                    let elapsed=before.elapsed().as_secs_f64();
+                    ensure!(elapsed>=expected*0.98 && expected>0.1,"requested pressure missing");
+                    read.bursts.push((i,pace,elapsed));
+                }
                 let now = chrono::Utc::now().timestamp_millis();
                 let ready = (now - pdt) as f64 / 1000. - len;
                 read.hls.segment(&data,i)?;
@@ -138,9 +153,30 @@ struct Playback {
     hls: Observer,
     received: BTreeMap<u64,(f64,u64)>,
     raw: Vec<u8>,
+    bursts:Vec<(u64,u32,f64)>,
 }
 
 impl Playback {
+    fn recovery(&self,reference:&Self) -> Result<()> {
+        ensure!(self.bursts.len()==2,"missing simulated link pressure");
+        let mut common=0;
+        for (i,(_,hash)) in &self.received {
+            if let Some((_,other))=reference.received.get(i) {
+                ensure!(hash==other,"different segment data after link pressure");
+                common+=1;
+            }
+        }
+        ensure!(common>=8,"not enough shared segments across link speeds");
+        for &(i,scale,time) in &self.bursts {
+            let peak=self.received.get(&i).context("missing delayed segment")?.0;
+            let (n,(recovered,_))=self.received.range(i+1..=i+3).find(|(_,v)|v.0<1.9)
+                .context("no return to common playout headroom within three segments")?;
+            println!("BUFFER scale={scale}x transfer_ms={:.1} margin_ms={:.1} restored_after_segments={} restored_margin_ms={:.1} identical={common}",
+                time*1000.,(START-peak)*1000.,n-i,(START-recovered)*1000.);
+        }
+        Ok(())
+    }
+
     fn verify(&self, label:&str, fps:u32, duration:u64) -> Result<()> {
         self.hls.detail(label);
         self.hls.cadence(label,fps)?;
@@ -286,7 +322,9 @@ pub(in super::super) async fn sync_check() -> Result<()> {
     let engine = &sandbox.engine;
     engine.configure(sandbox.config.clone()).await?;
     let edge = Edge::new(&sandbox.base,2900,60).await?;
-    let hls = AbortOnDropHandle::new(tokio::spawn(edge.receive(14,true)));
+    let hls = AbortOnDropHandle::new(tokio::spawn(edge.receive(14,true,false)));
+    let burst = Edge::new(&sandbox.base,5900,25).await?;
+    let burst = AbortOnDropHandle::new(tokio::spawn(burst.receive(14,true,true)));
     let (observed,receiver) = timing::start(&sandbox.rtsp,engine.subscribe_transport()).await?;
     let rtsp = AbortOnDropHandle::new(tokio::spawn(rtsp_capture(tools.clone(),observed)));
     sleep(Duration::from_millis(650)).await;
@@ -296,12 +334,15 @@ pub(in super::super) async fn sync_check() -> Result<()> {
     engine.queue_next("mark-3".into(),media).await?;
     sandbox.config["playbackSpeed"] = json!(1.25);
     engine.configure(sandbox.config.clone()).await?;
-    let (hls,rtsp) = tokio::try_join!(hls,rtsp)?;
-    let (hls,(rtsp,live)) = (hls?,rtsp?);
+    let (hls,rtsp,burst) = tokio::try_join!(hls,rtsp,burst)?;
+    let (hls,(rtsp,live),burst) = (hls?,rtsp?,burst?);
     let timing = timeout(Duration::from_secs(3),receiver).await.context("RTCP observer timeout")?
         .context("RTCP observer task")?.and_then(|observation|observation.check());
     sandbox.close().await?;
     hls.verify("sync_hls",30,14)?;
+    burst.verify("burst_hls",30,14)?;
+    burst.recovery(&hls)?;
+    inspect_copy(&tools,"burst_hls_pts",&burst.raw,false).await?;
     let session = inspect("rtsp_live",&live,false);
     let (hls_pts,remux_pts) = tokio::join!(inspect_copy(&tools,"hls_pts",&hls.raw,false),
         inspect_copy(&tools,"rtsp_copy_pts",&rtsp,false));
@@ -334,8 +375,8 @@ async fn two_edges(tools:&Tools,media:&Value,height:u32,fps:u32,duration:u64) ->
     let mut events = engine.subscribe();
     let pressure = Pressure::new();
     let start = Instant::now();
-    let a = AbortOnDropHandle::new(tokio::spawn(a.receive(duration,false)));
-    let b = AbortOnDropHandle::new(tokio::spawn(b.receive(duration,false)));
+    let a = AbortOnDropHandle::new(tokio::spawn(a.receive(duration,false,false)));
+    let b = AbortOnDropHandle::new(tokio::spawn(b.receive(duration,false,false)));
     let arrivals = AbortOnDropHandle::new(tokio::spawn(observe_delivery(engine.subscribe_transport(),start,duration)));
     engine.play("cut-0".into(),media.clone(),0.).await?;
     engine.queue_next("cut-1".into(),media.clone()).await?;

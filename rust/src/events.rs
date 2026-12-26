@@ -349,9 +349,9 @@ impl Bridge{
             },
             "showLogsBar"|"showLogs"=>{
                 self.ui.open(Panel::Logs);
-                self.request("GET","/api/logs",json!({"level":"important"}));
+                self.ui.scroll.remove("logsScroll");
             },
-            "important"|"all"|"debug"=>{self.ui.data["level"]=json!(id);self.request("GET","/api/logs",json!({"level":id}));}
+            "important"|"all"|"debug"=>{self.ui.data["level"]=json!(id);self.ui.scroll.remove("logsScroll");}
             "openLogFolder"=>self.post("/api/logs/open",json!({})),
             "saveReport"=>self.post("/api/report",json!({"lang":self.ui.prefs.lang})),
             "checkUpdate"=>self.post("/api/update/check",json!({})),

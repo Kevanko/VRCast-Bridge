@@ -44,20 +44,38 @@ struct Store {
 
 impl Store {
     fn snapshot(&self, previous: Option<&Snapshot>) -> Snapshot {
-        let keys = match previous {
-            Some(old) if Arc::ptr_eq(&old.queue, &self.lists.queue) => old.keys.clone(),
-            _ => Arc::new(self.lists.queue.iter().map(|row| {
+        let mut revisions = Revisions::default();
+        let mut reuse = None;
+        if let Some(old) = previous {
+            revisions = old.revisions;
+            let change = queue::playback_change(&old.queue, &self.lists.queue);
+            if !change.sources { reuse = Some(old.keys.clone()); }
+            if change.selection || old.active() != self.lists.active
+                || ["loopMode", "mediaQuality", "mediaFps", "cacheRoot"].iter().any(|k| old.config[*k] != self.config[*k])
+            {
+                revisions.selection = revisions.selection.wrapping_add(1);
+                revisions.playlist = revisions.playlist.wrapping_add(1);
+            } else if change.availability {
+                // A local probe may itself repair availability while resolving
+                // the successor. Notify the scheduler without invalidating the
+                // in-flight probe's own result.
+                revisions.playlist = revisions.playlist.wrapping_add(1);
+            }
+        }
+        let keys = reuse.unwrap_or_else(|| {
+            Arc::new(self.lists.queue.iter().map(|row| {
                 let item_id = row["id"].as_str().unwrap_or_default().to_owned();
                 let key = (row["local"] != true).then(|| cache::key(row["sourceUrl"].as_str().unwrap_or_default()));
                 (item_id, key)
-            }).collect()),
-        };
+            }).collect())
+        });
         Snapshot {
             config: self.config.clone(),
             public_config: config::public(&self.config),
             collections: self.lists.view(false),
             queue: self.lists.queue.clone(),
             keys,
+            revisions,
         }
     }
 
@@ -120,12 +138,19 @@ impl Store {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct Revisions {
+    selection: u64,
+    playlist: u64,
+}
+
 struct Snapshot {
     config: Value,
     public_config: Value,
     collections: Value,
     queue: Arc<Vec<Value>>,
     keys: Arc<cache::QueueKeys>,
+    revisions: Revisions,
 }
 
 impl Snapshot {
@@ -138,10 +163,7 @@ impl Snapshot {
     }
 
     fn same_play_order(&self, current: &Self) -> bool {
-        self.active() == current.active() && self.config["loopMode"] == current.config["loopMode"]
-            && self.config["mediaQuality"] == current.config["mediaQuality"]
-            && self.config["mediaFps"] == current.config["mediaFps"]
-            && (Arc::ptr_eq(&self.keys, &current.keys) || self.keys == current.keys)
+        self.revisions.selection == current.revisions.selection
     }
 }
 
@@ -154,7 +176,7 @@ struct Shared {
     thumbnails: thumbnails::Thumbnails,
     tools: Mutex<Value>,
     parsers: Mutex<Value>,
-    pending: Mutex<Option<sources::Pending>>,
+    pending: Mutex<sources::Pending>,
     inspecting: Semaphore,
     resolving: [AsyncMutex<()>; 32],
     next_watch: Mutex<Option<workers::NextWatch>>,
@@ -202,7 +224,7 @@ impl Library {
             events: broadcast::channel(16).0, client, tools: Mutex::new(tools),
             thumbnails: thumbnails::Thumbnails::default(),
             parsers: Mutex::new(json!({"message": "Проверка аниме-сайтов ещё не выполнялась."})),
-            pending: Mutex::new(None), cache: Arc::new(Mutex::new(cache::State::default())),
+            pending: Mutex::new(sources::Pending::default()), cache: Arc::new(Mutex::new(cache::State::default())),
             inspecting: Semaphore::new(2),
             resolving: std::array::from_fn(|_| AsyncMutex::new(())),
             next_watch: Mutex::new(None), next_generation: AtomicU64::new(0),
@@ -246,6 +268,12 @@ impl Library {
     /// O(1) immutable queue access for the player, native list and transport.
     pub fn queue(&self) -> Arc<Vec<Value>> {
         self.snapshot().queue.clone()
+    }
+
+    /// O(1) scheduler hint. Cosmetic list edits and component progress do
+    /// not invalidate a prepared successor, even for a very large queue.
+    pub fn playlist_revision(&self) -> u64 {
+        self.0.snapshot.read().unwrap().revisions.playlist
     }
 
     /// Native save dialog. Resolve directory aliases before guarding the
@@ -441,8 +469,11 @@ impl Library {
     }
 
     async fn add(&self, active: String, items: Vec<Value>) -> Result<Value> {
-        let rows = items.clone();
-        self.change(move |store| store.append(rows, &active)).await?;
+        let items = self.change(move |store| {
+            let first = store.lists.queue.len();
+            store.append(items, &active)?;
+            Ok(store.lists.queue[first..].to_vec())
+        }).await?;
         self.schedule_repair();
         self.warm_queue();
         Ok(self.added(Value::Array(items)))

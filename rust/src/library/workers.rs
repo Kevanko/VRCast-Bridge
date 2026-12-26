@@ -265,6 +265,9 @@ impl Library {
                 drop(job);
                 match result {
                     Ok((path, stamp, info, start)) => {
+                        if let Some(shared) = weak.upgrade() {
+                            Library(shared).save_metadata(snap.active(), &item, &info);
+                        }
                         let mut cache = state.lock().unwrap();
                         cache.backoff.remove(&key);
                         if let Some(stamp) = stamp {

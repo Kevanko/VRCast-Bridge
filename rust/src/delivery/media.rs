@@ -139,6 +139,21 @@ impl Playlist {
         let age = |pos: f64| Some((((now as f64).max(end) - pos) / 100.0_f64).round() / 10.0);
         (age(playing), age(start))
     }
+
+    fn edge(&self, origin: u64) -> Result<(), Failure> {
+        if origin == 0 { return Ok(()); }
+        let id = self.segment.path().rsplit('/').next()
+            .and_then(|name| name.strip_prefix("segment-"))
+            .and_then(|name| name.strip_suffix(".ts"))
+            .and_then(|digits| digits.parse::<u64>().ok());
+        // Compare with the segment already published BEFORE the request.
+        // A slow transfer must not count as a stale cached playlist. The
+        // player's intentional start offset does not affect the last entry.
+        if id.is_none_or(|id| origin.saturating_sub(id) > 3) {
+            return Err(Failure::new("публичный плейлист отстал от эфира", true));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -171,11 +186,12 @@ pub(super) struct Sample {
     pub metrics: Value,
 }
 
-pub(super) async fn video(client: &Client, hls: &str) -> Result<Sample, Failure> {
+pub(super) async fn video(client: &Client, hls: &str, origin: u64) -> Result<Sample, Failure> {
     let resp = client.get(hls).header("cache-control", "no-cache").send().await.map_err(Failure::network)?;
     if resp.status() != 200 { return Err(Failure::status(resp.status().as_u16())); }
     let body = limited_body(resp, MAX_MANIFEST).await.map_err(|_| Failure::new("плейлист не прочитан", true))?;
     let playlist = Playlist::parse(hls, &body)?;
+    playlist.edge(origin)?;
     let start = Instant::now();
     let mut resp = client.get(playlist.segment.clone()).send().await
         .map_err(|err| Failure::segment(err, playlist.duration))?;
@@ -376,7 +392,7 @@ mod tests {
             let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
             let client = Client::builder().no_proxy().build().unwrap();
             assert!(ping(&client, &base, None).await.is_ok());
-            let sample = video(&client, &format!("{base}/stream/live.m3u8")).await;
+            let sample = video(&client, &format!("{base}/stream/live.m3u8"), 4).await;
             assert_eq!(sample.is_ok(), good);
             server.abort();
         }

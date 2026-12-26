@@ -69,33 +69,90 @@ impl Bridge {
             Panel::Check=>self.check_menu(f,l),
             Panel::Settings=>self.settings(f),
             Panel::Logs=>{
-                let logs=ui.status["logs"].as_array().or_else(||ui.data["logs"].as_array());
-                let count=logs.map_or(0,Vec::len).max(1);
-                let r=l.window.centered(820f32.min(l.window.w*0.86), (114.+count as f32*18.).min(l.window.h*0.8));
+                let filter=string(&ui.data["level"],"important");
+                let logs=&ui.status["logs"];
+                let ready=logs["level"]==filter;
+                let entries=logs["entries"].as_array().filter(|_|ready);
+                let width=820f32.min(l.window.w*0.86);
+                let height=18.*f.scale;
+                let line_width=width-64.;
+                let columns=(line_width/(7.2*f.scale)).floor().max(1.) as usize;
+                let mut lines=Vec::new();
+                let mut content=0.;
+                if let Some(entries)=entries {
+                    for entry in entries{
+                        let code=string(&entry["code"],"");
+                        let mut text=format!("{}  {}  {}",string(&entry["time"],""),string(&entry["component"],""),
+                            crate::language::translate(string(&entry["message"],""),f.english));
+                        if let Some(count)=entry["count"].as_u64().filter(|n|*n>1){text.push_str(&format!("  ×{count}"));}
+                        if !code.is_empty(){text.push_str(&format!("  [{code}]"));}
+                        let ink=match entry["level"].as_str(){
+                            Some("error")=>p.danger,Some("warn")=>p.cue,
+                            Some("debug")=>p.soft.opacity(0.65),_=>p.soft,
+                        };
+                        let card=&logs["problems"][code];
+                        let note=if card.is_object(){
+                            let mut rows=Vec::new();
+                            for (key,weight) in [("title",700.),("cause",400.),("fix",400.)]{
+                                rows.extend(f.wrapped(string(&card[key],""),line_width-37.,12.5,weight)
+                                    .into_iter().map(|line|(line,weight)));
+                            }
+                            Some(rows)
+                        }else{None};
+                        let rows=text.chars().count().div_ceil(columns).max(1) as f32;
+                        content+=rows*height+note.as_ref().map_or(0.,|rows|22.+rows.len() as f32*18.125*f.scale);
+                        lines.push((text,ink,note));
+                    }
+                }
+                if lines.is_empty(){
+                    let empty=if !ready{"Запуск…"}else if filter=="important"{"Ничего важного: проблем и предупреждений нет."}else{"Журнал пуст"};
+                    lines.push((crate::language::translate(empty,f.english).into_owned(),p.soft,None));
+                    content=height;
+                }
+                let display=(content+18.).min(l.window.h*0.6);
+                let r=l.window.centered(width,96.+display);
                 f.popup("logDialog",r,ui.panel,ms,ui.closing);
                 let head=r.inset(21.,0.).row(21.,38.);
                 f.text(head.left(120.),"Журнал",16.,700.,p.text);
                 let buttons=head.end(542.);
                 f.mark("logLevel",buttons.left(225.));
                 f.segments(buttons.left(225.),&[("important","Важное"),("all","Всё"),("debug","Подробно")],
-                    string(&ui.data["level"],"important"),&[78.,48.,87.]);
+                    filter,&[78.,48.,87.]);
                 f.button("saveReport",buttons.at(233.,3.,171.,32.),"copy","Скопировать отчёт",Button::Normal,true,"");
                 f.button("openLogFolder",buttons.at(412.,3.,86.,32.),"folder-plus","Папка",Button::Normal,true,"");
                 f.button("closeLogs",buttons.end(36.).square(36.),"close","",Button::Plain,true,"Закрыть");
                 let body=r.inset(21.,0.).row(75.,r.h-96.);
                 f.mark("logs",body);
-                f.fill(body,10.,p.bg);
+                f.plate(body,10.,p.bg,1.,p.edge);
                 f.hit("logsScroll",body,Role::Scroll,true,"");
-                let max=(count as f32*18.+18.-body.h).max(0.);
+                let max=(content+18.-body.h).max(0.);
                 self.scroll_limits.insert("logsScroll".into(),max);
                 let offset=ui.scroll.get("logsScroll").copied().unwrap_or(max).min(max);
-                f.clip=body.inset(9.,6.);
-                for i in 0..count{
-                    let row=body.row(9.+i as f32*18.-offset,18.).inset(10.,0.);
-                    if row.intersect(f.clip).visible(){
-                        let log=logs.and_then(|v|v.get(i)).and_then(|v|v.as_str().or_else(||v["message"].as_str())).unwrap_or("Запуск…");
-                        f.verbatim(row,log,"JetBrains Mono",12.,400.,p.soft,gpui::TextAlign::Left);
+                let pane=body.inset(11.,9.);
+                f.clip=pane;
+                let mut y= -offset;
+                for (line,ink,card) in lines{
+                    let mut rest=line.as_str();
+                    while !rest.is_empty(){
+                        let end=rest.char_indices().nth(columns).map_or(rest.len(),|t|t.0);
+                        let row=pane.row(y,height);
+                        f.verbatim(row,&rest[..end],"JetBrains Mono",12.,400.,ink,gpui::TextAlign::Left);
+                        rest=&rest[end..];
+                        y+=height;
                     }
+                    if let Some(rows)=card{
+                        let line=18.125*f.scale;
+                        let card=pane.row(y+2.,12.+line*rows.len() as f32).skip(14.);
+                        if card.intersect(pane).visible(){
+                            f.fill(card,6.,p.sel);
+                            f.fill(card.left(3.),1.5,p.accent);
+                            for (i,(text,weight)) in rows.into_iter().enumerate(){
+                                f.text(card.skip(13.).trim(10.).row(6.+line*i as f32,line),&text,12.5,weight,p.text);
+                            }
+                        }
+                        y+=card.h+10.;
+                    }
+                    if y>=pane.h{break;}
                 }
             },
             Panel::Speed|Panel::Loop=>{
