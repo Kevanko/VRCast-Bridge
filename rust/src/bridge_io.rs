@@ -155,7 +155,12 @@ impl Bridge{
         let old=self.ui.shared_queue.as_ref();
         let first=old.is_none();
         if first{self.ui.data["startupError"]=Value::Null;}
-        if old.is_some_and(|q|Arc::ptr_eq(q,&update.queue)) && update.state==self.ui.status{return;}
+        let same=old.is_some_and(|q|Arc::ptr_eq(q,&update.queue));
+        if same && update.state==self.ui.status{return;}
+        if !same && !self.track_labels.is_empty(){
+            let ids=update.queue.iter().filter_map(|row|row["id"].as_str()).collect::<std::collections::BTreeSet<_>>();
+            self.track_labels.retain(|id,_|ids.contains(id.as_str()));
+        }
         #[cfg(feature="qa")]
         if let Some(probe)=self.probe.as_mut(){probe.updates+=1;}
         let running=self.ui.running();
@@ -290,7 +295,12 @@ impl Bridge{
                 for key in ["serverName","serverHost","serverKey","serverPassword"]{self.inputs.remove(key);}
                 self.ui.notice("Сервер подключён",false);
             }
-            _ if path.ends_with("/tracks") && result["id"]==crate::tracks::focus(&self.ui)=>{
+            _ if path.ends_with("/tracks")=>{
+                if let Some(id)=result["id"].as_str(){
+                    if let Some(label)=crate::tracks::subtitle_badge(&result){self.track_labels.insert(id.to_owned(),label);}
+                    else{self.track_labels.remove(id);}
+                }
+                if result["id"]!=crate::tracks::focus(&self.ui){return;}
                 if path=="/native/tracks" || self.ui.data["tracks"]["id"]!=result["id"]{
                     self.ui.data["tracks"]=result;
                 }

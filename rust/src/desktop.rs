@@ -343,32 +343,42 @@ fn render_image(mut image:image::RgbaImage)->Arc<RenderImage>{
 }
 
 async fn thumbnails(service:Service,mut wanted:watch::Receiver<Vec<String>>,out:Sender<(String,Arc<RenderImage>)>){
-    use std::collections::{BTreeSet,VecDeque};
+    use std::collections::{BTreeMap,BTreeSet,VecDeque};
     let mut visible=BTreeSet::<String>::new();
     let mut queue=VecDeque::<String>::new();
     let mut loading=JoinSet::new();
+    let mut requests=BTreeMap::new();
     loop{
         while loading.len()<2 && let Some(uri)=queue.pop_front(){
             let library=service.library().clone();
-            loading.spawn(async move{
+            let key=uri.clone();
+            let task=loading.spawn(async move{
                 let picture=library.load_thumbnail(&uri).await.ok().map(render_image);
                 (uri,picture)
             });
+            requests.insert(key,task);
         }
         tokio::select!{
             biased;
             event=wanted.changed()=>{
                 if event.is_err(){break;}
                 let demand=wanted.borrow_and_update();
+                requests.retain(|uri,task|{
+                    if demand.contains(uri){true}else{task.abort();false}
+                });
                 queue.retain(|uri|demand.contains(uri));
                 visible.retain(|uri|demand.contains(uri));
                 for uri in demand.iter(){
                     if visible.insert(uri.clone()){queue.push_back(uri.clone());}
                 }
             },
-            Some(finished)=loading.join_next(),if !loading.is_empty()=>{
-                if let Ok((uri,Some(image)))=finished && visible.contains(&uri)
-                    && out.send((uri,image)).await.is_err(){break;}
+            Some(finished)=loading.join_next_with_id(),if !loading.is_empty()=>{
+                if let Ok((id,(uri,image)))=finished
+                    && requests.get(&uri).is_some_and(|handle|handle.id()==id){
+                    requests.remove(&uri);
+                    if let Some(image)=image && visible.contains(&uri)
+                        && out.send((uri,image)).await.is_err(){break;}
+                }
             }
         }
     }
@@ -432,7 +442,7 @@ async fn execute(service:&Service,updater:&Updater,tx:&Sender<Reply>,images:&Sen
     let (method,path,mut body)=command;
     let revision=body.as_object_mut().and_then(|b|b.remove("_revision")).and_then(|v|v.as_u64());
     if let Some(fields)=body.as_object_mut(){fields.remove("applyLive");}
-    let mut result=if path=="/api/update/apply"{
+    let result=if path=="/api/update/apply"{
         match service.begin_update().await{
             Ok(guard)=>{
                 let result=updater.request(&method,&path).await;
@@ -444,11 +454,6 @@ async fn execute(service:&Service,updater:&Updater,tx:&Sender<Reply>,images:&Sen
     }else if path.starts_with("/api/update/"){updater.request(&method,&path).await}else{
         run_command(service,images,&method,&path,body).await
     };
-    if let Ok(value)=&mut result && let Some(map)=value.as_object_mut(){
-        // A fresh snapshot is sent separately and carries the shared queue.
-        if map.get("status").is_some_and(|s|s.is_object() && s.get("queue").is_some()){map.remove("status");}
-        if map.contains_key("config") && map.contains_key("queue"){*value=Value::Null;}
-    }
     let _=tx.send(Reply{path,revision,result}).await;
     service.changed();
 }
@@ -465,7 +470,7 @@ async fn run_command(service:&Service,images:&Sender<Option<Arc<RenderImage>>>,m
         "/native/retry-components"=>{service.retry_components()?;Ok(Value::Null)}
         "/native/selectRegion"=>{
             let Some(patch)=vrcast_bridge::region::select_region().await? else{return Ok(Value::Null);};
-            service.request("POST","/api/config",patch.clone()).await?;
+            service.desktop_command("POST","/api/config",patch.clone()).await?;
             Ok(patch)
         }
         "/native/highlightSource"=>{
@@ -478,7 +483,7 @@ async fn run_command(service:&Service,images:&Sender<Option<Arc<RenderImage>>>,m
             let path=picked(&body)?;
             let raw=tokio::task::spawn_blocking(move||read(&path,32*1024*1024)).await??;
             let items=if raw.is_array(){raw}else{raw["items"].clone()};
-            service.request("POST","/api/queue/import",json!({
+            service.desktop_command("POST","/api/queue/import",json!({
                 "items":items,"asCollection":body["asCollection"]==true,"name":body["name"]
             })).await
         }
@@ -515,7 +520,7 @@ async fn run_command(service:&Service,images:&Sender<Option<Arc<RenderImage>>>,m
         }
         "/native/tracks"=>{
             let id=body["id"].as_str().filter(|s|!s.is_empty() && !s.contains(['/', '?', '#'])).context("Выберите ролик.")?;
-            service.request("POST",&format!("/api/queue/{id}/tracks"),body["changes"].clone()).await
+            service.desktop_command("POST",&format!("/api/queue/{id}/tracks"),body["changes"].clone()).await
         }
         "/api/capture-preview"=>{
             let bytes=service.capture_preview().await?;
@@ -523,7 +528,7 @@ async fn run_command(service:&Service,images:&Sender<Option<Arc<RenderImage>>>,m
             let _=images.force_send(Some(frame));
             Ok(json!({"ok":true}))
         }
-        _=>service.request(method,path,body).await,
+        _=>service.desktop_command(method,path,body).await,
     }
 }
 

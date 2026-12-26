@@ -29,6 +29,14 @@ fn label(lang:&str,plural:bool)->Option<&'static str>{
     Some(forms[usize::from(plural)])
 }
 
+pub fn subtitle_badge(info:&Value)->Option<String>{
+    let first=list(info,"external").first()?;
+    Some(match label(string(&first["lang"],""),true){
+        Some(language)=>format!("Есть {} субтитры",language.to_lowercase()),
+        None=>"Есть субтитры".into(),
+    })
+}
+
 fn name(item:&Value,index:usize)->String{
     let lang=string(&item["lang"],"");
     let display=if let Some(language)=label(lang,false){language.to_owned()}
@@ -232,6 +240,9 @@ mod tests{
             "subtitles":[{"index":3,"lang":"rus","bitmap":true}],
             "subtitle":{"kind":"external","path":"two.srt"}});
         assert_eq!(selected(&info,"trackAudio"),"2. Русский · Стерео");
+        assert_eq!(subtitle_badge(&info).as_deref(),Some("Есть японские субтитры"));
+        assert_eq!(subtitle_badge(&json!({"external":[{}]})).as_deref(),Some("Есть субтитры"));
+        assert_eq!(subtitle_badge(&Value::Null),None);
         assert_eq!(selected(&info,"trackSubtitle"),"Свой файл · two.srt");
         let items=options(&info,"trackSubtitle");
         assert_eq!(items[1].0,"Японские · one");

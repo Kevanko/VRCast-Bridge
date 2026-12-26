@@ -60,6 +60,7 @@ struct Bridge {
     scroll_limits:BTreeMap<String,f32>,
     preview:Option<Arc<RenderImage>>,
     pictures:BTreeMap<String,Arc<RenderImage>>,
+    track_labels:BTreeMap<String,String>,
     started:Instant,
     desktop:Option<desktop::Desktop>,
     tray:Option<tray::Tray>,
@@ -82,7 +83,7 @@ impl Bridge {
             checks:Default::default(),
             phone:Default::default(),
             ui:Ui::default(),handle,hits:vec![],inputs:BTreeMap::new(),edit_line:None,
-            scroll_limits:BTreeMap::new(),preview:None,pictures:BTreeMap::new(),started:Instant::now(),
+            scroll_limits:BTreeMap::new(),preview:None,pictures:BTreeMap::new(),track_labels:BTreeMap::new(),started:Instant::now(),
             desktop,tray,setup:install.as_ref().map(setup::Setup::new),notice_timer:None,tooltip:None,
             #[cfg(feature="qa")]
             probe:None,

@@ -87,7 +87,7 @@ jobs:
         working-directory: rust
         if: (success() || failure()) && matrix.path == 'rtsp'
         env:
-          VRCAST_SOAK_SECONDS: ${{ contains(github.event.head_commit.message, '(short)') && '35' || contains(github.event.head_commit.message, '(extended)') && '600' || '180' }}
+          VRCAST_SOAK_SECONDS: ${{ contains(github.event.head_commit.message, '(short)') && '45' || contains(github.event.head_commit.message, '(extended)') && '600' || '180' }}
         run: cargo test --locked --lib engine::tests::long_pipeline -- --ignored --nocapture
       - name: Two delayed HLS viewers on separate simulated links
         if: matrix.path == 'relay'

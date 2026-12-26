@@ -316,24 +316,89 @@ pub(super) async fn verify(opts: &Options, session: &mut Session, mut waiting: i
 mod tests {
     use super::*;
 
+    #[cfg(any(windows, target_os = "linux"))]
+    fn offline_guest() -> bool {
+        use std::env;
+        env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
+            && env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted")
+            && env::var("VRCAST_OFFLINE").as_deref() == Ok("1")
+            && env::var("VRCAST_NO_TOOL_DOWNLOAD").as_deref() == Ok("1")
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "inert child for the offline Windows cancellation test"]
+    fn guest_inert_connector() {
+        if !offline_guest() || std::env::var("VRCAST_TEST_CONNECTOR").as_deref() != Ok("1") { return; }
+        println!("INERT-CONNECTOR-READY");
+        std::io::Write::flush(&mut std::io::stdout()).unwrap();
+        std::thread::sleep(Duration::from_secs(10));
+    }
+
+    #[cfg(windows)]
+    async fn windows_fixture() -> anyhow::Result<Child> {
+        // Execute this one test only, never the desktop or a command shell.
+        let mut child = process(&std::env::current_exe()?)
+            .args(["--ignored", "--exact", "--nocapture", "delivery::provider::tests::guest_inert_connector"])
+            .env("VRCAST_TEST_CONNECTOR", "1").spawn()?;
+        let stdout = child.stdout.as_mut().unwrap();
+        timeout(Duration::from_secs(4), async {
+            let mut line = Vec::new();
+            let marker = b"INERT-CONNECTOR-READY";
+            while !line.windows(marker.len()).any(|part| part == marker) {
+                anyhow::ensure!(stdout.read_buf(&mut line).await? > 0 && line.len() <= 4096,
+                    "the inert connector did not acknowledge startup");
+            }
+            Ok::<_, anyhow::Error>(())
+        }).await??;
+        Ok(child)
+    }
+
+    #[cfg(windows)]
+    fn process_observer(pid: u32) -> std::io::Result<impl Fn() -> std::io::Result<bool>> {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::{
+            Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
+            System::Threading::{OpenProcess, WaitForSingleObject},
+        };
+        // SAFETY: the PID belongs to this test's still-running child. Request
+        // only SYNCHRONIZE and retain one handle across cancellation so that
+        // a recycled PID cannot mask the result.
+        let raw = unsafe { OpenProcess(0x0010_0000, 0, pid) };
+        if raw.is_null() { return Err(std::io::Error::last_os_error()); }
+        let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+        Ok(move || {
+            // SAFETY: the closure owns the process handle for this call.
+            match unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) } {
+                WAIT_OBJECT_0 => Ok(true),
+                WAIT_TIMEOUT => Ok(false),
+                _ => Err(std::io::Error::last_os_error()),
+            }
+        })
+    }
+
     // The marker test waits for an explicit cancellation acknowledgement.
     // A real route change instead drops a Task mid-request. Exercise that
     // exact drop path against a bounded, inert child in the offline guest.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(windows, target_os = "linux"))]
     #[tokio::test]
     async fn cancelling_a_pending_connector_reaps_the_child_and_closes_the_socket() -> anyhow::Result<()> {
-        use std::{env, path::{Path, PathBuf}};
-        if env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
-            || env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
-            || env::var("VRCAST_OFFLINE").as_deref() != Ok("1")
-            || env::var("VRCAST_NO_TOOL_DOWNLOAD").as_deref() != Ok("1") {
-            return Ok(());
-        }
+        use std::path::PathBuf;
+        if !offline_guest() { return Ok(()); }
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let addr = listener.local_addr()?;
         let opts = Options::new(PathBuf::new(), PathBuf::new(), addr.port(), true)?;
-        let mut child = process(Path::new("/usr/bin/sleep")).arg("10").spawn()?;
-        let proc_dir = PathBuf::from(format!("/proc/{}", child.id().unwrap()));
+        #[cfg(target_os = "linux")]
+        let mut child = process(std::path::Path::new("/usr/bin/sleep")).arg("10").spawn()?;
+        #[cfg(windows)]
+        let mut child = windows_fixture().await?;
+        #[cfg(target_os = "linux")]
+        let exited = {
+            let proc_dir = PathBuf::from(format!("/proc/{}", child.id().unwrap()));
+            move || proc_dir.try_exists().map(|alive| !alive)
+        };
+        #[cfg(windows)]
+        let exited = process_observer(child.id().unwrap())?;
         let (tx, _rx) = mpsc::channel(2);
         let streams = [drain(child.stdout.take().unwrap(), tx.clone()), drain(child.stderr.take().unwrap(), tx)];
         let mut session = Session {
@@ -351,14 +416,17 @@ mod tests {
             Ok::<_, std::io::Error>(())
         }).await??;
         assert!(request.starts_with(b"GET /stream/ping "));
-        assert!(proc_dir.try_exists()?);
+        assert!(!exited()?);
+        let started = tokio::time::Instant::now();
         drop(worker);
         timeout(Duration::from_secs(2), async {
             assert!(matches!(socket.read_u8().await.unwrap_err().kind(),
                 std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset));
-            while proc_dir.try_exists()? { sleep(Duration::from_millis(20)).await; }
+            while !exited()? { sleep(Duration::from_millis(20)).await; }
             Ok::<_, std::io::Error>(())
         }).await??;
+        println!("CONNECTOR cancellation=ok socket_closed=true process_gone=true elapsed_ms={}",
+            started.elapsed().as_millis());
         Ok(())
     }
 

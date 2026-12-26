@@ -286,13 +286,17 @@ impl Bridge{
             let title=row.skip(112.).trim(40.);
             f.verbatim(title.row(11.,18.),name,f.font,14.,if playing{600.}else{500.},p.text,TextAlign::Left);
             let source=crate::tracks::source(item);
-            let (badge,color)=if item["unavailable"]==true{("недоступен — пропускается",p.danger)}
-                else if selected{("Начнётся с него",p.accent_strong)}
-                else if self.ui.local_preview==id && !playing{("Смотрите здесь",p.ok_text)}
-                else if self.ui.status["downloading"].get(id).is_some(){("Скачиваю…",p.muted)}
+            let (badge,color)=if item["unavailable"]==true{("недоступен — пропускается",p.live_text)}
+                else if playing{("",p.muted)}
+                else if selected{("Начнётся с него",p.live_text)}
+                else if self.ui.local_preview==id{("Смотрите здесь",p.ok_text)}
+                else if self.ui.status["cache"]["downloading"].as_array().is_some_and(|ids|ids.iter().any(|entry|entry==id)){("Скачиваю…",p.cue)}
                 else{("",p.muted)};
             let sub=title.row(33.,16.);
-            if badge.is_empty(){f.text(sub,&source,12.,400.,p.muted);}
+            if !playing && badge.is_empty() && let Some(label)=self.track_labels.get(id){
+                f.icon(sub.left(13.),"check",13.,p.ok_text);
+                f.text(sub.skip(16.),label,12.,400.,p.ok_text);
+            }else if badge.is_empty(){f.text(sub,&source,12.,400.,p.muted);}
             else{
                 let width=f.measure(&source,12.,400.).min((sub.w-f.measure(badge,12.,400.)-16.).max(0.));
                 if width>10.{

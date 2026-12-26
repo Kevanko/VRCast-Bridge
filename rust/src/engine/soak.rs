@@ -218,12 +218,13 @@ struct Motion {
     start:f64,
     end:f64,
     frames:usize,
+    nominal:usize,
     bytes:usize,
 }
 
 impl Motion {
     fn new(tools:&Tools,start:f64,end:f64) -> Result<Self> {
-        Ok(Self{file:tempfile::NamedTempFile::new_in(&tools.data)?,start,end,frames:0,bytes:0})
+        Ok(Self{file:tempfile::NamedTempFile::new_in(&tools.data)?,start,end,frames:0,nominal:0,bytes:0})
     }
 
     fn save(&mut self,now:f64,data:&[u8],video:bool) -> Result<()> {
@@ -234,6 +235,9 @@ impl Motion {
         ensure!(self.bytes<=40*1024*1024,"oversized motion sample");
         std::io::Write::write_all(&mut self.file,data)?;
         self.frames+=usize::from(video);
+        // The first window includes both bitrate cuts before the deliberate
+        // speed change at t=19. The second runs entirely at normal speed.
+        if now<19. || self.start>=25. {self.nominal=self.frames;}
         Ok(())
     }
 
@@ -249,7 +253,8 @@ impl Motion {
             "motion decode {tag} expected {} pictures, got {}",self.frames,output.stdout.len()/24);
         ensure!(self.frames>fps as usize*2,"motion sample too short");
         let mut previous=None;
-        let mut wraps=0;
+        let mut wraps=Vec::new();
+        let mut bad_steps=Vec::new();
         let mut repeats=0;
         let mut held=0;
         let mut longest=0;
@@ -260,20 +265,28 @@ impl Motion {
             let current=source_number(pixels).with_context(||format!("missing source guard in {tag} picture {i}"))?;
             if let Some(last)=previous.replace(current) {
                 let delta=(current-last).rem_euclid(720);
-                if current>=last && delta!=60/fps as i32 { uneven+=1; }
+                if delta!=60/fps as i32 {
+                    uneven+=1;
+                    if i<self.nominal {bad_steps.push((i,last,current));}
+                }
                 if delta>360 {
                     backward=backward.max(720-delta);
                 } else {
-                    if current<last {wraps+=1;}
+                    if current<last {wraps.push((last,current));}
                     step=step.max(delta);
                 }
                 if delta==0 { repeats+=1; held+=1; longest=longest.max(held); } else {held=0;}
             }
         }
-        println!("MOTION {tag} window_s={:.1}-{:.1} decoded={} wraps={wraps} repeated={repeats} longest_repeat_ms={:.2} max_backward_frames={backward} max_forward_frames={step} non_unit_speed_steps={uneven}",
-            self.start,self.end,self.frames,f64::from(longest)*1000./f64::from(fps));
+        println!("MOTION {tag} window_s={:.1}-{:.1} decoded={} wraps={} cuts={wraps:?} repeated={repeats} longest_repeat_ms={:.2} max_backward_frames={backward} max_forward_frames={step} non_unit_speed_steps={uneven} normal_frames={} irregular={} first_errors={:?}",
+            self.start,self.end,self.frames,wraps.len(),f64::from(longest)*1000./f64::from(fps),
+            self.nominal,bad_steps.len(),&bad_steps[..bad_steps.len().min(8)]);
         ensure!(longest<=1 && backward<=2 && step<=6,"missing or repeated motion in {tag}");
-        if self.start>25. {ensure!(uneven==0,"uneven motion after speed and profile changes in {tag}");}
+        ensure!(self.nominal>fps as usize*2 && bad_steps.is_empty(),
+            "uneven motion at normal speed in {tag}");
+        if self.start>=25. && self.end>=35. {
+            ensure!(!wraps.is_empty(),"no automatic transition captured at normal speed in {tag}");
+        }
         Ok(())
     }
 }
@@ -524,7 +537,8 @@ async fn profile_run(tools: &Tools, media: &Value, height: u32, fps: u32, durati
     active.load_tid = pressure.tid;
     let start = Instant::now();
     active.sample();
-    let samples=[Motion::new(tools,10.,25.)?,Motion::new(tools,duration as f64-4.,duration as f64)?];
+    let tail=(duration as f64-16.).max(25.);
+    let samples=[Motion::new(tools,10.,25.)?,Motion::new(tools,tail,duration as f64)?];
     let arrivals = AbortOnDropHandle::new(tokio::spawn(observe_motion(engine.subscribe_transport(),start,duration,samples)));
     let tcp = AbortOnDropHandle::new(tokio::spawn(Viewer::read(tools.clone(),sandbox.rtsp.clone(),"tcp",duration,start)));
     let udp = AbortOnDropHandle::new(tokio::spawn(Viewer::read(tools.clone(),sandbox.rtsp.clone(),"udp",duration,start)));

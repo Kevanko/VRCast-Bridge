@@ -578,6 +578,16 @@ impl Service{
     }
 
     pub async fn request(&self,method:&str,path:&str,body:Value)->Result<Value>{
+        self.dispatch(method,path,body,true).await
+    }
+
+    /// GPUI subscribes to the status separately and shares the queue by Arc.
+    /// Avoid allocating an entire JSON copy on every slider or button edit.
+    pub async fn desktop_command(&self,method:&str,path:&str,body:Value)->Result<Value>{
+        self.dispatch(method,path,body,false).await
+    }
+
+    async fn dispatch(&self,method:&str,path:&str,body:Value,with_status:bool)->Result<Value>{
         ensure!(!self.0.shutdown.is_cancelled(),"Программа закрывается.");
         let path=path.split('?').next().unwrap_or("");
         let response=match (method,path){
@@ -634,21 +644,21 @@ impl Service{
                     self.configure(patch).await?;
                     if path=="/api/delivery/auto"{return Ok(self.summary()["delivery"].take());}
                     if fields.is_empty() || path.ends_with("/channel") || path.ends_with("/linkmode"){
-                        return Ok(self.status());
+                        return Ok(if with_status{self.status()}else{Value::Null});
                     }
-                    fields.insert("status".into(),self.status());
+                    if with_status{fields.insert("status".into(),self.status());}
                 }
                 Some(reply)
             }
             _ if path.starts_with("/api/queue")||path.starts_with("/api/collections")||matches!(path,"/api/cache/clear"|"/api/parsers/check")=>{
-                self.library_request(method,path,body).await?
+                self.library_request(method,path,body,with_status).await?
             }
             _=>bail!("Неизвестная команда."),
         };
         self.changed();
-        Ok(response.unwrap_or_else(||self.status()))
+        Ok(response.unwrap_or_else(||if with_status{self.status()}else{Value::Null}))
     }
-    async fn library_request(&self,method:&str,path:&str,body:Value)->Result<Option<Value>>{
+    async fn library_request(&self,method:&str,path:&str,body:Value,with_status:bool)->Result<Option<Value>>{
         if method=="GET" || path=="/api/queue/inspect" {
             return Ok(Some(self.library().request(method,path,body).await?));
         }
@@ -656,7 +666,9 @@ impl Service{
         let playing=state["activeKind"]=="queue";
         let current=string(&state["currentId"],"").to_owned();
         let original=self.library().queue();
-        let before=original.iter().position(|row|row["id"]==current);
+        let before=if playing && method=="DELETE" && path.starts_with("/api/queue/"){
+            original.iter().position(|row|row["id"]==current)
+        }else{None};
         let mut reply=self.library().request_for_service(method,path,body).await?;
         if method=="POST" && path.starts_with("/api/queue/") && path.ends_with("/tracks"){
             // Probing can take seconds. The media actor knows the position,
@@ -682,7 +694,10 @@ impl Service{
             }
         }
         if path.starts_with("/api/collections"){self.sync(false).await?;}
-        if reply.get("status").is_some(){reply["status"]=self.status();}
+        if reply.get("status").is_some(){
+            if with_status{reply["status"]=self.status();}
+            else if let Some(fields)=reply.as_object_mut(){fields.remove("status");}
+        }
         else if reply.get("queue").is_some() && reply.get("config").is_some(){return Ok(None);}
         Ok(Some(reply))
     }
@@ -728,6 +743,24 @@ mod tests{
             "pairedPhones":[{"tokenHash":"private-phone-test-value","name":"Test","id":"a"}]
         }))?)?;
         Service::open(dir.to_owned(),dir.join("tools")).await
+    }
+
+    #[tokio::test]
+    async fn desktop_uses_shared_status_while_http_preserves_its_reply()->Result<()>{
+        if !offline(){return Ok(());}
+        let dir=tempfile::tempdir()?;
+        let service=setup(dir.path()).await?;
+        let reply=service.desktop_command("POST","/api/config",json!({"mediaVolume":1.5})).await?;
+        assert!(reply.is_null());
+        assert_eq!(service.summary()["config"]["mediaVolume"],1.5);
+        let collection=service.desktop_command("POST","/api/collections",json!({"name":"Test"})).await?;
+        assert!(collection.get("status").is_none());
+        assert!(collection["collections"].is_array());
+        let full=service.request("POST","/api/config",json!({"mediaVolume":0.5})).await?;
+        assert_eq!(full["config"]["mediaVolume"],0.5);
+        assert!(full["queue"].is_array());
+        service.shutdown().await;
+        Ok(())
     }
 
     #[tokio::test]
