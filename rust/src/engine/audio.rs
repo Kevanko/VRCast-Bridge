@@ -113,7 +113,7 @@ impl Hub {
                 let _ = child.kill().await;
             }
             let idle = audio.hub.lock().unwrap_or_else(|e| e.into_inner()).upgrade().is_none();
-            if idle && data.join("routed-apps.txt").is_file() {
+            if idle && (data.join("audio-restore.json").is_file() || data.join("routed-apps.txt").is_file()) {
                 let mut restore = command(helper);
                 restore.env("VRCAST_DATA_DIR", data).arg("--unroute-pending");
                 let _ = ffmpeg::collect(restore, None, 4).await;

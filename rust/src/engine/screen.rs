@@ -26,6 +26,15 @@ pub(super) struct Audio {
 }
 
 impl Audio {
+    #[cfg(windows)]
+    pub async fn restore(tools: &Tools) {
+        if tools.data.join("audio-restore.json").is_file() || tools.data.join("routed-apps.txt").is_file() {
+            let mut helper = command(tools.path("VRCast.AudioCapture"));
+            helper.env("VRCAST_DATA_DIR", &tools.data).arg("--unroute-pending");
+            let _ = ffmpeg::collect(helper, None, 4).await;
+        }
+    }
+
     pub fn level(&self) -> f64 {
         (self.level.load(Ordering::Relaxed) - 960) as f64 / 10.0
     }

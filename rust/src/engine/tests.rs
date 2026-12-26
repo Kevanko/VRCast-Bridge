@@ -9,6 +9,24 @@ use tokio::{net::TcpListener, time::sleep};
 
 use super::*;
 
+#[cfg(target_os = "linux")]
+#[path = "soak.rs"]
+mod soak;
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "CPU load and six real-time synthetic broadcasts on Linux CI only"]
+async fn long_pipeline() -> Result<()> {
+    soak::run().await
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "Loopback origin and MediaMTX on Linux CI only"]
+async fn stalled_pipeline() -> Result<()> {
+    soak::stall().await
+}
+
 async fn wait_for(engine: &Engine, label: &str, seconds: u64, predicate: impl Fn(&Value) -> bool) -> Result<Value> {
     let start = Instant::now();
     loop {

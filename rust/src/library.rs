@@ -212,9 +212,43 @@ impl Library {
         self.snapshot().config.clone()
     }
 
+    /// Read one field or evaluate a predicate without copying the profile.
+    /// The immutable snapshot survives concurrent updates, no lock is held.
+    pub fn with_config<T>(&self, read: impl FnOnce(&Value) -> T) -> T {
+        read(&self.snapshot().config)
+    }
+
     /// O(1) immutable queue access for the player, native list and transport.
     pub fn queue(&self) -> Arc<Vec<Value>> {
         self.snapshot().queue.clone()
+    }
+
+    /// Only application thumbnails. Encoded separators, alternate streams,
+    /// links and arbitrary paths are never valid media URLs.
+    pub fn thumbnail_path(&self, uri: &str) -> Option<PathBuf> {
+        let path = queue::thumb_file(&self.0.layout.data, uri)?;
+        let stem = path.file_stem()?.to_str()?;
+        if !queue::safe_id(stem) || !path.parent()?.symlink_metadata().ok()?.is_dir() {
+            return None;
+        }
+        path.symlink_metadata().ok()?.is_file().then_some(path)
+    }
+
+    /// HTTP status on failure matches /api/local-media/:id in 0.62.x.
+    pub async fn local_media_path(&self, id: &str) -> std::result::Result<PathBuf, u16> {
+        let path = self.queue().iter()
+            .find(|row| row["id"] == id && row["local"] == true)
+            .and_then(|row| row["sourceUrl"].as_str()).map(PathBuf::from).ok_or(404u16)?;
+        if !path.is_absolute() || !tokio::fs::symlink_metadata(&path).await.is_ok_and(|m| m.is_file()) {
+            return Err(404);
+        }
+        let ext = path.extension().and_then(|s| s.to_str()).unwrap_or_default();
+        if !["mp4", "webm", "m4v", "m4a", "mp3", "aac", "ogg", "opus", "wav"]
+            .iter().any(|entry| entry.eq_ignore_ascii_case(ext))
+        {
+            return Err(415);
+        }
+        Ok(path)
     }
 
     /// The caller can retain its previous queue when Arc::ptr_eq is true.

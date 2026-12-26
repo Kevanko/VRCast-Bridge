@@ -75,12 +75,6 @@ pub(super) struct Frame {
     packets: Bytes,
 }
 
-impl Frame {
-    pub fn len(&self) -> usize {
-        self.packets.len()
-    }
-}
-
 #[derive(Default)]
 pub(super) struct Parser {
     input: BytesMut,
@@ -297,7 +291,7 @@ mod tests {
                 assert_eq!(unwrap(pts(&key[2 * SIZE + 26..]), offset), offset - 40);
                 let access = elementary(&key).unwrap();
                 assert!(access.key && access.video);
-                assert_eq!(access.len(), SIZE - 31);
+                assert_eq!(access.as_ref().len(), SIZE - 31);
             }
         }
     }

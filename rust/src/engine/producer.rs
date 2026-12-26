@@ -13,7 +13,7 @@ use super::{
     ffmpeg::{self, Features, Tools},
     profile::{Encoder, Profile, number},
     screen::{self, Audio, Visibility},
-    transport::{AUDIO_TICKS, Frame, Parser, TICKS},
+    transport::{AUDIO_TICKS, Frame, Parser},
 };
 
 #[derive(Clone)]
@@ -312,7 +312,7 @@ mod tests {
         live.seek(500.);
         assert_eq!(live.position(), 0.);
         assert!(live.duration().is_none());
-        assert_eq!(LOOP_TICKS * 5, TICKS * 8);
+        assert_eq!(LOOP_TICKS * 5, super::super::transport::TICKS * 8);
         assert_eq!(LOOP_TICKS % AUDIO_TICKS, 0);
     }
 }

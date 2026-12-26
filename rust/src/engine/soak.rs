@@ -1,0 +1,517 @@
+//! VM-only endurance fixture. Two independent FFprobe readers and a live HLS
+//! reader observe the same public frames. Only synthetic video and loopback
+//! addresses are used. The workload and diagnostics are part of the test binary.
+
+use std::{
+    collections::HashMap,
+    fs,
+    process::Stdio,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+};
+
+use anyhow::bail;
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    sync::broadcast,
+    time::timeout,
+};
+use tokio_util::task::AbortOnDropHandle;
+
+use super::*;
+
+struct Pressure {
+    end: Arc<AtomicBool>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl Pressure {
+    fn new() -> Self {
+        let end = Arc::new(AtomicBool::new(false));
+        let done = end.clone();
+        let worker = thread::spawn(move || {
+            // Periodic competing work. Keep it bounded to one logical core.
+            let mut value = 9u64;
+            while !done.load(Ordering::Relaxed) {
+                let started = Instant::now();
+                while started.elapsed() < Duration::from_millis(12) {
+                    for _ in 0..4096 {
+                        value = std::hint::black_box(value.rotate_left(7).wrapping_add(17));
+                    }
+                }
+                thread::sleep(Duration::from_millis(18));
+            }
+        });
+        Self { end, worker: Some(worker) }
+    }
+}
+
+impl Drop for Pressure {
+    fn drop(&mut self) {
+        self.end.store(true, Ordering::Relaxed);
+        if let Some(worker) = self.worker.take() { let _ = worker.join(); }
+    }
+}
+
+#[derive(Default)]
+struct Cost {
+    at: Option<Instant>,
+    ticks: HashMap<u32,u64>,
+    elapsed: f64,
+    busy: u64,
+    max_rss_kb: u64,
+    max_children_kb: u64,
+    max_media_processes: usize,
+}
+
+impl Cost {
+    fn sample(&mut self) {
+        let mut ids = vec![std::process::id()];
+        // Limit diagnostics to the test process and the encoder/server it owns.
+        // FFprobe viewer processes are excluded from the broadcaster numbers.
+        if let Ok(threads) = fs::read_dir("/proc/self/task") {
+            for task in threads.flatten() {
+                if let Ok(children) = fs::read_to_string(task.path().join("children")) {
+                    for id in children.split_ascii_whitespace().filter_map(|s| s.parse::<u32>().ok()) {
+                        let name = fs::read_to_string(format!("/proc/{id}/comm")).unwrap_or_default();
+                        if matches!(name.trim(), "mediamtx" | "ffmpeg") && !ids.contains(&id) { ids.push(id); }
+                    }
+                }
+            }
+        }
+        let mut children = 0;
+        let mut previous = std::mem::take(&mut self.ticks);
+        for id in &ids {
+            let stat = fs::read_to_string(format!("/proc/{id}/stat")).unwrap_or_default();
+            let Some((_, fields)) = stat.rsplit_once(") ") else { continue; };
+            let ticks: u64 = fields.split_ascii_whitespace().skip(11).take(2).filter_map(|v| v.parse::<u64>().ok()).sum();
+            if self.at.is_some() {
+                self.busy += ticks.saturating_sub(previous.remove(id).unwrap_or_default());
+            }
+            self.ticks.insert(*id, ticks);
+            let status = fs::read_to_string(format!("/proc/{id}/status")).unwrap_or_default();
+            let rss = status.lines().find(|line| line.starts_with("VmRSS:"))
+                .and_then(|s|s.split_ascii_whitespace().nth(1)).and_then(|n|n.parse::<u64>().ok()).unwrap_or_default();
+            if *id == std::process::id() { self.max_rss_kb = self.max_rss_kb.max(rss); }
+            else { children += rss; }
+        }
+        self.max_children_kb = self.max_children_kb.max(children);
+        self.max_media_processes = self.max_media_processes.max(ids.len().saturating_sub(1));
+        if let Some(at) = self.at.replace(Instant::now()) { self.elapsed += at.elapsed().as_secs_f64(); }
+    }
+
+    fn detail(&self, hz: f64) -> String {
+        let percent = 100. * self.busy as f64 / (hz * self.elapsed.max(0.01));
+        format!("cpu_core_pct={percent:.2} engine_peak_mib={:.1} helpers_peak_mib={:.1} peak_children={}",
+            self.max_rss_kb as f64 / 1024., self.max_children_kb as f64 / 1024., self.max_media_processes)
+    }
+}
+
+fn percentile(data: &[f64], q: f64) -> f64 {
+    let mut list = data.to_owned();
+    list.sort_unstable_by(f64::total_cmp);
+    list.get(((list.len().saturating_sub(1)) as f64 * q).round() as usize).copied().unwrap_or_default()
+}
+
+#[derive(Default)]
+struct Track {
+    samples: Vec<(f64, f64)>,
+}
+
+impl Track {
+    fn gaps(&self) -> Vec<f64> {
+        self.samples.windows(2).map(|p| p[1].0 - p[0].0).collect()
+    }
+
+    fn relative_delay(&self, end: bool) -> f64 {
+        // The text output can be block-buffered. A median over several seconds
+        // is less sensitive to FFprobe print batching than a single timestamp.
+        let all: Vec<_> = self.samples.iter().map(|(pts, wall)| wall - pts).collect();
+        let count = all.len().min(160);
+        percentile(if end { &all[all.len() - count..] } else { &all[..count] }, 0.5)
+    }
+
+    fn growth(&self) -> f64 { self.relative_delay(true) - self.relative_delay(false) }
+
+    fn span(&self) -> f64 {
+        match (self.samples.first(), self.samples.last()) { (Some(a), Some(b)) => b.0-a.0, _ => 0. }
+    }
+
+    fn check(&self, seconds: u64) -> Result<()> {
+        ensure!(self.span() >= seconds as f64 - 1.0, "missing viewer timeline {:.3}s", self.span());
+        let delta = self.gaps();
+        ensure!(delta.iter().all(|d| *d >= -0.00001), "viewer timestamp regression");
+        ensure!(percentile(&delta, 1.) < 0.25, "viewer pause {:.3}s", percentile(&delta, 1.));
+        ensure!(self.growth() < 1., "viewer latency increased {:.3}s", self.growth());
+        Ok(())
+    }
+}
+
+struct Viewer {
+    transport: &'static str,
+    tracks: [Track; 2],
+}
+
+impl Viewer {
+    async fn read(tools: Tools, url: String, protocol: &'static str, seconds: u64, zero: Instant) -> Result<Self> {
+        let mut cmd = ffmpeg::command(tools.path("ffprobe"));
+        cmd.args(["-hide_banner", "-loglevel", "error", "-rtsp_transport", protocol, "-probesize", "300000",
+            "-analyzeduration", "300000", "-read_intervals", &format!("%+{seconds}"), "-show_entries",
+            "packet=stream_index,pts_time", "-of", "compact=p=0:nk=0", "-i", &url]).stderr(Stdio::null());
+        let mut child = cmd.spawn()?;
+        let mut lines = BufReader::new(child.stdout.take().context("ffprobe pipe")?).lines();
+        let mut tracks = [Track::default(), Track::default()];
+        timeout(Duration::from_secs(seconds + 20), async {
+            while let Some(line) = lines.next_line().await? {
+                let value = |key: &str| line.split('|').filter_map(|s| s.split_once('=')).find(|(k,_)| *k == key).map(|(_,v)|v);
+                let Some(i) = value("stream_index").and_then(|s|s.parse::<usize>().ok()).filter(|n| *n < 2) else { continue; };
+                if let Some(pts) = value("pts_time").and_then(|s|s.parse::<f64>().ok()).filter(|p|p.is_finite()) {
+                    tracks[i].samples.push((pts, zero.elapsed().as_secs_f64()));
+                }
+            }
+            ensure!(child.wait().await?.success(), "{protocol} viewer failed");
+            Ok::<_,anyhow::Error>(())
+        }).await.context("RTSP viewer timed out")??;
+        Ok(Self { transport: protocol, tracks })
+    }
+
+    fn describe(&self, tag: &str) {
+        for (i,t) in self.tracks.iter().enumerate() {
+            let gaps = t.gaps();
+            println!("SOAK {tag} rtsp={} track={i} packets={} span={:.3} gap_p99_ms={:.1} gap_peak_ms={:.1} pauses_100ms={} delay_growth_ms={:.1}",
+                self.transport,t.samples.len(),t.span(),percentile(&gaps,0.99)*1000.,percentile(&gaps,1.)*1000.,
+                gaps.iter().filter(|v|**v > 0.1).count(),t.growth()*1000.);
+        }
+    }
+
+    fn check(&self, seconds: u64) -> Result<()> {
+        for t in &self.tracks { t.check(seconds)?; }
+        let difference = (self.tracks[0].span() - self.tracks[1].span()).abs();
+        ensure!(difference < 0.3, "viewer A/V duration difference {difference:.3}s");
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct Observer {
+    last: Option<u64>,
+    counters: HashMap<u16,u8>,
+    ages: Vec<f64>,
+    video: Vec<i64>,
+    audio: Vec<i64>,
+    segments: usize,
+    bytes: usize,
+    packets: usize,
+}
+
+impl Observer {
+    fn segment(&mut self, data: &[u8], index: u64) -> Result<()> {
+        if let Some(previous) = self.last {
+            ensure!(previous + 1 == index, "missing HLS segment {previous} -> {index}");
+        }
+        self.last = Some(index);
+        self.segments += 1;
+        self.bytes += data.len();
+        ensure!(data.len().is_multiple_of(188), "incomplete TS segment");
+        for packet in data.chunks_exact(188) {
+            self.packets += 1;
+            ensure!(packet[0] == 0x47 && packet[1]&0x80 == 0, "corrupt TS packet");
+            let pid = u16::from_be_bytes([packet[1] & 31,packet[2]]);
+            let count = packet[3] & 15;
+            if let Some(previous) = self.counters.insert(pid,count) {
+                let expected = (previous + u8::from(packet[3] & 16 != 0)) & 15;
+                ensure!(count == expected, "PID {pid} continuity {previous}->{count}");
+            }
+        }
+        let mut parser = transport::Parser::default();
+        let mut frames = parser.read(data)?;
+        frames.extend(parser.end()?);
+        ensure!(frames.first().is_some_and(|f| f.key), "HLS begins mid-GOP");
+        for frame in frames {
+            let pts = if frame.video { &mut self.video } else { &mut self.audio };
+            if let Some(last) = pts.last() { ensure!(frame.pts > *last, "non-monotonic HLS timestamps"); }
+            pts.push(frame.pts);
+        }
+        Ok(())
+    }
+
+    async fn watch(base: String, seconds: u64) -> Result<Self> {
+        let mut observed = Self::default();
+        let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(3)).build()?;
+        let start = Instant::now();
+        while start.elapsed().as_secs() < seconds {
+            let raw = client.get(format!("{base}/live.m3u8")).send().await?.error_for_status()?.text().await?;
+            let mut date = None;
+            let mut duration = None;
+            for line in raw.lines() {
+                if let Some(value) = line.strip_prefix("#EXT-X-PROGRAM-DATE-TIME:") {
+                    date = Some(chrono::DateTime::parse_from_rfc3339(value)?.timestamp_millis());
+                } else if let Some(value) = line.strip_prefix("#EXTINF:") {
+                    duration = Some(value.trim_end_matches(',').parse::<f64>()?);
+                } else if let Some(n) = line.strip_prefix("segment-").and_then(|v| v.strip_suffix(".ts")) {
+                    let index = n.parse::<u64>()?;
+                    if observed.last.is_some_and(|i| index <= i) { continue; }
+                    let data = client.get(format!("{base}/{line}")).send().await?.error_for_status()?.bytes().await?;
+                    observed.segment(&data,index)?;
+                    let age = (chrono::Utc::now().timestamp_millis() - date.context("no program clock")?) as f64/1000.
+                        - duration.context("no segment duration")?;
+                    if observed.segments > 4 { observed.ages.push(age); }
+                }
+            }
+            sleep(Duration::from_millis(420)).await;
+        }
+        Ok(observed)
+    }
+
+    fn detail(&self, tag: &str) {
+        let max_gap = |samples: &[i64]| samples.windows(2).map(|x|x[1]-x[0]).max().unwrap_or_default() as f64 / 90.;
+        println!("SOAK {tag} hls_segments={} ts_packets={} bytes={} edge_age_p99_ms={:.1} gap_video_ms={:.1} gap_audio_ms={:.1}",
+            self.segments,self.packets,self.bytes,percentile(&self.ages,0.99)*1000.,max_gap(&self.video),max_gap(&self.audio));
+    }
+}
+
+struct Sandbox {
+    engine: Engine,
+    config: Value,
+    base: String,
+    rtsp: String,
+    server: AbortOnDropHandle<()>,
+}
+
+impl Sandbox {
+    async fn start(tools: &Tools, height: u32, fps: u32) -> Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let mut config = settings(port);
+        for key in ["quality", "mediaQuality"] { config[key] = json!(format!("{height}p")); }
+        for key in ["fps", "mediaFps"] { config[key] = json!(fps); }
+        config["videoBitrate"] = json!(0);
+        config["autoQuality"] = json!(true);
+        let engine = Engine::new(tools.data.clone(), tools.directory.clone(), config.clone())?;
+        let routes = engine.routes();
+        let server = AbortOnDropHandle::new(tokio::spawn(async move {
+            let _ = axum::serve(listener, routes).await;
+        }));
+        let output = wait_for(&engine, "idle RTSP and HLS", 20, |v|
+            v["stream"]["ready"] == true && v["rtsp"]["live"] == true
+        ).await?;
+        let rtsp = output["rtsp"]["url"].as_str().context("no RTSP URL")?.to_owned();
+        Ok(Self { engine, config, base:format!("http://127.0.0.1:{port}/stream"), rtsp, server })
+    }
+
+    async fn close(self) -> Result<()> {
+        self.engine.shutdown().await?;
+        self.server.abort();
+        Ok(())
+    }
+}
+
+async fn profile_run(tools: &Tools, media: &Value, height: u32, fps: u32, duration: u64, hz: f64) -> Result<()> {
+    let tag = format!("{height}p{fps}");
+    let mut sandbox = Sandbox::start(tools,height,fps).await?;
+    let engine = &sandbox.engine;
+    let mut idle = Cost::default();
+    idle.sample();
+    sleep(Duration::from_secs(3)).await;
+    idle.sample();
+    println!("SOAK {tag} idle {}",idle.detail(hz));
+    ensure!(idle.max_media_processes <= 1, "idle FFmpeg process still active");
+    let mut events = engine.subscribe();
+    let mut active = Cost::default();
+    let pressure = Pressure::new();
+    let start = Instant::now();
+    active.sample();
+    let tcp = AbortOnDropHandle::new(tokio::spawn(Viewer::read(tools.clone(),sandbox.rtsp.clone(),"tcp",duration,start)));
+    let udp = AbortOnDropHandle::new(tokio::spawn(Viewer::read(tools.clone(),sandbox.rtsp.clone(),"udp",duration,start)));
+    let hls = AbortOnDropHandle::new(tokio::spawn(Observer::watch(sandbox.base.clone(),duration)));
+    let mut n = 0u32;
+    engine.play("track-0".into(),media.clone(),0.).await?;
+    engine.queue_next("track-1".into(),media.clone()).await?;
+    let mut peak_lag: f64 = 0.;
+    let mut last_cost = Instant::now();
+    let mut state = engine.status();
+    let mut edits = 0;
+    let mut advances = 0;
+    let mut wanted = String::new();
+    let mut pending = 0;
+    let mut samples = 0;
+    while start.elapsed().as_secs() < duration + 2 {
+        loop {
+            match events.try_recv() {
+                Ok(Event::Advanced(id)) => {
+                    n += 1;
+                    advances += 1;
+                    ensure!(id == format!("track-{n}"), "wrong successor {id} at {n}");
+                    engine.queue_next(format!("track-{}",n+1),media.clone()).await?;
+                }
+                Ok(Event::Ended(id)) => bail!("unexpected end of {id}"),
+                Ok(Event::Failed(_,reason)) => bail!("encoder error: {reason}"),
+                Ok(Event::Changed) => {}
+                Err(broadcast::error::TryRecvError::Empty) => break,
+                Err(error) => bail!("control channel {error}"),
+            }
+        }
+        let seconds = start.elapsed().as_secs_f64();
+        state = engine.status();
+        let perf = &state["performance"];
+        peak_lag = peak_lag.max(perf["liveLatencySec"].as_f64().unwrap_or_default());
+        let quality = format!("{}x{}",perf["outputProfile"]["quality"],perf["outputProfile"]["fps"]);
+        if wanted != quality {
+            println!("SOAK {tag} effective_profile={quality} at_s={seconds:.2} bitrate={}",perf["outputProfile"]["bitrateKbps"]);
+            wanted = quality;
+        }
+        if state["playback"]["busy"] == true { pending += 1; }
+        samples += 1;
+        if last_cost.elapsed() >= Duration::from_secs(1) {
+            active.sample();
+            last_cost = Instant::now();
+        }
+        // Exercise cancellation before a new encoder can publish its first IDR,
+        // pause/seek, the real bitrate control and hot volume/speed changes.
+        if edits == 0 && seconds > 4.0 {
+            engine.seek(1.0).await?;
+            engine.seek(2.0).await?;
+            engine.seek(3.0).await?;
+            edits += 1;
+        } else if edits == 1 && seconds > 8.0 {
+            engine.pause().await?;
+            engine.seek(1.5).await?;
+            edits += 1;
+        } else if edits == 2 && seconds > 9.0 {
+            ensure!(state["playback"]["paused"] == true && state["progress"]["elapsed"] == 1.5);
+            engine.resume().await?;
+            edits += 1;
+        } else if edits == 3 && seconds > 13. {
+            sandbox.config["videoBitrate"] = json!(2500);
+            engine.configure(sandbox.config.clone()).await?;
+            edits += 1;
+        } else if edits == 4 && seconds > 16. {
+            ensure!(perf["outputProfile"]["bitrateKbps"] == 2500, "manual bitrate did not reach running producer");
+            sandbox.config["videoBitrate"] = json!(0);
+            engine.configure(sandbox.config.clone()).await?;
+            edits += 1;
+        } else if edits == 5 && seconds > 19. {
+            sandbox.config["mediaVolume"] = json!(0.65);
+            sandbox.config["playbackSpeed"] = json!(1.25);
+            engine.configure(sandbox.config.clone()).await?;
+            edits += 1;
+        } else if edits == 6 && seconds > 22. {
+            sandbox.config["mediaVolume"] = json!(1.);
+            sandbox.config["playbackSpeed"] = json!(1.);
+            engine.configure(sandbox.config.clone()).await?;
+            edits += 1;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    drop(pressure);
+    let tcp = tcp.await??;
+    let udp = udp.await??;
+    let hls = hls.await??;
+    tcp.describe(&tag);
+    udp.describe(&tag);
+    hls.detail(&tag);
+    let divergence = (tcp.tracks[0].growth() - udp.tracks[0].growth()).abs();
+    let quality = &state["performance"]["quality"];
+    println!("SOAK {tag} active {} transitions={advances} edge_peak_ms={:.1} viewer_growth_delta_ms={:.1} busy_pct={:.1} quality={quality}",
+        active.detail(hz),peak_lag*1000.,divergence*1000.,100.*f64::from(pending)/f64::from(samples));
+    sandbox.close().await?;
+    tcp.check(duration)?;
+    udp.check(duration)?;
+    ensure!(advances > 0, "no pre-roll transition");
+    ensure!(quality["freezes"] == 0, "source freezes");
+    ensure!(divergence < 1., "viewers drifted apart by {divergence:.3}s");
+    ensure!(peak_lag < 2., "live edge lag {peak_lag:.3}s");
+    ensure!(hls.segments as u64 >= duration * 3 / 4 && percentile(&hls.ages,0.99) < 2., "HLS fell behind");
+    Ok(())
+}
+
+pub(super) async fn run() -> Result<()> {
+    let seconds = std::env::var("VRCAST_SOAK_SECONDS").ok()
+        .and_then(|s|s.parse::<u64>().ok()).unwrap_or(90).clamp(30,1800);
+    let hz = std::process::Command::new("getconf").arg("CLK_TCK").output().ok()
+        .and_then(|o|String::from_utf8_lossy(&o.stdout).trim().parse::<f64>().ok()).unwrap_or(100.);
+    let dir = tempfile::tempdir()?;
+    let tools = Tools { data:dir.path().to_path_buf(),directory:dir.path().join("tools") };
+    let clip = dir.path().join("broadcast fixture.mp4");
+    let mut cmd = tools.ffmpeg();
+    cmd.args(["-hide_banner","-loglevel","error","-f","lavfi","-i","testsrc2=size=854x480:rate=60",
+        "-f","lavfi","-i","sine=frequency=617:sample_rate=48000","-t","12",
+        "-c:v","libx264","-preset","ultrafast","-threads","2","-c:a","aac","-ac","2","-y"]).arg(&clip);
+    let output = ffmpeg::collect(cmd,None,40).await?;
+    ensure!(output.status.success(),"fixture encoding failed");
+    let media = json!({"combinedUrl":clip,"cached":true,"hasVideo":true,"hasAudio":true,"duration":12.0});
+    println!("SOAK seconds_per_profile={seconds} cores={} pressure=one_thread_12ms_busy_18ms_sleep cpu_pct_per_core_includes_pressure",
+        std::thread::available_parallelism().map_or(0,|v| v.get()));
+    let mut failures = vec![];
+    for height in [480,720,1080] {
+        for fps in [30,60] {
+            if let Err(error) = profile_run(&tools,&media,height,fps,seconds,hz).await {
+                println!("SOAK {height}p{fps} failure={error:#}");
+                failures.push(format!("{height}p{fps}: {error}"));
+            }
+            sleep(Duration::from_millis(600)).await;
+        }
+    }
+    ensure!(failures.is_empty(),"{}",failures.join(" | "));
+    Ok(())
+}
+
+pub(super) async fn stall() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let tools = Tools { data:dir.path().to_path_buf(),directory:dir.path().join("tools") };
+    let local = dir.path().join("recovery.mp4");
+    synthesize(&tools,&local).await?;
+    let media = json!({"combinedUrl":local,"cached":true,"hasVideo":true,"hasAudio":true,"duration":6.0});
+    let mut cmd = tools.ffmpeg();
+    cmd.args(["-hide_banner","-loglevel","error","-i"]).arg(&local)
+        .args(["-t","4","-map","0:v","-map","0:a","-c","copy","-f","mpegts","pipe:1"]);
+    let output = ffmpeg::collect(cmd,None,10).await?;
+    ensure!(output.status.success());
+    let fixture = Bytes::from(output.stdout);
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let origin = format!("http://{}",listener.local_addr()?);
+    let server = AbortOnDropHandle::new(tokio::spawn(async move {
+        while let Ok((mut peer,_)) = listener.accept().await {
+            let video = fixture.clone();
+            tokio::spawn(async move {
+                let mut request = [0; 4096];
+                let _ = peer.read(&mut request).await;
+                if request.starts_with(b"GET /partial.ts ") {
+                    let head = format!("HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",video.len()*3);
+                    let _ = peer.write_all(head.as_bytes()).await;
+                    let _ = peer.write_all(&video).await;
+                }
+                // Simulate a valid origin which stops sending bytes without EOF.
+                let _ = timeout(Duration::from_secs(35),peer.read(&mut request)).await;
+            });
+        }
+    }));
+    let sandbox = Sandbox::start(&tools,480,30).await?;
+    let engine = &sandbox.engine;
+    let blocked = |path:&str|json!({"combinedUrl":format!("{origin}/{path}.ts"),"hasVideo":true,"hasAudio":true});
+    engine.play("cancelled".into(),blocked("hang"),0.).await?;
+    sleep(Duration::from_millis(500)).await;
+    let pending = engine.status();
+    ensure!(pending["playback"]["busy"] == true && pending["progress"]["elapsed"] == 0.);
+    engine.play("valid".into(),media.clone(),0.).await?;
+    wait_for(engine,"cancelled source replaced",5,|v|v["currentId"] == "valid" && v["playback"]["busy"] == false).await?;
+    engine.play("slow".into(),blocked("partial"),0.).await?;
+    wait_for(engine,"partial origin",6,|v|v["currentId"] == "slow" && v["playback"]["busy"] == false).await?;
+    let observer = AbortOnDropHandle::new(tokio::spawn(Observer::watch(sandbox.base.clone(),14)));
+    let frozen = wait_for(engine,"freeze detected",10,|v|v["performance"]["quality"]["currentFreezeSec"].as_f64().unwrap_or_default() > 0.25).await?;
+    ensure!(frozen["stream"]["ready"] == true, "the encoder stall also stopped HLS");
+    let recovered = wait_for(engine,"watchdog recovery",13,|v|v["performance"]["quality"]["driftCorrections"].as_u64().unwrap_or_default() >= 1).await?;
+    ensure!(recovered["stream"]["ready"] == true,"the standby relay did not survive an origin stall");
+    engine.play("restored".into(),media,0.).await?;
+    wait_for(engine,"restored video",6,|v|v["currentId"] == "restored" && v["playback"]["busy"] == false).await?;
+    let observed = observer.await??;
+    observed.detail("controlled_stall");
+    ensure!(percentile(&observed.ages,0.99)<1.5,"HLS fell behind during stalled input");
+    println!("STALL controlled origin stall recovered, cancelled source stayed detached");
+    sandbox.close().await?;
+    server.abort();
+    Ok(())
+}

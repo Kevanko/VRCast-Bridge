@@ -99,6 +99,7 @@ struct Session {
     retry: Option<Instant>,
     last_check: Instant,
     last_ready: (bool, bool, bool),
+    last_segment_ms: u64,
     last_error: String,
 }
 
@@ -124,11 +125,14 @@ pub(super) async fn run(state: Arc<Shared>, settings: Value, mut commands: mpsc:
         standby: None, still: None, still_generation: 0, build: None, freeze: None,
         controls: None, window: None, probe: None, encoder_probe: None, probed: false,
         source_failures: Failures::default(), quality: Quality::default(),
-        retry: None, last_check: Instant::now(), last_ready: (false, false, false), last_error: String::new(),
+        retry: None, last_check: Instant::now(), last_ready: (false, false, false), last_segment_ms: 0,
+        last_error: String::new(),
     };
     session.state.hls.configure(&session.settings);
     session.prepare();
     session.publish_status(true);
+    #[cfg(windows)]
+    Audio::restore(&session.state.tools).await;
     let mut health = interval(Duration::from_millis(250));
     health.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
@@ -234,8 +238,37 @@ impl Session {
     }
 
     fn clear_playing(&mut self) {
+        self.finish_freeze();
         self.playing = None;
         self.frame = None;
+    }
+
+    fn finish_freeze(&mut self) {
+        if let Some(start) = self.quality.freeze.take() {
+            self.quality.freezes += 1;
+            self.quality.freeze_seconds += start.elapsed().as_secs_f64();
+            self.quality.note("freeze", "Восстановлен непрерывный поток кадров.");
+        }
+    }
+
+    fn guard_silence(&mut self) {
+        if self.playing.is_none() || self.pending.is_some() || self.paused || self.quality.freeze.is_some() {
+            return;
+        }
+        let Some(last) = self.last_emit else { return; };
+        let Some(cache) = self.standby.as_ref() else { return; };
+        let silent = last.elapsed().as_secs_f64();
+        if silent < 0.65 { return; }
+        // Cover a stalled origin instead of starving the viewers for the
+        // entire reconnect timeout. Fill the uncommitted timestamps and keep
+        // listening for a fresh IDR from the original encoder.
+        let position = (self.elapsed() - silent * speed(&self.settings)).max(0.);
+        if let Some(source) = &mut self.wanted { source.seek(position); }
+        self.started = None;
+        self.frame = None;
+        self.quality.freeze = Some(last);
+        self.still = Some(cache.start(self.mux.next(cache.profile.frame_ticks())));
+        self.publish_status(true);
     }
 
     fn invalidate(&mut self) {
@@ -266,8 +299,8 @@ impl Session {
     fn open(&mut self, source: Source, advanced: bool, preroll: Option<Producer>) {
         self.invalidate();
         // Never continue showing a desktop after a switch away from screen.
-        if self.playing.as_ref().is_some_and(|p| matches!(p.source, Source::Screen))
-            && !matches!(source, Source::Screen)
+        if self.quality.freeze.is_some() || (self.playing.as_ref().is_some_and(|p| matches!(p.source, Source::Screen))
+            && !matches!(source, Source::Screen))
         {
             self.clear_playing();
             self.fallback();
@@ -468,6 +501,16 @@ impl Session {
 
     fn next_frame(&mut self, message: Message) {
         if let Message::Unit(unit) = message {
+            if self.quality.freeze.is_some() {
+                if !unit.key { return; }
+                let target = self.target(self.profile());
+                if let Some(source) = &mut self.playing { source.delta = target - unit.pts; }
+                self.still = None;
+                self.started = Some(Instant::now());
+                self.last_emit = Some(Instant::now());
+                self.finish_freeze();
+                self.publish_status(true);
+            }
             if let Some(source) = &self.playing {
                 let time = source.delta + unit.pts;
                 let last = if unit.video { self.mux.video } else { self.mux.audio };
@@ -558,7 +601,7 @@ impl Session {
         let origin = self.origin?;
         let time = if let Some((pts, _)) = self.frame {
             pts
-        } else if self.playing.is_none() {
+        } else if self.playing.is_none() || self.quality.freeze.is_some() {
             self.still.as_ref()?.time()
         } else { return None; };
         origin.checked_add(Duration::from_secs_f64(time.max(0) as f64 / TICKS as f64))
@@ -577,7 +620,7 @@ impl Session {
             self.write(time, frame);
             return;
         }
-        if self.playing.is_some() { return; }
+        if self.playing.is_some() && self.quality.freeze.is_none() { return; }
         // Idle standby and pause need no frame timer per audio sample block.
         // One wake-up delivers up to 40 ms of the same pre-encoded image.
         let limit = self.clock() + 3600;
@@ -591,6 +634,7 @@ impl Session {
     }
 
     fn tick(&mut self) {
+        self.guard_silence();
         if let Some(pending) = &self.pending {
             let wait = pending.opened.elapsed().as_secs_f64();
             if wait > 4. && self.playing.is_some() {
@@ -624,7 +668,7 @@ impl Session {
         let age = playing.opened.elapsed().as_secs_f64();
         let screen = matches!(playing.source, Source::Screen);
         let active_profile = playing.profile;
-        let idle = self.last_emit.map_or(0.0, |time| time.elapsed().as_secs_f64());
+        let idle = self.quality.freeze.map_or(0.0, |time| time.elapsed().as_secs_f64());
         if screen && self.settings["captureMode"] == "window" && self.window.is_none() {
             let settings = self.settings.clone();
             let tx = self.signals.clone();
@@ -638,13 +682,6 @@ impl Session {
                 }
                 let _ = tx.send(Signal::Window(revision, visibility));
             })));
-        }
-        if idle >= 1.5 {
-            self.quality.freeze.get_or_insert_with(Instant::now);
-        } else if let Some(start) = self.quality.freeze.take() {
-            self.quality.freezes += 1;
-            self.quality.freeze_seconds += start.elapsed().as_secs_f64();
-            self.quality.note("freeze", "Восстановлен непрерывный поток кадров.");
         }
         let edge_lag = self.edge_lag();
         self.quality.max_lag = self.quality.max_lag.max(edge_lag.abs());
@@ -663,7 +700,7 @@ impl Session {
             }
             return;
         }
-        if age < 8. { return; }
+        if age < 8. || idle > 0. { return; }
         let health = self.state.hls.health();
         let recent = self.quality.last_change.map_or(f64::MAX, |t| t.elapsed().as_secs_f64());
         let ratio = health.ratio;
@@ -714,10 +751,10 @@ impl Session {
         let kind = self.wanted.as_ref().map(Source::kind);
         let id = self.wanted.as_ref().map(Source::id).filter(|id| !id.is_empty());
         let duration = self.wanted.as_ref().and_then(Source::duration);
-        let busy = self.pending.is_some() || self.retry.is_some();
+        let busy = self.pending.is_some() || self.retry.is_some() || self.quality.freeze.is_some();
         let progress = id.map(|_| json!({"elapsed":self.elapsed(),"duration":duration,"buffered":null}));
         let playback = json!({
-            "paused":self.paused, "busy":busy, "buffering":false, "revision":self.revision,
+            "paused":self.paused, "busy":busy, "buffering":self.quality.freeze.is_some(), "revision":self.revision,
             "speed":speed(settings), "loopMode":settings["loopMode"].as_str().unwrap_or("once"),
             "canSeek":kind == Some("queue") && duration.is_some(),
         });
@@ -775,7 +812,9 @@ impl Session {
             "localPlaybackUrl":hls, "playbackUrl":address, "webrtcUrl":"",
         });
         *self.state.status.write().unwrap_or_else(|e| e.into_inner()) = status;
-        if notify || self.last_ready != ready {
+        let fresh_segment = self.last_segment_ms != health.updated;
+        self.last_segment_ms = health.updated;
+        if notify || self.last_ready != ready || (!local && fresh_segment) {
             self.last_ready = ready;
             self.event(Event::Changed);
         }

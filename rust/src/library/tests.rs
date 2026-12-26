@@ -557,3 +557,26 @@ async fn phone_upload_kept_until_last_collection_reference_is_removed() {
     assert!(!file.exists());
     assert!(other.is_file());
 }
+
+#[tokio::test]
+async fn phone_media_paths_only_resolve_queue_ids_and_owned_thumbnails() {
+    let dir = fixture();
+    let app = open(&dir);
+    let movie = dir.path().join("test.mp4");
+    let other = dir.path().join("test.mkv");
+    let cover = dir.path().join("thumbs/123.jpg");
+    for path in [&movie, &other, &cover] { fs::write(path, b"fixture").unwrap(); }
+    let items = vec![
+        json!({"id":"first", "sourceUrl":movie,"local":true}),
+        json!({"id":"second","sourceUrl":other,"local":true}),
+        json!({"id":"remote","sourceUrl":movie,"local":false}),
+    ];
+    app.change(move |store| store.lists.append(items, &store.config["loopMode"])).await.unwrap();
+    assert_eq!(app.local_media_path("first").await, Ok(movie));
+    assert_eq!(app.local_media_path("second").await, Err(415));
+    assert_eq!(app.local_media_path("remote").await, Err(404));
+    assert_eq!(app.local_media_path("../test.mp4").await, Err(404));
+    assert_eq!(app.thumbnail_path("/thumbs/123.jpg?v=1"), Some(cover));
+    assert!(app.thumbnail_path("/thumbs/..%2fother.jpg").is_none());
+    assert!(app.thumbnail_path("/thumbs/private.txt").is_none());
+}

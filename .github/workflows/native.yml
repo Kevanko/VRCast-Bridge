@@ -5,7 +5,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: native-${{ github.ref }}
+  group: native-${{ contains(github.event.head_commit.message, '(soak)') && github.sha || github.ref }}
   cancel-in-progress: false
 env:
   CARGO_TERM_COLOR: never
@@ -16,6 +16,41 @@ env:
   VRCAST_NO_GPU: "1"
   VRCAST_NO_PREFETCH: "1"
 jobs:
+  endurance:
+    if: contains(github.event.head_commit.message, '(soak)')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Synthetic workload dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libfontconfig1-dev libxcb1-dev libxcb-xkb-dev libx11-xcb-dev libx11-dev libasound2-dev ffmpeg
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 4 https://github.com/bluenviron/mediamtx/releases/download/v1.20.1/mediamtx_v1.20.1_linux_amd64.tar.gz -o server.tar.gz
+          echo '81b143f55a5d23d4a8c028d52869c14ea4a59919900528698fcc97a747fd69c6  server.tar.gz' | sha256sum -c
+          tar xzf server.tar.gz mediamtx
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      - uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            rust/target/debug
+          key: gpui-${{ runner.os }}-v1-${{ hashFiles('rust/Cargo.toml', 'rust/Cargo.lock') }}
+          restore-keys: gpui-${{ runner.os }}-v1-
+      - name: Stall recovery
+        working-directory: rust
+        run: cargo test --locked --lib engine::tests::stalled_pipeline -- --ignored --nocapture
+      - name: Two RTSP viewers and HLS across all profiles
+        working-directory: rust
+        if: success() || failure()
+        env:
+          VRCAST_SOAK_SECONDS: "180"
+        run: cargo test --locked --lib engine::tests::long_pipeline -- --ignored --nocapture
   typefaces:
     runs-on: ubuntu-24.04
     timeout-minutes: 10

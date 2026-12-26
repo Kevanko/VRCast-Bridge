@@ -95,7 +95,7 @@ impl ServerConfig {
         let mut failures = 0;
         loop {
             let start = Instant::now();
-            let mut child = command(&self.program).arg(&path).stdout(Stdio::null()).spawn()?;
+            let child = command(&self.program).arg(&path).stdout(Stdio::null()).spawn()?;
             *status.lock().unwrap_or_else(|e| e.into_inner()) = ServerStatus { running: true, error: "" };
             let output = child.wait_with_output().await?;
             let text = String::from_utf8_lossy(&output.stderr);
