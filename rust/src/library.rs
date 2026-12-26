@@ -18,7 +18,7 @@ mod workers;
 #[cfg(test)]
 mod tests;
 
-pub use download::{prepare_tools, tools_status};
+pub use download::{prepare_tools, prepare_tools_with_progress, tools_status};
 pub use config::{LegacyAppearance, legacy_appearance};
 pub use storage::{default_data_dir, default_tools_dir, legacy_window};
 
@@ -64,9 +64,6 @@ impl Store {
     fn set_config(&mut self, patch: &Value) -> Result<()> {
         let next = config::patch(&self.config, patch)?;
         if self.config == next { return Ok(()); }
-        if next["cacheRoot"] != self.config["cacheRoot"] {
-            storage::check_writable(&self.layout.cache(&next))?;
-        }
         let path = self.layout.data.join("config.json");
         self.lists.recovery.save(&path, &next)?;
         if next["loopMode"] != self.config["loopMode"]
@@ -279,7 +276,10 @@ impl Library {
         let path = self.queue().iter()
             .find(|row| row["id"] == id && row["local"] == true)
             .and_then(|row| row["sourceUrl"].as_str()).map(PathBuf::from).ok_or(404u16)?;
-        if !path.is_absolute() || !tokio::fs::symlink_metadata(&path).await.is_ok_and(|m| m.is_file()) {
+        if !path.is_absolute() || !matches!(
+            tokio::time::timeout(Duration::from_secs(3), tokio::fs::symlink_metadata(&path)).await,
+            Ok(Ok(meta)) if meta.is_file())
+        {
             return Err(404);
         }
         let ext = path.extension().and_then(|s| s.to_str()).unwrap_or_default();
@@ -354,6 +354,17 @@ impl Library {
 
     pub async fn configure(&self, patch: Value) -> Result<()> {
         let old = self.config();
+        if patch.get("cacheRoot").is_some() {
+            let next = config::patch(&old, &patch)?;
+            if old["cacheRoot"] != next["cacheRoot"] {
+                // Never hold the profile writer while reconnecting a share.
+                let path = self.0.layout.cache(&next);
+                let check = tokio::task::spawn_blocking(move || storage::check_writable(&path));
+                let result = tokio::time::timeout(Duration::from_secs(4), check)
+                    .await.context("Диск кеша не ответил вовремя.")?;
+                result??;
+            }
+        }
         self.change(move |store| store.set_config(&patch)).await?;
         let new = self.config();
         if old["cacheRoot"] != new["cacheRoot"] || old["cacheLimitGb"] != new["cacheLimitGb"] {
@@ -362,7 +373,9 @@ impl Library {
         }
         let quality = old["mediaQuality"] != new["mediaQuality"] || old["mediaFps"] != new["mediaFps"];
         if quality {
-            self.0.cache.lock().unwrap().resolved.clear();
+            let mut state = self.0.cache.lock().unwrap();
+            state.resolved.clear();
+            state.upgrade_retry.clear();
         }
         if quality || old["videoBitrate"] != new["videoBitrate"] || old["loopMode"] != new["loopMode"] {
             if quality || old["videoBitrate"] != new["videoBitrate"] { self.stop_prefetch(); }
@@ -625,6 +638,7 @@ impl Library {
         };
         let snap = self.snapshot();
         let mut attempted = std::collections::HashSet::new();
+        let mut offline = std::collections::HashSet::new();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
         for (index, item) in queue::successors(&snap.queue, current, &snap.config["loopMode"]).enumerate() {
             if index % 32 == 31 { tokio::task::yield_now().await; }
@@ -633,13 +647,18 @@ impl Library {
             let Some(source) = item["sourceUrl"].as_str() else { continue };
             if item["unavailable"] == true && item["missing"] != true { continue; }
             if !attempted.insert(source) { continue; }
+            if item["local"] == true && !offline.is_empty()
+                && offline.contains(&storage::retry_group(Path::new(source))) { continue; }
             ensure!(snap.same_play_order(&self.snapshot()), "Очередь уже изменилась.");
             let result = tokio::time::timeout_at(deadline, self.resolve_item(&snap, item.clone()))
                 .await.context("Истекло время поиска доступного ролика.")?;
+            if let Err(error) = &result && item["local"] == true && media::unreachable_disk(error) {
+                offline.insert(storage::retry_group(Path::new(source)));
+            }
             if let Ok(media) = result {
                 if generation != self.0.next_generation.load(Ordering::Acquire) { return Ok(None); }
                 ensure!(snap.same_play_order(&self.snapshot()), "Очередь уже изменилась.");
-                self.arm_next(generation, item, &media, false);
+                self.arm_next(generation, item, &media, media["higherQuality"] == true);
                 return Ok(Some((id.to_owned(), media)));
             }
         }
@@ -664,12 +683,13 @@ impl Library {
             item = local.clone();
         }
         let source = item["sourceUrl"].as_str().context("Ролик не найден.")?.to_owned();
-        if item["subtitle"]["kind"] == "external" && !media::valid_subtitle(&item["subtitle"]).await {
-            item.as_object_mut().unwrap().remove("subtitle");
-        }
+        let external = item["subtitle"]["kind"] == "external";
         if item["local"] == true {
             let path = Path::new(&source);
             let stamp = media::file_stamp(path).await.context("Файл не найден. Проверьте подключение диска.")?;
+            if external && !media::valid_subtitle(&item["subtitle"]).await {
+                item.as_object_mut().unwrap().remove("subtitle");
+            }
             if item["missing"] == true || item["unavailable"] == true || item["probed"] != true {
                 let (info, _) = media::inspect_cached(&self.0.layout, &self.0.cache, path, stamp, false).await?;
                 media::update_info(&mut item, &info);
@@ -678,19 +698,32 @@ impl Library {
             }
             return Ok(media::combined(&item, &source, false));
         }
-        if item["live"] == true { return Ok(media::combined(&item, &source, false)); }
+        if external && !media::valid_subtitle(&item["subtitle"]).await {
+            item.as_object_mut().unwrap().remove("subtitle");
+        }
+        if item["live"] == true || item["direct"] == true { return Ok(media::combined(&item, &source, false)); }
         let key = cache::key(&source);
         let slot = usize::from_str_radix(&key[1..3], 16).unwrap_or_default() % self.0.resolving.len();
         let _slot = self.0.resolving[slot].lock().await;
         let root = self.0.layout.cache(&snap.config);
         let file_key = key.clone();
-        let local = tokio::task::spawn_blocking(move || cache::media_path(&root, &file_key)).await?;
+        // A missing optional cache must not take the online source down.
+        let local = if storage::network_path(&root) && !self.0.cache.lock().unwrap().disk.ready.contains(&file_key) {
+            None
+        } else {
+            tokio::time::timeout(Duration::from_millis(1200), tokio::task::spawn_blocking(move ||
+                cache::media_path(&root, &file_key))).await.ok().and_then(|task| task.ok()).flatten()
+        };
         if let Some(path) = local
             && let Some(file) = path.to_str()
         {
             if let Ok((info, start)) = self.inspect_file(&path, true).await
                 && (info["hasAudio"] == true || info["hasVideo"] == true)
             {
+                if let Some(video) = self.better_stream(snap, &item, &info, &key).await {
+                    self.save_metadata(snap.active(), &item, &video);
+                    return Ok(video);
+                }
                 self.save_metadata(snap.active(), &item, &info);
                 media::update_info(&mut item, &info);
                 let mut media = media::combined(&item, file, true);
@@ -698,7 +731,6 @@ impl Library {
                 return Ok(media);
             }
         }
-        if item["direct"] == true { return Ok(media::combined(&item, &source, false)); }
         if let Some((until, previous)) = self.0.cache.lock().unwrap().resolved.get(&key)
             && *until > std::time::Instant::now()
         {

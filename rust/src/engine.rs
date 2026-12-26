@@ -39,6 +39,15 @@ pub enum Event {
     Failed(String, String),
 }
 
+/// One consumer can take ownership of GPUI pixels. On an unchanged frame
+/// keep the existing RenderImage, including when a movie is paused.
+#[derive(Debug)]
+pub enum PreviewUpdate {
+    Clear,
+    Unchanged,
+    Frame(u32,u32,Vec<u8>),
+}
+
 #[derive(Clone)]
 pub struct Engine {
     state: Arc<Shared>,
@@ -216,6 +225,10 @@ impl Engine {
     /// of the GPU upload time and never holds a lock during rendering.
     pub fn preview_frame(&self) -> Option<(u32, u32, Bytes)> {
         self.state.monitor.frame()
+    }
+
+    pub fn poll_preview(&self) -> PreviewUpdate {
+        self.state.monitor.poll()
     }
 
     /// The broadcast preview uses the same TS as the viewer. Idle requests

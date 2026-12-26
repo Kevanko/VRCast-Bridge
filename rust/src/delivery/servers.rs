@@ -6,6 +6,7 @@ use anyhow::{Result, anyhow, bail, ensure};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::{Value, json};
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 use uuid::Uuid;
 
 const DEFAULT_PORT: u16 = 8554;
@@ -50,6 +51,12 @@ fn address(raw: &str) -> Result<(&str, Option<u16>)> {
 fn sanitize_channel(value: &str) -> String {
     let name: String = value.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')).take(64).collect();
     if name.is_empty() { "live".into() } else { name }
+}
+
+fn requested_channel(value: &Value) -> String {
+    // Older, already imported profiles may have longer shared paths. The
+    // 0.62.x editor and installer limit newly selected channels to 40.
+    channel(value).chars().take(40).collect()
 }
 
 pub(super) fn channel(server: &Value) -> String { sanitize_channel(string(&server["channel"])) }
@@ -124,7 +131,27 @@ fn link_mode(server: &mut Value, permanent: Option<bool>, regenerate: bool) {
 
 fn title(value: &Value) -> String { string(value).trim().chars().take(60).collect() }
 
-async fn attach(opts: &Options, view: &Snapshot, body: &Value, install: bool) -> Result<Value> {
+/// A successful attach has already validated this exact RTSP peer. The
+/// result belongs to one configuration revision, never to the saved file.
+pub(super) struct Attachment {
+    pub id: String,
+    pub host: String,
+    pub port: u16,
+    pub revision: u64,
+    pub probe: Probe,
+    pub checked: Instant,
+}
+
+impl Attachment {
+    pub fn applies(&self, config: &Value, revision: u64, routes: &[Route]) -> bool {
+        self.revision == revision && self.checked.elapsed().as_secs() < 15
+            && self.probe.reachable && routes.contains(&self.probe.bound)
+            && config["activeServerId"] == self.id
+            && find(config, &self.id).is_some_and(|s| host(s) == self.host && port(s) == self.port)
+    }
+}
+
+pub(super) async fn attach(opts: &Options, view: &Snapshot, body: &Value, install: bool) -> Result<(Value, Option<Attachment>)> {
     ensure!(!opts.offline, super::DISABLED);
     let (host_name, supplied_port) = address(string(&body["host"]))?;
     let records = list(&view.config);
@@ -140,10 +167,11 @@ async fn attach(opts: &Options, view: &Snapshot, body: &Value, install: bool) ->
     if !name.is_empty() { item["name"] = name.into(); }
     if string(&item["name"]).is_empty() { item["name"] = next_name(records).into(); }
     if body.get("channel").is_some() || item.get("channel").is_none() {
-        item["channel"] = channel(body).into();
+        item["channel"] = if install { requested_channel(body) } else { channel(body) }.into();
     }
     let rtsp = parse_port(&body["rtspPort"], if install { port(&item) } else { supplied_port.unwrap_or_else(|| port(&item)) })?;
     item["rtspPort"] = rtsp.into();
+    let mut verified = None;
     if install {
         let password = string(&body["password"]);
         ensure!(!password.is_empty(), "Укажите пароль root.");
@@ -159,19 +187,22 @@ async fn attach(opts: &Options, view: &Snapshot, body: &Value, install: bool) ->
             view.reach.get(string(&item["id"]))).await;
         ensure!(probe.reachable, "{host_name}:{rtsp} не отвечает на RTSP. Проверьте адрес и порт сервера.");
         item["publishKey"] = key.into();
+        verified = Some(Attachment {
+            id:string(&item["id"]).to_owned(), host:host_name.to_owned(), port:rtsp,
+            revision:view.revision, checked:Instant::now(), probe,
+        });
     }
     let mut updated: Vec<_> = records.iter().filter(|s| s["id"] != item["id"]).cloned().collect();
     updated.push(item.clone());
-    Ok(json!({
-        "server":public(&item, &view.reach),
+    let mut summary = public(&item, &view.reach);
+    if verified.is_some() { summary["reachable"] = true.into(); }
+    Ok((json!({
+        "server":summary,
         "configPatch":{"servers":updated, "activeServerId":item["id"]},
-    }))
+    }), verified))
 }
 
 pub(super) async fn request(opts: &Options, view: &Snapshot, method: &str, path: &str, body: Value) -> Result<Value> {
-    if method == "POST" && matches!(path, "/api/servers" | "/api/servers/attach") {
-        return attach(opts, view, &body, path == "/api/servers").await;
-    }
     let (id, action) = path.strip_prefix("/api/servers/").and_then(|s| s.split_once('/'))
         .ok_or_else(|| anyhow!("Неизвестная команда сервера"))?;
     let mut servers = list(&view.config).to_vec();
@@ -183,6 +214,9 @@ pub(super) async fn request(opts: &Options, view: &Snapshot, method: &str, path:
             return Ok(json!({"key":string(&server["publishKey"]), "host":host(server), "rtspPort":port(server)}));
         }
         ("POST", "activate") => {
+            if view.engine["outputMode"] == "remote" && view.engine["activeServerId"] == id {
+                return Ok(json!({"configPatch":{}}));
+            }
             return Ok(json!({"configPatch":{"activeServerId":id, "outputMode":"remote", "deliveryAuto":false}}));
         }
         ("POST", "edit") => {
@@ -203,7 +237,7 @@ pub(super) async fn request(opts: &Options, view: &Snapshot, method: &str, path:
                 link_mode(server, Some(permanent), false);
             }
         }
-        ("POST", "channel") => { server["channel"] = channel(&body).into(); }
+        ("POST", "channel") => { server["channel"] = requested_channel(&body).into(); }
         ("POST", "linkmode") => {
             link_mode(server, body["permanent"].as_bool(), body["regenerate"] == true);
         }

@@ -25,6 +25,7 @@ struct Inner{
     engine:Engine,
     delivery:Delivery,
     data:PathBuf,
+    tools:PathBuf,
     port:AtomicU16,
     public_port:u16,
     events:broadcast::Sender<()>,
@@ -154,7 +155,7 @@ impl Service{
         let engine=Engine::new(data.clone(),tools.clone(),settings.clone())?;
         let phone=crate::phone::Phone::new(library.clone(),port);
         let app=Self(Arc::new(Inner{
-            library,engine,delivery,data,port:AtomicU16::new(port),public_port,
+            library,engine,delivery,data,tools:tools.clone(),port:AtomicU16::new(port),public_port,
             events:broadcast::channel(16).0,shutdown:CancellationToken::new(),
             settings:Mutex::new(Settings{saved,engine:settings}),
             transport:Mutex::new(()),updating:AtomicBool::new(false),generation:AtomicU64::new(0),
@@ -171,7 +172,7 @@ impl Service{
         if !offline() && std::env::var("VRCAST_NO_TOOL_DOWNLOAD").as_deref()!=Ok("1"){
             let state=app.0.library.status_summary();
             if ["ffmpeg","ffprobe","mediamtx","ytdlp","cloudflared"].iter().any(|k|state["tools"][*k]!=true){
-                app.prepare(tools);
+                app.prepare();
             }
         }
         Ok(app)
@@ -230,14 +231,24 @@ impl Service{
         }))
     }
 
-    fn prepare(&self,dir:PathBuf){
+    fn prepare(&self){
+        if offline() || std::env::var_os("VRCAST_NO_TOOL_DOWNLOAD").is_some(){return;}
+        {
+            let mut active=self.0.downloading.lock().unwrap();
+            if active["tools"]["state"]=="work"{return;}
+            *active=json!({"tools":{"state":"work","percent":0,"label":"Компоненты"}});
+        }
+        self.changed();
         let v=self.clone();
         tokio::spawn(async move{
-            *v.0.downloading.lock().unwrap()=json!({"tools":{"state":"work","percent":0,"label":"Компоненты"}});
-            v.changed();
+            let progress=v.clone();
             tokio::select!{
                 _=v.0.shutdown.cancelled()=>return,
-                result=library::prepare_tools(&dir)=>{
+                result=library::prepare_tools_with_progress(&v.0.tools,move|info|{
+                    if progress.0.shutdown.is_cancelled(){return;}
+                    *progress.0.downloading.lock().unwrap()=json!({"tools":info});
+                    progress.changed();
+                })=>{
                     let report=if result.is_err(){
                         v.note("Не удалось установить часть компонентов");
                         json!({"tools":{"state":"error","label":"Проверьте доступ к источнику загрузки"}})
@@ -249,6 +260,13 @@ impl Service{
                 }
             }
         });
+    }
+
+    pub fn retry_components(&self)->Result<()>{
+        ensure!(!offline() && std::env::var_os("VRCAST_NO_TOOL_DOWNLOAD").is_none(),"Загрузка компонентов отключена.");
+        ensure!(self.0.downloading.lock().unwrap()["tools"]["state"]=="error","Обновите состояние компонентов.");
+        self.prepare();
+        Ok(())
     }
 
     fn connect(&self){

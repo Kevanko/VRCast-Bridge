@@ -3,7 +3,7 @@
 
 use super::media::output;
 use super::sources::page;
-use super::storage::{Layout, command, default_data_dir, executable, read_json, suffixed, write_json};
+use super::storage::{Layout, check_file, command, default_data_dir, executable, ordinary_dir, read_json, suffixed, write_json};
 use anyhow::{Context, Result, bail, ensure};
 use fs2::FileExt;
 use reqwest::{Client, StatusCode, header};
@@ -15,13 +15,79 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::time::Instant;
 use url::Url;
 
 const MAX_DOWNLOAD: u64 = 512 * 1024 * 1024;
 const MAX_BINARY: u64 = 512 * 1024 * 1024;
+const REPORT_INTERVAL: Duration = Duration::from_millis(201);
+const MIB: u64 = 1024 * 1024;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Meter {
+    label: &'static str,
+    done: u64,
+    total: u64,
+    percent: u64,
+}
+
+/// One throttle covers all components, retries and final notifications. Keep
+/// the working counters in bytes so partial downloads resume at their offset.
+struct Progress<'a> {
+    report: &'a (dyn Fn(Value) + Send + Sync),
+    current: Meter,
+    last: Option<(Instant, Meter)>,
+}
+
+impl<'a> Progress<'a> {
+    fn new(report: &'a (dyn Fn(Value) + Send + Sync)) -> Self {
+        Self { report, current: Meter::default(), last: None }
+    }
+
+    fn begin(&mut self, label: &'static str) {
+        self.current = Meter { label, ..Meter::default() };
+        self.emit(Instant::now());
+    }
+
+    fn transfer(&mut self, done: u64, total: u64, now: Instant) {
+        self.current.done = done;
+        self.current.total = total;
+        // The last percent includes digest verification and installing the
+        // selected tools. A rejected file must never be shown as complete.
+        self.current.percent = if total > 0 {
+            ((done * 100 + total / 2) / total).clamp(u64::from(done > 0), 99)
+        } else { u64::from(done > 0) };
+        self.emit(now);
+    }
+
+    fn emit(&mut self, now: Instant) {
+        if self.last.is_some_and(|(at, _)| now.saturating_duration_since(at) < REPORT_INTERVAL) { return; }
+        let mb = |size| (size + MIB / 2) / MIB;
+        let visible = Meter {
+            done: mb(self.current.done), total: mb(self.current.total), ..self.current
+        };
+        if self.last.is_some_and(|(_, previous)| previous == visible) { return; }
+        self.last = Some((now, visible));
+        (self.report)(json!({"state":"work", "label":visible.label, "percent":visible.percent,
+            "doneMb":visible.done, "totalMb":visible.total}));
+    }
+
+    async fn flush(&mut self, percent: u64) {
+        self.current.percent = percent;
+        if let Some((at, previous)) = self.last {
+            if previous.percent == percent && previous.label == self.current.label
+                && previous.done == (self.current.done + MIB / 2) / MIB { return; }
+            if at + REPORT_INTERVAL > Instant::now() {
+                tokio::time::sleep_until(at + REPORT_INTERVAL).await;
+            }
+        }
+        self.emit(Instant::now());
+    }
+}
 
 #[derive(Clone)]
 struct Component {
+    label: &'static str,
     repo: &'static str,
     release: &'static str,
     asset: String,
@@ -39,21 +105,25 @@ fn components() -> Vec<Component> {
     let mtx_ext = if win { "zip" } else { "tar.gz" };
     vec![
         Component {
+            label: "кодировщик",
             repo: "FFmpeg-Builds/FFmpeg-Builds", release: "tags/latest",
             asset: format!("ffmpeg-master-latest-{ff}-gpl.{ff_ext}"),
             tools: &["ffmpeg", "ffprobe"], archive: true,
         },
         Component {
+            label: "мгновенный канал",
             repo: "bluenviron/mediamtx", release: "tags/v1.20.1",
             asset: format!("mediamtx_v1.20.1_{platform}_{arch}.{mtx_ext}"),
             tools: &["mediamtx"], archive: true,
         },
         Component {
+            label: "загрузчик видео",
             repo: "yt-dlp/yt-dlp", release: "latest",
             asset: if win { "yt-dlp.exe" } else if arm { "yt-dlp_linux_aarch64" } else { "yt-dlp_linux" }.to_owned(),
             tools: &["yt-dlp"], archive: false,
         },
         Component {
+            label: "публичные ссылки",
             repo: "cloudflare/cloudflared", release: "latest",
             asset: format!("cloudflared-{platform}-{arch}{}", std::env::consts::EXE_SUFFIX),
             tools: &["cloudflared"], archive: false,
@@ -61,7 +131,7 @@ fn components() -> Vec<Component> {
     ]
 }
 
-fn asset_info(component: &Component, release: &Value) -> Result<(Url, String)> {
+fn asset_info(component: &Component, release: &Value) -> Result<(Url, String, u64)> {
     let asset = release["assets"].as_array().into_iter().flatten().find(|row| row["name"] == component.asset)
         .context("GitHub не отдал требуемый компонент.")?;
     let digest = asset["digest"].as_str().and_then(|s| s.strip_prefix("sha256:"))
@@ -76,7 +146,9 @@ fn asset_info(component: &Component, release: &Value) -> Result<(Url, String)> {
         && asset_path.is_some_and(|(tag, name)| !tag.is_empty() && name == component.asset
             && component.release.strip_prefix("tags/").is_none_or(|expected| tag == expected)),
         "Не удалось проверить источник компонента.");
-    Ok((url, digest.to_ascii_lowercase()))
+    let size = asset["size"].as_u64().unwrap_or_default();
+    ensure!(size <= MAX_DOWNLOAD, "Размер компонента больше допустимого.");
+    Ok((url, digest.to_ascii_lowercase(), size))
 }
 
 fn strong_tag(tag: &str) -> bool {
@@ -100,7 +172,54 @@ fn verify(path: &Path, expected: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
     use tokio::net::TcpListener;
+
+    #[test]
+    fn progress_is_bounded_across_many_chunks_and_contains_only_public_fields() {
+        let captured = Mutex::new(Vec::new());
+        let report = |event| captured.lock().unwrap().push(event);
+        let mut meter = Progress::new(&report);
+        meter.begin("кодировщик");
+        let start = meter.last.unwrap().0;
+        for ms in 1..=999 {
+            meter.transfer(ms * MIB, 1000 * MIB, start + Duration::from_millis(ms));
+        }
+        let notes = captured.lock().unwrap();
+        assert_eq!(notes.len(), 5);
+        assert_eq!(notes[0], json!({
+            "label":"кодировщик", "state":"work", "percent":0, "doneMb":0, "totalMb":0
+        }));
+        assert_eq!(notes[4], json!({
+            "label":"кодировщик", "state":"work", "percent":80, "doneMb":804, "totalMb":1000
+        }));
+        assert!(notes.iter().all(|n| n.as_object().unwrap().len() == 5));
+    }
+
+    #[tokio::test]
+    async fn chunked_download_uses_release_size_and_completes_only_after_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("synthetic-private-name");
+        let captured = Mutex::new(Vec::new());
+        let report = |event| captured.lock().unwrap().push(event);
+        let mut progress = Progress::new(&report);
+        progress.begin("загрузчик видео");
+        let client = Client::builder().no_proxy().build().unwrap();
+        let digest = format!("{:x}", Sha256::digest(b"abcdef"));
+        let (url, task) = serve(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nabc\r\n3\r\ndef\r\n0\r\n\r\n").await;
+        attempt(&client, &url, &target, &digest, 6, &mut progress).await.unwrap();
+        task.await.unwrap();
+        assert_eq!((progress.current.done, progress.current.total, progress.current.percent), (6, 6, 99));
+        assert_eq!(std::fs::read(&target).unwrap(), b"abcdef");
+        progress.flush(100).await;
+        let captured = captured.lock().unwrap();
+        assert_eq!(captured.last().unwrap()["percent"], 100);
+        for event in captured.iter() {
+            assert!(!event.to_string().contains("synthetic"));
+            assert!(!event.to_string().contains("http"));
+            assert_eq!(event["label"], "загрузчик видео");
+        }
+    }
 
     #[test]
     fn release_asset_must_match_the_repository_filename_tag_and_digest() {
@@ -148,7 +267,9 @@ mod tests {
         let key = format!("{:x}", Sha256::digest(format!("{url}\n{digest}").as_bytes()));
         write_json(&meta, &json!({"key":key, "total":6, "tag":"\"v1\""})).unwrap();
         std::fs::write(&target, b"abc").unwrap();
-        attempt(&client, &url, &target, &digest).await.unwrap();
+        let mut progress = Progress::new(&|_| {});
+        attempt(&client, &url, &target, &digest, 6, &mut progress).await.unwrap();
+        assert_eq!((progress.current.done, progress.current.total), (6, 6));
         let request = task.await.unwrap();
         assert!(request.contains("range: bytes=3-"));
         assert!(request.contains("if-range: \"v1\""));
@@ -167,14 +288,16 @@ mod tests {
         let key = format!("{:x}", Sha256::digest(format!("{url}\n{digest}").as_bytes()));
         write_json(&meta, &json!({"key":key, "total":6, "tag":"\"v1\""})).unwrap();
         std::fs::write(&target, b"abc").unwrap();
-        assert!(attempt(&client, &url, &target, &digest).await.is_err());
+        let mut progress = Progress::new(&|_| {});
+        assert!(attempt(&client, &url, &target, &digest, 6, &mut progress).await.is_err());
         task.await.unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), b"abc");
         assert!(!meta.exists());
         let (url, task) = serve(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nxxxxxx").await;
-        let error = attempt(&client, &url, &target, &digest).await.unwrap_err();
+        let error = attempt(&client, &url, &target, &digest, 6, &mut progress).await.unwrap_err();
         task.await.unwrap();
         assert!(error.to_string().contains("Контрольная сумма"));
+        assert!(progress.current.percent < 100);
     }
 }
 
@@ -185,9 +308,13 @@ pub(super) fn resume_from(meta: &Value, key: &str, size: u64) -> Option<(u64, u6
         .then(|| (size, total, tag.to_owned()))
 }
 
-async fn attempt(client: &Client, url: &Url, target: &Path, digest: &str) -> Result<()> {
+async fn attempt(
+    client: &Client, url: &Url, target: &Path, digest: &str, expected_size: u64,
+    progress: &mut Progress<'_>,
+) -> Result<()> {
     let key = format!("{:x}", Sha256::digest(format!("{url}\n{digest}").as_bytes()));
     let meta = suffixed(target, ".meta");
+    check_file(target)?;
     let state = read_json(&meta)?.unwrap_or(Value::Null);
     let size = match tokio::fs::symlink_metadata(target).await {
         Ok(info) => {
@@ -197,7 +324,8 @@ async fn attempt(client: &Client, url: &Url, target: &Path, digest: &str) -> Res
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
         Err(e) => return Err(e.into()),
     };
-    let resume = resume_from(&state, &key, size);
+    let resume = resume_from(&state, &key, size)
+        .filter(|(_, full, _)| expected_size == 0 || expected_size == *full);
     let mut request = client.get(url.clone()).header(header::ACCEPT_ENCODING, "identity")
         .timeout(Duration::from_secs(600));
     if let Some((offset, _, tag)) = &resume {
@@ -220,7 +348,10 @@ async fn attempt(client: &Client, url: &Url, target: &Path, digest: &str) -> Res
             (offset, full)
         }
         StatusCode::OK => {
-            ensure!(length <= MAX_DOWNLOAD, "Размер компонента больше допустимого.");
+            ensure!(length <= MAX_DOWNLOAD && expected_size <= MAX_DOWNLOAD, "Размер компонента больше допустимого.");
+            ensure!(length == 0 || expected_size == 0 || length == expected_size,
+                "Сервер сообщил другой размер компонента.");
+            let length = length.max(expected_size);
             if meta.try_exists()? { tokio::fs::remove_file(&meta).await?; }
             // Drop old bytes before persisting a strong validator for the new version.
             if target.try_exists()? { tokio::fs::remove_file(target).await?; }
@@ -236,10 +367,12 @@ async fn attempt(client: &Client, url: &Url, target: &Path, digest: &str) -> Res
     };
     let mut file = tokio::fs::OpenOptions::new().create_new(received == 0).append(true).open(target).await?;
     ensure!(file.metadata().await?.len() == received, "Размер частичного файла изменился.");
+    progress.transfer(received, total, Instant::now());
     while let Some(chunk) = response.chunk().await.map_err(|_| anyhow::anyhow!("Загрузка прервалась."))? {
         received += chunk.len() as u64;
         ensure!(received <= MAX_DOWNLOAD && (total == 0 || received <= total), "Размер файла больше ожидаемого.");
         file.write_all(&chunk).await?;
+        progress.transfer(received, total, Instant::now());
     }
     file.flush().await?;
     file.sync_all().await?;
@@ -248,7 +381,10 @@ async fn attempt(client: &Client, url: &Url, target: &Path, digest: &str) -> Res
     let _ = tokio::fs::remove_file(&meta).await;
     let path = target.to_owned();
     let expected = digest.to_owned();
-    tokio::task::spawn_blocking(move || verify(&path, &expected)).await?
+    if total == 0 { progress.current.total = received; }
+    let verifying = tokio::task::spawn_blocking(move || verify(&path, &expected));
+    let (checked, _) = tokio::join!(verifying, progress.flush(99));
+    checked?
 }
 
 fn archive_reader() -> Result<PathBuf> {
@@ -284,13 +420,16 @@ async fn unpack(archive: &Path, entry: &str, output: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn install(layout: &Layout, client: &Client, spec: &Component, dir: &Path) -> Result<()> {
+async fn install(
+    layout: &Layout, client: &Client, spec: &Component, dir: &Path, progress: &mut Progress<'_>,
+) -> Result<()> {
+    progress.begin(spec.label);
     let api = format!("https://api.github.com/repos/{}/releases/{}", spec.repo, spec.release);
     let release = page(client.get(api)).await?;
-    let (url, digest) = asset_info(spec, &serde_json::from_slice(&release)?)?;
+    let (url, digest, size) = asset_info(spec, &serde_json::from_slice(&release)?)?;
     let part = dir.join(format!("{}.part", spec.asset));
     for n in 1..=4 {
-        match attempt(client, &url, &part, &digest).await {
+        match attempt(client, &url, &part, &digest, size, progress).await {
             Ok(()) => break,
             Err(error) if n == 4 => return Err(error),
             Err(_) => tokio::time::sleep(Duration::from_millis(n * 1500)).await,
@@ -338,21 +477,36 @@ pub fn tools_status(data: &Path, tools: &Path) -> Value {
 }
 
 pub async fn prepare_tools(tools_dir: &Path) -> Result<()> {
+    prepare_tools_with_progress(tools_dir, |_| {}).await
+}
+
+pub async fn prepare_tools_with_progress(
+    tools_dir: &Path, on_progress: impl Fn(Value) + Send + Sync + 'static,
+) -> Result<()> {
     let layout = Layout::new(default_data_dir(), tools_dir.to_owned())?;
     let missing = components().into_iter().filter(|spec| spec.tools.iter().any(|tool| layout.find_tool(tool).is_none()))
         .collect::<Vec<_>>();
     if missing.is_empty() || std::env::var_os("VRCAST_NO_TOOL_DOWNLOAD").is_some() { return Ok(()); }
     let downloads = layout.tools.join(".downloads");
-    tokio::fs::create_dir_all(&downloads).await?;
-    let guard = OpenOptions::new().create(true).read(true).write(true).truncate(false).open(downloads.join("install.lock"))?;
+    tokio::fs::create_dir_all(&layout.tools).await?;
+    ensure!(ordinary_dir(&layout.tools), "Неверная папка компонентов.");
+    if let Err(error) = tokio::fs::create_dir(&downloads).await
+        && error.kind() != std::io::ErrorKind::AlreadyExists { return Err(error.into()); }
+    ensure!(ordinary_dir(&downloads), "Неверная папка загрузки компонентов.");
+    let lock = downloads.join("install.lock");
+    check_file(&lock)?;
+    let guard = OpenOptions::new().create(true).read(true).write(true).truncate(false).open(lock)?;
     FileExt::try_lock_exclusive(&guard).context("Установка компонентов уже выполняется.")?;
-    let client = Client::builder().user_agent("VRCast-Bridge").https_only(true).build()?;
+    let client = Client::builder().user_agent("VRCast-Bridge").https_only(true)
+        .connect_timeout(Duration::from_secs(10)).read_timeout(Duration::from_secs(30)).build()?;
     let mut errors = Vec::new();
+    let mut progress = Progress::new(&on_progress);
     for component in missing {
-        if let Err(error) = install(&layout, &client, &component, &downloads).await {
+        if let Err(error) = install(&layout, &client, &component, &downloads, &mut progress).await {
             errors.push(format!("{} — {error}", component.tools.join(", ")));
         }
     }
     ensure!(errors.is_empty(), "{}", errors.join(". "));
+    progress.flush(100).await;
     Ok(())
 }

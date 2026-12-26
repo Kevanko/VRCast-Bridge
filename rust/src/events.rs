@@ -228,6 +228,7 @@ impl Bridge{
             if desktop.commands.try_send((method.into(),path.into(),body)).is_err(){
                 if path=="/api/config" && let Some(rev)=revision{self.ui.acknowledge(rev);}
                 if path=="/api/link/check"{self.checks.reset();}
+                if path.ends_with("/activate"){self.ui.data["serverActivating"]=Value::Null;}
                 if path=="/native/tracks"{self.ui.data["trackSaving"]=false.into();}
                 if matches!(path,"/api/queue/inspect"|"/api/queue"){self.ui.data["adding"]=false.into();}
                 self.ui.notice("Пожалуйста, дождитесь завершения предыдущей команды.",true);
@@ -355,6 +356,7 @@ impl Bridge{
             "saveReport"=>self.post("/api/report",json!({"lang":self.ui.prefs.lang})),
             "checkUpdate"=>self.post("/api/update/check",json!({})),
             "updateButton"=>self.ui.open(Panel::Update),
+            "retryComponents"=>self.post("/native/retry-components",json!({})),
             "applyUpdate"|"updateNow" if !self.ui.running()=>self.post("/api/update/apply",json!({})),
             "queueTab"=>{
                 if self.ui.tab==Tab::Screen && !self.ui.running(){self.replace_image(None,cx);}
@@ -529,7 +531,12 @@ impl Bridge{
                 }
                 "audio"=>self.configure(json!({"audioMode":key}),cx),
                 "localAppVolume"=>self.configure(json!({"localAppVolume":key.parse::<f64>().unwrap_or(100.)/100.}),cx),
-                "server"=>self.configure(json!({"activeServerId":key,"outputMode":"remote"}),cx),
+                "server" if !self.ui.running() && self.ui.data["serverActivating"].is_null()=>{
+                    if self.ui.config()["activeServerId"]!=key || self.ui.config()["outputMode"]!="remote"{
+                        self.ui.data["serverActivating"]=key.into();
+                        self.post(&format!("/api/servers/{key}/activate"),json!({}));
+                    }
+                }
                 "editServer"=>self.edit_server(key),
                 "removeServer"=>self.confirm(id,"Убрать сервер из списка?","Настройка на сервере сохранится.","Убрать"),
                 "option"=>self.selected_option(key,cx),

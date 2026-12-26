@@ -153,7 +153,7 @@ pub(super) async fn spotify_cover(client: &Client, source: &str) -> Option<Strin
 async fn extractor(layout: &Layout, args: &[&str], url: &str) -> Result<Value> {
     ensure!(web_url(url).is_some(), "Вставьте полную ссылку с http:// или https://");
     let mut cmd = layout.command("yt-dlp")?;
-    cmd.args(["--ignore-config", "--no-warnings", "--no-progress", "--dump-single-json",
+    cmd.args(["--ignore-config", "--no-warnings", "--no-progress", "--skip-download", "--dump-single-json",
         "--socket-timeout", "10", "--extractor-retries", "1", "--retries", "1",
         "--playlist-end", "2001"]).args(args).arg("--").arg(url);
     let seconds = if args.contains(&"--flat-playlist") { 45 } else { 23 };
@@ -351,6 +351,7 @@ pub(super) fn format_media(data: &Value, item: &Value) -> Result<Value> {
     ensure!(has_audio || has_video, "В потоке нет видео или звука.");
     let headers = video.and_then(|v| v.get("http_headers")).or_else(|| audio.and_then(|a| a.get("http_headers")))
         .unwrap_or(&data["http_headers"]);
+    let rendition = video.unwrap_or(data);
     let mut media = json!({
         "title": data["title"].as_str().filter(|t| !t.trim().is_empty()).map(|s| truncate(s, 500))
             .map(Value::String).unwrap_or_else(|| item["title"].clone()),
@@ -358,6 +359,7 @@ pub(super) fn format_media(data: &Value, item: &Value) -> Result<Value> {
         "thumbnail": artwork(data).or_else(|| item["thumbnail"].as_str()),
         "combinedUrl": combined, "videoUrl": video_url, "audioUrl": audio_url,
         "hasVideo": has_video, "hasAudio": has_audio,
+        "height": rendition["height"].as_u64().unwrap_or(0), "fps": number(&rendition["fps"]),
         "headers": safe_headers(headers), "cached": false, "live": data["is_live"] == true
     });
     media::controls(item, &mut media);

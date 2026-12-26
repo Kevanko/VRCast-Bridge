@@ -38,6 +38,11 @@ jobs:
           retention-days: 1
       - name: Synthetic PCM and session recovery
         run: cargo test --locked --manifest-path rust/audio/Cargo.toml
+      - name: Capture a generated tone from the test process if an output exists
+        if: runner.os == 'Windows' && runner.environment == 'github-hosted'
+        env:
+          VRCAST_AUDIO_CI: ${{ runner.environment }}
+        run: cargo test --locked --manifest-path rust/audio/Cargo.toml --bin vrcast-audio-capture wasapi::hosted::self_process_loopback -- --ignored --exact --nocapture
       - name: Compile native audio helper
         if: runner.os == 'Windows'
         run: cargo build --locked --release --manifest-path rust/audio/Cargo.toml

@@ -143,6 +143,29 @@ async fn preview_pipeline() -> Result<()> {
     let media = json!({"combinedUrl":file,"cached":true,"hasVideo":true,"hasAudio":true,"duration":6.0});
     let ready = |v:&Value| v["localPreview"]["ready"] == true;
     ensure!(engine.local_open("web".into(),json!({"combinedUrl":"https://example.test/clip.mp4"})).await.is_err());
+    // Exercise the move-only GPUI path before registering a shared observer.
+    engine.local_open("native".into(),media.clone()).await?;
+    ensure!(matches!(engine.poll_preview(),PreviewUpdate::Clear));
+    engine.preview_options(true,false);
+    wait_for(&engine,"first UI update",8,ready).await?;
+    let PreviewUpdate::Frame(800,450,initial)=engine.poll_preview() else {
+        anyhow::bail!("no initial GPUI frame");
+    };
+    ensure!(matches!(engine.poll_preview(),PreviewUpdate::Unchanged));
+    engine.preview_options(false,false);
+    ensure!(matches!(engine.poll_preview(),PreviewUpdate::Clear));
+    engine.preview_options(true,false);
+    wait_for(&engine,"first UI update after returning",8,ready).await?;
+    ensure!(matches!(engine.poll_preview(),PreviewUpdate::Frame(800,450,p) if p==initial));
+    engine.local_control("play",0.).await?;
+    wait_for(&engine,"advance UI clock",8,|v| v["localPreview"]["elapsed"].as_f64().is_some_and(|s|s>0.3)).await?;
+    engine.local_control("pause",0.).await?;
+    ensure!(matches!(engine.poll_preview(),PreviewUpdate::Frame(800,450,p) if p!=initial));
+    ensure!(matches!(engine.poll_preview(),PreviewUpdate::Unchanged));
+    engine.local_control("stop",0.).await?;
+    ensure!(matches!(engine.poll_preview(),PreviewUpdate::Clear));
+    engine.preview_options(false,false);
+    drop(initial);
     engine.local_open("file".into(),media.clone()).await?;
     ensure!(engine.preview_frame().is_none());
     engine.preview_options(true, false);
@@ -195,6 +218,8 @@ async fn preview_pipeline() -> Result<()> {
     let frozen = |v:&Value| v["playback"]["stillReady"] == true && engine.preview_frame().is_some();
     let paused = wait_for(&engine,"air paused",8,frozen).await?;
     let freeze_ms=pause_start.elapsed().as_millis();
+    ensure!(matches!(engine.poll_preview(),PreviewUpdate::Frame(800,450,_)));
+    ensure!(matches!(engine.poll_preview(),PreviewUpdate::Unchanged));
     ensure!(paused["performance"]["events"].as_array().is_some_and(|events|
         events.iter().all(|e| e["kind"] != "pause")), "Current GOP freeze failed");
     for position in [1.1,4.2,0.3,2.5] { engine.seek(position).await?; }
@@ -249,6 +274,7 @@ async fn preview_pipeline() -> Result<()> {
     engine.preview_options(false,false);
     ensure!(engine.preview_frame().is_none());
     engine.stop().await?;
+    ensure!(matches!(engine.poll_preview(),PreviewUpdate::Clear));
     let mut audio_only = media;
     audio_only["hasVideo"] = json!(false);
     engine.local_open("audio".into(),audio_only).await?;
@@ -256,6 +282,7 @@ async fn preview_pipeline() -> Result<()> {
     engine.local_control("play",0.).await?;
     wait_for(&engine,"muted audio clock",3,|v|v["localPreview"]["elapsed"].as_f64().is_some_and(|s|s>0.2)).await?;
     ensure!(engine.preview_frame().is_none());
+    ensure!(matches!(engine.poll_preview(),PreviewUpdate::Clear));
     engine.local_control("stop",0.).await?;
     ensure!(engine.status()["localPreview"].is_null());
     engine.shutdown().await?;

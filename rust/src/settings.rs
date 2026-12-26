@@ -256,7 +256,7 @@ impl Bridge{
         for (i,s) in servers.iter().enumerate(){
             let id=string(&s["id"],"");
             let row=list.row(70.28*i as f32,64.);
-            f.hit(&format!("server:{id}"),row,Role::Button,!ui.running(),"Выбрать сервер");
+            f.hit(&format!("server:{id}"),row,Role::Button,!ui.running() && ui.data["serverActivating"].is_null(),"Выбрать сервер");
             f.plate(row,10.,p.surface,1.,if c["activeServerId"]==id{p.accent}else{p.edge});
             f.text(row.skip(12.).trim(92.).row(10.,20.),string(&s["name"],"Сервер"),14.,600.,p.text);
             f.text(row.skip(12.).trim(92.).row(34.,18.),string(&s["host"],""),12.,400.,p.muted);

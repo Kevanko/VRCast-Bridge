@@ -408,3 +408,140 @@ pub fn capture(options: Options, controls: Arc<Controls>, out: impl Write) -> Re
     drop(mixer);
     result
 }
+
+#[cfg(test)]
+mod hosted {
+    use super::*;
+
+    /// Dedicated nonpersistent render session. No endpoint volume, app
+    /// route, default-device or AudioSrv configuration is ever changed.
+    struct Tone {
+        client: IAudioClient,
+        writer: IAudioRenderClient,
+        capacity: u32,
+        index: usize,
+    }
+
+    impl Tone {
+        fn start(output: &IMMDevice) -> Result<Self> {
+            let client: IAudioClient = unsafe { output.Activate(CLSCTX_ALL, None)? };
+            let wave = WAVEFORMATEX {
+                wFormatTag: WAVE_FORMAT_PCM as u16,
+                nChannels: 2,
+                nSamplesPerSec: pcm::RATE as u32,
+                nAvgBytesPerSec: (pcm::RATE * pcm::FRAME_BYTES) as u32,
+                nBlockAlign: pcm::FRAME_BYTES as u16,
+                wBitsPerSample: 16,
+                cbSize: 0,
+            };
+            let flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY
+                | AUDCLNT_STREAMFLAGS_NOPERSIST;
+            unsafe { client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 1_000_000, 0, &wave, None)?; }
+            let writer = unsafe { client.GetService::<IAudioRenderClient>()? };
+            let capacity = unsafe { client.GetBufferSize()? };
+            ensure!((1..=pcm::RATE as u32).contains(&capacity), "Unexpected WASAPI buffer size.");
+            let mut session = Self { client, writer, capacity, index: 0 };
+            session.fill()?;
+            unsafe { session.client.Start()?; }
+            Ok(session)
+        }
+
+        fn fill(&mut self) -> Result<()> {
+            let queued = unsafe { self.client.GetCurrentPadding()? };
+            let count = self.capacity.saturating_sub(queued);
+            if count == 0 { return Ok(()); }
+            let data = unsafe { self.writer.GetBuffer(count)? };
+            ensure!(!data.is_null(), "Rendering a test signal requires writable frames.");
+            // SAFETY: shared-mode GetBuffer acquired exactly count frames of
+            // the stereo i16 client format until ReleaseBuffer below.
+            let samples = unsafe { std::slice::from_raw_parts_mut(data, count as usize * pcm::FRAME_BYTES) };
+            for frame in samples.chunks_exact_mut(pcm::FRAME_BYTES) {
+                let phase = std::f64::consts::TAU * (self.index % 48) as f64 / 48.;
+                let sample = ((phase.sin() * 2048.) as i16).to_le_bytes();
+                frame[..2].copy_from_slice(&sample);
+                frame[2..].copy_from_slice(&sample);
+                self.index += 1;
+            }
+            unsafe { self.writer.ReleaseBuffer(count, 0)?; }
+            Ok(())
+        }
+    }
+
+    impl Drop for Tone {
+        fn drop(&mut self) {
+            unsafe { let _ = self.client.Stop(); }
+        }
+    }
+
+    fn matches_tone(frames: &[u8]) -> bool {
+        let (mut re, mut im, mut energy) = (0., 0., 0.);
+        for (i, frame) in frames.chunks_exact(pcm::FRAME_BYTES).enumerate() {
+            let amplitude = f64::from(i16::from_le_bytes([frame[0], frame[1]]));
+            let phase = std::f64::consts::TAU * (i % 48) as f64 / 48.;
+            re += amplitude * phase.cos();
+            im += amplitude * phase.sin();
+            energy += amplitude * amplitude;
+        }
+        let count = (frames.len() / pcm::FRAME_BYTES) as f64;
+        energy > count * 16. && 2. * (re * re + im * im) > 0.6 * count * energy
+    }
+
+    fn hresult(error: &anyhow::Error) -> Option<u32> {
+        error.downcast_ref::<windows::core::Error>().map(|e| e.code().0 as u32)
+    }
+
+    #[test]
+    #[ignore = "explicitly enabled on a disposable GitHub-hosted Windows runner only"]
+    fn self_process_loopback() -> Result<()> {
+        ensure!(std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
+            && std::env::var("RUNNER_OS").as_deref() == Ok("Windows")
+            && std::env::var("VRCAST_AUDIO_CI").as_deref() == Ok("github-hosted"),
+            "The native WASAPI diagnostic is limited to the hosted Windows fixture.");
+        let _apartment = Apartment::init()?;
+        let devices = enumerator()?;
+        let available = match outputs(&devices) {
+            Ok(outputs) => outputs,
+            // No audio service is a valid limitation of a server runner.
+            Err(error) if matches!(hresult(&error), Some(0x88890010 | 0x80070422 | 0x800706ba)) => {
+                println!("WASAPI SKIP render_service_unavailable hr={:08x}", hresult(&error).unwrap());
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        let pid = std::process::id();
+        let controls = Controls::new(&Options::parse(&["--pid".into(), pid.to_string()])?);
+        // Only this test process and its own render session are selected.
+        // No entire-desktop capture and no eCapture endpoint is opened.
+        let active = Client::from_process(pid, &controls);
+        if available.is_empty() {
+            match active {
+                Ok(mut client) => {
+                    let mut ring = Ring::new();
+                    std::thread::sleep(Duration::from_millis(40));
+                    client.drain(controls.read(), &mut ring)?;
+                    println!("WASAPI activation=ok drain=ok render_count=0 SIGNAL SKIP no_render_endpoint");
+                }
+                Err(error) => println!("WASAPI SKIP no_render_endpoint activation_hr={:08x}",
+                    hresult(&error).unwrap_or(0)),
+            }
+            return Ok(());
+        }
+        let mut client = active?;
+        let output = default_device(&devices).unwrap_or_else(|_| available[0].clone());
+        let mut tone = Tone::start(&output)?;
+        let mut ring = Ring::new();
+        let mut samples = [0u8; 4800 * pcm::FRAME_BYTES];
+        let mut matched = 0;
+        let until = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < until && matched < 20 {
+            std::thread::sleep(Duration::from_millis(8));
+            tone.fill()?;
+            client.drain(controls.read(), &mut ring)?;
+            ring.read(&mut samples);
+            matched += samples.chunks_exact(480 * pcm::FRAME_BYTES).filter(|s| matches_tone(s)).count();
+        }
+        println!("WASAPI self_pid_only render_count={} matched_10ms_blocks={matched}", available.len());
+        ensure!(matched >= 20, "The synthetic 1 kHz reference did not reach process loopback.");
+        Ok(())
+    }
+}

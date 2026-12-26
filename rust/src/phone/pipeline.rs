@@ -125,6 +125,8 @@ async fn exercise(phone: &Phone, service: &Service, mut browser: Browser, clip: 
     browser.wait("video", |s| s["currentId"] == b && s["progress"]["elapsed"].as_f64().unwrap_or_default() > 0.25).await?;
     let stream = browser.client.get(&link).send().await?;
     ensure!(stream.status() == 200 && stream.text().await?.contains("#EXTM3U"));
+    let verified = service.request("POST","/api/link/check",json!({})).await?;
+    ensure!(verified["scope"] == "local" && verified["ok"] == true, "local stream verification");
     let playback = "/api/playback";
     browser.post(playback, json!({"action":"pause"})).await?;
     browser.wait("pause",|s| s["playback"]["paused"] == true).await?;

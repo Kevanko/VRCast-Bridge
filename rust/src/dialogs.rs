@@ -261,6 +261,7 @@ impl Bridge{
     pub fn finish_server(&mut self,path:&str,result:anyhow::Result<Value>,cx:&mut Context<Self>){
         let Some((key,command))=path.strip_prefix("/api/servers/").and_then(|v|v.split_once('/'))else{return};
         let same=self.ui.panel==Panel::Server && self.ui.data["server"]["id"]==key;
+        if command=="activate"{self.ui.data["serverActivating"]=Value::Null;}
         if same{self.ui.data["server"]["waiting"]=false.into();}
         let data=match result{
             Err(error)=>{
@@ -292,6 +293,7 @@ impl Bridge{
                 self.ui.notice(text,false);
             }
             "linkmode"=>self.ui.notice("Новый адрес готов — старая ссылка больше не работает",false),
+            "activate"=>self.ui.notice("Сервер выбран",false),
             _=>{}
         }
     }

@@ -363,8 +363,9 @@ async fn thumbnails(service:Service,mut wanted:watch::Receiver<Vec<String>>,out:
 }
 
 async fn images(service:Service,mut view:watch::Receiver<View>,out:Sender<Option<Arc<RenderImage>>>){
+    use vrcast_bridge::engine::PreviewUpdate;
     let mut events=service.subscribe();
-    let mut previous=bytes::Bytes::new();
+    let mut presented=false;
     let mut polling=false;
     let mut capture=false;
     let mut options=None;
@@ -379,17 +380,22 @@ async fn images(service:Service,mut view:watch::Receiver<View>,out:Sender<Option
             let status=service.engine().status();
             (polling,capture)=frame_modes(&status);
         }
-        if enabled && let Some((w,h,bytes))=service.engine().preview_frame(){
-            // The producer replaces its Bytes allocation on every completed
-            // frame. Keep the previous allocation alive while comparing pointers.
-            if previous.as_ptr()!=bytes.as_ptr() && let Some(image)=image::RgbaImage::from_raw(w,h,bytes.to_vec()){
-                previous=bytes;
-                let image=Arc::new(RenderImage::new(vec![image::Frame::new(image)]));
-                if out.force_send(Some(image)).is_err(){break;}
+        let frame=if enabled{service.engine().poll_preview()}else{PreviewUpdate::Clear};
+        match frame{
+            PreviewUpdate::Frame(w,h,bytes)=>{
+                // Move the decoded BGRA buffer directly to GPUI. The producer
+                // keeps only the newest frame while rendering is behind.
+                if let Some(image)=image::RgbaImage::from_raw(w,h,bytes){
+                    let image=Arc::new(RenderImage::new(vec![image::Frame::new(image)]));
+                    if out.force_send(Some(image)).is_err(){break;}
+                    presented=true;
+                }
             }
-        }else if !previous.is_empty(){
-            previous=bytes::Bytes::new();
-            if out.force_send(None).is_err(){break;}
+            PreviewUpdate::Clear if presented=>{
+                presented=false;
+                if out.force_send(None).is_err(){break;}
+            }
+            PreviewUpdate::Clear|PreviewUpdate::Unchanged=>{}
         }
         tokio::select!{
             _=sleep(Duration::from_millis(if capture{66}else{32})),if (polling||capture) && enabled=>{},
@@ -443,6 +449,7 @@ fn picked(body:&Value)->Result<PathBuf>{
 
 async fn run_command(service:&Service,images:&Sender<Option<Arc<RenderImage>>>,method:&str,path:&str,body:Value)->Result<Value>{
     match path{
+        "/native/retry-components"=>{service.retry_components()?;Ok(Value::Null)}
         "/native/selectRegion"=>{
             let Some(patch)=vrcast_bridge::region::select_region().await? else{return Ok(Value::Null);};
             service.request("POST","/api/config",patch.clone()).await?;

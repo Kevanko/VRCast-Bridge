@@ -283,6 +283,20 @@ async fn one_time_pairing_sanitized_controls_revocation_and_sse() {
 }
 
 #[tokio::test]
+async fn queue_clear_does_not_require_a_new_video_url() {
+    let fixture = Fixture::open().await;
+    let token = fixture.pair().await;
+    assert_eq!(fixture.client.delete(fixture.url("/api/queue"))
+        .header("x-vrcast-token",&token).send().await.unwrap().status(), 200);
+    assert_eq!(fixture.client.delete(fixture.url("/api/queue"))
+        .send().await.unwrap().status(), 401);
+    assert_eq!(fixture.post("/api/queue", json!({}), &token).await.status(), 403);
+    let calls = fixture.mock.calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, "/api/queue");
+}
+
+#[tokio::test]
 async fn metadata_probes_never_start_capture_or_feed_workers() {
     let fixture = Fixture::open().await;
     let token = fixture.pair().await;

@@ -29,6 +29,11 @@ CASES = {
     'logs': ['#showLogsBar'],
     'populated': [], 'current': [], 'paused': [], 'screenLive': ['#screenTab'],
     'english': [], 'larger': [], 'ambient': [], 'lostTools': [], 'tunnel': [],
+    'newLink': [], 'downloading': [], 'diskLow': [], 'update': ['#updateButton'],
+    'linkError': ['#deliveryButton','#deliveryCheck','#checkChip'],
+    'screenDirty': ['#screenTab'], 'moreLook': ['#openSettings','[data-section="setLook"]','#moreLook summary'],
+    'moreNet': ['#openSettings','[data-section="setNet"]','#serverAdvanced summary'],
+    'moreApp': ['#openSettings','[data-section="setApp"]','#appAdvanced summary'],
     **{f'palette-{key}': [] for key in ('minimal','minimal-light','night','broadcast','projector','stage','terminal','matrix')},
     **{section: ['#openSettings', f'[data-section="{section}"]']
        for section in ('setNet', 'setLook', 'setPhone', 'setDisk', 'setApp', 'setHelp')},
@@ -40,6 +45,12 @@ ACTIVE = IDLE
 TRACKS = {'id':'clip1', 'audio':[{'index':0,'lang':'rus','codec':'aac'},{'index':1,'lang':'eng','codec':'aac'}],
           'audioTrack':0,'subtitles':[], 'external':[{'path':'sample.ru.srt','name':'sample.ru.srt','lang':'ru'}],
           'subtitle':None,'subStyle':'normal'}
+FAILED_LINK = {'ok':False,'checks':[
+    {'id':'reachable','ok':False,'level':'error','message':'Ссылка не открывается.',
+     'fix':'Проверьте, что программа запущена и показ идёт.'},
+    {'id':'https','ok':False,'level':'warn','message':'Ссылка без HTTPS — Quest обычно не играет такое.',
+     'fix':'Для Quest нужна публичная ссылка.'},
+    {'id':'video','ok':True,'level':'error','message':'Видео: H.264 High','fix':''}]}
 
 
 def scenario(name):
@@ -49,30 +60,40 @@ def scenario(name):
     if name == 'larger':
         state['config']['uiScale'] = 1.2
         state['config']['uiFont'] = 'rubik'
-    if name == 'lostTools':
+    if name in ('lostTools','downloading'):
         state['tools']['ffmpeg'] = False
         state['linkReady'] = False
         state['delivery']['ready'] = False
-    if name == 'tunnel':
+    if name == 'downloading':
+        state['toolDownloads']={'tools':{'state':'work','label':'Кодировщик','percent':52,'doneMb':52,'totalMb':100}}
+    if name == 'diskLow':
+        state['disk'].update(low=True, freeMb=261)
+    if name == 'update':
+        state['update']={'available':True,'version':'0.63.0','notes':'Исправления и улучшения.','checked':True,'installing':False}
+    if name in ('tunnel','newLink'):
         link = 'https://sample.invalid/stream/live.m3u8'
         state.update(playbackUrl=link, tunnel={'state':'ready','url':link,'ready':True,'serves':True,'options':[],'speeds':{}})
         state['config']['outputMode'] = 'tunnel'
         state['delivery'].update(mode='tunnel', friendsCanSee=True, friendsReason='')
-    if name in ('populated','current','paused'):
+        if name == 'newLink':
+            state['delivery']['tunnel']={'changedAt':1000,'friendsReason':'Предыдущий туннель отключился.'}
+    if name in ('populated','current','paused','linkError'):
         state['queue'] = [
             {'id':'clip1', 'title':'Первый ролик', 'duration':126, 'local':True,'sourceUrl':'sample.mp4','hasVideo':True,'hasAudio':True},
             {'id':'clip2', 'title':'Следующий ролик', 'duration':658, 'local':True,'sourceUrl':'second.mp4','hasVideo':True,'hasAudio':True},
             {'id':'clip3', 'title':'Видео на отключённом диске', 'duration':315, 'local':True,'sourceUrl':'missing.mp4','unavailable':True},
         ]
         state['collections']['collections'][0].update(count=3,duration=1099)
-    if name in ('current','paused','screenLive'):
-        screen = name == 'screenLive'
+    if name in ('current','paused','screenLive','screenDirty','linkError'):
+        screen = name in ('screenLive','screenDirty')
         state.update(running=True, activeKind='screen' if screen else 'queue',currentId='' if screen else 'clip1',
                      progress={'elapsed':43, 'duration':0 if screen else 126, 'buffered':0, 'startedAt':0, 'speed':1})
         state['playback'].update(paused=name=='paused', revision=1)
         state['performance'].update(outputProfile=state['performance']['desiredProfile'])
+        state['captureDirty'] = name == 'screenDirty'
     return {'status':state,'lang':'en' if name=='english' else 'ru','ambient':name=='ambient',
-            'tracks':TRACKS if name in ('current','paused') else None}
+            'tracks':TRACKS if name in ('current','paused','linkError') else None,
+            'check':FAILED_LINK if name=='linkError' else None}
 
 FONTS = {paths(f)[0]: (f, Path(os.environ['VRCAST_FONTS']).joinpath(*paths(f))) for f in FAMILIES}
 CSS = '\n'.join(f'@font-face{{font-family:"{name}";src:url("{ORIGINS[0]}/qa-font/{key}") format("truetype");font-weight:100 900;font-style:normal}}'
@@ -99,6 +120,7 @@ def respond(route):
             '/api/lan-info': {'addresses': []},
             '/api/pair/pin': {'pin': '000000', 'phones': 0},
             '/api/logs': {'lines': []},
+            '/api/link/check': FAILED_LINK,
         }.get(path, ACTIVE)
         return route.fulfill(json=data)
     local = (PUBLIC / (path.lstrip('/') or 'index.html')).resolve()
@@ -184,9 +206,17 @@ def capture(folder, full):
                 page.evaluate(FREEZE, 500)
                 for sel in actions:
                     # Dispatch via the real handlers. Avoid hover and focus-visible styling.
+                    if sel=='#checkChip':
+                        page.locator('#checkChip.bad').wait_for(state='visible',timeout=5000)
                     page.locator(sel).first.evaluate('node => node.click()')
+                if name == 'screenDirty':
+                    page.locator('#monitorSource').dispatch_event('change')
                 page.wait_for_timeout(30)
                 page.evaluate('() => document.fonts.ready')
+                if ACTIVE['queue']:
+                    # The release defers off-screen rows via content-visibility:auto.
+                    # Let Chromium compute visible tracks before measuring layout.
+                    page.evaluate('() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done(true))))')
                 for ms in frame_times(name) if full else [250]:
                     page.evaluate(FREEZE, ms)
                     stem = f'{w}-{h}-{name}-{ms}'

@@ -37,6 +37,16 @@ fn truth(value: &Value) -> bool {
     value == true || value.as_i64().is_some_and(|n| n != 0)
 }
 
+fn frame_rate(stream: &Value) -> Option<f64> {
+    ["avg_frame_rate", "r_frame_rate"].into_iter().find_map(|field| {
+        let value = &stream[field];
+        let fps = if let Some((num, den)) = value.as_str().and_then(|s| s.split_once('/')) {
+            num.parse::<f64>().ok()? / den.parse::<f64>().ok()?
+        } else { number(value)? };
+        (fps.is_finite() && fps > 0. && fps <= 1000.).then_some(fps)
+    })
+}
+
 pub(super) fn parse_info(data: &Value) -> Value {
     const TEXT: &[&str] = &[
         "subrip", "srt", "ass", "ssa", "webvtt", "mov_text", "text", "microdvd",
@@ -78,6 +88,7 @@ pub(super) fn parse_info(data: &Value) -> Value {
         "videoCodec": video.and_then(|s| s["codec_name"].as_str()).unwrap_or_default(),
         "audioCodec": audio.first().and_then(|s| s["codec"].as_str()).unwrap_or_default(),
         "height": video.and_then(|s| s["height"].as_u64()).unwrap_or(0),
+        "fps": video.and_then(frame_rate),
         "fileTitle": data["format"]["tags"]["title"].as_str().unwrap_or_default(),
         "audioTracks": audio, "subTracks": subtitles
     })
@@ -95,7 +106,7 @@ pub(super) async fn probe(layout: &Layout, source: &str, remote: bool) -> Result
     }
     cmd.args([
         "-show_entries",
-        "format=duration,format_name:format_tags=title:stream=index,codec_type,codec_name,height:stream_tags=language,title:stream_disposition=attached_pic,default",
+        "format=duration,format_name:format_tags=title:stream=index,codec_type,codec_name,height,avg_frame_rate,r_frame_rate:stream_tags=language,title:stream_disposition=attached_pic,default",
         "-of", "json", "-i", source,
     ]);
     let bytes = output(&mut cmd, if remote { 40 } else { 20 }, 2 * 1024 * 1024, "FFprobe не смог прочитать файл.").await?;
@@ -114,9 +125,19 @@ pub(super) async fn start_at(layout: &Layout, path: &Path) -> f64 {
 
 pub(super) async fn file_stamp(path: &Path) -> Result<Option<FileStamp>> {
     let meta = timeout(Duration::from_secs(3), tokio::fs::metadata(path))
-        .await.context("Диск не ответил вовремя.")??;
+        .await.map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "Диск не ответил вовремя."))??;
     ensure!(meta.is_file(), "Нужен обычный файл.");
     Ok(FileStamp::from(&meta))
+}
+
+pub(super) fn unreachable_disk(error: &anyhow::Error) -> bool {
+    use std::io::ErrorKind;
+    let Some(io) = error.downcast_ref::<std::io::Error>() else { return false };
+    #[cfg(windows)]
+    if matches!(io.raw_os_error(), Some(53 | 54 | 64 | 67 | 121 | 1201 | 1222 | 1231 | 2250)) {
+        return true;
+    }
+    matches!(io.kind(), ErrorKind::TimedOut | ErrorKind::NetworkUnreachable | ErrorKind::NotConnected)
 }
 
 /// Reuse the importer's stream table for track selection, background repairs
@@ -208,11 +229,19 @@ pub(super) fn update_info(item: &mut Value, info: &Value) {
 
 pub(super) async fn local_files(shared: &Shared, paths: &[Value]) -> Result<Vec<Value>> {
     let mut added = Vec::new();
+    let mut offline = std::collections::HashSet::new();
     // Let pending track requests run between files in a large folder import.
     for raw in paths.iter().take(100).filter_map(Value::as_str) {
-        let Ok(file) = std::path::absolute(raw) else { continue };
+        let Some(file) = super::queue::local_path(raw) else { continue };
         if !media_file(&file) { continue; }
-        let Ok(stamp) = file_stamp(&file).await else { continue };
+        if !offline.is_empty() && offline.contains(&super::storage::retry_group(&file)) { continue; }
+        let stamp = match file_stamp(&file).await {
+            Ok(stamp) => stamp,
+            Err(error) => {
+                if unreachable_disk(&error) { offline.insert(super::storage::retry_group(&file)); }
+                continue;
+            }
+        };
         let filename = file.file_name().unwrap_or_default().to_string_lossy();
         let Some(path) = file.to_str() else { continue };
         let mut entry = json!({

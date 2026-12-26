@@ -20,11 +20,40 @@ pub(super) fn media_file(path: &Path) -> bool {
 }
 
 pub(super) fn web_url(raw: &str) -> Option<Url> {
-    if raw.chars().any(|ch| ch.is_control()) {
+    if raw.chars().any(|ch| ch.is_control()) || raw.contains('\\')
+        || !raw.split_once("://").is_some_and(|(scheme, rest)|
+            !rest.starts_with('/') && (scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http")))
+    {
         return None;
     }
     Url::parse(raw).ok().filter(|url| matches!(url.scheme(), "http" | "https")
         && url.has_host() && url.username().is_empty() && url.password().is_none())
+}
+
+/// Only used for a trusted local picker or a row explicitly marked local.
+/// A URL pasted into the network endpoint must never open a desktop file.
+pub(super) fn local_path(raw: &str) -> Option<PathBuf> {
+    if raw.trim().is_empty() || raw.contains('\0') { return None; }
+    let path = if raw.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("file://")) {
+        let uri = Url::parse(raw).ok()?;
+        if uri.query().is_some() || uri.fragment().is_some() { return None; }
+        uri.to_file_path().ok()?
+    } else {
+        if !Path::new(raw).is_absolute() && Url::parse(raw).is_ok() { return None; }
+        std::path::absolute(raw).ok()?
+    };
+    if !path.is_absolute() || path.to_str()?.contains('\0') { return None; }
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        let Some(Component::Prefix(prefix)) = path.components().next() else { return None };
+        if matches!(prefix.kind(), Prefix::DeviceNS(_) | Prefix::Verbatim(_))
+            || path.components().any(|part| matches!(part, Component::Normal(name) if name.to_string_lossy().contains(':')))
+        {
+            return None;
+        }
+    }
+    Some(path)
 }
 
 pub(super) fn anime_host(host: &str) -> bool {
@@ -75,7 +104,7 @@ pub(super) fn normalize(raw: &Value, fresh: bool) -> Option<Value> {
     }
     let local = raw["local"] == true;
     let (source, filename, missing, anime) = if local {
-        let path = std::path::absolute(source).ok()?;
+        let path = local_path(source)?;
         // A sleeping network share can block stat() for tens of seconds
         // per row. Only reconnect on an explicit playback request.
         let missing = if super::storage::network_path(&path) {

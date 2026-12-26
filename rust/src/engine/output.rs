@@ -281,9 +281,10 @@ impl Outputs {
         let remote = if settings["outputMode"] == "remote" {
             let stats = self.remote_stats();
             let (channel, play_url) = remote_play_url(settings).unwrap_or_default();
+            let bind=self.remote.as_ref().and_then(|p|p.bind).map(|ip|ip.to_string()).unwrap_or_default();
             json!({
                 "live":stats.live, "pushing":stats.pushing, "channelRejected":stats.rejected,
-                "configured":self.remote.is_some(), "channel":channel, "url":play_url, "error":stats.error,
+                "configured":self.remote.is_some(), "channel":channel, "url":play_url, "error":stats.error, "bindAddress":bind,
                 "reconnects":stats.reconnects,
             })
         } else { Value::Null };

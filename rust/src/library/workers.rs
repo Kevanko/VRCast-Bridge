@@ -21,6 +21,61 @@ pub(super) struct NextWatch {
 }
 
 impl Library {
+    /// Ask for format metadata only, never re-download or evict the original
+    /// cache entry on a preset change. This runs under the per-source lock.
+    /// A blocked endpoint or an unchanged source falls back to local bytes.
+    pub(super) async fn better_stream(
+        &self, snap: &super::Snapshot, item: &Value, file: &Value, key: &str,
+    ) -> Option<Value> {
+        if !cache::needs_upgrade(item, file, &snap.config) { return None; }
+        let now = Instant::now();
+        let previous = {
+            let state = self.0.cache.lock().unwrap();
+            if state.upgrade_retry.get(key).is_some_and(|at| *at > now)
+                || state.backoff.get(key).is_some_and(|(_, at)| *at > now)
+                || state.offline_until.is_some_and(|until| until > now)
+            {
+                return None;
+            }
+            state.resolved.get(key).filter(|(until, _)| *until > now).map(|(_, v)| v.clone())
+        };
+        let mut candidate = if let Some(previous) = previous {
+            previous
+        } else {
+            if std::env::var("VRCAST_OFFLINE").as_deref() == Ok("1")
+                || std::env::var_os("VRCAST_NO_PREFETCH").is_some()
+            {
+                return None;
+            }
+            let result = tokio::time::timeout(Duration::from_secs(3),
+                sources::resolve(&self.0.layout, &self.0.client, item, &snap.config)).await;
+            let current = self.snapshot();
+            if current.config["mediaQuality"] != snap.config["mediaQuality"]
+                || current.config["mediaFps"] != snap.config["mediaFps"] { return None; }
+            let mut state = self.0.cache.lock().unwrap();
+            let Ok(Ok(stream)) = result else {
+                // A disconnected network should not add a timeout to each
+                // transition in an otherwise usable offline playlist.
+                state.offline_until = Some(Instant::now() + Duration::from_secs(45));
+                return None;
+            };
+            state.remember(key.to_owned(), stream.clone());
+            if !state.resolved.contains_key(key) { return None; }
+            stream
+        };
+        if !cache::improves(file, &candidate, &snap.config) {
+            let mut state = self.0.cache.lock().unwrap();
+            if state.upgrade_retry.len() >= 512 { state.upgrade_retry.retain(|_, at| *at > now); }
+            if state.upgrade_retry.len() < 512 {
+                state.upgrade_retry.insert(key.to_owned(), now + Duration::from_secs(1800));
+            }
+            return None;
+        }
+        media::controls(item, &mut candidate);
+        candidate["higherQuality"] = json!(true);
+        Some(candidate)
+    }
+
     /// Completing metadata must never delay opening the stream. Re-evaluate
     /// after acquiring the writer, so a newer title/cover wins a race.
     pub(super) fn save_metadata(&self, active: &str, item: &Value, media: &Value) {
@@ -471,6 +526,53 @@ mod tests {
             "cached":false, "live":false, "duration":600
         }));
         (dir, lib, key)
+    }
+
+    #[tokio::test]
+    async fn quality_switch_preserves_original_media_and_never_uses_an_inferior_online_copy() {
+        let (dir, lib, key) = online_queue();
+        let folder = dir.path().join("media-cache").join(&key);
+        std::fs::create_dir(&folder).unwrap();
+        let file = folder.join("source.mp4");
+        let original = [9u8; 2048];
+        std::fs::write(&file, original).unwrap();
+        let stamp = cache::FileStamp::from(&file.metadata().unwrap()).unwrap();
+        let local = media::parse_info(&json!({"streams":[
+            {"codec_type":"video","height":480,"avg_frame_rate":"0/0","r_frame_rate":"30000/1001"},
+            {"codec_type":"audio","codec_name":"aac"}
+        ],"format":{"duration":600}}));
+        let alternate = sources::format_media(&json!({"requested_formats":[
+            {"url":"https://example.invalid/video","vcodec":"avc1","acodec":"none","height":1080,"fps":60},
+            {"url":"https://example.invalid/audio","vcodec":"none","acodec":"aac"}
+        ],"duration":600}), &lib.queue()[0]).unwrap();
+        assert_eq!(alternate["height"], 1080);
+        assert!((local["fps"].as_f64().unwrap() - 29.97003).abs() < 0.001);
+        let select = |value: &Value| {
+            let mut state = lib.0.cache.lock().unwrap();
+            state.store_inspection(file.clone(), stamp, local.clone(), Some(0.75));
+            state.remember(key.clone(), value.clone());
+        };
+        lib.configure(json!({"mediaQuality":"480p","mediaFps":30})).await.unwrap();
+        select(&alternate);
+        let small = lib.resolve("online").await.unwrap();
+        assert_eq!(small["cached"], true);
+        assert_eq!(small["startAt"], 0.75);
+        lib.configure(json!({"mediaQuality":"1080p","mediaFps":60})).await.unwrap();
+        assert!(!lib.0.cache.lock().unwrap().resolved.contains_key(&key));
+        select(&alternate);
+        let large = lib.resolve_next("previous").await.unwrap().unwrap().1;
+        assert_eq!(large["cached"], false);
+        assert_eq!(large["videoUrl"], alternate["videoUrl"]);
+        assert!(lib.0.next_watch.lock().unwrap().as_ref().unwrap().ignore_ready);
+        lib.0.cache.lock().unwrap().offline_until = Some(Instant::now() + Duration::from_secs(60));
+        assert_eq!(lib.resolve("online").await.unwrap()["combinedUrl"], json!(file));
+        lib.0.cache.lock().unwrap().offline_until = None;
+        let mut worse = alternate;
+        worse["hasAudio"] = json!(false);
+        select(&worse);
+        assert_eq!(lib.resolve("online").await.unwrap()["cached"], true);
+        assert!(lib.0.cache.lock().unwrap().upgrade_retry.contains_key(&key));
+        assert_eq!(std::fs::read(&file).unwrap(), original);
     }
 
     #[tokio::test]

@@ -6,6 +6,7 @@
 mod audio;
 
 use std::{
+    io,
     path::PathBuf,
     process::Stdio,
     sync::{Arc, Mutex, Weak},
@@ -16,18 +17,32 @@ use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
 use serde_json::{Value, json};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     runtime::Handle,
     sync::broadcast,
     time::{sleep, timeout},
 };
 use tokio_util::task::AbortOnDropHandle;
 
-use super::{Event, ffmpeg::{self, Tools}, screen::{self, Visibility}};
+use super::{Event, PreviewUpdate, ffmpeg::{self, Tools}, screen::{self, Visibility}};
 
 const WIDTH: u32 = 800;
 const HEIGHT: u32 = 450;
 const SIZE: usize = WIDTH as usize * HEIGHT as usize * 4;
+
+/// Read directly into spare capacity. A zero-fill before every frame is
+/// unnecessary. Limit the reader so a partial read can never eat the first
+/// pixels of the next frame, even when the allocator reserved extra space.
+async fn picture<R:AsyncRead+Unpin>(reader:&mut R, size:usize) -> io::Result<Bytes> {
+    let mut frame=Vec::with_capacity(size);
+    let mut input=reader.take(size as u64);
+    while frame.len()<size {
+        if input.read_buf(&mut frame).await?==0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+    }
+    Ok(Bytes::from(frame))
+}
 
 #[derive(Clone)]
 struct Clip {
@@ -66,6 +81,8 @@ struct Panel {
     frozen: bool,
     local: Option<Clip>,
     image: Option<(u32,u32,Bytes)>,
+    fresh: bool,
+    shared: bool,
     ready: bool,
     error: &'static str,
     audio_error: &'static str,
@@ -86,6 +103,7 @@ impl Panel {
         self.error = "";
         if reset {
             self.image = None;
+            self.fresh = false;
             self.ready = false;
         }
     }
@@ -118,9 +136,29 @@ impl Monitor {
     }
 
     pub fn frame(&self) -> Option<(u32, u32, Bytes)> {
-        let p = self.panel.lock().unwrap_or_else(|e| e.into_inner());
+        let mut p = self.panel.lock().unwrap_or_else(|e| e.into_inner());
+        // A non-consuming observer still needs future snapshots to be kept.
+        p.shared=true;
         if !p.visible { return None; }
         p.image.clone()
+    }
+
+    pub fn poll(&self) -> PreviewUpdate {
+        let frame={
+            let mut p=self.panel.lock().unwrap_or_else(|e|e.into_inner());
+            if !p.visible || !p.ready || p.local.as_ref().is_some_and(|c|!c.video) {
+                return PreviewUpdate::Clear;
+            }
+            if !p.fresh { return PreviewUpdate::Unchanged; }
+            p.fresh=false;
+            // Screen selection can also supply the phone's one-shot image.
+            // Only clone shared pixel buffers, outside the UI upload path.
+            if p.shared || (p.capture && !p.live) { p.image.clone() } else { p.image.take() }
+        };
+        match frame {
+            Some((w,h,bytes)) => PreviewUpdate::Frame(w,h,bytes.into()),
+            None => PreviewUpdate::Clear,
+        }
     }
 
     pub fn capture_frame(&self) -> Option<(u32,u32,Bytes)> {
@@ -324,6 +362,7 @@ impl Decoder {
             let changed = !p.ready;
             p.ready = true;
             p.image = image.map(|bytes| (WIDTH,HEIGHT,bytes));
+            p.fresh = true;
             if let Some(c) = p.local.as_mut()
                 && !c.paused && c.started.is_none()
             {
@@ -373,11 +412,11 @@ impl Decoder {
             let mut pipe = child.stdout.take().context("Нет входа предпросмотра.")?;
             let receive = async {
                 loop {
-                    let mut pixels = vec![0_u8; (W*H*4) as usize];
-                    timeout(Duration::from_secs(5),pipe.read_exact(&mut pixels)).await??;
+                    let pixels=timeout(Duration::from_secs(5),picture(&mut pipe,(W*H*4) as usize)).await??;
                     self.update(|p| {
                         let changed = !p.ready;
-                        p.image = Some((W,H,Bytes::from(pixels)));
+                        p.image = Some((W,H,pixels));
+                        p.fresh = true;
                         p.error = "";
                         p.ready = true;
                         changed
@@ -528,10 +567,9 @@ impl Decoder {
             if let Some(mut out) = stdout {
                 let mut first = true;
                 loop {
-                    let mut frame = vec![0_u8; SIZE];
-                    let result = timeout(Duration::from_secs(8),out.read_exact(&mut frame)).await?;
+                    let result = timeout(Duration::from_secs(8),picture(&mut out,SIZE)).await?;
                     match result {
-                        Ok(_) => self.present(Some(Bytes::from(frame))),
+                        Ok(frame) => self.present(Some(frame)),
                         Err(e) if !first && e.kind() == std::io::ErrorKind::UnexpectedEof => break,
                         Err(e) => return Err(e.into()),
                     }
@@ -561,5 +599,54 @@ impl Decoder {
         };
         tokio::try_join!(feed, frames, sound, finish)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn gpui_takes_the_original_pixel_buffer_until_a_shared_observer_subscribes() {
+        let monitor=Monitor::new(Handle::current(),Tools{data:PathBuf::new(),directory:PathBuf::new()},
+            broadcast::channel(1).0,broadcast::channel(1).0);
+        let raw=vec![0_u8;SIZE];
+        let address=raw.as_ptr();
+        {
+            let mut p=monitor.panel.lock().unwrap();
+            p.visible=true;
+            p.live=true;
+            p.ready=true;
+            p.fresh=true;
+            p.image=Some((WIDTH,HEIGHT,Bytes::from(raw)));
+        }
+        let PreviewUpdate::Frame(WIDTH,HEIGHT,pixels)=monitor.poll() else { panic!("no frame") };
+        assert_eq!(pixels.as_ptr(),address);
+        assert!(matches!(monitor.poll(),PreviewUpdate::Unchanged));
+        {
+            let mut p=monitor.panel.lock().unwrap();
+            p.fresh=true;
+            p.image=Some((WIDTH,HEIGHT,Bytes::from(pixels)));
+        }
+        let shared=monitor.frame().unwrap().2;
+        assert!(matches!(monitor.poll(),PreviewUpdate::Frame(WIDTH,HEIGHT,p) if p[..]==shared[..]));
+        assert_eq!(monitor.frame().unwrap().2.as_ptr(),shared.as_ptr());
+        monitor.close();
+        assert!(matches!(monitor.poll(),PreviewUpdate::Clear));
+    }
+
+    #[tokio::test]
+    async fn partial_reads_stop_at_the_exact_raw_frame_boundary() {
+        let (mut output,mut input)=tokio::io::duplex(3);
+        let write=async move {
+            output.write_all(b"0123456789abcdef!").await.unwrap();
+            output.shutdown().await.unwrap();
+        };
+        let read=async move {
+            assert_eq!(&picture(&mut input,8).await.unwrap()[..],b"01234567");
+            assert_eq!(&picture(&mut input,8).await.unwrap()[..],b"89abcdef");
+            assert_eq!(picture(&mut input,8).await.unwrap_err().kind(),io::ErrorKind::UnexpectedEof);
+        };
+        tokio::join!(write,read);
     }
 }

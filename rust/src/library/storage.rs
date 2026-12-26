@@ -197,11 +197,49 @@ pub(super) fn network_path(path: &Path) -> bool {
     #[cfg(windows)]
     {
         use std::path::{Component, Prefix};
-        matches!(path.components().next(), Some(Component::Prefix(prefix))
-            if matches!(prefix.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..)))
+        let Some(Component::Prefix(prefix)) = path.components().next() else { return false };
+        match prefix.kind() {
+            Prefix::UNC(..) | Prefix::VerbatimUNC(..) => true,
+            Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => {
+                // Query the process's DOS name table. stat(), opening the
+                // root, or asking for free space can reconnect a mapped
+                // share and stall profile loading for each queue entry.
+                use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
+                let drive = [u16::from(letter), u16::from(b':'), 0];
+                let mut target = [0u16; 1024];
+                let len = unsafe { QueryDosDeviceW(drive.as_ptr(), target.as_mut_ptr(), target.len() as u32) };
+                if len == 0 { return false; }
+                let end = target.iter().position(|u| *u == 0).unwrap_or(target.len());
+                mapped_share(&String::from_utf16_lossy(&target[..end]))
+            }
+            _ => false,
+        }
     }
     #[cfg(not(windows))]
-    { let _ = path; false }
+    {
+        let Some(raw) = path.to_str() else { return false };
+        raw.starts_with("//") || (raw.starts_with("/run/user/")
+            && (raw.contains("/gvfs/") || raw.contains("/kio-fuse-")))
+    }
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn mapped_share(target: &str) -> bool {
+    let device = target.strip_prefix('\\').unwrap_or(target);
+    [r"Device\Mup", r"Device\LanmanRedirector", r"Device\WebDavRedirector",
+        r"Device\RdpDr", r"Device\VBoxMiniRdr", r"Device\P9Rdr", r"??\UNC"]
+        .iter().any(|name| device.get(..name.len()).is_some_and(|s| s.eq_ignore_ascii_case(name))
+            && matches!(device.as_bytes().get(name.len()).copied(), None | Some(b'\\')))
+}
+
+/// Cool down only the unreachable share (or local directory) during one
+/// automatic search. A manual retry or the next search starts afresh.
+pub(super) fn retry_group(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(std::path::Component::Prefix(prefix)) = path.components().next() {
+        return PathBuf::from(prefix.as_os_str().to_string_lossy().to_lowercase());
+    }
+    path.parent().unwrap_or(path).to_owned()
 }
 
 fn redirected(meta: &fs::Metadata) -> bool {
@@ -227,7 +265,7 @@ pub(super) fn file_key(path: &Path) -> PathBuf {
     { path.to_owned() }
 }
 
-fn check_file(path: &Path) -> Result<()> {
+pub(super) fn check_file(path: &Path) -> Result<()> {
     match path.symlink_metadata() {
         Ok(meta) => ensure!(meta.is_file() && !redirected(&meta), "Ожидался обычный файл."),
         Err(error) if error.kind() == ErrorKind::NotFound => {}

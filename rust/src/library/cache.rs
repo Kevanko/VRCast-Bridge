@@ -74,6 +74,8 @@ pub(super) struct State {
     pub playing_item: Option<Value>,
     pub downloading: HashMap<String, String>,
     pub backoff: HashMap<String, (u8, Instant)>,
+    pub upgrade_retry: HashMap<String, Instant>,
+    pub offline_until: Option<Instant>,
     pub resolved: HashMap<String, (Instant, Value)>,
     inspected: HashMap<PathBuf, Inspection>,
     pub preview_retry: HashMap<String, Instant>,
@@ -316,9 +318,48 @@ pub(super) fn scan(root: PathBuf, config: &Value, queue: &[Value], protected: &H
 
 pub(super) fn eligible(item: &Value) -> bool {
     item["local"] != true && item["direct"] != true && item["live"] != true
-        && item["unavailable"] != true && item["search"].is_null()
-        && !item["sourceUrl"].as_str().is_some_and(|s| s.starts_with("https://open.spotify.com/"))
+        && item["unavailable"] != true && item["missing"] != true && item["hasVideo"] != false
+        && item["search"].is_null() && item["foundUrl"].is_null()
+        && item["sourceUrl"].as_str().and_then(web_url).is_some_and(|url| url.host_str().is_some_and(|host|
+            !matches!(host, "spotify.com" | "music.youtube.com" | "soundcloud.com")
+                && !host.ends_with(".spotify.com") && !host.ends_with(".soundcloud.com")))
         && number(&item["duration"]).is_none_or(|n| n <= 25. * 60.)
+}
+
+/// 0.62.x keyed the disk cache by URL alone. Use actual measurements, not
+/// the preset at the time of download, since a movie may only exist in SD.
+pub(super) fn needs_upgrade(item: &Value, file: &Value, config: &Value) -> bool {
+    let height = file["height"].as_u64().unwrap_or(0);
+    if height == 0 || file["hasVideo"] != true || item["anime"] == true || !eligible(item)
+        || item["audioTrack"].as_u64().is_some_and(|i| i > 0) || item["subtitle"]["kind"] == "embedded"
+    {
+        return false;
+    }
+    let goal = u64::from(sources::height(config));
+    height < goal || (height == goal && config["mediaFps"] == 60
+        && number(&file["fps"]).is_some_and(|n| (29.0..=30.5).contains(&n)))
+}
+
+pub(super) fn improves(file: &Value, candidate: &Value, config: &Value) -> bool {
+    if candidate["hasVideo"] != true || candidate["live"] == true
+        || (file["hasAudio"] == true && candidate["hasAudio"] != true)
+        || !["combinedUrl", "videoUrl"].iter().any(|key| candidate[*key].as_str().and_then(web_url).is_some())
+    {
+        return false;
+    }
+    if let (Some(a), Some(b)) = (number(&file["duration"]), number(&candidate["duration"]))
+        && (a - b).abs() > 2.0_f64.max(a * 0.02) { return false; }
+    let from = file["height"].as_u64().unwrap_or(0);
+    let to = candidate["height"].as_u64().unwrap_or(0);
+    if to < from || to > u64::from(sources::height(config)) { return false; }
+    let fps = number(&candidate["fps"]);
+    let baseline = number(&file["fps"]);
+    let target: f64 = if config["mediaFps"] == 30 { 30. } else { 60. };
+    if let (Some(a), Some(b)) = (baseline, fps) {
+        if b + 0.75 < a.min(target) { return false; }
+        if from == to { return b.min(target) > a + 1.; }
+    }
+    to > from
 }
 
 /// The UI uses kbit/s, yt-dlp takes KiB/s. Limit a single next-track
@@ -358,7 +399,9 @@ pub(super) async fn download(
     let stage = tempfile::Builder::new().prefix(".download-").tempdir_in(&dir)?;
     let ffmpeg = layout.tool("ffmpeg")?;
     let height = sources::height(config);
-    let format = format!("bv*[vcodec^=avc1][height<=?{height}]+ba[ext=m4a]/b[ext=mp4][height<=?{height}]/best[height<=?{height}]");
+    let fps = if config["mediaFps"] == 30 { 30 } else { 60 };
+    let cap = format!("[height<=?{height}][fps<=?{fps}]");
+    let format = format!("bv*[vcodec^=avc1]{cap}+ba[ext=m4a]/b[ext=mp4]{cap}/bv*{cap}+ba/best{cap}/best[height<=?{height}]");
     let mut cmd = layout.command("yt-dlp")?;
     cmd.args(["--ignore-config", "--no-warnings", "--no-playlist", "--no-progress",
         "--retries", "3", "--fragment-retries", "3", "--socket-timeout", "20",
@@ -412,6 +455,37 @@ mod tests {
         assert!(state.resolved.contains_key("film"));
         state.remember("film".into(), json!({"live":true}));
         assert!(state.resolved.is_empty());
+    }
+
+    #[test]
+    fn preferred_rendition_respects_the_preset_and_excludes_unavailable_and_catalogue_entries() {
+        let config = json!({"mediaQuality":"1080p", "mediaFps":60});
+        let file = json!({"height":1080, "fps":29.97, "hasVideo":true,"hasAudio":true,"duration":600});
+        let next = json!({"height":1080,"fps":59.94,"hasVideo":true,"hasAudio":true,"duration":600,
+            "combinedUrl":"https://example.invalid/video.mp4"});
+        let item = json!({"sourceUrl":"https://example.invalid/fixture","duration":600});
+        assert!(needs_upgrade(&item, &file, &config));
+        assert!(improves(&file, &next, &config));
+        assert!(!needs_upgrade(&item, &file, &json!({"mediaQuality":"1080p","mediaFps":30})));
+        for (field, value) in [
+            ("local",json!(true)), ("unavailable",json!(true)), ("missing",json!(true)),
+            ("direct",json!(true)), ("live",json!(true)), ("search",json!("catalogue")),
+            ("hasVideo",json!(false)), ("foundUrl",json!("https://example.invalid/other")),
+            ("sourceUrl",json!("https://OPEN.Spotify.COM/track/placeholder")),
+        ] {
+            let mut record = item.clone();
+            record[field] = value;
+            assert!(!eligible(&record));
+            assert!(!needs_upgrade(&record, &file, &config));
+        }
+        for (field, value) in [
+            ("duration",json!(480)), ("height",json!(720)), ("height",json!(2160)),
+            ("fps",json!(24)), ("hasAudio",json!(false)), ("live",json!(true)),
+        ] {
+            let mut candidate = next.clone();
+            candidate[field] = value;
+            assert!(!improves(&file, &candidate, &config));
+        }
     }
 
     #[test]

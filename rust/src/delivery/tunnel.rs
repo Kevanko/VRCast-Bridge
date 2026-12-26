@@ -82,6 +82,20 @@ impl Status {
 
     pub fn failed(&self) -> bool { self.state == "error" || self.serves == Some(false) }
 
+    pub fn confirmed(&self) -> bool {
+        self.provider.is_some() && self.serves == Some(true) && !self.base.is_empty()
+    }
+
+    pub fn route_change(&mut self, stage: &str) {
+        let note = match stage {
+            "checking" => "Проверяю новый маршрут. Пока работает прежняя ссылка.",
+            "failed" => "Новый маршрут не прошёл проверку. Сохранил прежнюю ссылку.",
+            _ => "",
+        };
+        self.watch["routeChange"] = stage.into();
+        self.watch["friendsReason"] = note.into();
+    }
+
     pub fn offset(&self) -> f64 { media::offset(self.budget, self.ttfb) }
 
     pub fn public(&self, test: &Value, config: &Value) -> Value {
@@ -109,10 +123,12 @@ impl Status {
             watch["state"] = "failed".into();
             watch["lastError"] = self.error.clone().into();
         }
-        if matches!(string(&watch["state"]), "recovering" | "failed")
+        if (matches!(string(&watch["state"]), "recovering" | "failed")
+                || !string(&watch["routeChange"]).is_empty())
             && !string(&watch["friendsReason"]).is_empty() {
             delivery["friendsReason"] = watch["friendsReason"].clone();
         }
+        delivery["routeChange"] = string(&watch["routeChange"]).into();
         delivery["tunnel"] = watch;
         delivery["tunnelEvents"] = json!(self.events);
     }
@@ -175,6 +191,7 @@ impl Slot {
 enum Event {
     Verifying(Provider, u64),
     Ready(Provider, u64, String, Option<u16>),
+    RouteReady(Provider, u64, String, Option<u16>, Air, Sample),
     Failed(Provider, u64, provider::Error),
     Speed(Provider, u64, Option<Speed>),
     Ping(Provider, u64, Result<(), Failure>),
@@ -188,6 +205,7 @@ struct Pool {
     air: Air,
     tx: mpsc::Sender<Event>,
     slots: BTreeMap<Provider, Slot>,
+    trial: Option<(Provider, Slot)>,
     status: Status,
     serial: u64,
     active_epoch: u64,
@@ -210,7 +228,7 @@ struct Pool {
 impl Pool {
     fn new(opts: Options, settings: Settings, air: Air, tx: mpsc::Sender<Event>) -> Self {
         Self {
-            opts, settings, air, tx, slots:BTreeMap::new(),
+            opts, settings, air, tx, slots:BTreeMap::new(), trial:None,
             status:Status::starting(),
             serial:0, active_epoch:0, manual_switch:false, deadline:None, hold:None, previous:None,
             recovery:VecDeque::new(), pause_until:None, grace:Instant::now(), video_at:None,
@@ -231,7 +249,14 @@ impl Pool {
         }
         let fallback = p == Provider::Cloudflare && bind.is_none()
             && self.settings.routes.len() > 1 && slot.crashes == 0;
+        self.connect(p, &mut slot, fallback, false);
+        self.slots.insert(p, slot);
+    }
+
+    fn connect(&self, p: Provider, slot: &mut Slot, fallback: bool, trial: bool) {
+        let (serial, bind) = (slot.serial, slot.bind);
         let (opts, tx, quic) = (self.opts.clone(), self.tx.clone(), slot.quic);
+        let sampled = self.air.clone();
         slot.process = Some(Task(tokio::spawn(async move {
             let open = async {
                 let mut session = provider::launch(&opts, p, bind, quic, fallback).await?;
@@ -240,7 +265,18 @@ impl Pool {
                     session.stop().await;
                     return Err(error);
                 }
-                let _ = tx.send(Event::Ready(p, serial, session.base.clone(), session.metrics_port)).await;
+                let ready = if trial {
+                    let url = format!("{}/stream/live.m3u8", session.base);
+                    let Ok(sample) = media::video(&opts.client, &url).await else {
+                        session.stop().await;
+                        return Err(provider::Error {
+                            message:"На новом маршруте видео не открылось", retry:false, startup:false });
+                    };
+                    Event::RouteReady(p, serial, session.base.clone(), session.metrics_port, sampled, sample)
+                } else {
+                    Event::Ready(p, serial, session.base.clone(), session.metrics_port)
+                };
+                let _ = tx.send(ready).await;
                 #[cfg(all(test, target_os = "linux"))]
                 if let Some(stop) = &opts.marker_stop {
                     tokio::select! {
@@ -254,7 +290,50 @@ impl Pool {
             }.await;
             if let Err(failure) = open { let _ = tx.send(Event::Failed(p, serial, failure)).await; }
         })));
-        self.slots.insert(p, slot);
+    }
+
+    /// Only one extra connector is needed while moving a live broadcast.
+    /// The original process, URL, watchdog and budget keep serving viewers
+    /// until both a public ping and a complete TS segment have succeeded.
+    fn trial_route(&mut self, bind: Route) {
+        self.trial = None;
+        self.status.route_change("");
+        if self.status.bind == bind { return; }
+        let Some(p) = self.status.provider else { return };
+        let Some(active) = self.slots.get(&p) else { return };
+        self.serial += 1;
+        let mut candidate = Slot::new(self.serial, bind);
+        candidate.quic = active.quic;
+        self.status.route_change("checking");
+        self.connect(p, &mut candidate, false, true);
+        self.trial = Some((p, candidate));
+    }
+
+    fn route_matches(&self, p: Provider, serial: u64) -> bool {
+        self.trial.as_ref().is_some_and(|(provider, slot)| p == *provider && serial == slot.serial)
+    }
+
+    fn commit_route(&mut self, p: Provider, serial: u64, base: String, port: Option<u16>,
+                    sampled: Air, sample: Sample) {
+        if !self.route_matches(p, serial) { return; }
+        let Some((_, mut next)) = self.trial.take() else { return };
+        if self.status.provider != Some(p) || !self.air.ready || !self.settings.routes.contains(&next.bind) {
+            self.status.route_change("failed");
+            return;
+        }
+        next.base = base;
+        next.stage = Stage::Ready;
+        next.metrics_port = port;
+        self.deactivate("route");
+        self.slots.insert(p, next);
+        self.activate(p);
+        self.video(sampled, Ok(sample));
+        self.status.watch["routeChange"] = "ready".into();
+        // Standby sessions opened through a different, explicitly deselected
+        // adapter must not silently win the next failover.
+        let spares: Vec<_> = self.slots.iter().filter_map(|(&k,s)|
+            (k != p && !self.settings.routes.contains(&s.bind)).then_some(k)).collect();
+        for key in spares { self.start(key, self.settings.routes[0]); }
     }
 
     fn boot(&mut self) {
@@ -282,6 +361,10 @@ impl Pool {
     }
 
     fn configure(&mut self, next: Settings) {
+        if self.settings.routes != next.routes && self.status.provider.is_some()
+            && (self.settings.routes.first() != next.routes.first() || !next.routes.contains(&self.status.bind)) {
+            self.trial_route(next.routes[0]);
+        }
         if self.settings.preferred != next.preferred {
             self.hold = None;
             self.deadline = None;
@@ -358,6 +441,8 @@ impl Pool {
     }
 
     fn deactivate(&mut self, reason: &'static str) {
+        self.trial = None;
+        self.status.route_change("");
         if let Some(p) = self.status.provider.take() {
             self.previous = Some((p, std::mem::take(&mut self.status.base), reason));
         }
@@ -404,6 +489,7 @@ impl Pool {
             let old_name = from.name();
             let text = match reason {
                 "selected" => format!("Выбран другой сервис «{name}» — отправьте друзьям новый адрес."),
+                "route" => "Проверил видео на новом маршруте. Отправьте друзьям новый адрес.".into(),
                 "switched" => format!("Сервис «{old_name}» перестал пропускать трафик, ссылка переключена на «{name}» — адрес другой."),
                 "restarted" => format!("Ссылка «{name}» перестала открываться у друзей, я подключил её заново — адрес другой."),
                 "expired" => format!("Время ссылки «{old_name}» вышло, она обновилась — адрес другой."),
@@ -564,6 +650,12 @@ impl Pool {
 
     fn handle(&mut self, event: Event) {
         match &event {
+            Event::Failed(p, serial, _) if self.route_matches(*p,*serial) => {
+                self.trial = None;
+                self.status.route_change("failed");
+                return;
+            }
+            Event::RouteReady(..) => {}
             Event::Verifying(p, serial) | Event::Ready(p, serial, ..) | Event::Failed(p, serial, _)
             | Event::Speed(p, serial, _) | Event::Ping(p, serial, _) => {
                 if self.slots.get(p).is_none_or(|s| s.serial != *serial || s.stage == Stage::Failed) { return; }
@@ -573,6 +665,8 @@ impl Pool {
             }
         }
         match event {
+            Event::RouteReady(p, serial, base, port, sampled, sample) =>
+                self.commit_route(p, serial, base, port, sampled, sample),
             Event::Verifying(p, _) => {
                 if let Some(slot) = self.slots.get_mut(&p) { slot.stage = Stage::Verifying; }
             }
@@ -811,6 +905,73 @@ mod tests {
 
     fn failure() -> Failure {
         Failure { message:"Нет видеосегмента".into(), definitive:true, timeout_duration:None }
+    }
+
+    #[tokio::test]
+    async fn moving_a_live_route_keeps_the_old_channel_until_loopback_video_passes() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new()
+            .route("/stream/ping", get(|| async { "vrcast" }))
+            .route("/stream/live.m3u8", get(|| async { "#EXTM3U\n#EXTINF:1,\nsegment-9.ts\n" }))
+            .route("/stream/segment-9.ts", get(|| async {
+                let mut bytes = vec![0u8;188*3];
+                for b in bytes.iter_mut().step_by(188) { *b = 0x47; }
+                bytes
+            }));
+        let server = Task(tokio::spawn(async move { axum::serve(listener, app).await.unwrap() }));
+        let mut pool = pool();
+        pool.serial = 2;
+        pool.status.serves = Some(true);
+        pool.status.state = "ready";
+        pool.air.running = true;
+        let serving = pool.status.provider.unwrap();
+        let original = pool.status.base.clone();
+        let old_serial = pool.slots[&serving].serial;
+        let old_epoch = pool.active_epoch;
+        let old_budget = pool.budget.kbps;
+        let original_settings = pool.settings.clone();
+        let mut via_card = original_settings.clone();
+        via_card.routes = vec![Some(std::net::Ipv4Addr::LOCALHOST)];
+        // The guest is offline. Inject the connector outcomes explicitly.
+        // Only the loopback ping and TS validation use real HTTP.
+        pool.configure(via_card.clone());
+        let rejected = pool.trial.as_ref().unwrap().1.serial;
+        assert_eq!(pool.status.watch["routeChange"], "checking");
+        assert!(pool.status.confirmed());
+        assert_eq!(pool.status.base, original);
+        assert_eq!(pool.status.bind, None);
+        pool.handle(Event::Failed(serving, rejected, provider::Error {
+            message:"synthetic denial", retry:false, startup:true,
+        }));
+        assert_eq!(pool.status.watch["routeChange"], "failed");
+        assert!(pool.status.confirmed());
+        assert_eq!(pool.active_epoch, old_epoch);
+        assert_eq!(pool.budget.kbps, old_budget);
+        assert_eq!(pool.slots[&serving].serial, old_serial);
+        pool.configure(original_settings);
+        pool.configure(via_card);
+        let accepted = pool.trial.as_ref().unwrap().1.serial;
+        assert!(media::ping(&pool.opts.client, &base, None).await.is_ok());
+        pool.handle(Event::Ready(serving, accepted, base.clone(), None));
+        pool.handle(Event::Failed(serving, rejected, provider::Error {
+            message:"outdated failure", retry:false, startup:false,
+        }));
+        assert_eq!(pool.status.base, original);
+        assert_eq!(pool.status.watch["routeChange"], "checking");
+        let sample = media::video(&pool.opts.client, &format!("{base}/stream/live.m3u8")).await.unwrap();
+        pool.handle(Event::RouteReady(serving, accepted, base.clone(), None, pool.air.clone(), sample));
+        assert_eq!(pool.status.base, base);
+        assert_eq!(pool.status.bind, Some(std::net::Ipv4Addr::LOCALHOST));
+        assert_eq!(pool.status.watch["previousUrl"], original);
+        assert_eq!(pool.status.watch["routeChange"], "ready");
+        assert!(pool.status.confirmed());
+        pool.handle(Event::Failed(serving, old_serial, provider::Error {
+            message:"previous process closed", retry:false, startup:false,
+        }));
+        assert_eq!(pool.status.base, base);
+        assert_eq!(pool.slots[&serving].serial, accepted);
+        drop(server);
     }
 
     #[tokio::test]

@@ -180,15 +180,62 @@ impl Bridge {
             f.text(text.inset(-2.,0.),label,15.,700.,ink);
             end=go.x;
         }
-        let issue=if state["disk"]["low"]==true{"Мало места на диске"}
-            else if state["tools"]["ffmpeg"]==false{"Нужен FFmpeg"}else{""};
+        let task=state["toolDownloads"].as_object().and_then(|o|o.values().find(|t|t["state"]=="work"));
+        let retry=state["toolDownloads"]["tools"]["state"]=="error";
+        let issue=if state["disk"]["low"]==true{
+                let free=(state["disk"]["freeMb"].as_f64().unwrap_or_default().max(0.)/102.4).round()/10.;
+                format!("Мало места на диске · {free} ГБ")
+            }else if state["tools"]["ffmpeg"]==false && task.is_none(){"Нужен FFmpeg".into()}
+            else if retry{"Компоненты не загружены".into()}else{String::new()};
         if !issue.is_empty(){
-            let width=if l.narrow{34.}else{44.+f.measure(issue,13.,600.)};
+            let width=if l.narrow{32.}else{44.+f.measure(&issue,13.,600.)};
             let status=rect(end-10.-width,row.cy()-18.,width,36.);
+            f.mark("statusPill",status);
+            let tip=if retry{format!("{issue}. Нажмите, чтобы повторить загрузку")}else{issue.clone()};
+            f.hit(if retry{"retryComponents"}else{"componentStatus"},status,if retry{Role::Button}else{Role::Block},true,&tip);
             f.fill(status,18.,p.live.opacity(0.12));
-            f.fill(status.col(13.,8.).square(8.),4.,p.live);
-            if !l.narrow{f.text(status.skip(29.),issue,13.,600.,p.live_text);}
+            let dot=status.col(if l.narrow{12.}else{14.},8.).square(8.);
+            f.mark("stateDot",dot);
+            f.fill(dot,4.,p.danger);
+            if !l.narrow{
+                let label=status.skip(30.).trim(14.);
+                f.mark("systemState",label.centered(label.w,18.19*f.scale));
+                f.text(label.inset(-1.,0.),&issue,13.,600.,p.live_text);
+            }
             end=status.x;
+        }
+        let update=&state["update"];
+        if update["available"]==true{
+            let version=string(&update["version"],"");
+            let installing=update["installing"]==true;
+            let label=if !installing{format!("Обновить до {version}")}
+                else if update["ready"]==true{format!("Устанавливаю {version}…")}
+                else{format!("Скачиваю {version} — {}%",update["percent"].as_u64().unwrap_or(0))};
+            let available=(end-brand.right()-gap*2.-256.).max(36.);
+            let width=(34.+f.measure(&label,14.,600.)).min(available);
+            let r=rect(end-width-10.,row.cy()-18.,width,36.);
+            f.hit("updateButton",r,Role::Button,!installing,&label);
+            f.button_bg(r,10.,f.hover=="updateButton");
+            if !f.midnight(){f.border(r,10.,1.,p.accent);}
+            if width<80.{f.icon(r,"refresh",16.,p.accent_strong);}
+            else{f.center(r.inset(10.,0.),&label,14.,600.,p.text);}
+            end=r.x;
+        }
+        if let Some(task)=task{
+            let pct=task["percent"].as_f64().unwrap_or_default().clamp(0.,100.);
+            let mut label=format!("{} {pct:.0}%",string(&task["label"],"Компоненты"));
+            if task["totalMb"].as_f64().is_some_and(|n|n>0.){
+                label.push_str(&format!(" · {} из {} МБ",task["doneMb"],task["totalMb"]));
+            }
+            let available=(end-brand.right()-gap*2.-240.).max(52.);
+            let width=(26.+f.measure(&label,12.,400.)).max(220.).min(available);
+            let r=rect(end-width-10.,row.cy()-14.,width,28.);
+            f.hit("toolProgress",r,Role::Block,true,&label);
+            f.plate(r,14.,p.raise,1.,p.edge);
+            if pct>0.{f.fill(r.left(r.w*(pct as f32/100.)),14.,p.accent_soft);}
+            if width<120.{f.center(r,&format!("{pct:.0}%"),12.,400.,p.accent_strong);}
+            else{f.text(r.inset(13.,0.),&label,12.,400.,p.accent_strong);}
+            end=r.x;
         }
         let room=rect(brand.right()+gap,row.cy()-20.,(end-gap-brand.right()-gap).max(0.),40.);
         let bar=room.centered(room.w.min(720.),40.);

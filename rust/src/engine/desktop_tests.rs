@@ -40,6 +40,7 @@ async fn private_source(engine: &Engine, config: &Value) -> Result<()> {
     engine.capture_options(true);
     let active = |s:&Value|s["capturePreview"] == true && engine.preview_frame().is_some();
     wait_for(engine, "private source", 8, active).await?;
+    ensure!(matches!(engine.poll_preview(),PreviewUpdate::Frame(960,540,_)));
     let (w,h,bytes) = engine.preview_frame().context("missing private frame")?;
     ensure!((w,h) == (960,540) && bytes.len() == 960*540*4);
     let pid = engine.state.monitor.source_pid().context("capture process missing")?;
@@ -51,9 +52,11 @@ async fn private_source(engine: &Engine, config: &Value) -> Result<()> {
     ensure!(engine.state.monitor.source_pid() == Some(pid));
     engine.capture_options(false);
     ensure!(engine.preview_frame().is_none());
+    ensure!(matches!(engine.poll_preview(),PreviewUpdate::Clear));
     wait_for(engine,"closed capture child",3,|_|exited(pid)).await?;
     engine.capture_options(true);
     wait_for(engine,"reopened source",8,active).await?;
+    ensure!(matches!(engine.poll_preview(),PreviewUpdate::Frame(960,540,_)));
     let pid = engine.state.monitor.source_pid().context("capture process missing")?;
     let mut invalid = config.clone();
     invalid["captureWindowHandle"] = json!("");
@@ -65,6 +68,7 @@ async fn private_source(engine: &Engine, config: &Value) -> Result<()> {
     let pid = engine.state.monitor.source_pid().context("capture process missing")?;
     engine.preview_options(false,false);
     ensure!(engine.preview_frame().is_none());
+    ensure!(matches!(engine.poll_preview(),PreviewUpdate::Clear));
     wait_for(engine,"hidden capture stopped",3,|_|exited(pid)).await?;
     engine.preview_options(true,false);
     engine.capture_options(true);

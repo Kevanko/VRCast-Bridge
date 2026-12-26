@@ -290,7 +290,7 @@ async fn remote<S: Control>(State((phone, service)): State<(Phone, S)>, req: Req
     }
     let Some(body) = read_body(req.into_body()).await else { return invalid_body() };
     let Some(body) = policy::body(&path, &body) else { return invalid_body() };
-    if matches!(path.as_str(), "/api/queue" | "/api/queue/inspect")
+    if method == "POST" && matches!(path.as_str(), "/api/queue" | "/api/queue/inspect")
         && (phone.0.offline || !policy::public_media(string(&body["url"]).trim(), false).await) {
         return error(StatusCode::FORBIDDEN, "С телефона доступна только внешняя ссылка на видео.");
     }

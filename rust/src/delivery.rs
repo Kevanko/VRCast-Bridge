@@ -219,6 +219,7 @@ struct Snapshot {
 
 enum Action {
     Configure(Value, oneshot::Sender<()>),
+    Attached(servers::Attachment),
     Measure(bool, oneshot::Sender<Result<()>>),
     Shutdown,
 }
@@ -311,7 +312,11 @@ impl Delivery {
     /// before calling configure. Neither configPatch nor /key may reach a LAN client.
     pub async fn request(&self, method: &str, path: &str, body: Value) -> Result<Value> {
         let mut current = self.0.options.clone();
-        if matches!(path, "/api/link/check" | "/api/servers") || path.ends_with("/remove") {
+        if path == "/api/link/check" && current.offline {
+            // Offline operation disables public connectors and downloads,
+            // not validation of the locally generated audio/video stream.
+            current.tools.ffprobe = find_tool(&current.tools_dir, "ffprobe");
+        } else if matches!(path, "/api/link/check" | "/api/servers") || path.ends_with("/remove") {
             current.refresh_tools();
         }
         let options = &current;
@@ -333,7 +338,16 @@ impl Delivery {
                 rx.await.map_err(|_| anyhow!(UNAVAILABLE))??;
                 Ok(self.status())
             }
-            _ if path == "/api/servers" || path.starts_with("/api/servers/") => {
+            ("POST", "/api/servers" | "/api/servers/attach") => {
+                let (result, verified) = servers::attach(options, &view, &body, path == "/api/servers").await?;
+                ensure!(view.revision == self.0.current.borrow().revision,
+                    "Сеть или настройки изменились во время проверки. Повторите подключение.");
+                if let Some(record) = verified {
+                    self.0.actions.send(Action::Attached(record)).await.map_err(|_| anyhow!(UNAVAILABLE))?;
+                }
+                Ok(result)
+            }
+            _ if path.starts_with("/api/servers/") => {
                 let result = servers::request(options, &view, method, path, body).await?;
                 ensure!(view.revision == self.0.current.borrow().revision,
                     "Сеть или настройки изменились во время проверки. Повторите подключение.");
@@ -407,6 +421,7 @@ struct Runner {
     active: (Mode, String),
     adapters: Vec<Adapter>,
     reach: Reach,
+    attachment: Option<servers::Attachment>,
     air: watch::Receiver<Air>,
     demand: watch::Receiver<Demand>,
     tx: mpsc::Sender<Update>,
@@ -430,7 +445,7 @@ impl Runner {
             .unwrap_or_else(|| (Mode::parse(&config), string(&config["activeServerId"]).to_owned()));
         Self {
             opts, config: Arc::new(config), revision: 0, active, adapters: Vec::new(),
-            reach: Reach::default(), air, demand, tx, rx,
+            reach: Reach::default(), attachment: None, air, demand, tx, rx,
             adapters_job: None, probes: None,
             pool: None, pool_id: 0, tunnel: tunnel::Status::default(),
             test: json!({"running":false, "current":"", "results":{}}), test_id: 0,
@@ -678,13 +693,14 @@ impl Runner {
         if self.opts.refresh_tools() && !self.air.borrow().running && self.tunnel.failed() {
             self.reset_pool();
         }
-        if *self.config == config { return; }
+        let attached = self.attachment.take().filter(|a| a.applies(&config, self.revision, &self.routes()));
+        if *self.config == config && attached.is_none() { return; }
         let changed_card = ["routeAuto", "remoteBindName", "remoteBindAddress"].iter()
             .any(|k| self.config[*k] != config[*k]);
         let changed_target = ["activeServerId", "outputMode", "deliveryAuto"].iter()
             .any(|k| self.config[*k] != config[*k]);
         let server_change = self.config["servers"] != config["servers"];
-        let routing_change = changed_card || changed_target || server_change
+        let routing_change = changed_card || changed_target || server_change || attached.is_some()
             || self.config["tunnelProvider"] != config["tunnelProvider"];
         if routing_change {
             self.cancel_test();
@@ -692,7 +708,12 @@ impl Runner {
             self.revision += 1;
         }
         if changed_card {
-            self.reset_pool();
+            if self.pool.is_some() && self.tunnel.confirmed() && self.air.borrow().running {
+                let new_routes = network::routes(&config, &self.adapters);
+                if self.tunnel.bind != new_routes[0] { self.tunnel.route_change("checking"); }
+            } else {
+                self.reset_pool();
+            }
             self.reach.clear();
             self.refresh();
         } else if server_change {
@@ -701,6 +722,9 @@ impl Runner {
                 servers::find(&self.config, id).is_some_and(|prev|
                     servers::host(prev) == servers::host(next) && servers::port(prev) == servers::port(next))
             });
+        }
+        if !changed_card && let Some(proof) = attached {
+            self.reach.insert(proof.id, proof.probe);
         }
         if changed_card || changed_target || servers::find(&self.config, &self.active.1) != servers::find(&config, &self.active.1) {
             self.capacity = servers::Capacity::default();
@@ -768,6 +792,9 @@ impl Runner {
                     Some(Action::Configure(config, reply)) => {
                         self.apply_config(config);
                         configured = Some(reply);
+                    }
+                    Some(Action::Attached(proof)) => {
+                        if proof.revision == self.revision { self.attachment = Some(proof); }
                     }
                     Some(Action::Measure(tunnels, reply)) => {
                         measured = Some((reply, self.measure(tunnels)));
@@ -858,6 +885,80 @@ mod tests {
         assert_eq!(view.public["linkReady"], false);
         assert_eq!(view.public["delivery"]["friendsCanSee"], false);
         assert_eq!(view.public["rtsp"]["remote"]["live"], false);
+    }
+
+    #[tokio::test]
+    async fn retained_rtsp_attachment_is_scoped_to_the_verified_endpoint_and_revision() {
+        let (_, air) = watch::channel(Air::default());
+        let (_, demand) = watch::channel(Demand::default());
+        let mut runner = Runner::new(isolated(), profiles(), air, demand);
+        let address = std::net::Ipv4Addr::LOCALHOST;
+        runner.adapters.push(Adapter {name:"synthetic".into(),address,vpn:false,online:true,rtt_ms:3});
+        let mut next = profiles();
+        next["servers"][1]["host"] = "127.0.0.1".into();
+        let proof = servers::Attachment {
+            id:"two".into(),host:"127.0.0.1".into(),port:8554,revision:0,checked:Instant::now(),
+            probe:network::Probe {reachable:true,bound:Some(address),next:Some(address)},
+        };
+        assert!(!proof.applies(&next, 1, &runner.routes()));
+        assert!(!proof.applies(&next, 0, &[None]));
+        assert!(!proof.applies(&profiles(), 0, &runner.routes()));
+        runner.attachment = Some(proof);
+        runner.apply_config(next.clone());
+        runner.reconcile();
+        let selected = runner.snapshot();
+        assert_eq!(selected.engine["activeServerId"], "two");
+        assert_eq!(selected.engine["remoteBindAddress"], "127.0.0.1");
+        assert_eq!(selected.public["linkReady"], false);
+        assert!(runner.attachment.is_none());
+        next["servers"][1]["rtspPort"] = 8556.into();
+        runner.apply_config(next);
+        assert!(!runner.reach.contains_key("two"));
+    }
+
+    #[tokio::test]
+    async fn server_controls_preserve_profile_identity_when_editing_and_removing_a_spare() {
+        let mut config = profiles();
+        config["outputMode"] = "remote".into();
+        let handle = Delivery::start(isolated(), config.clone()).unwrap();
+        let key = handle.request("GET","/api/servers/two/key",json!({})).await.unwrap();
+        assert_eq!(key["key"],"private-b");
+        let repeat = handle.request("POST","/api/servers/two/activate",json!({})).await.unwrap();
+        assert_eq!(repeat["configPatch"],json!({}));
+        for (command, input) in [
+            ("edit", json!({"name":"  Guest server ","host":"rtsp://127.0.0.1:8556/live"})),
+            ("channel", json!({"channel":"x".repeat(90)})),
+            ("linkmode", json!({"permanent":false,"regenerate":true})),
+            ("linkmode", json!({"permanent":true})),
+        ] {
+            let reply = handle.request("POST",&format!("/api/servers/two/{command}"),input.clone()).await.unwrap();
+            let next = &reply["configPatch"]["servers"];
+            let server = &next[1];
+            assert_eq!(server["id"], "two");
+            assert_eq!(server["host"], "127.0.0.1");
+            assert_eq!(server["name"], "Guest server");
+            assert_eq!(server["rtspPort"], 8556);
+            assert_eq!(server["hostKey"], "fingerprint");
+            assert_eq!(server["publishKey"], "private-b");
+            assert!(!reply["server"].to_string().contains("private"));
+            if command == "channel" { assert_eq!(servers::channel(server).len(), 40); }
+            if input["permanent"] == false { assert_eq!(servers::channel(server).len(), 11); }
+            if input["permanent"] == true { assert_eq!(servers::channel(server), "live"); }
+            config["servers"] = next.clone();
+            handle.configure(config.clone()).await.unwrap();
+        }
+        let before = handle.status()["playbackUrl"].clone();
+        let spare = handle.request("POST","/api/servers/one/remove",json!({})).await.unwrap();
+        assert_eq!(spare["cleaned"],false);
+        assert!(spare["configPatch"].get("activeServerId").is_none());
+        config["servers"] = spare["configPatch"]["servers"].clone();
+        handle.configure(config).await.unwrap();
+        assert_eq!(handle.status()["playbackUrl"],before);
+        let last = handle.request("POST","/api/servers/two/remove",json!({})).await.unwrap();
+        assert_eq!(last["configPatch"]["outputMode"], "local");
+        assert_eq!(last["configPatch"]["activeServerId"], "");
+        assert_eq!(last["configPatch"]["servers"], json!([]));
+        handle.shutdown().await;
     }
 
     #[tokio::test]

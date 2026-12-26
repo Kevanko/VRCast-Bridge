@@ -396,6 +396,61 @@ async fn export_import_move_tracks_and_remove_last_collection() {
 }
 
 #[test]
+fn local_file_uris_round_trip_only_for_explicit_local_sources() {
+    let dir = fixture();
+    let file = dir.path().join("Клип #1 с 100% звука.mp4");
+    fs::write(&file, b"synthetic").unwrap();
+    let uri = url::Url::from_file_path(&file).unwrap().to_string();
+    assert_eq!(queue::local_path(&uri), Some(file.clone()));
+    assert!(queue::web_url(&uri).is_none());
+    assert!(queue::normalize(&json!({"sourceUrl":uri}), true).is_none());
+    let local = queue::normalize(&json!({"sourceUrl":uri,"local":true}), true).unwrap();
+    assert_eq!(local["sourceUrl"], json!(file));
+    assert_eq!(local["missing"], false);
+    assert_eq!(local["title"], "Клип #1 с 100% звука.mp4");
+    for bad in ["https://example.invalid/path.mp4", "file:///tmp/test.mp4?query", "file:///tmp/test.mp4#part",
+        "file:///tmp/test%00.mp4", "data:text/plain,unexpected", "ftp://example.invalid/clip.mp4"]
+    {
+        assert!(queue::local_path(bad).is_none());
+    }
+    for bad in [r"http:\drive\movie.mp4", "https:///movie.mp4", "http:movie.mp4", "//example.invalid/movie.mp4"] {
+        assert!(queue::web_url(bad).is_none());
+    }
+    #[cfg(windows)] {
+        assert!(queue::local_path(r"\\.\pipe\sample.mp4").is_none());
+        assert!(queue::local_path(r"C:\media\video:extra.mp4").is_none());
+    }
+}
+
+#[test]
+fn network_disks_are_identified_without_connecting_to_a_real_share() {
+    for remote in [r"\Device\Mup\host\share", r"\device\lanmanredirector\;x:fixture",
+        r"\Device\WebDavRedirector\host", r"\Device\RdpDr\share", r"\??\UNC\host\share"]
+    {
+        assert!(storage::mapped_share(remote));
+    }
+    for local in [r"\Device\HarddiskVolume12",r"\Device\CdRom0", r"\Device\Muppet"] {
+        assert!(!storage::mapped_share(local));
+    }
+    assert!(media::unreachable_disk(&anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::TimedOut))
+        .context("missing drive")));
+    assert!(!media::unreachable_disk(&anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::NotFound))));
+    #[cfg(windows)] {
+        let a = Path::new(r"\\fixture.invalid\share\one.mp4");
+        let b = Path::new(r"\\fixture.invalid\share\folder\two.mp4");
+        let c = Path::new(r"\\fixture.invalid\elsewhere\three.mp4");
+        assert!(storage::network_path(a) && storage::network_path(b));
+        assert!(storage::network_path(Path::new(r"\\?\UNC\fixture.invalid\share\movie.mp4")));
+        assert_eq!(storage::retry_group(a), storage::retry_group(b));
+        assert_ne!(storage::retry_group(a), storage::retry_group(c));
+    }
+    #[cfg(unix)] {
+        assert!(storage::network_path(Path::new("/run/user/1000/gvfs/smb-share/a.mp4")));
+        assert!(!storage::network_path(Path::new("/videos/network/music.mp4")));
+    }
+}
+
+#[test]
 fn missing_local_files_can_return_but_directories_and_bad_urls_are_rejected() {
     let dir = fixture();
     let file = dir.path().join("Отсутствует.mp4");

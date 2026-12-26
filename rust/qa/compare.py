@@ -28,6 +28,10 @@ ACTIONS = {
     'delivery': ['deliveryButton'], 'routes': ['deliveryButton', 'deliveryAdvancedSummary'],
     'collections': ['collectionButton'], 'screen': ['screenTab'], 'logs': ['showLogsBar'],
     'screenLive': ['screenTab'],
+    'screenDirty': ['screenTab'], 'update':['updateButton'], 'linkError':['checkChip'],
+    'moreLook':['openSettings','setLook','moreLookSummary'],
+    'moreNet':['openSettings','setNet','serverAdvancedSummary'],
+    'moreApp':['openSettings','setApp','appAdvancedSummary'],
     **{s: ['openSettings', s] for s in reference.CASES if s.startswith('set')},
 }
 for _case in reference.CASES:
@@ -46,6 +50,14 @@ REQUIRED = {
     'current': ['stopLive','togglePause','trackAudio','trackSubtitle','seekBar'],
     'paused': ['stopLive','togglePause','trackAudio','trackSubtitle','seekBar'],
     'screenLive': ['stopLive','screenPanel','applyCapture'],
+    'screenDirty':['stopLive','screenPanel','applyCapture','applyHint'],
+    'newLink':['linkChanged','linkChangedCopy','linkChangedClose'],
+    'downloading':['toolProgress','linkbar'], 'diskLow':['statusPill','stateDot'],
+    'update':['updateDialog','updateNow','updateSkip','updateLater','updateButton'],
+    'linkError':['checkChip','checkMenu','checkAgain','checkList'],
+    'moreLook':['settingsDialog','moreLookSummary'],
+    'moreApp':['settingsDialog','appAdvancedSummary'],
+    'moreNet':['settingsDialog','serverAdvancedSummary'],
 }
 
 
