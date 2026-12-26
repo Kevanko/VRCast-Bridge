@@ -239,10 +239,14 @@ test('аудиопоток и HLS-сегменты идут без многос�
     await new Promise(resolve => setTimeout(resolve, 150));
   }
   const startedAt = Date.now();
-  const audioClient = spawnSync('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-i', `http://127.0.0.1:${port}/stream/live.m3u8`,
-    '-map', '0:a:0', '-t', '8', '-f', 'null', '-'], { windowsHide: true, timeout: 16000, encoding: 'utf8' });
+  // Не блокируем обработку закрытия простаивающих HTTP-соединений на 8 с.
+  const audioClient = spawn('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-nostdin', '-i', `http://127.0.0.1:${port}/stream/live.m3u8`,
+    '-map', '0:a:0', '-t', '8', '-f', 'null', '-'], { windowsHide: true, timeout: 16000, stdio: ['ignore', 'ignore', 'pipe'] });
+  let audioErrors = '';
+  audioClient.stderr.on('data', chunk => { audioErrors = (audioErrors + chunk).slice(-2000); });
+  const [audioStatus] = await once(audioClient, 'close');
   const wallSeconds = (Date.now() - startedAt) / 1000;
-  assert.equal(audioClient.status, 0, audioClient.stderr);
+  assert.equal(audioStatus, 0, audioErrors);
   assert.ok(wallSeconds < 12, `8 секунд звука не должны растягиваться из-за зависаний: ${wallSeconds.toFixed(2)} с`);
   const hlsDirectory = join(dataDirectory, 'VRCastBridge', 'run', 'hls');
   // В каталоге могут оставаться сегменты предыдущего релея. Проверяем

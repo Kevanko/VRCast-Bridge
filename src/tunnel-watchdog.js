@@ -65,14 +65,15 @@ export function tunnelFallingBehind(previous, index, now, latest, updatedAt) {
   return interval >= 1250 && interval <= 6000 && (latest > index || now - updatedAt >= 500);
 }
 
-// Пока обе величины не измерены, сохраняем запас для нестабильного канала.
+// Старт плеера отсчитываем от конца списка. Четыре более старых сегмента
+// оставляем для догрузки после задержки сети, не сдвигая точку старта.
 export function segmentWindow(budgetKbps, ttfbMs) {
-  let limit = 6;
+  let offset = 3;
   if (Number.isFinite(budgetKbps) && Number.isFinite(ttfbMs) && ttfbMs > 0) {
-    if (budgetKbps >= 4500 && ttfbMs <= 250) limit = 4;
-    else if (budgetKbps >= 1800 && ttfbMs <= 450) limit = 5;
+    if (budgetKbps >= 4500 && ttfbMs <= 250) offset = 2;
+    else if (budgetKbps >= 1800 && ttfbMs <= 450) offset = 2.5;
   }
-  return { limit, offset: limit / 2 };
+  return { limit: 2 * offset + 4, offset };
 }
 
 // PROGRAM-DATE-TIME относится к началу сегмента. Отрицательный TIME-OFFSET

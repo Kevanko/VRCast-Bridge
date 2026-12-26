@@ -197,12 +197,34 @@ test('эфир идёт в реальном времени: живой край 
   const source = join(dataDirectory, 'realtime.mp4');
   await makeHeavySource(source, 14, 30);
   await post('/api/queue/local', { paths: [source] });
+  // При смене разрешения заставки первый плейлист нового релея
+  // появится позже команды запуска. В это время зритель не должен получить 404.
+  const before = (await status()).performance.outputProfile;
+  const quality = before.quality === '480p' ? '720p' : '480p';
+  const playlist = async () => {
+    const response = await fetch(`http://127.0.0.1:${port}/stream/live.m3u8`);
+    assert.equal(response.status, 200, 'плейлист доступен на всём стыке');
+    const file = (await response.text()).match(/segment-\d+\.ts/g)?.at(-1);
+    assert.ok(file, 'плейлист содержит видео');
+    return file;
+  };
+  assert.ok(await waitForPlaylist());
+  const standby = await playlist();
+  await post('/api/config', { quality, mediaQuality: quality, fps: 30, mediaFps: 30 });
   await post('/api/start/queue');
+  const until = Date.now() + 6000;
+  let latest = standby;
+  while (Date.now() < until && latest === standby) {
+    latest = await playlist();
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  assert.notEqual(latest, standby, 'новый релей заменил заставку');
   assert.ok(await waitUntilPlaying(), 'эфир должен начать играть');
   assert.ok(await waitForPlaylist(), 'плейлист должен появиться');
   // При разных настройках экрана и видео релей работает в общем формате.
   // Без изменений настроек подсказки о предстоящем перезапуске быть не должно.
   const { performance, config } = await status();
+  assert.equal(performance.outputProfile.quality, quality);
   assert.equal(performance.outputProfile.fps, Math.max(config.fps, config.mediaFps));
   assert.equal(performance.pendingProfile, false);
 

@@ -60,6 +60,7 @@ const RUN_DIR = join(DATA_DIR, 'run');
 const TMP_DIR = join(DATA_DIR, 'tmp');
 const HLS_DIR = join(RUN_DIR, 'hls');
 let livePlaylist = join(HLS_DIR, 'live.m3u8');
+let previousPlaylist = null;
 const THUMB_DIR = join(DATA_DIR, 'thumbs');
 // Файлы, присланные с телефона: лежат здесь, пока трек в очереди.
 const UPLOAD_DIR = join(DATA_DIR, 'uploads');
@@ -2908,6 +2909,7 @@ function getLanAddresses() {
 }
 
 function cleanHls() {
+  previousPlaylist = null;
   hlsHealth = { ready: false, realtimeRatio: 0, segmentAge: null, segmentCount: 0, latest: '', updatedAt: 0 };
   // Канал начинается заново — фризы не ловим, пока он не выйдет на режим, иначе
   // сам разгон в начале засчитывался как фриз.
@@ -2930,7 +2932,8 @@ async function inspectHlsHealth() {
   // состояние) — тогда прочитанное относится к старому каналу и выбрасывается.
   const снимок = hlsHealth;
   try {
-    const playlist = await readFile(livePlaylist, 'utf8');
+    const playlist = await readLivePlaylist();
+    if (!playlist) throw new Error('нет плейлиста');
     const uris = playlist.split(/\r?\n/).filter(line => /^segment-\d+\.ts$/i.test(line.trim()));
     const latest = uris.at(-1) || '';
     if (!latest) throw new Error('нет сегментов');
@@ -3331,6 +3334,11 @@ function restartRelaySession(profile) {
   // (только при смене разрешения). Кормит их любой продюсер через pipeToRelay,
   // так что заставка, поднятая ниже, подхватывает их без паузы.
   const relay = relayProcess;
+  // В первые секунды нового релея файл m3u8 ещё не создан. Предыдущие
+  // сегменты остаются доступны 16 с. Не продлеваем срок при повторном сбое.
+  if (relay && hlsHealth.latest && Date.now() - hlsHealth.updatedAt < 2000) {
+    previousPlaylist = { path: livePlaylist, until: Date.now() + 3000 };
+  }
   relayProcess = null;
   stopProducer(activeProcess);
   activeProcess = null;
@@ -7404,6 +7412,26 @@ function serveRangeMp4(req, res, filePath, public_ = false) {
   return true;
 }
 
+async function readLivePlaylist() {
+  // При смене сессии проверяем новый файл первым. Как только он появился,
+  // поздняя операция чтения старого списка не должна откатить номера назад.
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const current = livePlaylist;
+    const raw = await readFile(current, 'utf8').catch(() => null);
+    if (current !== livePlaylist) continue;
+    if (raw?.includes('#EXTINF:')) {
+      previousPlaylist = null;
+      return raw;
+    }
+    const previous = previousPlaylist;
+    if (!previous || Date.now() >= previous.until) return null;
+    const old = await readFile(previous.path, 'utf8').catch(() => null);
+    if (current !== livePlaylist || previous !== previousPlaylist) continue;
+    return Date.now() < previous.until ? old : null;
+  }
+  return null;
+}
+
 function prepareLivePlaylist(raw, segmentLimit, startOffset) {
   const lines = raw.trimEnd().split(/\r?\n/);
   const uriIndexes = lines.map((line, index) => line && !line.startsWith('#') ? index : -1).filter(index => index >= 0);
@@ -8368,7 +8396,7 @@ const server = http.createServer(async (req, res) => {
       // антивирус, проверяющий свежий файл, растягивает до десятков мс) каждый
       // раз останавливало event loop, через который идёт поток.
       const живой = url.pathname === '/stream/live.m3u8' || url.pathname === '/stream/preview.m3u8'
-        ? await readFile(livePlaylist, 'utf8').catch(() => null) : null;
+        ? await readLivePlaylist() : null;
       if (живой !== null) {
         const preview = url.pathname === '/stream/preview.m3u8';
         const { limit, offset } = publicTunnelHost
