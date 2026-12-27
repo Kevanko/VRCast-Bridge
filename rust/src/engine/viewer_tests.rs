@@ -175,6 +175,7 @@ async fn browser_playout() -> Result<()> {
             let mut applied=0;
             let mut target_rate=None;
             let mut switching=Some(Instant::now());
+            let mut last_update=0;
             loop {
                 tokio::select!{
                     line=out.next_line()=>if let Some(line)=line?{println!("{line}");}else{break;},
@@ -184,6 +185,13 @@ async fn browser_playout() -> Result<()> {
                         // the ring must keep serving the previous complete rendition
                         // until an IDR for the replacement has been segmented.
                         let health=engine.state.hls.health();
+                        if edits && active<10 && health.updated!=last_update {
+                            let gap=if last_update==0{0}else{health.updated.saturating_sub(last_update)};
+                            last_update=health.updated;
+                            println!("WATCH publish={} title={active} gap={gap} ratio={:.3} t={} height={} fps={}",
+                                health.latest,health.ratio,health.updated as i128-play as i128,
+                                health.shape.0,health.shape.1);
+                        }
                         ensure!(state["rtsp"]["url"]==sandbox.rtsp && state["rtsp"]["live"]==true
                             && health.ready(),"origin failed during title {active}, age={:?}, live={}",
                             health.age,state["rtsp"]["live"]);

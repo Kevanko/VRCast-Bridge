@@ -398,6 +398,7 @@ def live_encoder_controls(app):
 
 def live_source_controls(app,port):
     """Keep one local HLS decoder running through Queue > Screen > Queue."""
+    import itertools
     import tempfile
     from concurrent.futures import ThreadPoolExecutor
     import numpy as np
@@ -415,9 +416,11 @@ def live_source_controls(app,port):
               '-i',f'http://127.0.0.1:{port}/stream/live.m3u8',
               '-map','0:v:0','-vf','scale=96:54:flags=area,format=rgb24',
               '-stats_enc_pre:v',str(vt),'-stats_enc_pre_fmt:v','{pts} {tb}',
-              '-fps_mode','passthrough','-t','16','-threads:v','1','-f','rawvideo','pipe:1',
+              # With -copyts an HLS demuxer can start at a positive timestamp.
+              # Decode a complete 16 s sample from the first available picture.
+              '-fps_mode','passthrough','-frames:v','480','-threads:v','1','-f','rawvideo','pipe:1',
               '-map','0:a:0','-stats_enc_pre:a',str(at),'-stats_enc_pre_fmt:a','{pts} {tb}',
-              '-t','16','-ac','1','-ar','48000','-f','s16le',str(pcm)]
+              '-frames:a','750','-ac','1','-ar','48000','-f','s16le',str(pcm)]
         with sp.Popen(args,stdout=sp.PIPE,stderr=sp.PIPE) as client:
             read=pool.submit(client.communicate,timeout=35)
             try:
@@ -459,7 +462,8 @@ def live_source_controls(app,port):
     frames=np.frombuffer(raw,dtype=np.uint8).reshape((-1,54,96,3))
     print('LIVE_TIMELINE video',len(video),video[:1],video[-1:],'audio',len(audio),audio[:1],audio[-1:],
           'raw_frames',len(frames),'samples',len(samples),flush=True)
-    assert len(video)>=465 and len(audio)>=730 and len(frames)>=465
+    assert len(video)==len(frames)==480 and len(audio)>=750 and len(samples)>=750*1024
+    assert max(abs(video[i]-audio[i]) for i in [0,-1])<.08
     gap=[round(max(np.diff(times))*1000,3) for times in (video,audio)]
     # The test movies have a solid red or blue centre patch. The screen
     # must match the captured desktop, not merely a dark standby picture.
@@ -467,6 +471,9 @@ def live_source_controls(app,port):
     movie=(np.maximum(rgb[:,0],rgb[:,2])>155) & (rgb[:,1]<85)
     diff=np.abs(frames.astype(np.int16)-reference).mean(axis=(1,2,3))
     baseline=np.abs(reference-np.median(reference,axis=(0,1))).mean()
+    labels=np.where(diff<baseline*.62,'screen',np.where(movie,'video','other')).tolist()
+    runs=[(key,len(list(group))) for key,group in itertools.groupby(labels)]
+    print('LIVE_TIMELINE runs',runs[:15],'total_runs',len(runs),flush=True)
     screen=np.flatnonzero(diff<baseline*.62)
     assert len(screen)>30,(len(screen),float(min(diff)),baseline)
     start,end=screen[0],screen[-1]

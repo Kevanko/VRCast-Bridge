@@ -34,7 +34,7 @@ assert re.fullmatch(r"http://127\.0\.0\.1:\d{1,5}", ORIGIN)
 REFERENCE = Path(__file__).resolve().parents[2] / "public" / "watch.html"
 
 TRACE = """() => {
-  const m=window.trace={events:[],segments:[]};
+  const m=window.trace={events:[],segments:[],recent:[]};
   for(const name of ["loadedmetadata","seeking","seeked","waiting","playing","error","pause"]){
     document.addEventListener(name,e=>{
       const v=e.target;
@@ -47,8 +47,12 @@ TRACE = """() => {
   new PerformanceObserver(list=>{
     for (const e of list.getEntries()){
       const n=e.name.match(/segment-(\\d+)\\.ts/);
-      if(n && m.segments.length<10)
-        m.segments.push([Number(n[1]),Math.round(e.startTime),Math.round(e.responseEnd),e.decodedBodySize]);
+      if(!n) continue;
+      const sample=[Number(n[1]),Math.round(e.startTime),Math.round(e.responseEnd),e.decodedBodySize];
+      if(m.segments.length<10) m.segments.push(sample);
+      if(m.recent.length>=160) m.recent.shift();
+      const v=document.querySelector('video'), b=v?.buffered;
+      m.recent.push([...sample,b?.length?Math.round((b.end(b.length-1)-v.currentTime)*1000):0]);
     }
   }).observe({type:"resource",buffered:true});
 }"""
@@ -235,6 +239,10 @@ def metrics(page,label,play,samples):
     print(f"WATCH start={label} events_name_ms_position_ahead={trace['events']} segments_id_start_end_bytes={trace['segments']}")
     first_play=next(event for event in trace["events"] if event[0]=="playing")
     stalled=[ms for event,ms,*_ in trace["events"] if event=="waiting" and ms>first_play[1]]
+    if SWITCH or stalled:
+        recent=trace['recent']
+        for i in range(0,len(recent),20):
+            print(f"WATCH delivery={label} id_start_end_bytes_ahead_ms={recent[i:i+20]}")
     print(f"WATCH startup={label} first_play_ms={first_play[1]} ahead_ms={first_play[3]} "
           f"waits_after_start={stalled}")
     groups=[[] for _ in range(TITLES)]
