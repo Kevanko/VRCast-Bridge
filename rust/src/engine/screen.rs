@@ -192,12 +192,17 @@ impl Rect {
 #[derive(Default)]
 pub(super) struct WindowClock {
     pub observe:tokio::sync::Notify,
+    pending:std::sync::OnceLock<(i64,std::time::Instant)>,
     first:std::sync::OnceLock<(i64,std::time::Instant)>,
     recent:std::sync::Mutex<[(u64,i64);32]>,
 }
 
 #[cfg(windows)]
 impl WindowClock {
+    fn announce(&self,stamp:i64,now:std::time::Instant) {
+        if stamp>0 {let _=self.pending.set((stamp,now));}
+    }
+
     fn record(&self,index:u64,stamp:i64,now:std::time::Instant) {
         if stamp<=0 {return;}
         if index==0 {let _=self.first.set((stamp,now));}
@@ -205,7 +210,12 @@ impl WindowClock {
     }
 
     pub fn hold_until(&self,index:u64,replacement:&Self)->Option<std::time::Instant> {
-        let &(first,arrived)=replacement.first.get()?;
+        // The first complete surface may still be in the GPU readback.
+        // A confirmed frame overrides its estimate, without restarting
+        // the deadline if conversion was slow.
+        let pending=replacement.pending.get();
+        let &(first,mut arrived)=replacement.first.get().or(pending)?;
+        if let Some((_,start))=pending {arrived=arrived.min(*start);}
         let (seq,stamp)=self.recent.lock().unwrap()[index as usize%32];
         if seq!=index || stamp<first {return None;}
         // Never stall on a missing encoder. This bound only defers socket
@@ -265,6 +275,10 @@ impl Guards {
                     }
                     line=lines.next_line()=>match line {Ok(Some(line))=>line,_=>break}
                 };
+                if let Some(value)=line.strip_prefix("capture_pending ") {
+                    if let Ok(stamp)=value.parse() {clock.announce(stamp,std::time::Instant::now());}
+                    continue;
+                }
                 if let Some(values)=line.strip_prefix("capture_time ") {
                     if let Some((seq,stamp))=values.split_once(' ')
                         && let (Ok(seq),Ok(stamp))=(seq.parse(),stamp.parse()) {
@@ -602,10 +616,15 @@ mod tests {
         let now=std::time::Instant::now();
         old.record(496,6563593750,now);
         assert_eq!(old.hold_until(496,&new),None);
-        new.record(0,6563593750,now);
+        new.announce(0,now);
+        assert_eq!(old.hold_until(496,&new),None);
+        new.announce(6563437500,now);
         old.record(495,6563437500,now);
         old.record(497,6563750000,now);
         let limit=Some(now+Duration::from_millis(110));
+        assert_eq!(old.hold_until(495,&new),limit);
+        new.announce(6563593750,now+Duration::from_millis(12));
+        new.record(0,6563593750,now+Duration::from_millis(65));
         assert_eq!(old.hold_until(495,&new),None);
         assert_eq!(old.hold_until(496,&new),limit);
         assert_eq!(old.hold_until(497,&new),limit);

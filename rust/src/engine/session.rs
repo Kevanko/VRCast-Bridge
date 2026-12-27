@@ -255,7 +255,12 @@ pub(super) async fn run(state: Arc<Shared>, settings: Value, mut commands: mpsc:
                 session.publish_status(true);
                 let _ = command.done.send(result);
             }
-            incoming = read(&mut session.pending), if accept_first => session.arrival(incoming),
+            incoming = read(&mut session.pending), if accept_first => {
+                if matches!(&incoming, Message::First(..)) {
+                    session.finish_capture_audio().await;
+                }
+                session.arrival(incoming);
+            },
             packet = read(&mut session.playing), if session.frame.is_none() => session.next_frame(packet),
             Some(signal) = events.recv() => session.signal(signal),
             _ = sleep_until(wake.into()), if due.is_some() => session.emit(),
@@ -836,23 +841,36 @@ impl Session {
         Ok(())
     }
 
-    // Complete a video-only cut with an as yet unpublished AAC unit, if
-    // the same live capture has already produced it. Never wait for data,
-    // replay an emitted sample, bridge a mute, or move the video clock.
-    // Called only immediately before discarding the outgoing producer.
-    fn finish_capture_audio(&mut self, incoming:&Producer, target:i64) {
+    fn same_capture(&self,incoming:&Producer)->Option<Profile> {
+        self.playing.as_ref().filter(|old|
+            old.published && old.source.capture().is_some() && old.source.capture()==incoming.source.capture()
+            && self.still.is_none() && self.picture_gap.is_none() && !self.paused
+        ).map(|old|old.profile)
+    }
+
+    // At a video-only cut the exact next AAC unit can still be in the old
+    // pipe when the new IDR arrives. Give it one packet period, once, then
+    // discard the outgoing producer. Never bridge a mute or a source edit.
+    async fn finish_capture_audio(&mut self) {
+        let Some(incoming)=self.pending.as_ref() else {return;};
+        let Some(profile)=self.same_capture(incoming) else {return;};
+        let target=self.mux.next_source(self.clock(),profile.frame_ticks(),false);
         let Some(slot)=self.mux.capture_cut_slot(target) else {return;};
         let Some(old)=self.playing.as_mut() else {return;};
         if !old.capture_audio_unchanged || !incoming.capture_audio_unchanged {return;}
+        let start=tokio::time::Instant::now();
+        let deadline=start+Duration::from_secs_f64(AUDIO_TICKS as f64/TICKS as f64);
         for _ in 0..4 {
             let (time,unit) = if let Some(frame)=self.frame.take() {frame}
-                else if let Ok(Message::Unit{frame,due})=old.receiver.try_recv() {(old.delta+due,frame)}
+                else if let Ok(Some(Message::Unit{frame,due}))=tokio::time::timeout_at(deadline,old.receiver.recv()).await {
+                    (old.delta+due,frame)
+                }
                 else {break;};
             if unit.video {continue;}
             let Some(due)=self.mux.audio_slot(time) else {continue;};
             if due==slot {
                 #[cfg(test)]
-                println!("CAPTURE_AUDIO_CUT queued={time} slot={slot} target={target}");
+                println!("CAPTURE_AUDIO_CUT queued={time} slot={slot} target={target} waited_us={}",start.elapsed().as_micros());
                 self.commit(slot,unit);
             }
             break;
@@ -888,10 +906,7 @@ impl Session {
                 self.join_audio=(self.advanced || handoff.is_some()) && self.still.is_none()
                     && incoming.source.duration().is_some() && self.audio_tail.is_some();
                 if !self.join_audio {self.audio_tail=None;}
-                let same_capture=self.playing.as_ref().filter(|old|
-                    old.published && old.source.capture().is_some() && old.source.capture()==incoming.source.capture()
-                    && self.still.is_none() && self.picture_gap.is_none() && !self.paused
-                ).map(|old|old.profile);
+                let same_capture=self.same_capture(&incoming);
                 let target=if let Some(plan)=handoff && self.playing.is_some() {
                     plan.target
                 } else {
@@ -927,7 +942,6 @@ impl Session {
                             SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_micros());
                     }
                 }
-                if same_capture.is_some() {self.finish_capture_audio(&incoming,target);}
                 if handoff.is_some() {
                     self.quality.handoff_applied+=1;
                     self.wanted=Some(incoming.source.clone());

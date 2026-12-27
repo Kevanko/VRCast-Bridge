@@ -486,6 +486,7 @@ fn run() -> Result<()> {
         eprintln!("capture_motion selection={}", if force_drain { "drain" } else { "cadence" });
     }
     let mut has_frame = false;
+    let mut announced = false;
     let (mut output_index,mut record_until)=(0u64,0u64);
     // Every raw frame is flushed immediately. A two-frame BufWriter made
     // an extra full-frame copy even when the pipe could accept it directly.
@@ -607,6 +608,15 @@ fn run() -> Result<()> {
             // WGC clips growing windows to the old pool allocation. Keep the
             // last complete picture until the pool can deliver the whole frame.
             if complete_content(content, &описание) {
+                // GPU readback can take several output periods under load.
+                // Let the outgoing encoder stop at this capture timestamp
+                // before a newer picture overtakes this first surface.
+                if can_handoff && !announced && !has_frame {
+                    if let Some(time)=timestamp {
+                        eprintln!("capture_pending {time}");
+                        announced=true;
+                    }
+                }
                 if let Some(масштабатор) = gpu.as_mut() {
                     if описание.Width != масштабатор.source_width() || описание.Height != масштабатор.source_height() {
                         gpu = init_scaler(описание.Width, описание.Height);
