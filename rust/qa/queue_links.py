@@ -39,6 +39,8 @@ class Origin(BaseHTTPRequestHandler):
     assets = {}
     offline = False
     missed_cache = 0
+    reject_next = False
+    skipped = [0,0]
     refused_cache = 0
     require_auth = False
     auth_requests = 0
@@ -53,6 +55,10 @@ class Origin(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self, head=False):
+        if Origin.reject_next and self.path in ('/one.mp4','/two.mp4'):
+            Origin.skipped[int(self.path=='/two.mp4')]+=1
+            self.send_error(401)
+            return
         if Origin.offline:
             Origin.missed_cache+=1
             self.send_error(503)
@@ -561,6 +567,45 @@ def missing_local_controls(port,order):
         absent.rename(ROOT/'next.mp4')
 
 
+def consecutive_failures(port,order):
+    # Both pages resolve and the controls accept the items. Only the
+    # decoder of each prepared source learns about the failed inputs.
+    home=ROOT.parent/'next-after-errors'
+    home.mkdir(mode=0o700)
+    viewer=app=None
+    Origin.reject_next=True
+    try:
+        app=ui.Live()
+        app.ready()
+        app.wait('queue for auto progression',lambda f,s:s['queueOrder']==order[1:])
+        app.click('item:'+order[1],fraction=.44)
+        app.click('goLive')
+        app.wait('starting from old local',lambda f,s:s['running'] and s['current']==0 and (s['elapsed'] or 0)>.55)
+        viewer=subscribe(port,home)
+        assert observe(viewer,1,12,home)
+        app.click('seekBar',fraction=.90)
+        app.wait('close to end',lambda f,s:s['running'] and (s['elapsed'] or 0)>38)
+        end=time.monotonic()+14
+        while time.monotonic()<end:
+            s=app.frame()['state']
+            if s['current']==3 and s['running'] and not s['opening']:
+                break
+            time.sleep(.12)
+        print('LINK_SKIP attempts',Origin.skipped,'current',s['current'],'running',s['running'],
+              'opening',s['opening'],'decoder_alive',viewer.poll() is None,flush=True)
+        assert s['current']==3 and s['running'] and s['queueOrder']==order[1:] and Origin.skipped==[1,1]
+        assert observe(viewer,4,10,home)
+        app.click('stopLive')
+        app.wait('stopped after skipped sources',lambda f,s:not s['running'])
+    finally:
+        Origin.reject_next=False
+        if viewer is not None:
+            viewer.terminate()
+            viewer.wait(timeout=6)
+        if app is not None:
+            app.stop()
+
+
 def open_list(app):
     app.click('mediaUrl')
     app.key('ctrl+a')
@@ -662,6 +707,8 @@ def main():
             finally:
                 app.stop()
             missing_local_controls(app_port,order)
+            if os.environ.get('VRCAST_LINK_NEXT')=='1':
+                consecutive_failures(app_port,order)
             if os.environ.get('VRCAST_LINK_LIBRARY')=='1':
                 cached_controls(app_port,order)
             # Evaluate the unmodified baseline last. A failure during
