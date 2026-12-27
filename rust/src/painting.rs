@@ -89,15 +89,20 @@ fn paint_bounds(r:Rect,scale:f32)->Rect{
 fn inline_baseline(height:f32,ascent:f32,descent:f32)->f32{
     let up=ascent.round();
     let down=descent.round();
-    up+((height-up-down)*0.5).floor()-height*0.5
+    // The Linux reference reserves the full lower pixel for descenders
+    // without changing the line's height. Measured on 11, 14 and 15 px.
+    let below=if cfg!(target_os="linux"){descent.ceil()-down}else{0.};
+    up+((height-up-down)*0.5).floor()-height*0.5-below
 }
 
 #[test]
 fn golos_inline_baselines_match_the_reference_at_fractional_line_heights(){
-    for (size,expected) in [
-        (11.,[4.5,4.3,3.75]),(12.,[4.,3.6,4.]),(13.,[4.5,4.9,4.25]),
-        (14.,[5.,5.2,5.5]),(15.,[5.5,5.5,5.75]),(16.,[6.,5.8,6.]),
+    for (size,win,linux) in [
+        (11.,[4.5,4.3,3.75],[3.5,3.3,2.75]),(12.,[4.,3.6,4.],[4.,3.6,4.]),
+        (13.,[4.5,4.9,4.25],[4.5,4.9,4.25]),(14.,[5.,5.2,5.5],[4.,4.2,4.5]),
+        (15.,[5.5,5.5,5.75],[4.5,4.5,4.75]),(16.,[6.,5.8,6.],[6.,5.8,6.]),
     ] {
+        let expected=if cfg!(target_os="linux"){linux}else{win};
         for (height,offset) in [1.,1.4,1.5].into_iter().zip(expected){
             let actual=inline_baseline(size*height,size*0.98,size*0.22);
             assert!((actual-offset).abs()<0.01,"{size}px at {height} expected {offset}, got {actual}");

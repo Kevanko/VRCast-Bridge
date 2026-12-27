@@ -99,8 +99,11 @@ COLLECT = """async () => {
     for(let i=0;i<10;i++) if(p[(2*i+5)*4+1]>128) n|=(1<<i);
     if(!m.sizes.includes(v.videoHeight)) m.sizes.push(v.videoHeight);
     if(second !== (m.title%2===1)) ++m.title;
-    if(m.frames.length<limit*62) m.frames.push([m.title,n,Math.round(performance.timeOrigin+f.expectedDisplayTime)]);
-    else m.overflow=true;
+    if(m.frames.length<limit*62) {
+      const sample=[m.title,n,Math.round(performance.timeOrigin+f.expectedDisplayTime)];
+      if(%SWITCH%) sample.push(f.presentedFrames,v.videoHeight,Math.round(f.mediaTime*90000));
+      m.frames.push(sample);
+    } else m.overflow=true;
   }
   v.requestVideoFrameCallback(frame);
 }"""
@@ -199,7 +202,8 @@ def player(browser, *, reference=False, fail_first=False):
             assert probes==0 and result["same_source"] and result["resets"]==0
             assert result["progress"]>21 and result["playing"]
     if not reference:
-        page.evaluate(COLLECT.replace("%WORKLET%",json.dumps(WORKLET)).replace("%TITLES%",str(TITLES)))
+        page.evaluate(COLLECT.replace("%WORKLET%",json.dumps(WORKLET)).replace("%TITLES%",str(TITLES))
+                      .replace("%SWITCH%",json.dumps(SWITCH)))
     return page
 
 
@@ -252,7 +256,7 @@ def metrics(page,label,play,samples):
     assert all(a[0]<=b[0] for a,b in zip(frames,frames[1:]))
     for group in groups:
         assert all(a[1]<=b[1]<720 for a,b in zip(group,group[1:])), "unexpected picture replay"
-    lag=[at-play-(clip*12000+n*1000/60) for clip,n,at in frames]
+    lag=[at-play-(clip*12000+n*1000/60) for clip,n,at,*_ in frames]
     print(f"WATCH playout={label} source_to_display_ms min={min(lag):.0f} median={statistics.median(lag):.0f} "
           f"max={max(lag):.0f} first_s={statistics.median(lag[:30]):.0f} last_s={statistics.median(lag[-30:]):.0f}")
     # Validate that the tone, not merely the audio clock, survived. Check
@@ -261,15 +265,28 @@ def metrics(page,label,play,samples):
     if SWITCH:
         assert 1080 in result["sizes"], "1080p never reached the viewer"
         broken |= bool(result["waits"])
+        sizes=(480,720,720,720,1080,1080,480,720)
         for i,rate in enumerate((60,60,60,60,30,60,30,30),1):
             around=[r for r in groups[i] if 120<=r[1]<360]
             body=[r for r in groups[i] if 360<=r[1]<660]
-            delivered=len({row[1] for row in body})/5
+            assert len(body)>100 and all(r[4]==sizes[i-1] for r in body)
+            # A busy renderer may not invoke JS on every compositor frame.
+            # Read the browser's cumulative counter over this exact interval
+            # and compare the source, media and display clocks independently.
+            submitted=body[-1][3]-body[0][3]
+            callbacks=len(body)-1
+            display_ms=body[-1][2]-body[0][2]
+            rate_on_screen=submitted*1000/display_ms
+            media_rate=submitted*90000/(body[-1][5]-body[0][5])
+            sampled=len({row[1] for row in body})/5
             worst=max((b[2]-a[2] for a,b in zip(around,around[1:])),default=9999)
             source_gap=max((b[1]-a[1] for a,b in zip(around,around[1:])),default=9999)
             print(f"WATCH_SWITCH client={label} edit={i} target_fps={rate} "
-                  f"shown_fps={delivered:.1f} peak_ms={worst} source_step_60hz={source_gap}")
-            broken |= delivered<rate*.78 or delivered>rate+1 or worst>=200 or source_gap>=12
+                  f"presented_fps={rate_on_screen:.1f} media_fps={media_rate:.1f} "
+                  f"sampled_fps={sampled:.1f} missed_callbacks={submitted-callbacks} "
+                  f"peak_ms={worst} source_step_60hz={source_gap}")
+            broken |= any(abs(r-rate)>rate*.05 for r in (rate_on_screen,media_rate))
+            broken |= submitted<callbacks or worst>=200 or source_gap>=12
     if TITLES>2:
         drift=statistics.median(lag[-300:])-statistics.median(lag[:300])
         audio_gap=max(((a[0]-b[0])/48-10 for b,a in zip(sound,sound[1:])),default=0)
@@ -292,7 +309,7 @@ def metrics(page,label,play,samples):
             print(f"WATCH audio={label} title={k} blocks={len(body)} tone_hz={hz:.1f} max_silence_ms={missing}")
         broken |= bad
     peaks=[row[1] for prev,row in zip(sound,sound[1:]) if prev[2]<.14<=row[2]]
-    flashes=[at-(n%60-18)*1000/60 for _,n,at in frames if 18<=n%60<27]
+    flashes=[at-(n%60-18)*1000/60 for _,n,at,*_ in frames if 18<=n%60<27]
     flashes.sort()
     offsets=[]
     for at in peaks:
@@ -304,7 +321,7 @@ def metrics(page,label,play,samples):
               f"median_ms={statistics.median(offsets):.1f} drift_ms={statistics.median(offsets[-30:])-statistics.median(offsets[:30]):.1f}")
     print(f"WATCH cues={label} count={len(offsets)} audio_minus_video_ms={[round(x) for x in offsets[:28]]}")
     broken |= len(offsets)<10+10*(TITLES-2) or max(map(abs,offsets),default=1000)>=200
-    return {(clip,n):at for clip,n,at in frames},broken
+    return {(clip,n):at for clip,n,at,*_ in frames},broken
 
 
 def browser_pss(groups=None, *, plain_pid=None, exclude=None):
