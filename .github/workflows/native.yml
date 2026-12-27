@@ -259,7 +259,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libfontconfig1-dev libxcb1-dev libxcb-xkb-dev libx11-xcb-dev libx11-dev libasound2-dev libvulkan1 mesa-vulkan-drivers xvfb xauth xdotool ffmpeg dbus-daemon
+          sudo apt-get install -y -qq libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libfontconfig1-dev libxcb1-dev libxcb-xkb-dev libx11-xcb-dev libx11-dev libasound2-dev libvulkan1 mesa-vulkan-drivers xvfb xauth xdotool ffmpeg dbus-daemon pulseaudio pulseaudio-utils
       - name: Toolchain
         run: |
           rustup default stable
@@ -372,6 +372,32 @@ jobs:
       - name: Local synthetic X11 surface
         if: always() && steps.media.outcome == 'success'
         run: VRCAST_NO_GPU=0 xvfb-run -a -s '-screen 0 1280x720x24' cargo test --locked --lib engine::tests::desktop::x11_capture_pipeline -- --ignored --nocapture
+      - name: Decode private synthetic system, output and process audio on X11
+        if: always() && runner.os == 'Linux' && steps.media.outcome == 'success'
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          umask 077
+          tmp=$(mktemp -d "$RUNNER_TEMP/pulse.XXXXXXXX")
+          export PULSE_SERVER="unix:$tmp/native"
+          cat >"$tmp/pulse.pa" <<EOF
+          load-module module-native-protocol-unix socket=$tmp/native auth-anonymous=1
+          load-module module-null-sink sink_name=vrcast_ci_default rate=48000 channels=2
+          load-module module-null-sink sink_name=vrcast_ci_secondary rate=48000 channels=2
+          set-default-sink vrcast_ci_default
+          set-default-source vrcast_ci_default.monitor
+          EOF
+          pulseaudio -nF "$tmp/pulse.pa" --daemonize=no --use-pid-file=no --exit-idle-time=-1 --log-target="file:$tmp/server.log" &
+          daemon=$!
+          trap 'kill "$daemon" 2>/dev/null || true; wait "$daemon" 2>/dev/null || true' EXIT
+          for n in {1..100}; do
+            test -S "$tmp/native" && pactl info >/dev/null 2>&1 && break
+            sleep .05
+          done
+          test "$(pactl get-default-sink)" = vrcast_ci_default
+          VRCAST_PULSE_FIXTURE=1 VRCAST_NO_GPU=0 xvfb-run -a -s '-screen 0 1280x720x24' cargo test --locked --lib engine::tests::desktop::pulse::x11_pulse_audio_pipeline -- --ignored --exact --nocapture
       - name: Region selection and highlight on isolated X11
         if: always() && steps.media.outcome == 'success'
         run: xvfb-run -a -s '-screen 0 1600x1000x24' cargo test --locked --lib region::tests::native_overlay_lifecycle -- --ignored --exact --nocapture
