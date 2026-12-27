@@ -347,9 +347,9 @@ def rapid_quality_edit(app):
     # The press animation scales about the target's centre. The click itself
     # uses integer screen pixels, independent of animated border positions.
     def centres(frame):
-        return [round(y+h/2) for key in targets for _,y,_,h in [frame['rects'][key]]]
+        return [(round(x+w/2),round(y+h/2)) for key in targets for x,y,w,h in [frame['rects'][key]]]
     positions=[centres(f) for f in (opening,middle,latest)]
-    print('LIVE_RAPID interval_ms',interval,'fps_bitrate_y',positions,
+    print('LIVE_RAPID interval_ms',interval,'fps_bitrate_xy',positions,
           'choice',latest['state']['fps'],latest['state']['kbps'],flush=True)
     assert positions[0]==positions[1]==positions[2], 'quality control moved between pointer clicks'
     applied=app.wait('combine FPS and bitrate on air',lambda f,s:
@@ -398,7 +398,6 @@ def live_encoder_controls(app):
 
 def live_source_controls(app,port):
     """Keep one local HLS decoder running through Queue > Screen > Queue."""
-    import re
     import tempfile
     from concurrent.futures import ThreadPoolExecutor
     import numpy as np
@@ -410,12 +409,15 @@ def live_source_controls(app,port):
     assert before['profile']['fps']==30
     with tempfile.TemporaryDirectory(dir=TMP) as private, ThreadPoolExecutor(max_workers=1) as pool:
         pcm=Path(private)/'synthetic.pcm'
-        args=['ffmpeg','-hide_banner','-nostdin','-xerror','-copyts','-start_at_zero',
+        vt,at=Path(private)/'video.pts',Path(private)/'audio.pts'
+        args=['ffmpeg','-v','error','-nostdin','-xerror','-copyts','-start_at_zero',
               '-filter_threads','1','-threads:v','1','-rw_timeout','5000000','-live_start_index','-2',
               '-i',f'http://127.0.0.1:{port}/stream/live.m3u8',
-              '-map','0:v:0','-vf','scale=96:54:flags=area,format=rgb24,showinfo=checksum=0',
+              '-map','0:v:0','-vf','scale=96:54:flags=area,format=rgb24',
+              '-stats_enc_pre:v',str(vt),'-stats_enc_pre_fmt:v','{pts} {tb}',
               '-fps_mode','passthrough','-t','16','-threads:v','1','-f','rawvideo','pipe:1',
-              '-map','0:a:0','-af','ashowinfo','-t','16','-ac','1','-ar','48000','-f','s16le',str(pcm)]
+              '-map','0:a:0','-stats_enc_pre:a',str(at),'-stats_enc_pre_fmt:a','{pts} {tb}',
+              '-t','16','-ac','1','-ar','48000','-f','s16le',str(pcm)]
         with sp.Popen(args,stdout=sp.PIPE,stderr=sp.PIPE) as client:
             read=pool.submit(client.communicate,timeout=35)
             try:
@@ -446,9 +448,17 @@ def live_source_controls(app,port):
                     read.result(timeout=5)
         assert client.returncode==0,(client.returncode,log[-600:])
         samples=np.fromfile(pcm,dtype='<i2').astype(np.int32)
+        def timeline(file):
+            entries=[]
+            for record in file.read_text('ascii').splitlines():
+                pts,tb=record.split()
+                num,den=map(int,tb.split('/'))
+                entries.append(int(pts)*num/den)
+            return entries
+        video,audio=timeline(vt),timeline(at)
     frames=np.frombuffer(raw,dtype=np.uint8).reshape((-1,54,96,3))
-    video,audio=([float(x) for x in re.findall(rb'Parsed_'+label+rb'_\d+[^\n]*?\bpts_time:\s*([\d.eE+-]+)',log)]
-                 for label in (b'showinfo',b'ashowinfo'))
+    print('LIVE_TIMELINE video',len(video),video[:1],video[-1:],'audio',len(audio),audio[:1],audio[-1:],
+          'raw_frames',len(frames),'samples',len(samples),flush=True)
     assert len(video)>=465 and len(audio)>=730 and len(frames)>=465
     gap=[round(max(np.diff(times))*1000,3) for times in (video,audio)]
     # The test movies have a solid red or blue centre patch. The screen

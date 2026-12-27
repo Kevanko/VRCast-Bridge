@@ -411,19 +411,28 @@ impl Frame {
         if self.default_linux_metrics(){original}else{padding+self.control_width(label,size,weight)}
     }
     pub fn control_face_width(&self,text:&str,face:&'static str,size:f32,weight:f32)->f32{
-        let line=self.line(text,face,size,weight,self.palette.text);
+        // VT323 ships a single weight. Its bold buttons occupy the same
+        // cells as regular text in Chromium, even with synthetic bold ink.
+        let metrics_weight=if face=="VT323" && cfg!(windows){400.}else{weight};
+        let line=self.line(text,face,size,metrics_weight,self.palette.text);
         let total=f32::from(line.width)/self.transform.zoom;
-        if !cfg!(target_os="linux") || face=="VT323" || total<=0. {return total;}
+        if !cfg!(target_os="linux") || total<=0. {return total;}
         let dpi=self.pixels_per_point;
         let mut last=0.;
         let mut width=0.;
+        let mut fractional=false;
+        let advance=|dx:f32,raw:bool| if raw {dx*dpi}else{(dx*dpi).round()};
         for glyph in line.runs.iter().flat_map(|run|run.glyphs.iter()) {
             let x=f32::from(glyph.position.x)/self.transform.zoom;
             if x<last {return total;}
-            width+=((x-last)*dpi).round();
+            width+=advance(x-last,fractional);
+            // Only the Cyrillic fallback in the pixel theme retains its
+            // fractional advances. Digits and spaces occupy whole pixels.
+            fractional=face=="VT323" && text.get(glyph.index..).and_then(|v|v.chars().next())
+                .is_some_and(|c|matches!(c,'\u{0400}'..='\u{052f}'));
             last=x;
         }
-        (width+((total-last)*dpi).round())/dpi
+        (width+advance(total-last,fractional))/dpi
     }
     pub fn measure_face(&self,text:&str,face:&'static str,size:f32,weight:f32,spacing:f32)->f32{
         let width:f32=self.line(text,face,size,weight,self.palette.text).width.into();

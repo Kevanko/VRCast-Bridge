@@ -683,6 +683,12 @@ jobs:
             $env:VRCAST_WGC_MOTION_SECONDS = '7'
             $trials = @('cadence-rate','cadence-fps','cadence-height','cadence-all')
           }
+          if ($env:VRCAST_SYNTHETIC_WGC_TRACE -eq '1' -and '${{ contains(github.event.head_commit.message, '(capture-clock)') }}' -eq 'true') {
+            $rates=@('60-30','60-60')
+            $trials=@('cadence','cadence-fps','cadence-all','cadence-height','cadence-fps','cadence')
+            $env:VRCAST_WGC_MOTION_PRESSURE='1'
+            $env:VRCAST_WGC_MOTION_SECONDS='6'
+          }
           if ($env:VRCAST_SYNTHETIC_WGC_TRACE -eq '1' -and '${{ contains(github.event.head_commit.message, '(capture-held)') }}' -eq 'true') {
             $rates = @('60-60')
             $env:VRCAST_WGC_MOTION_PRESSURE = '1'

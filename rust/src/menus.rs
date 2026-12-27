@@ -40,6 +40,24 @@ impl Frame {
         self.clip=r.inset(1.,1.);
     }
 
+    fn quality_cells<const N:usize>(&self,labels:&[(&str,&str);N],selected:&str,
+        running:bool,reference:[f32;N],space:f32,padding:f32)->(f32,[f32;N])
+    {
+        let edge=8.+2.*N.saturating_sub(1) as f32;
+        // Use the same intrinsic widths as the reference buttons. During
+        // a broadcast reserve room for the bold state in every cell.
+        let cells=if self.default_linux_metrics(){reference}else{
+            labels.map(|(id,label)|padding+self.control_width(label,13.,if running||id==selected{600.}else{500.}))
+        };
+        let total=cells.iter().sum::<f32>();
+        let available=(space-edge).max(0.);
+        let factor=(available/total.max(1.)).min(1.);
+        // The stacked bitrate selector distributes leftover space evenly.
+        let extra=if padding==0.{(available-total).max(0.)/N as f32}else{0.};
+        let widths=cells.map(|w|w*factor+extra);
+        (edge+widths.iter().sum::<f32>(),widths)
+    }
+
     pub fn segments(&mut self,r:Rect,items:&[(&str,&str)],selected:&str,widths:&[f32]){
         let p=self.palette;
         if self.midnight(){self.fill(r,10.,rgba(0x9eacff0a));self.hair(r,10.,false);}
@@ -343,17 +361,25 @@ impl Bridge {
         if advanced{
             let content=b.inset(8.,0.);
             let row=content.row(y+45.,38.);
-            f.text(row.left(138.),"Разрешение",13.,400.,p.soft);
-            f.segments(row.end(161.),&[("quality480p","480p"),("quality720p","720p"),("quality1080p","1080p")],
-                &format!("quality{}p",q.height),&[48.,47.,54.]);
+            let sizes=[("quality480p","480p"),("quality720p","720p"),("quality1080p","1080p")];
+            let selected=format!("quality{}p",q.height);
+            let (width,cells)=f.quality_cells(&sizes,&selected,running,[48.,47.,54.],content.w-94.,16.);
+            f.text(row.left(row.w-width-7.),"Разрешение",13.,400.,p.soft);
+            f.segments(row.end(width),&sizes,&selected,&cells);
             let row=content.row(y+99.,38.);
-            f.text(row.left(200.),"Кадров в секунду",13.,400.,p.soft);
-            f.segments(row.end(90.),&[("fps30","30"),("fps60","60")],&format!("fps{}",q.fps),&[40.,40.]);
+            let rates=[("fps30","30"),("fps60","60")];
+            let selected=format!("fps{}",q.fps);
+            let (width,cells)=f.quality_cells(&rates,&selected,running,[40.,40.],content.w-138.,24.);
+            f.text(row.left(row.w-width-7.),"Кадров в секунду",13.,400.,p.soft);
+            f.segments(row.end(width),&rates,&selected,&cells);
             f.text(content.row(y+153.,18.2),"Битрейт видео, Мбит/с",13.,400.,p.soft);
-            f.segments(content.row(y+179.19,38.),&[
+            let bitrates=[
                 ("videoBitrate0","Авто"),("videoBitrate1500","1,5"),("videoBitrate2500","2,5"),
                 ("videoBitrate4500","4,5"),("videoBitrate8000","8")
-            ],&format!("videoBitrate{}",q.kbps),&[69.6,56.6,58.6,58.6,46.6]);
+            ];
+            let selected=format!("videoBitrate{}",q.kbps);
+            let (_,cells)=f.quality_cells(&bitrates,&selected,running,[69.6,56.6,58.6,58.6,46.6],content.w,0.);
+            f.segments(content.row(y+179.19,38.),&bitrates,&selected,&cells);
             let note=content.row(y+225.19,40.);
             f.mark("bitrateHint",note);
             let hint=if q.kbps==0{"Программа подбирает битрейт по скорости канала."}else{"Чем выше битрейт, тем больше нагрузка на канал."};

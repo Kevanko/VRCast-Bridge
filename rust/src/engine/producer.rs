@@ -167,6 +167,7 @@ impl Absent {
 async fn classify(mut stderr: impl AsyncRead + Unpin) -> (String, bool, Option<Absent>) {
     let mut gpu = false;
     let mut missing=None;
+    let mut empty_map=false;
     let mut reason = "FFmpeg не смог открыть или обработать источник.";
     let mut buffer = [0; 4096];
     let mut kept=0;
@@ -175,11 +176,18 @@ async fn classify(mut stderr: impl AsyncRead + Unpin) -> (String, bool, Option<A
         let len=kept+n;
         let line = String::from_utf8_lossy(&buffer[..len]).to_ascii_lowercase();
         // A diagnostic may straddle two pipe reads. Keep only a bounded
-        // prefix for the next match, even for an unterminated log line.
+        // suffix for the next match, even for an unterminated log line.
         kept=len.min(96);
         buffer.copy_within(len-kept..len,0);
         if line.contains("stream map '0:v:0' matches no streams.") {missing=Some(Absent::Video);}
         if line.contains("stream map '0:a:0' matches no streams.") {missing=Some(Absent::Audio);}
+        // Recent FFmpeg prints the unconsumed suffix of the map (empty)
+        // here, followed by the full argument in its option parser error.
+        empty_map|=line.contains("stream map '' matches no streams.");
+        if empty_map {
+            if line.contains("failed to set value '0:v:0' for option 'map':") {missing=Some(Absent::Video);}
+            if line.contains("failed to set value '0:a:0' for option 'map':") {missing=Some(Absent::Audio);}
+        }
         if ["nvenc", "h264_amf", "h264_qsv", "cuda_error", "cannot load nvcuda", "device lost",
             "device creation failed", "failed to initialise vaapi", "no capable devices", "ddagrab",
             "desktop duplication", "d3d11va"].iter().any(|key| line.contains(key))
@@ -574,6 +582,13 @@ mod tests {
         assert_eq!(classify(&b"Stream map '0:a:0' matches no streams.\n"[..]).await.2,Some(Absent::Audio));
         assert_eq!(classify(&b"Stream map '0:a:1' matches no streams.\n"[..]).await.2,None);
         assert_eq!(classify(&b"401 unauthorized\n"[..]).await.2,None);
+        let empty="Stream map '' matches no streams.\nTo ignore this, add a trailing '?' to the map.\n";
+        assert_eq!(classify(empty.as_bytes()).await.2,None);
+        for (spec,track) in [("0:V:0",Some(Absent::Video)),("0:a:0",Some(Absent::Audio)),("0:a:1",None)] {
+            let detail=format!("Failed to set value '{spec}' for option 'map': Invalid argument\n");
+            assert_eq!(classify(detail.as_bytes()).await.2,None);
+            assert_eq!(classify(format!("{empty}{detail}").as_bytes()).await.2,track);
+        }
         let original=json!({"combinedUrl":"https://example.test/stream.m3u8","live":true,
             "hasAudio":true,"hasVideo":true});
         let check=|media|Absent::retry_source(&Source::from_media("hls".into(),media,0.).unwrap());
