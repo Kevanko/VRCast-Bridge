@@ -4,6 +4,7 @@
 
 mod control;
 mod ffmpeg;
+mod headers;
 mod hls;
 mod monitor;
 mod output;

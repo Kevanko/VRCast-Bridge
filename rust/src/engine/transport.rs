@@ -85,10 +85,25 @@ pub(super) struct Frame {
     pub pts: i64,
     pub video: bool,
     pub key: bool,
+    // Only validated IDRs carry decoder settings. Cloning a cached still
+    // shares these small immutable headers as well as the video packets.
+    pub config: Option<Bytes>,
     packets: Bytes,
 }
 
 impl Frame {
+    pub fn validate_key(&mut self) -> bool {
+        if !self.key {return true;}
+        let Some(picture)=elementary(&self.packets) else{return false;};
+        let Some((sps,pps))=super::headers::parameter_sets(picture.as_ref()) else{return false;};
+        let mut bytes=BytesMut::with_capacity(4+sps.len()+pps.len());
+        bytes.extend_from_slice(&(sps.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(sps);
+        bytes.extend_from_slice(pps);
+        self.config=Some(bytes.freeze());
+        true
+    }
+
     pub fn recycle(self) -> BytesMut {
         self.packets.try_into_mut().unwrap_or_default()
     }
@@ -114,7 +129,7 @@ impl Parser {
         if let Some(pts) = self.timestamp.take() {
             ensure!(self.declared.is_none() || self.remaining == 0, "Оборванный пакет MPEG-TS.");
             out.push(Frame {
-                pts, video: self.current_pid == VIDEO, key: self.key,
+                pts, video: self.current_pid == VIDEO, key: self.key, config:None,
                 // Give the mux exclusive ownership so it can rewrite the
                 // continuity counters and PTS in place, without a PES copy.
                 packets: std::mem::take(&mut self.unit).freeze(),
@@ -304,7 +319,7 @@ pub(super) fn elementary_into(data:&[u8],mut buffer:BytesMut) -> Option<Frame> {
         if header.is_some() { buffer.extend_from_slice(&packet[at..]); }
     }
     let (video, key, pts) = header?;
-    Some(Frame { video, key, pts, packets: buffer.freeze() })
+    Some(Frame { video, key, pts, config:None, packets: buffer.freeze() })
 }
 
 impl AsRef<[u8]> for Frame {

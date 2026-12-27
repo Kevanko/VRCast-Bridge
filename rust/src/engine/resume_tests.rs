@@ -147,12 +147,11 @@ async fn viewer(tools:Tools, url:String, label:&'static str, stop:Arc<AtomicBool
     cues.extend(fs::read(pcm.with_extension("audio"))?);
     let (flashes,tones)=tunnel::markers(&cues);
     let mut offsets=Vec::new();
-    for &tone in &tones {
-        let nearest=flashes.iter().min_by(|a,b|(**a-tone).abs().total_cmp(&(**b-tone).abs()))
-            .context("missing decoded video cues")?;
-        offsets.push((tone-nearest)*1000.);
-    }
     println!("RESUME sync {label} flashes={} tones={} times={tones:.3?}",flashes.len(),tones.len());
+    ensure!(tones.len()==flashes.len(),"{label} incomplete marker pair: audio {tones:.3?} video {flashes:.3?}");
+    for (tone,flash) in tones.iter().zip(&flashes) {
+        offsets.push((tone-flash)*1000.);
+    }
     // An early viewer sees six seconds before idle. Both the returning and
     // late clients must witness the video replacement and the next track.
     ensure!(tones.len()>=if late {14}else{20},"{label} missing decoded audio cues");
@@ -216,8 +215,17 @@ async fn decode(tools:Tools, url:String, label:&'static str, stop:Arc<AtomicBool
     let mut picture = [0;W*H*3];
     let mut seen = Decoded::default();
     let mut last = Instant::now();
+    let mut finishing=None;
     loop {
-        if stop.load(Ordering::Acquire) { break; }
+        if stop.load(Ordering::Acquire) {
+            // A kill exactly at a flash boundary can leave the audio
+            // metadata one frame ahead of the raw video pipe. Finish in
+            // the quiet part of the second, retaining every complete cue.
+            let Some(Some(mark))=seen.frames.last() else{break;};
+            if !mark.second || (36..=42).contains(&(mark.number%60)){break;}
+            ensure!(finishing.get_or_insert_with(Instant::now).elapsed()<Duration::from_secs(4),
+                "{label} could not finish between markers");
+        }
         if !matches!(timeout(Duration::from_secs(12),pipe.read_exact(&mut picture)).await, Ok(Ok(_))) {
             let _ = child.start_kill();
             let output = child.wait_with_output().await?;

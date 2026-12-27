@@ -185,7 +185,13 @@ async fn process(setup: Setup, source: Source, sender: &mpsc::Sender<Message>) -
     let stderr = child.stderr.take().context("FFmpeg не открыл диагностику.")?;
     let diagnostic = tokio::spawn(classify(stderr));
     let pipe=EncoderPipe { parser:Parser::default(),control,visibility,first:None };
-    let started=pipe.pump(stdout,sender).await?;
+    let started=match pipe.pump(stdout,sender).await {
+        Err(e) if e.is::<MissingHeaders>()=>{
+            let _=sender.send(Message::Error(e.to_string(),profile.encoder!=Encoder::Cpu)).await;
+            return Ok(());
+        }
+        other=>other?,
+    };
     let status = child.wait().await?;
     if status.success() && started {
         let _ = sender.send(Message::End).await;
@@ -195,6 +201,16 @@ async fn process(setup: Setup, source: Source, sender: &mpsc::Sender<Message>) -
     }
     Ok(())
 }
+
+#[derive(Debug)]
+struct MissingHeaders;
+
+impl std::fmt::Display for MissingHeaders {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
+        f.write_str("Кодировщик не передал нужные заголовки H.264 перед ключевым кадром.")
+    }
+}
+impl std::error::Error for MissingHeaders {}
 
 struct EncoderPipe {
     parser: Parser,
@@ -214,7 +230,13 @@ impl EncoderPipe {
     }
 
     fn units(&mut self, data:&[u8]) -> Result<Vec<Frame>> {
-        if data.is_empty() { self.parser.end() } else { self.parser.read(data) }
+        let mut units=if data.is_empty(){self.parser.end()?}else{self.parser.read(data)?};
+        // A transport random-access bit alone does not make the picture
+        // independently decodable. Reject it before committing a handoff.
+        for unit in &mut units {
+            if !unit.validate_key(){return Err(MissingHeaders.into());}
+        }
+        Ok(units)
     }
 
     #[cfg(not(windows))]
@@ -307,7 +329,8 @@ impl Still {
                 total+=n;
                 ensure!(total<=8*1024*1024,"Слишком большой стоп-кадр.");
                 let current=if n>0 { parser.read(&buffer[..n])? } else { parser.end()? };
-                for frame in current {
+                for mut frame in current {
+                    if !frame.validate_key(){return Err(MissingHeaders.into());}
                     if frame.key && let Some(deliver)=early.take() { deliver(frame.clone()); }
                     units.push(frame);
                 }

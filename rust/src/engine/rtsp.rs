@@ -20,6 +20,8 @@ use tokio::{
 };
 use url::Url;
 
+use super::headers::nal_units;
+pub(super) use super::headers::parameter_sets;
 use super::transport::{self, Frame, TICKS};
 
 const MAX_RTP: usize = 1200;
@@ -88,43 +90,6 @@ impl Endpoint {
     async fn probe(&self) -> bool {
         crate::delivery::probe_channel(&self.host, self.port, &self.channel, self.bind).await
     }
-}
-
-fn nal_units(data: &[u8]) -> impl Iterator<Item=&[u8]> {
-    let mut cursor=data.iter().copied().enumerate();
-    let mut start = None;
-    let mut zeros = 0;
-    std::iter::from_fn(move || {
-        for (index,b) in cursor.by_ref() {
-            if b==1 && zeros>=2 {
-                let end=index-zeros;
-                zeros=0;
-                if let Some(first)=start.replace(index+1) && first<end {
-                    return Some(&data[first..end]);
-                }
-            } else if b==0 {
-                zeros+=1;
-            } else {
-                zeros=0;
-            }
-        }
-        start.take().filter(|first|*first<data.len()).map(|first|&data[first..])
-    })
-}
-
-pub(super) fn parameter_sets(data:&[u8]) -> Option<(&[u8],&[u8])> {
-    let mut sps = None;
-    let mut pps = None;
-    for nal in nal_units(data) {
-        match nal[0] & 31 {
-            7 if nal.len()>=4 => { sps=Some(nal); pps=None; }
-            8 if nal.len()>=2 && sps.is_some() => pps=Some(nal),
-            5 if nal.len()>=2 => return sps.zip(pps),
-            1..=5 => return None,
-            _ => {}
-        }
-    }
-    None
 }
 
 pub(super) fn independent(data: &[u8]) -> bool {
@@ -543,15 +508,66 @@ mod tests {
         assert_eq!(stats.backlog, 0.);
     }
 
+    // RBSP prefixes with unsigned Exp-Golomb IDs. The second IDR slice
+    // starts at macroblock 1. These fixtures exercise admission, not decoding.
+    const SPS_0: &[u8] = &[0, 0, 0, 1, 0x67, 0x4d, 0x40, 0x1f, 0xc0];
+    const SPS_1: &[u8] = &[0, 0, 1, 0x67, 0x4d, 0x40, 0x1f, 0x50];
+    const PPS_0: &[u8] = &[0, 0, 1, 0x68, 0xe0];
+    const PPS_1: &[u8] = &[0, 0, 1, 0x68, 0x4a];
+    const IDR_0: &[u8] = &[0, 0, 1, 0x65, 0xbc];
+    const IDR_0_SECOND: &[u8] = &[0, 0, 1, 0x65, 0x4f];
+    const IDR_1: &[u8] = &[0, 0, 1, 0x65, 0xb5];
+
     #[test]
-    fn late_join_requires_idr_and_both_headers_in_order() {
-        let frame = [0,0,1,0x67,0x42,0x80,0x1f,0,0,1,0x68,0x11,0,0,1,0x65,0x33];
-        assert!(independent(&frame));
-        assert!(!independent(&frame[7..]));
-        assert!(!independent(&frame[..12]));
-        assert!(!independent(&[&frame[7..12],&frame[..7],&frame[12..]].concat()));
-        assert!(!independent(&[&frame[..12],&[0,0,1,0x41,0x55],&frame[12..]].concat()));
-        assert!(!independent(&frame[..frame.len()-1]));
+    fn late_join_requires_idr_and_its_referenced_headers() {
+        assert!(independent(&[SPS_0, PPS_0, IDR_0].concat()));
+        for units in [
+            [PPS_0, IDR_0, &[]],
+            [SPS_0, PPS_0, &[]],
+            [PPS_0, SPS_0, IDR_0],
+            [SPS_1, PPS_0, IDR_0],
+            [SPS_0, PPS_0, IDR_1],
+            [SPS_0, PPS_0, &IDR_0[..4]],
+        ] {
+            assert!(!independent(&units.concat()));
+        }
+        let predicted: &[u8] = &[0, 0, 1, 0x41, 0x55];
+        assert!(!independent(&[SPS_0, PPS_0, IDR_0, predicted].concat()));
+    }
+
+    #[test]
+    fn multislice_idr_selects_its_pair_among_repeated_and_unrelated_headers() {
+        let frame = [SPS_0, PPS_0, SPS_0, SPS_1, PPS_1, IDR_0, IDR_0_SECOND].concat();
+        assert_eq!(parameter_sets(&frame), Some((&SPS_0[4..], &PPS_0[3..])));
+        let frame = [SPS_0, PPS_0, SPS_1, PPS_1, IDR_1].concat();
+        assert_eq!(parameter_sets(&frame), Some((&SPS_1[3..], &PPS_1[3..])));
+        assert!(!independent(&[SPS_0, PPS_0, SPS_1, PPS_1, IDR_0, IDR_1].concat()));
+        let updated_sps: &[u8] = &[0, 0, 1, 0x67, 0x4d, 0x40, 0x20, 0xc0];
+        assert!(!independent(&[SPS_0, PPS_0, updated_sps, IDR_0].concat()));
+        let frame = [SPS_0, PPS_0, updated_sps, PPS_0, IDR_0].concat();
+        assert_eq!(parameter_sets(&frame), Some((&updated_sps[3..], &PPS_0[3..])));
+    }
+
+    #[test]
+    fn idr_prefix_skips_emulation_prevention_bytes() {
+        // first_mb_in_slice = 65535, slice_type = 2, pic_parameter_set_id = 0.
+        // The large slice address puts 00 00 80 inside the RBSP prefix.
+        let idr: &[u8] = &[0, 0, 1, 0x65, 0, 0, 0x80, 0, 0x3c];
+        assert!(independent(&[SPS_0, PPS_0, idr].concat()));
+        // first_mb = 16777215 starts with three zero bytes, written as 00 00 03 00.
+        let escaped: &[u8] = &[0, 0, 1, 0x65, 0, 0, 3, 0, 0x80, 0, 0, 0x3c];
+        assert!(independent(&[SPS_0, PPS_0, escaped].concat()));
+        let invalid_escape: &[u8] = &[0, 0, 1, 0x65, 0, 0, 3, 4, 0x80, 0, 0, 0x3c];
+        assert!(!independent(&[SPS_0, PPS_0, invalid_escape].concat()));
+    }
+
+    #[test]
+    fn annex_b_start_codes_can_cross_word_boundaries() {
+        let first = &[0x06, 0x11, 0x01, 0x11, 0, 0, 3, 1][..];
+        let second = &[0x65, 0xbc, 0, 0][..];
+        let marker = &[0, 0, 1][..];
+        let bytes = [marker, first, marker, second].concat();
+        assert_eq!(nal_units(&bytes).collect::<Vec<_>>(), [first, second]);
     }
 
     #[test]

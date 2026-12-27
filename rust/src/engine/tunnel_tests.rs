@@ -410,6 +410,7 @@ async fn two_edges(tools:&Tools,media:&Value,height:u32,fps:u32,duration:u64,tri
     let (budget,offset)=if let Some(probe)=probe {
         let (large,small,ttfb,budget,offset)=probe.measure(b.base.trim_end_matches("/stream")).await?;
         println!("CAPACITY {tag} actual={slow} large={large} short={small} ttfb_ms={ttfb} budget={budget} offset={offset}");
+        ensure!(large.abs_diff(slow)<slow/10 && small<slow*5/4,"speed probes exceeded the shaped channel");
         (budget,offset)
     }else{(rate.max(4500),START)};
     a.offset=offset;
@@ -423,6 +424,10 @@ async fn two_edges(tools:&Tools,media:&Value,height:u32,fps:u32,duration:u64,tri
     }
     let (height,fps,rate)=(output.height,output.fps,output.bitrate);
     println!("OUTPUT {tag} {height}p{fps} video_kbps={rate}");
+    if trial==Channel::Measured {
+        // Connect at the very first ready indication, without a grace sleep.
+        wait_for(engine,"calibrated HLS",8,|state|state["stream"]["ready"]==true).await?;
+    }
     let mut events = engine.subscribe();
     let pressure = Pressure::new();
     let start = Instant::now();

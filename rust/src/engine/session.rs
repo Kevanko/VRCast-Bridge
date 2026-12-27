@@ -954,16 +954,17 @@ impl Session {
         self.commit(slot, frame);
     }
 
-    fn commit(&mut self, time: i64, frame: Frame) {
-        let key = frame.key;
-        if key {
+    fn commit(&mut self, time: i64, mut frame: Frame) {
+        debug_assert_eq!(frame.key,frame.config.is_some());
+        let idr=frame.config.take().map(|headers|{
             if self.still.is_none() && let Some(p) = self.playing.as_mut() { p.published = true; }
             let profile = self.still.as_ref().map(Loop::profile)
-                .or_else(|| self.playing.as_ref().map(|p| p.profile));
-            if let Some(profile) = profile { self.outputs.key_frame(profile.height); }
-        }
+                .or_else(|| self.playing.as_ref().map(|p| p.profile)).unwrap_or_else(||self.profile());
+            self.outputs.key_frame(profile.height);
+            ((profile.height,profile.fps),headers)
+        });
         let bytes = self.mux.emit(frame, time);
-        self.hls.feed(time, key, &bytes);
+        self.hls.push(time,idr,&bytes);
         let _ = self.state.transport.send(bytes);
         self.last_emit = Some(Instant::now());
     }
@@ -1235,13 +1236,17 @@ impl Session {
         });
         let health = self.state.hls.health();
         let error=if self.last_error.is_empty() {&self.standby_error} else {&self.last_error};
+        let desired = self.profile();
+        // A previous 60 fps standby is still fresh while the tunnel is
+        // switching to 30 fps. Advertise readiness only after a complete
+        // segment of the selected format has actually reached the ring.
+        let hls_ready=health.ready() && health.shape==(desired.height,desired.fps);
         let stream = json!({
-            "ready":health.ready(), "segmentCount":health.count, "latest":health.latest, "updatedAt":health.updated,
-            "state":if health.ready() { "ready" } else if health.age.is_some_and(|age|age >= 4.) { "stalled" }
+            "ready":hls_ready, "segmentCount":health.count, "latest":health.latest, "updatedAt":health.updated,
+            "state":if hls_ready { "ready" } else if health.age.is_some_and(|age|age >= 4.) { "stalled" }
                 else if error.is_empty() { "starting" } else { "offline" },
             "error":error,
         });
-        let desired = self.profile();
         let current = self.playing.as_ref().map_or(desired, |p| p.profile);
         let gpu = self.hardware;
         let perf = json!({
@@ -1260,7 +1265,7 @@ impl Session {
             "quality":quality, "events":q.events,
         });
         let rtsp = self.outputs.status(settings);
-        let ready = (health.ready(), rtsp["live"] == true, rtsp["remote"]["live"] == true);
+        let ready = (hls_ready, rtsp["live"] == true, rtsp["remote"]["live"] == true);
         let port = output::http_port(settings);
         let hls = format!("http://127.0.0.1:{port}/stream/live.m3u8");
         let address = if ready.1 { rtsp["url"].as_str().unwrap_or(&hls) } else { &hls };

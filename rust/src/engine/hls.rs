@@ -5,7 +5,7 @@
 use std::{
     collections::VecDeque,
     fmt::Write,
-    sync::{Arc, RwLock},
+    sync::{Arc, RwLock, atomic::{AtomicBool, Ordering}},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -33,6 +33,8 @@ pub(super) struct Hls(Arc<RwLock<Ring>>);
 
 struct Segment {
     index: u64,
+    epoch: u64,
+    shape: (u32,u32),
     seconds: f64,
     date: String,
     updated: Instant,
@@ -44,6 +46,8 @@ struct Ring {
     entries: VecDeque<Segment>,
     total: usize,
     next: u64,
+    epoch: u64,
+    served: AtomicBool,
     tunnel_offset: Option<f64>,
     #[cfg(all(test,target_os="linux"))]
     single_gop: bool,
@@ -59,6 +63,8 @@ impl Default for Ring {
             entries: VecDeque::with_capacity(HISTORY + 1),
             total: 0,
             next: epoch().as_micros() as u64,
+            epoch: 0,
+            served: AtomicBool::new(false),
             tunnel_offset: None,
             #[cfg(all(test,target_os="linux"))]
             single_gop: false,
@@ -67,13 +73,27 @@ impl Default for Ring {
 }
 
 impl Ring {
-    fn add(&mut self, data: Bytes, seconds: f64, start_ms: i128) {
+    fn add(&mut self, data: Bytes, seconds: f64, start_ms: i128, shape:(u32,u32), changed:bool) {
+        if changed {
+            if self.served.load(Ordering::Relaxed) {
+                // Keep all outstanding URLs valid. Existing readers need an
+                // explicit decoder boundary in the same live playlist.
+                self.epoch+=1;
+            }else{
+                // Calibration may have changed the profile before anyone
+                // requested a manifest. Never start a new viewer on that
+                // provisional cadence, even with an older live_start_index.
+                self.entries.clear();
+                self.total=0;
+            }
+        }
         let date = OffsetDateTime::from_unix_timestamp_nanos(start_ms * 1_000_000)
             .unwrap_or(OffsetDateTime::UNIX_EPOCH)
             .format(&Rfc3339).unwrap_or_default();
         self.total += data.len();
         self.entries.push_back(Segment {
             index: self.next,
+            epoch:self.epoch, shape,
             seconds,
             date,
             updated: Instant::now(),
@@ -100,12 +120,21 @@ impl Ring {
         };
         let start = self.entries.len().saturating_sub(limit);
         let seq = self.entries.get(start)?.index;
+        self.served.store(true,Ordering::Relaxed);
+        let mut epoch=self.entries[start].epoch;
         let segments = self.entries.iter().skip(start);
         let target = segments.clone().map(|s| s.seconds.round() as u64).max()?.max(1);
         let mut body = format!(
             "#EXTM3U\n#EXT-X-START:TIME-OFFSET=-{offset},PRECISE=YES\n#EXT-X-VERSION:6\n#EXT-X-TARGETDURATION:{target}\n#EXT-X-MEDIA-SEQUENCE:{seq}\n#EXT-X-INDEPENDENT-SEGMENTS\n"
         );
+        if self.epoch!=0 {
+            let _=writeln!(body,"#EXT-X-DISCONTINUITY-SEQUENCE:{epoch}");
+        }
         for segment in segments {
+            if segment.epoch!=epoch {
+                body.push_str("#EXT-X-DISCONTINUITY\n");
+                epoch=segment.epoch;
+            }
             let _ = writeln!(body,
                 "#EXT-X-PROGRAM-DATE-TIME:{}\n#EXTINF:{:.6},\nsegment-{}.ts",
                 segment.date, segment.seconds, segment.index
@@ -130,20 +159,29 @@ pub(super) struct Segmenter {
     first: Option<i64>,
     last_key: usize,
     origin_ms: Option<i128>,
+    format: Option<((u32,u32),Bytes)>,
+    boundary: bool,
 }
 
 impl Segmenter {
     pub fn new(hls: Hls) -> Self {
-        Self { hls, buffer: BytesMut::new(), first: None, last_key: 0, origin_ms: None }
+        Self { hls, buffer: BytesMut::new(), first: None, last_key: 0, origin_ms: None,
+            format:None,boundary:false }
     }
 
     pub fn last_gop(&self) -> Option<Bytes> {
         self.first.map(|_| Bytes::copy_from_slice(&self.buffer[self.last_key..]))
     }
 
-    pub fn feed(&mut self, pts: i64, key: bool, bytes: &[u8]) -> bool {
+    #[cfg(test)]
+    fn feed(&mut self, pts:i64, key:bool, bytes:&[u8])->bool {
+        self.push(pts,key.then_some(((0,0),Bytes::new())),bytes)
+    }
+
+    pub fn push(&mut self, pts:i64, idr:Option<((u32,u32),Bytes)>, bytes:&[u8]) -> bool {
         let mut published = false;
-        if key {
+        if let Some(format)=idr {
+            let changed=self.format.as_ref().is_some_and(|last|*last!=format);
             let origin = *self.origin_ms.get_or_insert_with(|| epoch().as_millis() as i128 - i128::from(pts / 90));
             // A regular pair of 500 ms GOPs still gives a 1 s segment.
             // At a seek or a queue cut the previous GOP can be shorter.
@@ -153,15 +191,19 @@ impl Segmenter {
             #[cfg(all(test,target_os="linux"))]
             let threshold=if self.hls.0.read().unwrap().single_gop {TICKS/4}else{threshold};
             if let Some(start) = self.first
-                && pts - start > threshold
+                && (pts - start > threshold || changed && pts>start)
             {
                 let data = self.buffer.split().freeze();
                 let seconds = (pts - start) as f64 / TICKS as f64;
                 let date = origin + i128::from(start / 90);
-                self.hls.0.write().unwrap_or_else(|e| e.into_inner()).add(data, seconds, date);
+                let shape=self.format.as_ref().expect("segment started at an IDR").0;
+                self.hls.0.write().unwrap_or_else(|e| e.into_inner()).add(data, seconds, date,shape,self.boundary);
+                self.boundary=false;
                 self.first = None;
                 published = true;
             }
+            self.format=Some(format);
+            self.boundary|=changed;
             self.first.get_or_insert(pts);
             self.last_key = self.buffer.len();
         }
@@ -181,6 +223,7 @@ impl Segmenter {
 
 #[derive(Default)]
 pub(super) struct Health {
+    pub shape:(u32,u32),
     pub count: usize,
     pub latest: String,
     pub updated: u64,
@@ -216,6 +259,7 @@ impl Hls {
         let real = last.updated.duration_since(first.updated).as_secs_f64();
         let ratio = if real > 0.1 { recent.map(|s| s.seconds).sum::<f64>() / real } else { 1.0 };
         Health {
+            shape:last.shape,
             count: ring.entries.len().min(KEEP),
             latest: format!("segment-{}.ts", last.index),
             updated: last.updated_ms,
@@ -261,6 +305,56 @@ async fn serve(State(hls): State<Hls>, Path(name): Path<String>) -> Response {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn unadvertised_calibration_frames_never_enter_a_new_viewers_playlist() {
+        let hls=Hls::default();
+        let mut mux=Segmenter::new(hls.clone());
+        let old=Some(((1080,60),Bytes::from_static(b"high")));
+        let actual=Some(((720,30),Bytes::from_static(b"small")));
+        mux.push(0,old.clone(),&[1]);
+        mux.push(TICKS,old,&[2]);
+        let cut=TICKS+TICKS/4;
+        // Even a truncated GOP must end the previous decoder configuration.
+        assert!(mux.push(cut,actual.clone(),&[3]));
+        assert_eq!(hls.health().shape,(1080,60));
+        mux.push(cut+TICKS,actual,&[4]);
+        assert_eq!(hls.health().shape,(720,30));
+        let ring=hls.0.read().unwrap();
+        assert_eq!(ring.entries.len(),1);
+        assert_eq!(ring.entries[0].data.as_ref(),&[3]);
+        assert!(!ring.playlist(false).unwrap().contains("DISCONTINUITY"));
+    }
+
+    #[test]
+    fn announced_decoder_change_is_signalled_once_and_inflight_segments_still_work() {
+        let hls=Hls::default();
+        let mut mux=Segmenter::new(hls.clone());
+        // An encoder may change parameter sets without changing dimensions.
+        let first=Some(((720,60),Bytes::from_static(b"first")));
+        let second=Some(((720,60),Bytes::from_static(b"other")));
+        mux.push(0,first.clone(),&[1]);
+        mux.push(TICKS,first,&[2]);
+        let initial=hls.0.read().unwrap().playlist(false).unwrap();
+        let old=initial.lines().last().unwrap();
+        let cut=TICKS+TICKS/3;
+        mux.push(cut,second.clone(),&[3]);
+        mux.push(cut+TICKS,second.clone(),&[4]);
+        {
+            let ring=hls.0.read().unwrap();
+            let playlist=ring.playlist(false).unwrap();
+            assert!(playlist.contains("#EXT-X-DISCONTINUITY-SEQUENCE:0\n"));
+            assert_eq!(playlist.matches("#EXT-X-DISCONTINUITY\n").count(),1);
+            assert_eq!(ring.entries[1].data.as_ref(),&[2]);
+            assert_eq!(ring.entries[2].data.as_ref(),&[3]);
+        }
+        for i in 2..8 {mux.push(cut+i*TICKS,second.clone(),&[5]);}
+        let ring=hls.0.read().unwrap();
+        let live=ring.playlist(false).unwrap();
+        assert!(live.contains("#EXT-X-DISCONTINUITY-SEQUENCE:1\n"));
+        assert!(!live.contains("#EXT-X-DISCONTINUITY\n"));
+        assert_eq!(ring.segment(old).unwrap().as_ref(),&[1]);
+    }
 
     #[test]
     fn a_cut_between_gop_boundaries_cannot_extend_the_next_segment() {
