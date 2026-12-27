@@ -1,9 +1,9 @@
 //! Decode the same live HLS connection across a manual WGC video recovery.
 
 use super::*;
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, AtomicU32, Ordering},
+use std::{
+    sync::{Arc, atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering}},
+    thread,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, BufReader},
@@ -19,7 +19,6 @@ use windows_sys::Win32::{
     },
 };
 
-const FPS: u32 = 30;
 const COLS: usize = 16;
 const ROWS: usize = 4;
 const WIDTH: usize = 160;
@@ -29,16 +28,88 @@ const PHASE_BIT: u32 = COUNT_MASK + 1;
 const SOURCE_CODES: usize = (PHASE_BIT * 2) as usize;
 const ERROR_SAMPLES: usize = 12;
 
+struct MotionCase {
+    source_fps: u32,
+    stream_fps: u32,
+    seconds: u32,
+}
+
+impl MotionCase {
+    fn from_env() -> Result<Self> {
+        let read = |key: &str, default| -> Result<u32> {
+            match std::env::var(key) {
+                Ok(value) => value.parse().with_context(|| format!("invalid {key}")),
+                Err(std::env::VarError::NotPresent) => Ok(default),
+                Err(error) => Err(error).with_context(|| format!("invalid {key}")),
+            }
+        };
+        let source_fps = read("VRCAST_WGC_MOTION_SOURCE_FPS", 30)?;
+        let stream_fps = read("VRCAST_WGC_MOTION_FPS", 30)?;
+        let seconds = read("VRCAST_WGC_MOTION_SECONDS", 4)?;
+        ensure!(matches!(source_fps, 30 | 60) && matches!(stream_fps, 30 | 60),
+            "WGC motion source and stream FPS must be 30 or 60");
+        ensure!((4..=20).contains(&seconds), "WGC motion phase must be 4 to 20 seconds");
+        Ok(Self { source_fps, stream_fps, seconds })
+    }
+}
+
+#[derive(Default)]
+struct PaintTiming {
+    completed_us: AtomicU32,
+    present_us: AtomicU32,
+}
+
+#[derive(Default)]
+struct SourceWait {
+    count: AtomicU32,
+    total_us: AtomicU64,
+    max_wait_us: AtomicU32,
+    max_overrun_us: AtomicU32,
+}
+
 struct Paints {
-    // Zero means this marker never completed a paint or buffer swap. This is completion
-    // on the source thread, independent of compositor delivery or WGC.
-    completed_us: [AtomicU32; SOURCE_CODES],
+    // Completion on the source thread is independent of compositor delivery.
+    timings: [PaintTiming; SOURCE_CODES],
     failed: AtomicU32,
+    overflow: AtomicBool,
+    waits: [SourceWait; 2],
 }
 
 impl Paints {
     fn time(&self, code: u32) -> Option<u32> {
-        self.completed_us[code as usize].load(Ordering::Acquire).checked_sub(1)
+        self.timings[code as usize].completed_us.load(Ordering::Acquire).checked_sub(1)
+    }
+
+    fn report_source(&self, label: &str, recovered: bool, first_tick: u32, last_tick: u32) -> (f64, u32) {
+        let phase = if recovered { PHASE_BIT } else { 0 };
+        let (mut first, mut previous) = (None, None);
+        let (mut count, mut max_gap_us) = (0u32, 0u32);
+        let (mut presents, mut sum_present_us, mut max_present_us) = (0u32, 0u64, 0u32);
+        for tick in first_tick..=last_tick {
+            let code = tick | phase;
+            let Some(time) = self.time(code) else { continue; };
+            count += 1;
+            first.get_or_insert(time);
+            if let Some(last) = previous.replace(time) {
+                max_gap_us = max_gap_us.max(time.saturating_sub(last));
+            }
+            if let Some(present_us) = self.timings[code as usize].present_us.load(Ordering::Relaxed).checked_sub(1) {
+                presents += 1;
+                sum_present_us += u64::from(present_us);
+                max_present_us = max_present_us.max(present_us);
+            }
+        }
+        let span_us = previous.unwrap_or_default().saturating_sub(first.unwrap_or_default());
+        let actual_fps = if span_us == 0 { 0.0 } else { f64::from(count - 1) * 1_000_000.0 / f64::from(span_us) };
+        let wait = &self.waits[usize::from(recovered)];
+        let waits = wait.count.load(Ordering::Relaxed);
+        println!("WGC_MOTION {label} source_timing painted={count} actual_fps={actual_fps:.2} \
+            source_peak_gap_us={max_gap_us} presents={presents} present_mean_us={} present_peak_us={max_present_us} \
+            wait_calls_phase_to_date={waits} wait_mean_us={} wait_peak_us={} wait_overrun_peak_us={}",
+            sum_present_us / u64::from(presents.max(1)),
+            wait.total_us.load(Ordering::Relaxed) / u64::from(waits.max(1)),
+            wait.max_wait_us.load(Ordering::Relaxed), wait.max_overrun_us.load(Ordering::Relaxed));
+        (actual_fps, max_gap_us)
     }
 }
 
@@ -48,6 +119,7 @@ pub(super) struct Source {
     last: Option<u32>,
     paints: Arc<Paints>,
     renderer: Renderer,
+    fps: u32,
 }
 
 enum Renderer {
@@ -66,7 +138,13 @@ impl Renderer {
 
 impl Source {
     pub(super) unsafe fn paint(&mut self, dc: HDC, rect: RECT) {
-        let tick = (self.epoch.elapsed().as_millis() * u128::from(FPS) / 1000) as u32 & COUNT_MASK;
+        let tick = (self.epoch.elapsed().as_nanos() * u128::from(self.fps) / 1_000_000_000) as u32;
+        if tick > COUNT_MASK {
+            if !self.paints.overflow.swap(true, Ordering::Relaxed) {
+                eprintln!("WGC_MOTION source exhausted the 12-bit marker counter");
+            }
+            return;
+        }
         let code = tick
             | if self.recovered.load(Ordering::Relaxed) {
                 PHASE_BIT
@@ -76,6 +154,7 @@ impl Source {
         if self.last == Some(code) {
             return;
         }
+        self.last = Some(code);
 
         let payload = code | ((code.count_ones() & 1) << 13);
         let mut pixels = [0u32; COLS * ROWS];
@@ -93,13 +172,16 @@ impl Source {
             }
         }
         let result = match &mut self.renderer {
-            Renderer::Dxgi(presenter) => presenter.present(dc, rect, &pixels),
-            Renderer::Gdi => Self::paint_gdi(dc, rect, &pixels),
+            Renderer::Dxgi(presenter) => presenter.present(dc, rect, &pixels).map(Some),
+            Renderer::Gdi => Self::paint_gdi(dc, rect, &pixels).map(|()| None),
         };
         match result {
-            Ok(()) => {
-                self.last = Some(code);
-                self.paints.completed_us[code as usize].store(
+            Ok(present_elapsed) => {
+                let timing = &self.paints.timings[code as usize];
+                if let Some(elapsed) = present_elapsed {
+                    timing.present_us.store(elapsed.as_micros() as u32 + 1, Ordering::Relaxed);
+                }
+                timing.completed_us.store(
                     self.epoch.elapsed().as_micros() as u32 + 1,
                     Ordering::Release,
                 );
@@ -110,6 +192,34 @@ impl Source {
                 }
             }
         }
+    }
+
+    pub(super) fn wait(&self) {
+        let Some(last) = self.last else {
+            thread::sleep(Duration::from_millis(8));
+            return;
+        };
+        if self.paints.overflow.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(8));
+            return;
+        }
+        let next_tick = u64::from((last & COUNT_MASK) + 1);
+        let deadline = self.epoch + Duration::from_nanos((next_tick * 1_000_000_000).div_ceil(u64::from(self.fps)));
+        let started = Instant::now();
+        let remaining = deadline.saturating_duration_since(started);
+        if remaining.is_zero() {
+            return;
+        }
+        // Keep servicing HWND messages while waiting for the next source tick.
+        let requested = remaining.min(Duration::from_millis(8));
+        thread::sleep(requested);
+        let actual = started.elapsed();
+        let us = actual.as_micros() as u32;
+        let wait = &self.paints.waits[usize::from(last & PHASE_BIT != 0)];
+        wait.total_us.fetch_add(u64::from(us), Ordering::Relaxed);
+        wait.count.fetch_add(1, Ordering::Relaxed);
+        wait.max_wait_us.fetch_max(us, Ordering::Relaxed);
+        wait.max_overrun_us.fetch_max(actual.saturating_sub(requested).as_micros() as u32, Ordering::Relaxed);
     }
 
     fn paint_gdi(dc: HDC, rect: RECT, pixels: &[u32; COLS * ROWS]) -> Result<()> {
@@ -184,7 +294,7 @@ mod dxgi {
     }
 
     impl Presenter {
-        pub(super) fn present(&mut self, dc: HDC, rect: RECT, pixels: &[u32; COLS * ROWS]) -> Result<()> {
+        pub(super) fn present(&mut self, dc: HDC, rect: RECT, pixels: &[u32; COLS * ROWS]) -> Result<Duration> {
             let width = (rect.right - rect.left) as usize;
             let height = (rect.bottom - rect.top) as usize;
             let swap = self.0.get_or_insert_with(|| SwapChain::create(dc, width, height)
@@ -244,7 +354,7 @@ mod dxgi {
             Ok(Self { chain, context, width, height, upload: vec![0; width * height] })
         }
 
-        fn present(&mut self, width: usize, height: usize, pixels: &[u32; COLS * ROWS]) -> Result<()> {
+        fn present(&mut self, width: usize, height: usize, pixels: &[u32; COLS * ROWS]) -> Result<Duration> {
             ensure!((width, height) == (self.width, self.height),
                 "synthetic DXGI client size changed to {width}x{height}");
             for (row, cells) in pixels.chunks_exact(COLS).enumerate() {
@@ -263,16 +373,19 @@ mod dxgi {
             // SAFETY: buffer 0 is the DXGI draw target. Upload covers all of
             // its BGRA texels before Present, with no reads of discarded
             // contents and no GDI drawing into the swap-chain window.
-            unsafe {
+            let present_elapsed = unsafe {
                 let back_buffer: ID3D11Texture2D = self.chain.GetBuffer(0)?;
                 self.context.UpdateSubresource(
                     &back_buffer, 0, None, self.upload.as_ptr().cast(), (width * 4) as u32, 0,
                 );
+                let present_started = Instant::now();
                 let status = self.chain.Present(1, DXGI_PRESENT(0));
+                let elapsed = present_started.elapsed();
                 status.ok().context("DXGI Present(1)")?;
                 ensure!(status == S_OK, "DXGI Present(1) did not queue the frame: {status:?}");
-            }
-            Ok(())
+                elapsed
+            };
+            Ok(present_elapsed)
         }
     }
 }
@@ -439,11 +552,13 @@ impl Viewer {
         epoch: Instant,
         previous_phase: Option<(u32, f64)>,
         paints: &Paints,
+        case: &MotionCase,
     ) -> Result<(u32, f64)> {
         let recovered = previous_phase.is_some();
         let label = if recovered { "recovered" } else { "initial" };
         let trace = std::env::var("VRCAST_SYNTHETIC_WGC_TRACE").as_deref() == Ok("1");
         let mut first_pts = None;
+        let mut first_tick = 0;
         let mut last_pts = 0.0;
         let mut last_change = 0.0;
         let mut previous = 0;
@@ -458,7 +573,10 @@ impl Viewer {
         let mut paint_age = Vec::new();
         let mut last_arrival = Instant::now();
         let mut max_arrival_gap = Duration::ZERO;
-        timeout(Duration::from_secs(18), async {
+        let expected_frames = case.stream_fps * case.seconds;
+        let min_frames = (expected_frames * 9).div_ceil(10).max(110);
+        let expected_motion = case.source_fps.min(case.stream_fps) * case.seconds;
+        timeout(Duration::from_secs(14 + u64::from(case.seconds)), async {
             loop {
                 let pts = self.timestamps.recv().await.context("decoder stopped reporting timestamps")?;
                 self.pipe.read_exact(&mut self.pixels).await.context("decoder stopped producing pictures")?;
@@ -491,7 +609,7 @@ impl Viewer {
                         preroll_first.get_or_insert(pts);
                         preroll_last = Some(pts);
                     }
-                    if (phase_started && corrupt < ERROR_SAMPLES) || (!phase_started && preroll <= 3) {
+                    if (phase_started && (corrupt as usize) < ERROR_SAMPLES) || (!phase_started && preroll <= 3) {
                         println!("WGC_MOTION {label} invalid decoded_frame={} phase_frame={} pts={pts:.6} \
                             elapsed_ms={} previous_tick={previous} started={phase_started} reason={reason}",
                             self.decoded, frames + 1, now.duration_since(epoch).as_millis());
@@ -503,6 +621,7 @@ impl Viewer {
                 }
                 if frames == 0 {
                     let code = marker.as_ref().copied().unwrap_or_default();
+                    first_tick = code & COUNT_MASK;
                     println!("WGC_MOTION {label} boundary pre_frames={preroll} pre_other_phase={preroll_other_phase} \
                         pre_first_pts={preroll_first:?} pre_last_pts={preroll_last:?} decoded_frame={} first_pts={pts:.6} \
                         first_tick={} painted_us={:?} elapsed_ms={}",
@@ -542,7 +661,7 @@ impl Viewer {
                         previous = tick;
                         unique += 1;
                     }
-                    latency.push(now.duration_since(epoch).as_secs_f64() - f64::from(tick) / f64::from(FPS));
+                    latency.push(now.duration_since(epoch).as_secs_f64() - f64::from(tick) / f64::from(case.source_fps));
                     if let Some(painted_us) = paints.time(code) {
                         paint_age.push(now.duration_since(epoch).as_secs_f64() * 1000. - f64::from(painted_us) / 1000.);
                     } else {
@@ -552,11 +671,11 @@ impl Viewer {
                     corrupt += 1;
                 }
                 frames += 1;
-                if pts - start >= 4.0 {
+                if pts - start >= f64::from(case.seconds) {
                     max_repeat = max_repeat.max(pts - last_change);
                     break;
                 }
-                ensure!(frames < 240, "{label}: exceeded the bounded 480p30 sample");
+                ensure!(frames < expected_frames * 2, "{label}: exceeded the bounded video sample");
             }
             Ok::<_, anyhow::Error>(())
         }).await.with_context(|| format!("{label}: decoder timed out after {frames} frames ({unique} unique), \
@@ -565,6 +684,10 @@ impl Viewer {
 
         latency.sort_by(f64::total_cmp);
         paint_age.sort_by(f64::total_cmp);
+        let (actual_source_fps, source_peak_gap_us) = paints.report_source(label, recovered, first_tick, previous);
+        let motion_percent = f64::from(unique - 1) * 100.0 / f64::from((frames - 1).max(1));
+        println!("WGC_MOTION {label} cadence source_fps={} stream_fps={} seconds={} expected_frames={expected_frames} \
+            motion_percent={motion_percent:.1} expected_motion={expected_motion}", case.source_fps, case.stream_fps, case.seconds);
         println!(
             "WGC_MOTION {label} invalid_counts red_guard={} blue_guard={} data_level={} row_mismatch={} \
              parity={} wrong_phase={} skipped_painted_ticks={painted_missing} skipped_unpainted_ticks={} \
@@ -596,10 +719,80 @@ impl Viewer {
             "{label}: invalid chroma, orientation or source counter"
         );
         ensure!(
-            frames >= 110 && unique >= 40 && max_repeat < 0.5 && max_gap < 0.25,
+            frames >= min_frames && unique * 2 >= expected_motion
+                && max_repeat < 0.5 && max_gap < 0.25,
             "{label}: sustained video pacing or motion regression"
         );
+        ensure!(actual_source_fps >= f64::from(case.source_fps) * 0.8 && source_peak_gap_us < 250_000,
+            "{label}: synthetic source did not sustain requested cadence");
         Ok((previous, last_pts))
+    }
+}
+
+struct CpuPressure {
+    stop: Arc<AtomicBool>,
+    worker: Option<thread::JoinHandle<(Duration, Option<Duration>)>>,
+}
+
+impl CpuPressure {
+    fn start() -> Result<Option<Self>> {
+        match std::env::var("VRCAST_WGC_MOTION_PRESSURE").as_deref() {
+            Ok("1") => {}
+            Ok("0") | Err(std::env::VarError::NotPresent) => return Ok(None),
+            _ => anyhow::bail!("VRCAST_WGC_MOTION_PRESSURE must be 0 or 1"),
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let signal = stop.clone();
+        let worker = thread::Builder::new().name("wgc-motion-pressure".into()).spawn(move || {
+            let started = Instant::now();
+            let mut work = 1u64;
+            while !signal.load(Ordering::Relaxed) {
+                let cycle = Instant::now();
+                while cycle.elapsed() < Duration::from_millis(8) && !signal.load(Ordering::Relaxed) {
+                    work = std::hint::black_box(work.wrapping_mul(3).wrapping_add(1));
+                }
+                let deadline = cycle + Duration::from_millis(20);
+                while !signal.load(Ordering::Relaxed) {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    thread::park_timeout(remaining);
+                }
+            }
+            (started.elapsed(), Self::thread_cpu())
+        })?;
+        println!("WGC_MOTION pressure one_worker target_duty_percent=40");
+        Ok(Some(Self { stop, worker: Some(worker) }))
+    }
+
+    fn thread_cpu() -> Option<Duration> {
+        use windows_sys::Win32::{
+            Foundation::FILETIME,
+            System::Threading::{GetCurrentThread, GetThreadTimes},
+        };
+        let mut creation = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        // SAFETY: the four outputs are distinct and the pseudo-handle is for
+        // this pressure worker, which is still running.
+        let ok = unsafe { GetThreadTimes(GetCurrentThread(), &mut creation, &mut exit, &mut kernel, &mut user) };
+        let ticks = |time: FILETIME| (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
+        (ok != 0).then(|| Duration::from_nanos((ticks(kernel) + ticks(user)) * 100))
+    }
+}
+
+impl Drop for CpuPressure {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(worker) = self.worker.take() {
+            worker.thread().unpark();
+            if let Ok((wall, cpu)) = worker.join() {
+                let actual = cpu.map(|elapsed| 100.0 * elapsed.as_secs_f64() / wall.as_secs_f64());
+                println!("WGC_MOTION pressure wall_ms={} effective_core_percent={actual:?}", wall.as_millis());
+            }
+        }
     }
 }
 
@@ -631,12 +824,16 @@ async fn windows_hls_motion_recovery() -> Result<()> {
         Ok("gdi") => Renderer::Gdi,
         _ => anyhow::bail!("VRCAST_WGC_MOTION_SOURCE must be dxgi or gdi"),
     };
+    let case = MotionCase::from_env()?;
     println!("WGC_MOTION source renderer={}", renderer.name());
+    let _pressure = CpuPressure::start()?;
     let epoch = Instant::now();
     let recovered = Arc::new(AtomicBool::new(false));
     let paints = Arc::new(Paints {
-        completed_us: std::array::from_fn(|_| AtomicU32::new(0)),
+        timings: std::array::from_fn(|_| PaintTiming::default()),
         failed: AtomicU32::new(0),
+        overflow: AtomicBool::new(false),
+        waits: [SourceWait::default(), SourceWait::default()],
     });
     let pattern = win::Pattern::motion(Source {
         epoch,
@@ -644,10 +841,16 @@ async fn windows_hls_motion_recovery() -> Result<()> {
         last: None,
         paints: paints.clone(),
         renderer,
+        fps: case.source_fps,
     })?;
     let listener = output::fixture_http_listener()?;
     let port = listener.local_addr()?.port();
     let mut config = settings(port);
+    let bitrate = if case.stream_fps == 60 { 2200 } else { 1500 };
+    config["fps"] = json!(case.stream_fps);
+    config["mediaFps"] = json!(case.stream_fps);
+    config["videoBitrate"] = json!(bitrate);
+    config["autoQuality"] = json!(false);
     config["captureMode"] = json!("window");
     config["captureWindowHandle"] = json!(&pattern.hwnd);
     config["audioProcessId"] = json!(std::process::id());
@@ -676,15 +879,15 @@ async fn windows_hls_motion_recovery() -> Result<()> {
         })
         .await?;
         let mut viewer = Viewer::open(&tools, &url)?;
-        let first = viewer.phase(epoch, None, &paints).await?;
+        let first = viewer.phase(epoch, None, &paints, &case).await?;
         let active = engine.status();
         ensure!(active["localPlaybackUrl"] == url && active["activeKind"] == "screen");
         let profile = &active["performance"]["outputProfile"];
         ensure!(
             profile["quality"] == "480p"
-                && profile["fps"] == 30
+                && profile["fps"] == case.stream_fps
                 && profile["encoderMode"] == "cpu"
-                && profile["bitrateKbps"] == 1500,
+                && profile["bitrateKbps"] == bitrate,
             "unexpected WGC motion profile: {profile}"
         );
         let revision = active["playback"]["revision"]
@@ -700,7 +903,7 @@ async fn windows_hls_motion_recovery() -> Result<()> {
         ensure!(resumed["localPlaybackUrl"] == url && resumed["playback"]["revision"] != revision);
         ensure!(resumed["performance"]["outputProfile"] == active["performance"]["outputProfile"]);
         recovered.store(true, Ordering::Relaxed);
-        viewer.phase(epoch, Some(first), &paints).await?;
+        viewer.phase(epoch, Some(first), &paints, &case).await?;
         ensure!(engine.status()["localPlaybackUrl"] == url);
         viewer.child.kill().await?;
         // Let the recovered helper close its pipe and report its final
@@ -716,6 +919,7 @@ async fn windows_hls_motion_recovery() -> Result<()> {
     if let Some((hwnd, key)) = trace_window {
         unsafe { windows_sys::Win32::UI::WindowsAndMessaging::RemovePropW(hwnd, key) };
     }
+    ensure!(!paints.overflow.load(Ordering::Relaxed), "synthetic source marker counter exhausted before teardown");
     result?;
     shutdown?;
     Ok(())

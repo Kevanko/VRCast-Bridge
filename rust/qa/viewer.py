@@ -1,5 +1,6 @@
 """Rendered video and retry behavior on the disposable /watch origin."""
 import json
+from bisect import bisect_left
 import os
 from pathlib import Path
 import re
@@ -19,7 +20,7 @@ ORIGIN = sys.argv[1]
 IDLE = int(sys.argv[2])
 CLOCK = os.environ.get("VRCAST_WATCH_CLOCK")!="0"
 TITLES = int(os.environ.get("VRCAST_WATCH_TITLES","2"))
-assert TITLES in (2,10,30)
+assert TITLES in (2,10,30,302)
 assert re.fullmatch(r"http://127\.0\.0\.1:\d{1,5}", ORIGIN)
 REFERENCE = Path(__file__).resolve().parents[2] / "public" / "watch.html"
 
@@ -50,7 +51,7 @@ COLLECT = """async () => {
   c.width=72; c.height=40;
   const g=c.getContext('2d',{willReadFrequently:true});
   const m=window.sample={frames:[], sound:[], waits:0, errors:0, sizes:[], overflow:false, title:0};
-  const limit=%TITLES%*12+20;
+  const limit=Math.min(%TITLES%*12+20,75);
   // Keep the actual HTMLMediaElement in the pipeline. Inspect the decoded
   // PCM in blocks of 10 ms without copying it out of the browser. The
   // worklet leaves its outputs silent and never uses a microphone.
@@ -157,13 +158,26 @@ def player(browser, *, reference=False, fail_first=False):
     return page
 
 
-def metrics(page,label,play):
-    result=page.evaluate("""() => {
-      const q=document.querySelector('#v').getVideoPlaybackQuality();
-      return {...window.sample,dropped:q.droppedVideoFrames,total:q.totalVideoFrames};
-    }""")
-    frames=result.pop("frames")
-    sound=result.pop("sound")
+def drain(page, samples):
+    # Keep a rolling window in each browser. Transfer numeric markers
+    # in short batches so a long test never copies an hour of history
+    # in the renderer or hides an unbounded MediaSource back buffer.
+    result=json.loads(page.evaluate("""() => {
+      const v=document.querySelector('#v'), b=v.buffered, m=window.sample;
+      const q=v.getVideoPlaybackQuality();
+      const row=JSON.stringify({...m, dropped:q.droppedVideoFrames, total:q.totalVideoFrames,
+          history:b.length ? v.currentTime-b.start(0) : 0});
+      m.frames=[]; m.sound=[];
+      return row;
+    }"""))
+    samples[0].extend(result.pop("frames"))
+    samples[1].extend(result.pop("sound"))
+    return result
+
+
+def metrics(page,label,play,samples):
+    result=drain(page,samples)
+    frames,sound=samples
     old=[row for row in sound if row[1]<play]
     before=[row for row in frames if row[2]<play]
     frames=[row for row in frames if row[2]>=play]
@@ -174,9 +188,15 @@ def metrics(page,label,play):
     stalled=[ms for event,ms,*_ in trace["events"] if event=="waiting" and ms>first_play[1]]
     print(f"WATCH startup={label} first_play_ms={first_play[1]} ahead_ms={first_play[3]} "
           f"waits_after_start={stalled}")
-    groups=[[row for row in frames if row[0]==k] for k in range(TITLES)]
+    groups=[[] for _ in range(TITLES)]
+    for row in frames:
+        assert 0<=row[0]<TITLES, "unexpected change of source marker"
+        groups[row[0]].append(row)
     gaps=[right[2]-left[2] for left,right in zip(frames,frames[1:])]
-    print(f"WATCH client={label} before={len(before)} shown={[len(g) for g in groups]} peak_ms={max(gaps,default=0)} stats={result}")
+    shown=[len(g) for g in groups]
+    if TITLES>30:
+        shown=[shown[0],min(shown[1:-1]),max(shown[1:-1]),shown[-1]]
+    print(f"WATCH client={label} before={len(before)} shown={shown} peak_ms={max(gaps,default=0)} stats={result}")
     assert not result["overflow"], "unbounded active content during standby"
     if IDLE and label=="recovered":
         assert len(before)>100 and all(row[0]==0 for row in before)
@@ -199,16 +219,32 @@ def metrics(page,label,play):
         print(f"WATCH long={label} shown_s={(frames[-1][2]-frames[0][2])/1000:.1f} "
               f"delay_change_ms={drift:.1f} longest_silence_including_cuts_ms={audio_gap:.1f}")
         broken |= abs(drift)>=200 or audio_gap>=100 or any(len(group)<300 for group in groups[1:-1])
+    cursor=0
     for k,group in enumerate(groups):
-        body=[row for row in sound if group[0][2]+300<row[1]<group[-1][2]-300]
+        begin,end=group[0][2]+300,group[-1][2]-300
+        while cursor<len(sound) and sound[cursor][1]<=begin:
+            cursor+=1
+        left=cursor
+        while cursor<len(sound) and sound[cursor][1]<end:
+            cursor+=1
+        body=sound[left:cursor]
         missing=max([(b[0]-a[0])//48-10 for a,b in zip(body,body[1:])],default=0)
         hz=sum(row[3] for row in body)*100/max(1,len(body))
-        print(f"WATCH audio={label} title={k} blocks={len(body)} tone_hz={hz:.1f} max_silence_ms={missing}")
-        broken |= len(body)<=140 or abs(hz-(883 if k%2 else 617))>=35 or missing>=100
+        bad=len(body)<=140 or abs(hz-(883 if k%2 else 617))>=35 or missing>=100
+        if TITLES<=30 or k%30==0 or bad:
+            print(f"WATCH audio={label} title={k} blocks={len(body)} tone_hz={hz:.1f} max_silence_ms={missing}")
+        broken |= bad
     peaks=[row[1] for prev,row in zip(sound,sound[1:]) if prev[2]<.14<=row[2]]
     flashes=[at-(n%60-18)*1000/60 for _,n,at in frames if 18<=n%60<27]
-    offsets=[at-min(flashes,key=lambda x:abs(x-at)) for at in peaks
-             if flashes and flashes[0]-200<=at<=flashes[-1]+200]
+    flashes.sort()
+    offsets=[]
+    for at in peaks:
+        if flashes and flashes[0]-200<=at<=flashes[-1]+200:
+            i=bisect_left(flashes,at)
+            offsets.append(at-min(flashes[max(0,i-1):i+1],key=lambda x:abs(x-at)))
+    if offsets:
+        print(f"WATCH sync={label} peak_ms={max(map(abs,offsets)):.1f} "
+              f"median_ms={statistics.median(offsets):.1f} drift_ms={statistics.median(offsets[-30:])-statistics.median(offsets[:30]):.1f}")
     print(f"WATCH cues={label} count={len(offsets)} audio_minus_video_ms={[round(x) for x in offsets[:28]]}")
     broken |= len(offsets)<10+10*(TITLES-2) or max(map(abs,offsets),default=1000)>=200
     return {(clip,n):at for clip,n,at in frames},broken
@@ -294,18 +330,36 @@ def run():
             play=standby(first)
             first.wait_for_timeout(2100)
             late=player(browser)
-            end=time.monotonic()+26+12*(TITLES-2)
+            started=time.monotonic()
+            end=started+26+12*(TITLES-2)
+            next_batch=started+24
+            samples=[([],[]),([],[])]
             done=f"() => window.sample.frames.some(([clip,n])=>clip==={TITLES-1} && n>=330)"
             while time.monotonic()<end:
                 if all(page.evaluate(done) for page in [first,late]):
                     break
+                if time.monotonic()>=next_batch and time.monotonic()<end-12:
+                    summary=[drain(page,records) for page,records in zip([first,late],samples)]
+                    assert all(not row["overflow"] and row["history"]<36 for row in summary), summary
+                    elapsed=time.monotonic()-started
+                    if elapsed<32 or elapsed%120<24:
+                        print(f"WATCH active_s={elapsed:.0f} history_s={[round(r['history'],1) for r in summary]} "
+                              f"titles={[r['title'] for r in summary]} pss_mib={browser_pss()}",flush=True)
+                    next_batch+=24
                 first.wait_for_timeout(200)
-            a,x=metrics(first,"recovered",play)
-            b,y=metrics(late,"late",play)
+            a,x=metrics(first,"recovered",play,samples[0])
+            b,y=metrics(late,"late",play,samples[1])
             delta=[abs(a[k]-b[k]) for k in a.keys() & b.keys()]
             assert len(delta)>100, "too few common displayed pictures"
             print(f"WATCH matched={len(delta)} display_delta_ms median={statistics.median(delta)} "
                   f"p99={sorted(delta)[int(.99*len(delta))]} max={max(delta)}")
+            if TITLES>2:
+                minute_delta={}
+                for key in a.keys() & b.keys():
+                    minute_delta.setdefault(key[0]//5,[]).append(a[key]-b[key])
+                medians=[statistics.median(minute_delta[key]) for key in sorted(minute_delta)]
+                print(f"WATCH signed_delta_per_minute_ms first={medians[0]} last={medians[-1]} "
+                      f"min={min(medians)} max={max(medians)} count={len(medians)}")
             assert not x and not y, "missing audio, discontinuity or displaced browser marker"
         finally:
             browser.close()

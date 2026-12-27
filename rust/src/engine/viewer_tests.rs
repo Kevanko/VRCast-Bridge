@@ -16,7 +16,7 @@ async fn browser_playout() -> Result<()> {
     let idle=std::env::var("VRCAST_WATCH_IDLE").unwrap_or_else(|_|"0".into()).parse::<u64>()?;
     ensure!(matches!(idle,0|12|600|1200|1860|3600));
     let titles=std::env::var("VRCAST_WATCH_TITLES").unwrap_or_else(|_|"2".into()).parse::<u64>()?;
-    ensure!(matches!(titles,2|10|30));
+    ensure!(matches!(titles,2|10|30|302));
     let mut sandbox=Sandbox::start(&tools,720,30).await?;
     let result=async {
         let direct=std::env::var("VRCAST_WATCH_PATH").as_deref()==Ok("direct");

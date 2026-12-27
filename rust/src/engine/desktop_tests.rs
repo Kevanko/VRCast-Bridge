@@ -196,7 +196,11 @@ mod win {
                                 ReleaseDC(hwnd,dc);
                             }
                         }
-                        thread::sleep(Duration::from_millis(if motion.is_some() { 8 } else { 32 }));
+                        if let Some(source) = &motion {
+                            source.wait();
+                        } else {
+                            thread::sleep(Duration::from_millis(32));
+                        }
                     }
                     DeleteObject(light);
                     DeleteObject(dark);
