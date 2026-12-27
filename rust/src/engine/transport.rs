@@ -263,6 +263,15 @@ impl Mux {
         self.video.map_or(sound, |v| (v + frame_ticks).max(sound - TICKS / 10))
     }
 
+    pub fn next_source(&self, clock:i64, frame_ticks:i64, continuous_queue:bool) -> i64 {
+        let next=self.next(frame_ticks);
+        // A late but still flowing file is different from an outage. A
+        // wall-clock jump between ready clips would puncture both tracks.
+        if clock-next>TICKS/2 && !(continuous_queue && self.video.is_some()) {
+            clock-frame_ticks
+        } else { next }
+    }
+
     /// Keep a paused AAC decoder fed while the first frozen IDR is being
     /// extracted. Never advance the sound enough to move the next picture.
     pub fn pause_silence(&self) -> Option<i64> {
@@ -344,6 +353,21 @@ impl AsRef<[u8]> for Frame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_late_queue_boundary_does_not_skip_the_next_picture_or_aac_unit() {
+        for period in [1500,3000] {
+            let end=12*TICKS;
+            let mux=Mux{video:Some(end-period),audio:Some(562*AUDIO_TICKS),..Mux::default()};
+            for delay_ms in [0,250,501,749,963,6411] {
+                let clock=end+delay_ms*TICKS/1000;
+                let next=mux.next_source(clock,period,true);
+                assert_eq!(next,end);
+                assert_eq!(mux.audio_slot(next),Some(563*AUDIO_TICKS));
+                assert_eq!(mux.next_source(clock,period,false),if delay_ms>500{clock-period}else{end});
+            }
+        }
+    }
 
     #[test]
     fn a_capture_cut_only_takes_one_new_unit_on_the_old_aac_grid() {

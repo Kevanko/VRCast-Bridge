@@ -319,13 +319,11 @@ impl Session {
         self.origin.map_or(0, |time| (time.elapsed().as_secs_f64() * TICKS as f64).round() as i64)
     }
 
-    fn target(&mut self, p: Profile) -> i64 {
+    fn target(&mut self, p: Profile, continuous_queue:bool) -> i64 {
         self.origin.get_or_insert_with(Instant::now);
         // Keep a single monotonic epoch through source and encoder changes.
         // Never add a per-handoff safety margin, which accumulates as delay.
-        let next = self.mux.next(p.frame_ticks());
-        let clock = self.clock();
-        if clock - next > TICKS / 2 { clock - p.frame_ticks() } else { next }
+        self.mux.next_source(self.clock(),p.frame_ticks(),continuous_queue)
     }
 
     fn fallback(&mut self) {
@@ -333,7 +331,7 @@ impl Session {
             return;
         }
         if self.playing.is_none() && let Some(cache) = self.standby.clone() {
-            self.still = Some(cache.start(self.target(cache.profile)));
+            self.still = Some(cache.start(self.target(cache.profile,false)));
         }
     }
 
@@ -813,7 +811,16 @@ impl Session {
                 } else {
                     // Finish the outgoing picture at its own cadence. The new
                     // period starts at the incoming IDR, including 60 -> 30.
-                    self.target(same_capture.unwrap_or(incoming.profile))
+                    let continuous=self.advanced && self.still.is_none() && incoming.source.duration().is_some()
+                        && self.last_emit.is_some_and(|t|t.elapsed()<Duration::from_millis(300));
+                    let next=self.target(same_capture.unwrap_or(incoming.profile),continuous);
+                    #[cfg(test)]
+                    if continuous && self.clock()-next>TICKS/10 {
+                        println!("ENCODER_JOIN lag_ms={} video_step={} audio_phase={}",
+                            (self.clock()-next)*1000/TICKS,next-self.mux.video.unwrap_or(next),
+                            next-self.mux.audio.unwrap_or(next));
+                    }
+                    next
                 };
                 #[cfg(test)]
                 if incoming.source.capture().is_some() && self.playing.is_some() {
@@ -918,7 +925,7 @@ impl Session {
         if let Message::Unit{frame:unit,due} = message {
             if self.quality.freeze.is_some() {
                 if !unit.key { return; }
-                let target = self.target(self.profile());
+                let target = self.target(self.profile(),false);
                 if let Some(source) = &mut self.playing { source.delta = target - unit.pts; }
                 self.still = None;
                 self.started = Some(Instant::now());
