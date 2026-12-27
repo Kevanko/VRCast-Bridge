@@ -323,6 +323,15 @@ fn run() -> Result<()> {
         Some(control)
     } else { None };
     let dxgi_device: IDXGIDevice = device.cast()?;
+    #[cfg(feature="motion-trace")]
+    if motion_trace.is_some() {
+        // Check the actual driver even on a virtual display. No device names.
+        use windows::Win32::Graphics::Dxgi::IDXGIAdapter1;
+        let adapter:IDXGIAdapter1=unsafe{dxgi_device.GetAdapter()?}.cast()?;
+        let desc=unsafe{adapter.GetDesc1()?};
+        eprintln!("capture_motion adapter warp_requested={software} flags={:#x} vendor={:#x} device={:#x} luid={}:{}",
+            desc.Flags,desc.VendorId,desc.DeviceId,desc.AdapterLuid.HighPart,desc.AdapterLuid.LowPart);
+    }
     let inspectable = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi_device)? };
     let winrt_device: IDirect3DDevice = inspectable.cast()?;
 

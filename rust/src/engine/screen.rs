@@ -339,6 +339,10 @@ async fn video(_tools: &Tools, settings: &Value, p: Profile, _stage: &str) -> Re
             let height = p.height.to_string();
             let mut helper = command(_tools.path("VRCast.WindowCapture"));
             helper.args(["--hwnd", &handle.to_string(), "--width", &width, "--height", &height, "--fps", &fps]);
+            #[cfg(test)]
+            if std::env::var("VRCAST_SYNTHETIC_WGC_WARP_CAPTURE").as_deref()==Ok("1") {
+                helper.arg("--warp");
+            }
             if let Some(pid) = id(settings,"audioProcessId") {
                 helper.arg("--owner-pid").arg(pid.to_string());
             }

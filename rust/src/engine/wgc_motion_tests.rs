@@ -267,7 +267,7 @@ mod dxgi {
         Win32::{
             Foundation::{HMODULE, HWND, S_OK},
             Graphics::{
-                Direct3D::{D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0},
+                Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0},
                 Direct3D11::{
                     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice,
                     D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
@@ -407,21 +407,26 @@ mod dxgi {
             let triple = std::env::var("VRCAST_WGC_SWAP").as_deref()==Ok("triple");
             let sequential = std::env::var("VRCAST_WGC_SWAP").as_deref()==Ok("sequential");
             let verify_pixels=std::env::var("VRCAST_WGC_SOURCE_PIXELS").as_deref()==Ok("1");
+            let primary=std::env::var("VRCAST_WGC_PRIMARY_SOURCE").as_deref()==Ok("1");
             ensure!(!blt || !waitable, "a waitable swap chain requires flip presentation");
             let (chain, frame_ready, context, verify) = unsafe {
                 let hwnd = HWND(WindowFromDC(dc));
                 ensure!(!hwnd.0.is_null(), "missing synthetic DXGI window");
                 D3D11CreateDevice(
-                    None, D3D_DRIVER_TYPE_WARP, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    None, if primary {D3D_DRIVER_TYPE_HARDWARE}else{D3D_DRIVER_TYPE_WARP},
+                    HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                     Some(&[D3D_FEATURE_LEVEL_11_0]), D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut context),
-                ).context("create D3D11 WARP device")?;
-                let device = device.context("missing WARP device")?;
-                let context = context.context("missing WARP immediate context")?;
+                ).context("create synthetic D3D11 device")?;
+                let device = device.context("missing synthetic D3D11 device")?;
+                let context = context.context("missing synthetic D3D11 immediate context")?;
                 let dxgi_device: IDXGIDevice = device.cast()?;
                 let adapter: IDXGIAdapter1 = dxgi_device.GetAdapter()?.cast()?;
                 let adapter_desc = adapter.GetDesc1()?;
-                ensure!(adapter_desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0,
+                ensure!(primary || adapter_desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0,
                     "DXGI source adapter is not software");
+                println!("WGC_ADAPTER primary_requested={primary} flags={:#x} vendor={:#x} device={:#x} luid={}:{}",
+                    adapter_desc.Flags,adapter_desc.VendorId,adapter_desc.DeviceId,
+                    adapter_desc.AdapterLuid.HighPart,adapter_desc.AdapterLuid.LowPart);
                 let factory: IDXGIFactory2 = adapter.GetParent()?;
                 let desc = DXGI_SWAP_CHAIN_DESC1 {
                     Width: width as u32,
@@ -463,7 +468,7 @@ mod dxgi {
                     Some(SourceReadback{staging:staging.context("DXGI source staging texture")?,checked:0})
                 }else{None};
                 let effect=if blt {"blt"} else if sequential {"flip_sequential"} else {"flip_discard"};
-                println!("WGC_MOTION DXGI WARP adapter_flags={:#x} effect={effect} buffers={} client={}x{} sync_interval=1 waitable={waitable} readback={verify_pixels}",
+                println!("WGC_MOTION DXGI adapter_flags={:#x} effect={effect} buffers={} client={}x{} sync_interval=1 waitable={waitable} readback={verify_pixels}",
                     adapter_desc.Flags, actual.BufferCount, actual.Width, actual.Height);
                 (chain, frame_ready, context, verify)
             };
