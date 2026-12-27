@@ -300,6 +300,7 @@ impl Bridge{
             self.cancel_collection_edit();
         }else if key=="escape"{
             if self.ui.panel.popup_anchor().is_some(){self.ui.keyboard=true;}
+            if self.ui.focus=="portInput"{self.commit_field(cx);}
             if self.ui.panel!=Panel::None{self.dismiss();}else{self.ui.focus.clear();}
         }else if self.ui.panel==Panel::Select && matches!(key,"up"|"down"|"left"|"right"|"home"|"end"|"pageup"|"pagedown"){
             self.focus_option(key);
@@ -497,6 +498,9 @@ impl Bridge{
             let server_add=matches!(path,"/api/servers"|"/api/servers/attach") && method=="POST";
             if server_add && self.ui.data["serverAdding"]==true{return;}
             let revision=body["_revision"].as_u64();
+            let port=if path=="/api/config" && revision.is_none(){
+                body["port"].as_u64().and_then(|n|u16::try_from(n).ok())
+            }else{None};
             if desktop.commands.try_send((method.into(),path.into(),body)).is_err(){
                 if path=="/api/config" && let Some(rev)=revision{self.ui.acknowledge(rev);}
                 if path=="/api/link/check"{self.checks.reset();}
@@ -506,6 +510,8 @@ impl Bridge{
                 if path=="/native/tracks"{self.ui.data["trackSaving"]=false.into();}
                 if matches!(path,"/api/queue/inspect"|"/api/queue"){self.ui.data["adding"]=false.into();}
                 self.ui.notice("Пожалуйста, дождитесь завершения предыдущей команды.",true);
+            }else if let Some(port)=port{
+                self.ui.port_change=Some(port);
             }else if collection{
                 self.ui.data["collBusy"]=true.into();
             }else if server_add{
@@ -534,16 +540,25 @@ impl Bridge{
         self.post("/api/config",patch);
     }
     fn commit_field(&mut self,cx:&mut Context<Self>){
+        if self.ui.focus=="portInput"{
+            if let Some(edit)=self.inputs.remove("portInput"){
+                match self.ui.port_patch(&edit.value){
+                    Ok(Some(patch))=>self.post("/api/config",patch),
+                    Ok(None)=>{},
+                    Err(error)=>self.ui.notice(error,true),
+                }
+            }
+            return;
+        }
         if let Some(patch)=self.pending_field(){self.configure(patch,cx);}
     }
     pub fn pending_field(&self)->Option<Value>{
         let id=self.ui.focus.as_str();
         let text=self.inputs.get(id)?.value.trim();
         match id{
-            "regionX"|"regionY"|"regionWidth"|"regionHeight"|"portInput"=>{
+            "regionX"|"regionY"|"regionWidth"|"regionHeight"=>{
                 let value=text.parse::<i64>().ok()?;
-                let key=if id=="portInput"{"port"}else{id};
-                (self.ui.config()[key]!=value).then(||json!({(key):value}))
+                (self.ui.config()[id]!=value).then(||json!({(id):value}))
             },
             "whiteIp" if self.ui.config()["whiteIp"]!=text=>Some(json!({"whiteIp":text})),
             _=>None,

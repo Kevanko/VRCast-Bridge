@@ -559,6 +559,49 @@ def playback_menus(app):
         closed(initial)
 
 
+def port_settings(app, original):
+    def enter_port(port):
+        app.click('portInput')
+        app.wait('port field focused', lambda f,s: f['focus']=='portInput', 5)
+        app.key('ctrl+a')
+        for digit in str(port):
+            app.key(digit)
+
+    def saved(port, close_to_tray):
+        cfg = json.loads((PROFILE / 'config.json').read_text(encoding='utf-8-sig'))
+        return cfg['port']==port and cfg['closeToTray'] is close_to_tray
+
+    def origin_responds(port):
+        with build_opener(ProxyHandler({})).open(f'http://127.0.0.1:{port}/stream/ping', timeout=3) as response:
+            return response.read()==b'vrcast'
+
+    requested = free_port()
+    app.wait('no previous error before port edit', lambda f,s: not s['error'], 8)
+    with socket.socket() as blocker:
+        if WINDOWS:
+            blocker.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        blocker.bind(('127.0.0.1', requested))
+        blocker.listen(1)
+        enter_port(requested)
+        # Mouse-down commits the draft on blur. Mouse-up saves another
+        # setting before the normal config debounce could flush the port.
+        app.click('closeActiontray')
+        app.wait('refused port preserves original listener and adjacent edit',
+                 lambda f,s: s['error'] and s['closeToTray'] and not s['pending'] and saved(original, True), 6)
+        assert origin_responds(original)
+
+    enter_port(requested)
+    app.key('Return')
+    app.wait('valid port binds and persists after retry',
+             lambda f,s: not s['pending'] and saved(requested, True), 6)
+    assert origin_responds(requested)
+    enter_port(original)
+    app.click('closeActionexit')
+    app.wait('original port and close behavior restored',
+             lambda f,s: not s['closeToTray'] and not s['pending'] and saved(original, False), 6)
+    assert origin_responds(original)
+
+
 def windows_cache_drive():
     # A disposable drive letter backed by a directory inside the job, not a
     # physical volume. Never proceed on a workstation or a self-hosted runner.
@@ -717,6 +760,7 @@ def run():
         app.click('closeLogs')
         app.wait('restore advanced settings', lambda f,s: f['panel'] == 'Settings'
                  and f['section'] == 'setApp' and 'showLogs' in f['rects'])
+        port_settings(app, port)
         app.escape()
         app.wait('settings dismissed', lambda f, s: f['panel'] == 'None')
         app.click('playerSettings')

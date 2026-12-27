@@ -122,6 +122,7 @@ pub struct Ui {
     pub hover_since:Option<Instant>,
     pub notification:Option<(String,bool,Instant)>,
     pub pending_config:Value,
+    pub port_change:Option<u16>,
     pub config_revision:u64,
     pub config_at:Option<Instant>,
     pub sources:Value,
@@ -146,6 +147,20 @@ impl Ui {
             ((self.running() && self.status["activeKind"]=="queue") || (!self.running() && !self.local_preview.is_empty()))
     }
     pub fn config(&self)->&Value { &self.status["config"] }
+    pub fn port(&self)->u64 {
+        self.status["port"].as_u64().or_else(||self.config()["port"].as_u64()).unwrap_or(4717)
+    }
+    pub fn port_patch(&self,draft:&str)->Result<Option<Value>,&'static str>{
+        let port=draft.trim().parse::<u16>().ok().filter(|n|(1024..=65400).contains(n))
+            .ok_or("Порт — число от 1024 до 65400")?;
+        Ok((u64::from(port)!=self.port()).then(||json!({"port":port})))
+    }
+    pub fn finish_port_change(&mut self,accepted:bool){
+        if let Some(port)=self.port_change.take() && accepted{
+            self.status["port"]=port.into();
+            self.status["config"]["port"]=port.into();
+        }
+    }
     pub fn quality(&self)->Quality{Quality::read(self.config())}
     pub fn playback_speed(&self)->f64{
         self.status["playback"]["speed"].as_f64().or_else(||self.config()["playbackSpeed"].as_f64()).unwrap_or(1.)
@@ -247,10 +262,10 @@ impl Ui {
         self.panel=panel;
         self.panel_since=Some(Instant::now());
         self.closing=false;
-        self.focus=self.playback_choice();
         self.pressed.clear();
         self.hover.clear();
         if self.section.is_empty(){self.section="setNet".into();}
+        self.focus=if panel==Panel::Settings{self.section.clone()}else{self.playback_choice()};
     }
     pub fn finish_close(&mut self){
         if let Some((parent,focus,keyboard))=self.parent.take(){
@@ -289,6 +304,43 @@ impl Ui {
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn port_edit_is_independent_of_pending_settings_and_only_commits_on_success(){
+        let mut ui=Ui::default();
+        ui.on_status(json!({"port":4717,"config":{"port":4717,"mediaVolume":1.0}}));
+        ui.choose(json!({"mediaVolume":1.5}));
+        for draft in ["","1023","65401","4717.5","other"]{
+            assert!(ui.port_patch(draft).is_err());
+        }
+        assert_eq!(ui.port_patch("4717"),Ok(None));
+        for port in [1024,65400]{
+            assert_eq!(ui.port_patch(&port.to_string()),Ok(Some(json!({"port":port}))));
+        }
+        assert_eq!(ui.port_patch(" 4800 "),Ok(Some(json!({"port":4800}))));
+        ui.port_change=Some(4800);
+        assert_eq!(ui.port(),4717);
+        ui.finish_port_change(false);
+        assert_eq!(ui.port_change,None);
+        assert_eq!(ui.port(),4717);
+        assert_eq!(ui.config()["port"],4717);
+        assert_eq!(ui.pending_config,json!({"mediaVolume":1.5}));
+        ui.port_change=Some(4800);
+        ui.finish_port_change(true);
+        assert_eq!(ui.port_change,None);
+        assert_eq!(ui.port(),4800);
+        assert_eq!(ui.config()["port"],4800);
+        assert_eq!(ui.pending_config,json!({"mediaVolume":1.5}));
+    }
+    #[test]
+    fn opening_settings_focuses_the_current_section(){
+        let mut ui=Ui::initial();
+        ui.open(Panel::Settings);
+        assert_eq!(ui.focus,"setNet");
+        ui.finish_close();
+        ui.section="setDisk".into();
+        ui.open(Panel::Settings);
+        assert_eq!(ui.focus,"setDisk");
+    }
     #[test]
     fn playback_popup_follows_the_live_selection_and_never_outlives_the_queue(){
         let mut ui=Ui::initial();

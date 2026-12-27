@@ -159,7 +159,8 @@ impl Bridge{
             "elapsed":s["progress"]["elapsed"],"height":self.ui.quality().height,
             "kbps":self.ui.quality().kbps,"fps":self.ui.quality().fps,"profile":s["performance"]["outputProfile"],
             "current":self.ui.queue().iter().position(|q|q["id"]==s["currentId"]),
-            "active":w.is_window_active(),"visible":w.is_visible(),"pending":!self.ui.pending_config.is_null(),
+            "active":w.is_window_active(),"visible":w.is_visible(),
+            "pending":!self.ui.pending_config.is_null() || self.ui.port_change.is_some(),
             "error":self.ui.notification.as_ref().is_some_and(|n|n.1),"startup":s["appVersion"].is_string()});
         info["subtitleBadges"]=json!(self.track_labels.len());
         info["queueOrder"]=json!(self.ui.queue().iter().take(32).map(|row|&row["id"]).collect::<Vec<_>>());

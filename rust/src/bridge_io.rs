@@ -229,7 +229,12 @@ impl Bridge{
         #[cfg(feature="qa")]
         if let Some(probe)=self.probe.as_mut(){probe.updates+=1;}
         let running=self.ui.running();
+        let port=self.ui.port();
         self.ui.on_snapshot(update.state,update.queue);
+        if port!=self.ui.port() && (self.ui.focus!="portInput"
+            || self.inputs.get("portInput").is_some_and(|edit|edit.value==port.to_string())){
+            self.inputs.remove("portInput");
+        }
         self.ui.local_preview=string(&self.ui.status["localPreview"]["id"],"").to_owned();
         if !self.ui.local_preview.is_empty() && self.ui.selected!=self.ui.local_preview
             && !self.ui.queue().iter().any(|q|q["id"]==self.ui.local_preview){
@@ -263,7 +268,7 @@ impl Bridge{
             self.ui.data["prompted"]=version.into();
             self.ui.open(Panel::Update);
         }
-        for (field,key) in [("portInput","port"),("regionX","regionX"),("regionY","regionY"),("regionWidth","regionWidth"),("regionHeight","regionHeight"),("whiteIp","whiteIp")]{
+        for (field,key) in [("regionX","regionX"),("regionY","regionY"),("regionWidth","regionWidth"),("regionHeight","regionHeight"),("whiteIp","whiteIp")]{
             if field!=self.ui.focus && let Some(edit)=self.inputs.get(field){
                 let value=&self.ui.status["config"][key];
                 if edit.value!=value.as_str().map(str::to_owned).unwrap_or_else(||value.to_string()){
@@ -306,7 +311,10 @@ impl Bridge{
         if path=="/api/pair/rename"{self.ui.data["phoneSaving"]=false.into();}
         if matches!(path,"/api/servers"|"/api/servers/attach"){self.ui.data["serverAdding"]=false.into();}
         if path.starts_with("/api/collections"){self.ui.data["collBusy"]=false.into();}
-        if path=="/api/config" && let Some(rev)=reply.revision{self.ui.acknowledge(rev);}
+        if path=="/api/config"{
+            if let Some(rev)=reply.revision{self.ui.acknowledge(rev);}
+            else{self.ui.finish_port_change(reply.result.is_ok());}
+        }
         let result=match reply.result{
             Ok(data)=>data,
             Err(error)=>{

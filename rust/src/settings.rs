@@ -255,9 +255,20 @@ impl Bridge{
                     y+=h+8.;
                     let row=f.advanced_setting(b,&mut y,111.,"Журнал","Поможет разобраться, если что-то пошло не так",false,36.);
                     f.button("showLogs",row.inset(0.,2.),"log","Открыть",Button::Normal,true,"");
-                    let port=ui.status["port"].as_u64().unwrap_or(4717);
-                    let row=f.advanced_setting(b,&mut y,260.,"Порт программы",&format!("Сейчас {port}. Менять нужно редко: от порта считаются и быстрые ссылки"),true,40.);
-                    self.inputs.entry("portInput".into()).or_insert_with(||Edit::from(port.to_string())).paint(f,"portInput",row,"4717",14.);
+                    let port=ui.port();
+                    let note=if let Some(chosen)=ui.port_change{
+                        format!("Сейчас {port}. Переключаюсь на {chosen}…")
+                    }else{
+                        format!("Сейчас {port}. Менять нужно редко: от порта считаются и быстрые ссылки")
+                    };
+                    let row=f.advanced_setting(b,&mut y,260.,"Порт программы",&note,true,40.);
+                    if let Some(chosen)=ui.port_change{
+                        f.hit("portInput",row,Role::Input,false,"");
+                        f.field_bg(row,10.,false,false);
+                        f.text(row.inset(13.,0.),&chosen.to_string(),14.,400.,p.muted);
+                    }else{
+                        self.inputs.entry("portInput".into()).or_insert_with(||Edit::from(port.to_string())).paint(f,"portInput",row,"4717",14.);
+                    }
                 }
             },
             "setDisk"=>{
