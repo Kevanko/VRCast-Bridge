@@ -574,6 +574,10 @@ impl Session {
             self.arrival(message);
             return false;
         }
+        #[cfg(test)]
+        println!("ENCODER_CUT fps={} height={} effort_light={} attempt={} waited_ms={} missed_ms={}",
+            pending.profile.fps,pending.profile.height,pending.profile.light,plan.attempt,
+            pending.opened.elapsed().as_millis(),(time-plan.target)/90);
         if time==plan.target {
             self.arrival(message);
             return true;

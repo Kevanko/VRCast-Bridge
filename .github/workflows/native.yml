@@ -111,6 +111,7 @@ jobs:
           VRCAST_WATCH_PROBE_DROP: ${{ contains(github.event.head_commit.message, '(watch-probe)') && '1' || '0' }}
           VRCAST_WATCH_PLAIN: ${{ contains(github.event.head_commit.message, '(watch-plain)') && '1' || '0' }}
           VRCAST_WATCH_SWITCH: ${{ contains(github.event.head_commit.message, '(watch-switch)') && '1' || '0' }}
+          WATCH_CHUNKS: ${{ contains(github.event.head_commit.message, '(watch-chunks)') && '1' || '0' }}
           VRCAST_WATCH_TIGHT: ${{ contains(github.event.head_commit.message, '(watch-loaded)') && '3' || contains(github.event.head_commit.message, '(watch-busy)') && '2' || contains(github.event.head_commit.message, '(watch-tight)') && '1' || '0' }}
           VRCAST_WATCH_TITLES: ${{ contains(github.event.head_commit.message, '(watch-hour)') && contains(github.event.head_commit.message, '(short)') && '302' || contains(github.event.head_commit.message, '(watch-long)') && (contains(github.event.head_commit.message, '(extended)') && '30' || '10') || '2' }}
         run: |
@@ -118,7 +119,14 @@ jobs:
           observe() {
             cargo test --locked --lib engine::tests::soak::resume::viewer::browser_playout -- --ignored --exact --nocapture
           }
-          if [[ "$WATCH_JOIN" == 1 && "$VRCAST_WATCH_IDLE" == 12 ]]; then
+          if [[ "$WATCH_CHUNKS" == 1 && "$VRCAST_WATCH_IDLE" == 12 ]]; then
+            result=0
+            for enabled in 0 1 1 0; do
+              echo "WATCH chunks=$enabled"
+              VRCAST_WATCH_CHUNKS="$enabled" observe || result=1
+            done
+            exit "$result"
+          elif [[ "$WATCH_JOIN" == 1 && "$VRCAST_WATCH_IDLE" == 12 ]]; then
             result=0
             for delay in 2100 2320 2540 2760 2980 2100; do
               VRCAST_WATCH_JOIN_MS="$delay" observe || result=1

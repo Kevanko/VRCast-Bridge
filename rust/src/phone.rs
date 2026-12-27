@@ -187,7 +187,16 @@ const CSS: &str = "text/css; charset=utf-8";
 
 pub fn viewer_routes() -> Router {
     Router::new()
-        .route("/watch", get(|| async { asset(HTML, include_bytes!(concat!(env!("OUT_DIR"),"/watch.html"))) }))
+        .route("/watch", get(|| async {
+            #[cfg(all(test,target_os="linux"))]
+            if std::env::var("VRCAST_WATCH_CHUNKS").as_deref()==Ok("1") {
+                let page=include_str!(concat!(env!("OUT_DIR"),"/watch.html"));
+                assert_eq!(page.matches("lowLatencyMode: false").count(),1);
+                return ([(header::CONTENT_TYPE,HTML),(header::CACHE_CONTROL,"no-cache")],
+                    page.replace("lowLatencyMode: false","lowLatencyMode: false, progressive: true")).into_response();
+            }
+            asset(HTML, include_bytes!(concat!(env!("OUT_DIR"),"/watch.html")))
+        }))
         .route("/vendor/hls.min.js", get(|| async { asset(JS, include_bytes!("../../public/vendor/hls.min.js")) }))
 }
 
