@@ -5,7 +5,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: native-${{ (contains(github.event.head_commit.message, '(soak)') || contains(github.event.head_commit.message, '(resume)') || contains(github.event.head_commit.message, '(perf)') || contains(github.event.head_commit.message, '(first)') || contains(github.event.head_commit.message, '(linger)')) && github.sha || github.ref }}
+  group: native-${{ (contains(github.event.head_commit.message, '(soak)') || contains(github.event.head_commit.message, '(resume)') || contains(github.event.head_commit.message, '(perf)') || contains(github.event.head_commit.message, '(first)') || contains(github.event.head_commit.message, '(linger)') || contains(github.event.head_commit.message, '(watch-idle)')) && github.sha || github.ref }}
   cancel-in-progress: false
 env:
   CARGO_TERM_COLOR: never
@@ -53,7 +53,7 @@ jobs:
         if: runner.os == 'Windows' && contains(github.event.head_commit.message, '(capture)')
         run: cargo test --locked --release --manifest-path capture-helper/Cargo.toml tests::nv12_integer_path_matches_reference -- --exact --nocapture
   endurance:
-    if: contains(github.event.head_commit.message, '(soak)') || contains(github.event.head_commit.message, '(resume)')
+    if: contains(github.event.head_commit.message, '(soak)') || contains(github.event.head_commit.message, '(resume)') || contains(github.event.head_commit.message, '(watch-idle)')
     strategy:
       fail-fast: false
       matrix:
@@ -64,12 +64,12 @@ jobs:
             contains(github.event.head_commit.message, '(resume)') &&
             contains(github.event.head_commit.message, '(soak)') &&
               (contains(github.event.head_commit.message, '(short)') &&
-                '["rtsp","relay","idle-12"]' ||
-                '["rtsp","relay","idle-600-480","idle-1200-480","idle-1860-720","idle-3600-720","idle-1860-1080","idle-3600-1080"]') ||
+                '["rtsp","relay","idle-12","watch"]' ||
+                '["rtsp","relay","idle-600-480","idle-1200-480","idle-1860-720","idle-3600-720","idle-1860-1080","idle-3600-1080","watch"]') ||
             contains(github.event.head_commit.message, '(resume)') &&
               (contains(github.event.head_commit.message, '(short)') &&
                 '["idle-12"]' || '["idle-600","idle-1200","idle-1860","idle-3600"]') ||
-            '["rtsp","relay"]') }}
+            contains(github.event.head_commit.message, '(soak)') && '["rtsp","relay"]' || '["watch"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -94,6 +94,14 @@ jobs:
             rust/target/debug
           key: gpui-${{ runner.os }}-v1-${{ hashFiles('rust/Cargo.toml', 'rust/Cargo.lock') }}
           restore-keys: gpui-${{ runner.os }}-v1-
+      - name: Monitor displayed frames and decoded browser audio over a paced link
+        if: matrix.path == 'watch'
+        working-directory: rust
+        env:
+          VRCAST_WATCH_IDLE: ${{ contains(github.event.head_commit.message, '(short)') && '12' || contains(github.event.head_commit.message, '(extended)') && '3600' || '1860' }}
+        run: |
+          python -m pip install -q playwright
+          cargo test --locked --lib engine::tests::soak::resume::viewer::browser_playout -- --ignored --exact --nocapture
       - name: Stable link and decoded A/V across idle, resume and next item
         if: startsWith(matrix.path, 'idle-')
         working-directory: rust

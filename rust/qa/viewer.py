@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 import re
+import select
 import shutil
 import statistics
 import sys
@@ -14,16 +15,35 @@ if not (__debug__ and sys.platform == "linux" and os.environ.get("GITHUB_ACTIONS
         and os.environ.get("VRCAST_OFFLINE") == "1"):
     raise SystemExit("Only enabled for the isolated Linux job")
 ORIGIN = sys.argv[1]
+IDLE = int(sys.argv[2])
 assert re.fullmatch(r"http://127\.0\.0\.1:\d{1,5}", ORIGIN)
 REFERENCE = Path(__file__).resolve().parents[2] / "public" / "watch.html"
 
 # Observe actual video frames submitted to the compositor. Read just 72x40
 # pixels with two color guards and the ten-bit counter shared by FFmpeg tests.
-COLLECT = """() => {
+COLLECT = """async () => {
   const v = document.querySelector('#v'), c = document.createElement('canvas');
   c.width=72; c.height=40;
   const g=c.getContext('2d',{willReadFrequently:true});
-  const m=window.sample={frames:[], waits:0, errors:0, sizes:[]};
+  const m=window.sample={frames:[], sound:[], waits:0, errors:0, sizes:[], overflow:false};
+  // Keep the actual HTMLMediaElement in the pipeline. Inspect the decoded
+  // PCM in blocks of 10 ms without copying it out of the browser. The
+  // worklet leaves its outputs silent and never uses a microphone.
+  const ctx=new AudioContext({sampleRate:48000});
+  const url=URL.createObjectURL(new Blob([%WORKLET%],{type:"text/javascript"}));
+  await ctx.audioWorklet.addModule(url);
+  URL.revokeObjectURL(url);
+  const meter=new AudioWorkletNode(ctx,"meter");
+  ctx.createMediaElementSource(v).connect(meter).connect(ctx.destination);
+  meter.port.onmessage=({data:[sample,power,crossings]})=>{
+    const ts=ctx.getOutputTimestamp();
+    const base=ts.contextTime>0 ? ts.performanceTime-ts.contextTime*1000 : performance.now()-ctx.currentTime*1000;
+    if(m.sound.length<6400) m.sound.push([sample,Math.round(performance.timeOrigin+base+sample/48),power,crossings]);
+    else m.overflow=true;
+  };
+  await ctx.resume();
+  window.meter={ctx,meter};
+  v.muted=false;
   v.addEventListener('waiting',()=>m.waits++);
   v.addEventListener('error',()=>m.errors++);
   function frame(now,f) {
@@ -39,10 +59,32 @@ COLLECT = """() => {
     let n=0;
     for(let i=0;i<10;i++) if(p[(2*i+5)*4+1]>128) n|=(1<<i);
     if(!m.sizes.includes(v.videoHeight)) m.sizes.push(v.videoHeight);
-    m.frames.push([Number(second),n,Math.round(performance.timeOrigin+f.expectedDisplayTime)]);
+    if(m.frames.length<2400) m.frames.push([Number(second),n,Math.round(performance.timeOrigin+f.expectedDisplayTime)]);
+    else m.overflow=true;
   }
   v.requestVideoFrameCallback(frame);
 }"""
+WORKLET = """
+class Meter extends AudioWorkletProcessor {
+  constructor(){super(); this.last=0; this.sum=0; this.n=0; this.cross=0;}
+  process(inputs){
+    const x=inputs[0][0];
+    if(!x) return true;
+    for(let i=0;i<x.length;i++){
+      if(x[i]>0 && this.last<=0) this.cross++;
+      this.last=x[i];
+      this.sum+=x[i]*x[i];
+      if(++this.n===480){
+        const rms=Math.sqrt(this.sum/480);
+        if(rms>0.012) this.port.postMessage([currentFrame+i-479,rms,this.cross]);
+        this.sum=0; this.n=0; this.cross=0;
+      }
+    }
+    return true;
+  }
+}
+registerProcessor("meter",Meter);
+"""
 PLAYING = """() => {
     const v=document.querySelector('#v');
     return !v.paused && v.readyState>=2 && v.currentTime>0.1;
@@ -83,24 +125,51 @@ def player(browser, *, reference=False, fail_first=False):
         page.locator("#retry").click()
     page.wait_for_function(PLAYING,timeout=12000)
     print(f"WATCH playing=true release={reference} failed_manifest={fail_first} manifests={len(manifests)}")
-    page.evaluate(COLLECT)
+    if not reference:
+        import json
+        page.evaluate(COLLECT.replace("%WORKLET%",json.dumps(WORKLET)))
     return page
 
 
-def metrics(page,label):
+def metrics(page,label,play):
     result=page.evaluate("""() => {
       const q=document.querySelector('#v').getVideoPlaybackQuality();
       return {...window.sample,dropped:q.droppedVideoFrames,total:q.totalVideoFrames};
     }""")
     frames=result.pop("frames")
+    sound=result.pop("sound")
+    before=[row for row in frames if row[2]<play]
+    frames=[row for row in frames if row[2]>=play]
+    sound=[row for row in sound if row[1]>=play]
     groups=[[row for row in frames if row[0]==k] for k in (0,1)]
     gaps=[right[2]-left[2] for left,right in zip(frames,frames[1:])]
-    print(f"WATCH client={label} shown={[len(g) for g in groups]} peak_ms={max(gaps,default=0)} stats={result}")
+    print(f"WATCH client={label} before={len(before)} shown={[len(g) for g in groups]} peak_ms={max(gaps,default=0)} stats={result}")
+    assert not result["overflow"], "unbounded active content during standby"
+    if IDLE and label=="recovered":
+        assert len(before)>100 and all(row[0]==0 for row in before)
+        assert abs(frames[0][2]-before[-1][2]-IDLE*1000)<2300, "wrong visible standby duration"
     assert all(len(group)>65 for group in groups) and result["errors"]==0
     assert {720,480}.issubset(result["sizes"])
     assert all(a[0]<=b[0] for a,b in zip(frames,frames[1:]))
     for group in groups:
         assert all(a[1]<=b[1]<720 for a,b in zip(group,group[1:])), "unexpected picture replay"
+    lag=[at-play-(clip*12000+n*1000/60) for clip,n,at in frames]
+    print(f"WATCH playout={label} source_to_display_ms min={min(lag):.0f} median={statistics.median(lag):.0f} "
+          f"max={max(lag):.0f} first_s={statistics.median(lag[:30]):.0f} last_s={statistics.median(lag[-30:]):.0f}")
+    # Validate that the tone, not merely the audio clock, survived. Check
+    # the center of each title away from AAC priming at entry and cut.
+    for k,group in enumerate(groups):
+        body=[row for row in sound if group[0][2]+300<row[1]<group[-1][2]-300]
+        missing=max([(b[0]-a[0])//48-10 for a,b in zip(body,body[1:])],default=0)
+        hz=sum(row[3] for row in body)*100/max(1,len(body))
+        print(f"WATCH audio={label} title={k} blocks={len(body)} tone_hz={hz:.1f} max_silence_ms={missing}")
+        assert len(body)>140 and abs(hz-(883 if k else 617))<35 and missing<100
+    peaks=[row[1] for prev,row in zip(sound,sound[1:]) if prev[2]<.14<=row[2]]
+    flashes=[at-(n%60-18)*1000/60 for _,n,at in frames if 18<=n%60<27]
+    offsets=[at-min(flashes,key=lambda x:abs(x-at)) for at in peaks
+             if flashes and flashes[0]-200<=at<=flashes[-1]+200]
+    print(f"WATCH cues={label} count={len(offsets)} audio_minus_video_ms={[round(x) for x in offsets[:28]]}")
+    assert len(offsets)>=10 and max(map(abs,offsets))<200, "missing or displaced browser audio marker"
     return {(clip,n):at for clip,n,at in frames}
 
 
@@ -110,12 +179,19 @@ def run():
     with sync_playwright() as pw:
         browser=pw.chromium.launch(headless=True,executable_path=chrome,args=[
             "--disable-backgrounding-occluded-windows","--disable-renderer-backgrounding",
-            "--disable-background-timer-throttling","--disable-background-networking"])
+            "--disable-background-timer-throttling","--disable-background-networking",
+            "--autoplay-policy=no-user-gesture-required"])
         try:
             original=player(browser,reference=True,fail_first=True)
             original.context.close()
             first=player(browser,fail_first=True)
             print("WATCH_READY",flush=True)
+            # Keep servicing intercepts throughout real-time standby.
+            deadline=time.monotonic()+IDLE+20
+            while not select.select([sys.stdin],[],[],0)[0]:
+                assert time.monotonic()<deadline, "no start signal"
+                first.wait_for_timeout(120)
+            play=int(sys.stdin.readline())
             first.wait_for_timeout(2100)
             late=player(browser)
             end=time.monotonic()+26
@@ -124,8 +200,8 @@ def run():
                 if all(page.evaluate(done) for page in [first,late]):
                     break
                 first.wait_for_timeout(200)
-            a=metrics(first,"recovered")
-            b=metrics(late,"late")
+            a=metrics(first,"recovered",play)
+            b=metrics(late,"late",play)
             delta=[abs(a[k]-b[k]) for k in a.keys() & b.keys()]
             assert len(delta)>100, "too few common displayed pictures"
             print(f"WATCH matched={len(delta)} display_delta_ms median={statistics.median(delta)} "

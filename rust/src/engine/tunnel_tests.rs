@@ -97,12 +97,16 @@ impl Edge {
     }
 
     pub(super) async fn new(origin:&str,kbps:u32,delay_ms:u64) -> Result<Self> {
+        Self::with_routes(origin,kbps,delay_ms,Router::new()).await
+    }
+
+    pub(super) async fn with_routes(origin:&str,kbps:u32,delay_ms:u64,extra:Router) -> Result<Self> {
         ensure!(origin.starts_with("http://127.0.0.1:") && kbps > 0);
         let requests=Arc::new([AtomicU64::new(0),AtomicU64::new(0)]);
         let shape = Shape { origin:origin.to_owned(),client:client()?,kbps,delay_ms,requests:requests.clone() };
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let base = format!("http://{}/stream",listener.local_addr()?);
-        let router = Router::new().route("/stream/{name}",get(forward)).with_state(shape);
+        let router = Router::new().route("/stream/{name}",get(forward)).with_state(shape).merge(extra);
         let task = tokio::spawn(async move {
             let _ = axum::serve(listener,router).await;
         });
