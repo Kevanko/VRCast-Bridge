@@ -860,9 +860,8 @@ impl Bridge{
                         self.ui.notice("Файл недоступен. Проверьте подключение диска.",true);
                         return;
                     }
-                    self.ui.selected=key.into();
                     if self.ui.running(){self.post("/api/playback",json!({"action":"jump","id":key}));}
-                    else{self.open_local();}
+                    else{self.ui.selected=key.into();self.open_local();}
                 }
                 "remove"=>self.request("DELETE",&format!("/api/queue/{key}"),json!({})),
                 "collection"=>{self.post(&format!("/api/collections/{key}/activate"),json!({}));}

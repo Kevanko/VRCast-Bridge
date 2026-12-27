@@ -851,6 +851,40 @@ impl Library {
         self.resolve_item(&snap, item).await
     }
 
+    /// Ordered navigation may skip a vanished file. A direct click remains
+    /// exact: failure to open a selected page must not play another title.
+    pub(crate) async fn resolve_available(&self, first: &str) -> Result<(String, Value)> {
+        let snap=self.snapshot();
+        let queue=&snap.queue;
+        let start=queue.iter().position(|row|row["id"]==first).context("Ролик удалён из очереди.")?;
+        let wrap=if snap.config["loopMode"]=="all" {start}else{0};
+        let deadline=tokio::time::Instant::now()+Duration::from_secs(30);
+        let mut offline=std::collections::HashSet::new();
+        for (index,item) in queue[start..].iter().chain(&queue[..wrap]).enumerate() {
+            if index%32==31 {tokio::task::yield_now().await;}
+            let Some(id)=item["id"].as_str() else {continue;};
+            let Some(source)=item["sourceUrl"].as_str() else {continue;};
+            if item["unavailable"]==true && item["missing"]!=true {continue;}
+            let local=item["local"]==true;
+            if local && !offline.is_empty() && offline.contains(&storage::retry_group(Path::new(source))) {continue;}
+            let result=tokio::time::timeout_at(deadline,self.resolve_item(&snap,item.clone()))
+                .await.context("Истекло время поиска доступного ролика.")?;
+            match result {
+                Ok(media)=>{
+                    let current=self.snapshot();
+                    ensure!(snap.active()==current.active() && current.item(id)?["sourceUrl"]==source,
+                        "Очередь уже изменилась.");
+                    return Ok((id.to_owned(),media));
+                }
+                Err(error) if local=>{
+                    if media::unreachable_disk(&error) {offline.insert(storage::retry_group(Path::new(source)));}
+                }
+                Err(error)=>return Err(error),
+            }
+        }
+        anyhow::bail!("В очереди нет доступных роликов.")
+    }
+
     // Keep an on-air source tied to the same permanent queue entry across
     // edits. Do not follow a reused id into a different page or collection.
     fn extracted_item(&self,id:&str,media:&Value)->Option<(Arc<Snapshot>,Value)> {

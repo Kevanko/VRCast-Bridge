@@ -231,6 +231,23 @@ impl Worker {
                 command=self.commands.recv(), if jobs_active=>{
                     let Ok(command)=command else{jobs_active=false;continue};
                     let path=&command.1;
+                    if path=="/api/playback" && matches!(command.2["action"].as_str(),Some("jump"|"next"|"previous")){
+                        // Reserve in receive order, before spawning. Only the
+                        // cancellable input lookup runs outside the writer.
+                        // Pause, recovery and Stop stay responsive even if a
+                        // remote extractor is waiting for its first response.
+                        let choice=service.choose_playback(&command.2);
+                        let (ctrl,replies)=(service.clone(),self.replies.clone());
+                        pending.spawn(async move{
+                            let result=match choice{
+                                Ok(lookup)=>lookup.await.map(|()|Value::Null),
+                                Err(error)=>Err(error),
+                            };
+                            let _=replies.send(Reply{path:command.1,revision:None,result}).await;
+                            ctrl.changed();
+                        });
+                        continue;
+                    }
                     // Independent, slow operations must never hold up Stop.
                     let free=matches!(path.as_str(),"/api/capture-sources"|"/api/windows"|"/api/capture-preview"
                         |"/api/queue/inspect"|"/api/queue"|"/api/queue/local"|"/api/link/check"|"/api/tunnels/test"

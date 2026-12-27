@@ -1944,6 +1944,10 @@ async fn automatic_next_skips_missing_and_broken_files_in_all_repeat_modes() {
     let lib = open(&dir);
     lib.set_broadcast_active(true);
     lib.configure(json!({"loopMode":"once"})).await.unwrap();
+    assert!(lib.resolve("missing").await.is_err());
+    assert_eq!(lib.resolve_available("missing").await.unwrap().0,"good");
+    assert_eq!(lib.resolve_available("broken").await.unwrap().0,"good");
+    assert!(lib.resolve_available("removed").await.is_err());
     let (id, media) = lib.resolve_next("id-1").await.unwrap().unwrap();
     assert_eq!(id, "good");
     assert_eq!(media["combinedUrl"], json!(movie));

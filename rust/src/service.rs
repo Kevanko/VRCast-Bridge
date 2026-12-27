@@ -38,6 +38,7 @@ struct Inner{
     transport:Mutex<()>,
     updating:AtomicBool,
     generation:AtomicU64,
+    selection:StdMutex<CancellationToken>,
     prefetch:StdMutex<Option<CancellationToken>>,
     playlist:StdMutex<Option<Playlist>>,
     logs:Journal,
@@ -51,6 +52,11 @@ struct Playlist{
     generation:u64,
     current:String,
     prepared:Option<String>,
+}
+
+struct Selection{
+    generation:u64,
+    cancelled:CancellationToken,
 }
 
 impl Playlist{
@@ -150,7 +156,8 @@ fn next_id(queue:&[Value],current:&str,mode:&str,direction:i8,automatic:bool)->O
     let Some(i)=queue.iter().position(|row|row["id"]==current) else {
         // A collection change leaves the active media playing. The next
         // choice belongs to the new collection, including in repeat mode.
-        return queue.first()?["id"].as_str().map(str::to_owned);
+        let entry=if !automatic && direction<0 && mode=="all"{queue.last()?}else{queue.first()?};
+        return entry["id"].as_str().map(str::to_owned);
     };
     if automatic && mode=="one"{return Some(current.into());}
     let n=queue.len() as isize;
@@ -205,6 +212,7 @@ impl Service{
             events:broadcast::channel(16).0,shutdown:CancellationToken::new(),
             settings:Mutex::new(Settings{saved,engine:settings,measurement_error:None}),
             transport:Mutex::new(()),updating:AtomicBool::new(false),generation:AtomicU64::new(0),
+            selection:StdMutex::new(CancellationToken::new()),
             prefetch:StdMutex::new(None),playlist:StdMutex::new(None),logs,
             downloading:StdMutex::new(json!({})),local_server:Mutex::new(None),
             phone,configuration:Mutex::new(()),
@@ -660,10 +668,26 @@ impl Service{
         self.changed();
         Ok(())
     }
-    async fn start_item(&self,id:&str,generation:u64,position:f64)->Result<()>{
+    async fn start_item(&self,id:&str,selection:Selection,position:f64,scan:bool)->Result<()>{
         self.may_start()?;
-        let media=self.library().resolve(id).await;
+        let Selection{generation,cancelled}=selection;
+        // Only the lookup may be cancelled. Once submitted to the media
+        // actor, a play command and its acknowledgement must finish together.
+        let resolved=tokio::select!{
+            biased;
+            _=cancelled.cancelled()=>return Ok(()),
+            result=async{
+                if scan {self.library().resolve_available(id).await}
+                else {self.library().resolve(id).await.map(|media|(id.to_owned(),media))}
+            }=>result
+        };
+        let (actual,media)=match resolved{
+            Ok((actual,media))=>(actual,Ok(media)),
+            Err(error)=>(id.to_owned(),Err(error)),
+        };
+        let id=actual.as_str();
         let _guard=self.0.transport.lock().await;
+        if cancelled.is_cancelled(){return Ok(());}
         self.may_start()?;
         ensure!(generation==self.0.generation.load(Ordering::Acquire),"Выбран другой источник.");
         let started=async{
@@ -693,15 +717,20 @@ impl Service{
     }
 
     fn interrupt(&self)->u64{
+        let selection=self.0.selection.lock().unwrap();
+        selection.cancel();
         let n=self.0.generation.fetch_add(1,Ordering::AcqRel)+1;
         self.0.playlist.lock().unwrap().take();
         self.cancel_preload();
         n
     }
 
-    fn begin_queue_selection(&self)->u64{
+    fn begin_queue_selection(&self)->Selection{
         // The resolver may wait on an origin. Keep the already prepared cut
         // eligible to advance until the replacement reaches the media actor.
+        let mut selection=self.0.selection.lock().unwrap();
+        selection.cancel();
+        *selection=self.0.shutdown.child_token();
         let mut preload=self.0.prefetch.lock().unwrap();
         let mut playlist=self.0.playlist.lock().unwrap();
         let state=self.engine().status();
@@ -716,14 +745,29 @@ impl Service{
             playlist.take();
         }
         if let Some(old)=preload.take(){old.cancel();}
-        generation
+        Selection{generation,cancelled:selection.clone()}
     }
-    async fn play(&self,id:&str,position:f64)->Result<()>{
+
+    /// Reserve the user's choice synchronously, in click order. Polling a
+    /// previously queued future after Stop must never create a new intent.
+    pub fn choose_playback(&self,body:&Value)->Result<impl std::future::Future<Output=Result<()>>+Send+'static+use<>>{
+        let action=string(&body["action"],"");
+        let (id,position,scan)=match action{
+            "jump"=>(body["id"].as_str().context("Выберите ролик.")?.to_owned(),body["position"].as_f64().unwrap_or(0.),false),
+            "previous"|"next"=>{
+                let state=self.engine().status();
+                let current=string(&state["currentId"],"");
+                let direction=if action=="previous"{-1}else{1};
+                (self.adjacent(current,direction,false).context("Очередь сейчас не играет.")?,0.,true)
+            }
+            _=>bail!("Недоступная команда воспроизведения."),
+        };
         self.may_start()?;
         ensure!(self.library().queue().iter().any(|entry|entry["id"]==id),"Трек больше не найден в очереди.");
         if self.engine().status()["activeKind"]!="queue"{self.require_link_ready()?;}
-        let generation=self.begin_queue_selection();
-        self.start_item(id,generation,position).await
+        let selection=self.begin_queue_selection();
+        let app=self.clone();
+        Ok(async move {app.start_item(&id,selection,position,scan).await})
     }
     async fn stop(&self)->Result<()>{
         self.interrupt();
@@ -755,12 +799,7 @@ impl Service{
             "pause" if !id.is_empty()=>e.pause().await?,
             "resume" if !id.is_empty()=>e.resume().await?,
             "seek" if !id.is_empty()=>e.seek(body["position"].as_f64().context("Укажите позицию.")?.max(0.)).await?,
-            "jump"=>self.play(body["id"].as_str().context("Выберите ролик.")?,body["position"].as_f64().unwrap_or(0.)).await?,
-            "previous"|"next"=>{
-                let direction=if body["action"]=="previous"{-1}else{1};
-                let next=self.adjacent(id,direction,false).context("Очередь сейчас не играет.")?;
-                self.play(&next,0.).await?;
-            }
+            "jump"|"previous"|"next"=>self.choose_playback(&body)?.await?,
             _=>bail!("Недоступная команда воспроизведения."),
         }
         Ok(())
@@ -816,9 +855,9 @@ impl Service{
                     let selected=if wanted.is_empty(){list.first().context("Очередь пуста.")?}
                         else{list.iter().find(|r|r["id"]==wanted).context("Трек больше не найден в очереди.")?};
                     let id=selected["id"].as_str().context("Выберите ролик.")?;
-                    let generation=self.begin_queue_selection();
+                    let selection=self.begin_queue_selection();
                     drop(guard);
-                    self.start_item(id,generation,0.).await?;
+                    self.start_item(id,selection,0.,wanted.is_empty()).await?;
                 }
                 None
             }
@@ -917,7 +956,15 @@ impl Service{
                 }else if removed{
                     let index=before.unwrap_or(0).min(queue.len()-1);
                     let next=string(&queue[index]["id"],"");
-                    if self.play(next,0.).await.is_err(){self.stop().await?;}
+                    let selection=self.begin_queue_selection();
+                    let generation=selection.generation;
+                    if self.start_item(next,selection,0.,true).await.is_err(){
+                        let _guard=self.0.transport.lock().await;
+                        if self.0.generation.load(Ordering::Acquire)==generation{
+                            self.interrupt();
+                            self.stop_transport().await?;
+                        }
+                    }
                 }
             }
         }
@@ -956,6 +1003,8 @@ mod tests{
         assert_eq!(next_id(&list,"a","one",1,true).as_deref(),Some("a"));
         assert_eq!(next_id(&list,"b","all",-1,false).as_deref(),Some("a"));
         assert_eq!(next_id(&list,"missing","all",1,false).as_deref(),Some("b"));
+        assert_eq!(next_id(&list,"missing","all",-1,false).as_deref(),Some("a"));
+        assert_eq!(next_id(&list,"missing","once",-1,false).as_deref(),Some("b"));
         assert_eq!(next_id(&list,"missing","one",1,true).as_deref(),Some("b"));
         assert_eq!(next_id(&[],"missing","once",1,true),None);
     }
@@ -1207,6 +1256,26 @@ mod tests{
         assert_eq!(service.port(),target);
         assert_eq!(port_of(&service.library().config()),target);
         service.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stale_manual_choices_are_cancelled_before_lookup_even_when_polled_after_stop()->Result<()>{
+        let dir=tempfile::tempdir()?;
+        let app=setup(dir.path()).await?;
+        let a=app.begin_queue_selection();
+        let b=app.begin_queue_selection();
+        assert!(a.cancelled.is_cancelled());
+        assert!(!b.cancelled.is_cancelled());
+        let pending=app.start_item("never-look-up",b,0.,true);
+        app.stop().await?;
+        let stopped=app.0.generation.load(Ordering::Acquire);
+        pending.await?;
+        app.start_item("also-stale",a,0.,false).await?;
+        assert_eq!(app.0.generation.load(Ordering::Acquire),stopped);
+        assert_ne!(app.summary()["running"],true);
+        assert!(app.0.playlist.lock().unwrap().is_none());
+        app.shutdown().await;
         Ok(())
     }
 

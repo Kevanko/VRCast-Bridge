@@ -399,7 +399,8 @@ def exercise(app,port):
         try:
             app.click('item:'+order[2],fraction=.44)
             app.wait('failed selection rolls back with a notice',lambda f,s:s['queueIssue']=='denied'
-                and s['error'] and s['current']==1 and s['running'] and not s['opening'])
+                and s['error'] and s['current']==1 and s['running'] and not s['opening']
+                and s['selectedIndex'] is None)
             assert observe(viewer,1)
             assert attempts(TOOLS/'one.resolve')==opened['one'] and Origin.auth_requests==1
         finally:
@@ -460,6 +461,43 @@ def delayed_controls(app,order):
     assert paused and selected and not restarted
 
 
+def missing_local_controls(port,order):
+    # Move only this fixture's disposable second file, between launches,
+    # so the first entry and the first remote one are separated by a hole.
+    absent=ROOT/'next.not-connected'
+    (ROOT/'next.mp4').rename(absent)
+    home=ROOT.parent/'missing-control'
+    home.mkdir(mode=0o700)
+    viewer=app=None
+    try:
+        app=ui.Live()
+        app.ready()
+        app.wait('missing entry kept',lambda f,s:s['queueOrder']==order and not s['running'])
+        app.click('goLive')
+        app.wait('start without stale selection',lambda f,s:s['running'] and s['current']==0 and (s['elapsed'] or 0)>.55)
+        viewer=subscribe(port,home)
+        assert observe(viewer,0,12,home)
+        app.click('nextTrack')
+        app.wait('Next skips missing local',lambda f,s:s['running'] and s['current']==2 and not s['opening'])
+        assert observe(viewer,2,12,home)
+        app.click('item:'+order[0],fraction=.44)
+        assert observe(viewer,0,12,home)
+        app.click('remove:'+order[0])
+        app.wait('removal skips missing local',lambda f,s:s['running'] and s['current']==1
+                 and s['queueOrder']==order[1:] and not s['opening'])
+        assert observe(viewer,2,12,home)
+        print('LINK_MISSING next=true delete_current=true same_decoder=true',flush=True)
+        app.click('stopLive')
+        app.wait('stop after removal',lambda f,s:not s['running'])
+    finally:
+        if viewer is not None:
+            viewer.terminate()
+            viewer.wait(timeout=6)
+        if app is not None:
+            app.stop()
+        absent.rename(ROOT/'next.mp4')
+
+
 def main():
     ui.check_environment()
     assert os.environ['VRCAST_QA_LINKS']=='1'
@@ -492,6 +530,7 @@ def main():
                 delayed_controls(app,order)
             finally:
                 app.stop()
+            missing_local_controls(app_port,order)
         finally:
             Origin.released.set()
             server.shutdown()

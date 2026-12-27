@@ -310,7 +310,11 @@ impl Bridge{
         }
         if path.starts_with("/api/start/"){
             self.ui.busy=false;
-            if reply.result.is_ok(){self.checks.accepted();self.check_progress(cx);}
+            if reply.result.is_ok(){
+                if path=="/api/start/queue"{self.ui.selected.clear();}
+                self.checks.accepted();
+                self.check_progress(cx);
+            }
             else{self.checks.reset();}
         }
         if path=="/native/tracks"{self.ui.data["trackSaving"]=false.into();}
