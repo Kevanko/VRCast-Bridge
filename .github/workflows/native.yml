@@ -5,7 +5,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: native-${{ (contains(github.event.head_commit.message, '(soak)') || contains(github.event.head_commit.message, '(perf)')) && github.sha || github.ref }}
+  group: native-${{ (contains(github.event.head_commit.message, '(soak)') || contains(github.event.head_commit.message, '(resume)') || contains(github.event.head_commit.message, '(perf)')) && github.sha || github.ref }}
   cancel-in-progress: false
 env:
   CARGO_TERM_COLOR: never
@@ -50,11 +50,11 @@ jobs:
         if: always() && runner.os == 'Windows'
         run: cargo test --locked --manifest-path capture-helper/Cargo.toml -- --include-ignored
   endurance:
-    if: contains(github.event.head_commit.message, '(soak)')
+    if: contains(github.event.head_commit.message, '(soak)') || contains(github.event.head_commit.message, '(resume)')
     strategy:
       fail-fast: false
       matrix:
-        path: [rtsp, relay]
+        path: ${{ fromJSON(contains(github.event.head_commit.message, '(resume)') && (contains(github.event.head_commit.message, '(short)') && '["idle-12"]' || '["idle-600","idle-1200","idle-1860","idle-3600"]') || '["rtsp","relay"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -79,6 +79,12 @@ jobs:
             rust/target/debug
           key: gpui-${{ runner.os }}-v1-${{ hashFiles('rust/Cargo.toml', 'rust/Cargo.lock') }}
           restore-keys: gpui-${{ runner.os }}-v1-
+      - name: Stable link and decoded A/V across idle, resume and next item
+        if: startsWith(matrix.path, 'idle-')
+        working-directory: rust
+        env:
+          IDLE_CASE: ${{ matrix.path }}
+        run: VRCAST_IDLE_SECONDS="${IDLE_CASE#idle-}" cargo test --locked --lib engine::tests::resume_pipeline -- --ignored --exact --nocapture
       - name: Stall recovery
         if: matrix.path == 'rtsp'
         working-directory: rust

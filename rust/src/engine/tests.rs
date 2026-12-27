@@ -24,6 +24,13 @@ async fn long_pipeline() -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "Real-time idle and decoded HLS/RTSP clients on disposable Linux guests"]
+async fn resume_pipeline() -> Result<()> {
+    soak::resume::run().await
+}
+
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "Loopback origin and MediaMTX on Linux CI only"]
 async fn stalled_pipeline() -> Result<()> {

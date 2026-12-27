@@ -25,6 +25,8 @@ use super::*;
 
 #[path = "tunnel_tests.rs"]
 pub(super) mod tunnel;
+#[path = "resume_tests.rs"]
+pub(super) mod resume;
 
 struct Pressure {
     end: Arc<AtomicBool>,
@@ -472,10 +474,15 @@ impl Observer {
     }
 
     async fn watch(base: String, seconds: u64) -> Result<Self> {
+        Self::watch_until(base, seconds, None).await
+    }
+
+    async fn watch_until(base: String, seconds: u64, stop: Option<Arc<AtomicBool>>) -> Result<Self> {
         let mut observed = Self::default();
         let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(3)).build()?;
         let start = Instant::now();
-        while start.elapsed().as_secs() < seconds {
+        while start.elapsed().as_secs() < seconds
+            && !stop.as_ref().is_some_and(|s| s.load(Ordering::Acquire)) {
             let raw = client.get(format!("{base}/live.m3u8")).send().await?.error_for_status()?.text().await?;
             let mut date = None;
             let mut duration = None;

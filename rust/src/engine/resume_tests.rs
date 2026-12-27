@@ -1,0 +1,225 @@
+//! Bound memory regardless of standby length. Each decoder stays attached
+//! through real wall-clock standby. A second HLS client joins after resume.
+use super::*;
+
+const W: usize = 72;
+const H: usize = 40;
+const RATE: usize = 8000;
+
+async fn fixture(tools: &Tools, second: bool) -> Result<Value> {
+    let (left, right, hz) = if second { ("blue","red",883) } else { ("red","blue",617) };
+    let clip = tools.data.join(format!("resume-{hz}.mp4"));
+    let image = with_counter(&format!("testsrc2=size=854x480:rate=60,\
+        drawbox=x=0:y=48:w=128:h=96:color={left}:t=fill,\
+        drawbox=x=726:y=48:w=128:h=96:color={right}:t=fill"));
+    let mut cmd = tools.ffmpeg();
+    cmd.args(["-hide_banner","-loglevel","error","-f","lavfi","-i",&image,
+        "-f","lavfi","-i",&format!("sine=frequency={hz}:sample_rate=48000"),"-t","12",
+        "-c:v","libx264","-preset","ultrafast","-threads","2","-c:a","aac","-ac","2","-y"]).arg(&clip);
+    let output = ffmpeg::collect(cmd,None,40).await?;
+    ensure!(output.status.success(),"fixture encoding: {}",String::from_utf8_lossy(&output.stderr));
+    Ok(json!({"combinedUrl":clip,"cached":true,"fps":60,"hasVideo":true,"hasAudio":true,"duration":12.}))
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Mark {
+    second: bool,
+    number: i32,
+}
+
+fn identify(rgb: &[u8]) -> Option<Mark> {
+    let pixel = |x:usize,y:usize| {
+        let i = (y*W+x)*3;
+        (rgb[i],rgb[i+1],rgb[i+2])
+    };
+    let red = |(r,g,b):(u8,u8,u8)| r>165 && g<80 && b<80;
+    let blue = |(r,g,b):(u8,u8,u8)| r<80 && g<80 && b>165;
+    let second = blue(pixel(2,7)) && red(pixel(69,7));
+    if !(second || red(pixel(2,7)) && blue(pixel(69,7))) { return None; }
+    for y in [5,10] {
+        for x in [1,5,9] {
+            let (left,right) = (pixel(x,y),pixel(W-1-x,y));
+            let (r,b) = if second { (right,left) } else { (left,right) };
+            if !red(r) || !blue(b) { return None; }
+        }
+    }
+    let mut bits = [0;24];
+    for (x,value) in bits[..12].iter_mut().enumerate() {
+        *value = pixel(2*x+1, 0).1;
+    }
+    source_number(&bits).map(|number| Mark{second,number})
+}
+
+#[derive(Default)]
+struct Decoded {
+    frames: Vec<Option<Mark>>,
+    worst_gap: f64,
+}
+
+impl Decoded {
+    // Cross-check source identity, frame progression and tone *inside* the
+    // decoded picture interval. Accept AAC priming only at the two edges.
+    fn inspect(&self, label:&str, pcm:&Path, fps:usize, idle:u64, late:bool) -> Result<()> {
+        use std::io::{Read,Seek,SeekFrom};
+        let mut audio = fs::File::open(pcm)?;
+        let mut runs:Vec<(usize,usize,bool)> = Vec::new();
+        for (i,picture) in self.frames.iter().enumerate() {
+            if let Some(mark) = picture {
+                if let Some((_,end,second)) = runs.last_mut()
+                    && *second == mark.second && *end == i {
+                    *end += 1;
+                } else {
+                    runs.push((i,i+1,mark.second));
+                }
+            }
+        }
+        let seconds = self.frames.len() as f64/fps as f64;
+        let sound = audio.metadata()?.len() as f64/(2*RATE) as f64;
+        println!("RESUME {label} frames={} decoded_s={seconds:.3} audio_s={sound:.3} \
+            peak_delivery_ms={:.1} runs={:?}",self.frames.len(),self.worst_gap*1000.,
+            &runs[..runs.len().min(12)]);
+        ensure!(runs.len()==if late {2} else {3},"{label} unexpected scene count {} (shift, corruption, missing source or freeze)",runs.len());
+        ensure!((seconds-sound).abs()<0.45,"{label} decoded A/V length divergence");
+        if !late {
+            let gap = (runs[1].0-runs[0].1) as f64/fps as f64;
+            ensure!((gap-idle as f64).abs()<2.,"{label} standby lasted {gap:.3}s");
+        }
+        for (i,&(first,end,second)) in runs.iter().enumerate() {
+            ensure!(second == (i+1==runs.len()),"{label} wrong source order");
+            ensure!(end-first>=fps*3,"{label} source visible for less than 3s");
+            let mut steps = Vec::new();
+            for pair in self.frames[first..end].windows(2) {
+                steps.push(pair[1].unwrap().number-pair[0].unwrap().number);
+            }
+            let expected = 60/fps as i32;
+            let peak = steps.iter().copied().max().unwrap_or_default();
+            let min = steps.iter().copied().min().unwrap_or_default();
+            let irregular = steps.iter().filter(|&&n|n!=expected).count();
+            let tone = if second {883} else {617};
+            // Analyze 100 ms of samples at a time, keeping RAM independent
+            // of session length. Missing/completely silent blocks fail too.
+            let mut bad = 0;
+            let mut blocks = 0;
+            let mut block = [0;RATE/5];
+            let skip = fps/3;
+            audio.seek(SeekFrom::Start(((first+skip)*RATE/fps*2) as u64))?;
+            for _ in 0..(end-first-2*skip)*10/fps {
+                audio.read_exact(&mut block)?;
+                let mut previous = 0;
+                let mut high = 0;
+                let mut rising = 0;
+                for sample in block.chunks_exact(2) {
+                    let s = i32::from(i16::from_le_bytes([sample[0],sample[1]]));
+                    high = high.max(s.abs());
+                    if previous<0 && s>=0 { rising+=1; }
+                    previous=s;
+                }
+                if high<100 || (rising*10_i32-tone).abs()>40 { bad+=1; }
+                blocks+=1;
+            }
+            println!("RESUME {label} run={i} tone_hz={tone} bad_blocks={bad}/{blocks} \
+                frame_step={expected} min={min} max={peak} irregular={irregular}/{}",steps.len());
+            ensure!(bad==0,"{label} broken or missing audio during source {i}");
+            ensure!(min>=0 && peak<=3*expected && irregular<=steps.len()/25+2,
+                "{label} irregular decoded cadence in source {i}");
+        }
+        Ok(())
+    }
+}
+
+async fn viewer(tools:Tools, url:String, label:&'static str, stop:Arc<AtomicBool>,
+    fps:usize, idle:u64, late:bool) -> Result<()> {
+    let pcm = tools.data.join(format!("{label}.pcm"));
+    let mut cmd = tools.ffmpeg();
+    cmd.args(["-nostdin","-hide_banner","-loglevel","error","-xerror","-threads","2","-filter_threads","1"]);
+    if url.starts_with("rtsp:") {
+        cmd.args(["-rtsp_transport","tcp"]);
+    } else {
+        cmd.args(["-live_start_index","-2"]);
+    }
+    cmd.args(["-analyzeduration","1000000","-probesize","1500000","-i",&url,
+        "-map","0:v:0","-vf","scale=72:40:flags=area,format=rgb24","-threads:v","1",
+        "-fps_mode","passthrough","-f","rawvideo","pipe:1",
+        "-map","0:a:0","-ac","1","-ar","8000","-flush_packets","1","-f","s16le","-y"]).arg(&pcm);
+    let mut child = cmd.spawn()?;
+    let mut pipe = child.stdout.take().context("missing decoder stdout")?;
+    let mut picture = [0;W*H*3];
+    let mut seen = Decoded::default();
+    let mut last = Instant::now();
+    loop {
+        if stop.load(Ordering::Acquire) { break; }
+        if !matches!(timeout(Duration::from_secs(12),pipe.read_exact(&mut picture)).await, Ok(Ok(_))) {
+            let _ = child.start_kill();
+            let output = child.wait_with_output().await?;
+            bail!("{label} decode stopped after {} frames: {}",seen.frames.len(),
+                String::from_utf8_lossy(&output.stderr[..output.stderr.len().min(900)]));
+        }
+        let now = Instant::now();
+        if !seen.frames.is_empty() { seen.worst_gap=seen.worst_gap.max((now-last).as_secs_f64()); }
+        last=now;
+        seen.frames.push(identify(&picture));
+    }
+    child.start_kill()?;
+    let output = child.wait_with_output().await?;
+    ensure!(output.stderr.is_empty(),"{label} decode errors: {}",
+        String::from_utf8_lossy(&output.stderr[..output.stderr.len().min(900)]));
+    seen.inspect(label,&pcm,fps,idle,late)
+}
+
+pub(in super::super) async fn run() -> Result<()> {
+    let idle = std::env::var("VRCAST_IDLE_SECONDS").ok()
+        .and_then(|s|s.parse::<u64>().ok()).unwrap_or(12).clamp(10,4200);
+    let fps = if idle==1200 || idle==3600 { 60 } else { 30 };
+    let dir = tempfile::tempdir()?;
+    let tools = Tools { data:dir.path().to_path_buf(),directory:dir.path().join("tools") };
+    let a = fixture(&tools,false).await?;
+    let b = fixture(&tools,true).await?;
+    let sandbox = Sandbox::start(&tools,720,fps).await?;
+    let engine = &sandbox.engine;
+    let stop = Arc::new(AtomicBool::new(false));
+    let playlist = format!("{}/live.m3u8",sandbox.base);
+    let connect = |label,url,late|AbortOnDropHandle::new(tokio::spawn(viewer(
+        tools.clone(),url,label,stop.clone(),fps as usize,idle,late)));
+    let hls = connect("hls",playlist.clone(),false);
+    let rtsp = connect("tcp",sandbox.rtsp.clone(),false);
+    let observer = AbortOnDropHandle::new(tokio::spawn(Observer::watch_until(
+        sandbox.base.clone(),idle+90,Some(stop.clone()))));
+    sleep(Duration::from_secs(3)).await;
+    engine.play("initial".into(),a.clone(),0.).await?;
+    wait_for(engine,"initial frames",10,|s|s["progress"]["elapsed"].as_f64().unwrap_or(0.)>6.).await?;
+    engine.stop().await?;
+    let start = Instant::now();
+    println!("RESUME idle_s={idle} profile=720p{fps} same URLs, continuous TCP, HLS and segment observer");
+    while start.elapsed().as_secs()<idle {
+        sleep(Duration::from_secs(1)).await;
+        if observer.is_finished() || hls.is_finished() || rtsp.is_finished() {
+            if observer.is_finished() { observer.await??; }
+            if hls.is_finished() { hls.await??; }
+            if rtsp.is_finished() { rtsp.await??; }
+            bail!("a viewer exited during standby at {:.1}s",start.elapsed().as_secs_f64());
+        }
+        let status = engine.status();
+        ensure!(status["rtsp"]["url"]==sandbox.rtsp && status["stream"]["ready"]==true
+            && status["rtsp"]["live"]==true,"link changed or expired during standby");
+    }
+    engine.play("resumed".into(),a,0.).await?;
+    engine.queue_next("other".into(),b).await?;
+    wait_for(engine,"resume",10,|s|s["progress"]["elapsed"].as_f64().unwrap_or(0.)>2.).await?;
+    let late = connect("late",playlist,true);
+    wait_for(engine,"queued successor",18,|s|s["currentId"]=="other"
+        && s["progress"]["elapsed"].as_f64().unwrap_or(0.)>7.).await?;
+    let status=engine.status();
+    println!("RESUME quality={} peak_lag_s={}",status["performance"]["quality"],status["performance"]["maxLiveLatencySec"]);
+    ensure!(status["rtsp"]["url"]==sandbox.rtsp && status["rtsp"]["live"]==true);
+    stop.store(true,Ordering::Release);
+    let mut failures = Vec::new();
+    for job in [hls,rtsp,late] {
+        if let Err(error) = job.await? { failures.push(format!("{error:#}")); }
+    }
+    let segments=observer.await??;
+    segments.detail("resume");
+    segments.cadence("resume",fps)?;
+    sandbox.close().await?;
+    ensure!(failures.is_empty(),"{}",failures.join(" | "));
+    Ok(())
+}
