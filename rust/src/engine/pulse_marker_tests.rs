@@ -312,6 +312,38 @@ const GRID_WIDTH: usize = 64;
 const GRID_HEIGHT: usize = 36;
 const FIDUCIALS: [(usize, usize, usize, usize); 2] = [(8, 6, 16, 10), (46, 24, 10, 6)];
 
+// On the private 1280x720 Xvfb screen, the default pointer is inside the
+// fixture. Measure its contribution before the encoder. Keep the synthetic
+// pointer off the marker surface during the full (cursor-enabled) stream.
+async fn recovery_cursor(window: &MarkerWindow) -> Result<()> {
+    let c = &window.connection;
+    let pointer = c.query_pointer(window.window)?.reply()?;
+    window.paint(Some(GRAYS.len() - 1))?;
+    let display = std::env::var("DISPLAY")?;
+    let mut samples = Vec::new();
+    for draw in ["0", "1"] {
+        let mut cmd = ffmpeg::command("ffmpeg");
+        cmd.args(["-nostdin", "-v", "error", "-f", "x11grab", "-draw_mouse", draw,
+            "-framerate", "30", "-window_id", &window.window.to_string(), "-i", &display,
+            "-frames:v", "1", "-vf", "scale=64:36:flags=area,format=rgb24", "-threads", "1",
+            "-f", "rawvideo", "pipe:1"]);
+        let frame = ffmpeg::collect(cmd, None, 5).await?;
+        ensure!(frame.status.success() && frame.stdout.len() == GRID_WIDTH * GRID_HEIGHT * 3,
+            "Could not read the initial X11 cursor reference");
+        samples.push(frame.stdout);
+    }
+    let diff: Vec<_> = samples[0].chunks_exact(3).zip(samples[1].chunks_exact(3)).enumerate()
+        .filter(|(_, (a, b))| a[0].abs_diff(b[0]) > 18)
+        .map(|(i, (a, b))| (i % GRID_WIDTH, i / GRID_WIDTH, a[0], b[0])).collect();
+    println!("PULSE_RECOVERY pointer=({}, {}) cursor_cells={} sample={:?}",
+        pointer.win_x, pointer.win_y, diff.len(), &diff[..diff.len().min(8)]);
+    // This test runs only on an isolated GitHub-hosted Xvfb display.
+    c.warp_pointer(0u32, pointer.root, 0, 0, 0, 0, 10, 10)?.check()?;
+    let moved = c.query_pointer(window.window)?.reply()?;
+    ensure!(moved.win_x < 0 && moved.win_y < 0, "Xvfb cursor still covers the recovery fixture");
+    Ok(())
+}
+
 async fn recovery_pattern(window: MarkerWindow, phase: tokio::sync::watch::Receiver<usize>) -> Result<()> {
     let c = &window.connection;
     let geometry = c.get_geometry(window.window)?.reply()?;
@@ -422,25 +454,28 @@ async fn recovery_hls(client: reqwest::Client, url: String) -> Result<(Vec<u8>, 
     Ok((ts, seen))
 }
 
-fn recovery_code(rgb: &[u8]) -> Option<usize> {
+fn recovery_code(rgb: &[u8]) -> Result<usize, (usize, usize, [u8; 3], Option<u8>)> {
     let center = (8 * GRID_WIDTH + GRID_WIDTH / 2) * 3;
-    let code = GRAYS.iter().position(|&gray| rgb[center].abs_diff(gray) <= 14)?;
-    let valid = rgb.chunks_exact(3).enumerate().all(|(index, pixel)| {
+    let code = GRAYS.iter().position(|&gray| rgb[center].abs_diff(gray) <= 14)
+        .ok_or((GRID_WIDTH / 2, 8, [rgb[center], rgb[center+1], rgb[center+2]], None))?;
+    'pixels: for (index, pixel) in rgb.chunks_exact(3).enumerate() {
         let (x, y) = (index % GRID_WIDTH, index / GRID_WIDTH);
-        if x < 2 || y < 2 || x >= GRID_WIDTH - 2 || y >= GRID_HEIGHT - 2 { return true; }
+        if x < 2 || y < 2 || x >= GRID_WIDTH - 2 || y >= GRID_HEIGHT - 2 { continue; }
         let mut expected = GRAYS[code];
         for (left, top, width, height) in FIDUCIALS {
             if (left - 1..=left + width).contains(&x) && (top - 1..=top + height).contains(&y) {
                 if !(left + 1..left + width - 1).contains(&x) || !(top + 1..top + height - 1).contains(&y) {
-                    return true; // Allow scaling and chroma interpolation at tile edges.
+                    continue 'pixels; // Allow scaling and chroma interpolation at tile edges.
                 }
                 expected = 0;
             }
         }
         let chroma = pixel.iter().max().unwrap() - pixel.iter().min().unwrap();
-        chroma <= 14 && pixel.iter().all(|&channel| channel.abs_diff(expected) <= 18)
-    });
-    valid.then_some(code)
+        if chroma > 14 || pixel.iter().any(|&channel| channel.abs_diff(expected) > 18) {
+            return Err((x, y, [pixel[0], pixel[1], pixel[2]], Some(expected)));
+        }
+    }
+    Ok(code)
 }
 
 #[derive(Debug)]
@@ -529,7 +564,8 @@ async fn verify_recovery(
     let mut change = first;
     let mut longest_hold = 0;
     for (&at, frame) in pts.iter().zip(rgb.chunks_exact(image_bytes)) {
-        if let Some(code) = recovery_code(frame) {
+        let code = recovery_code(frame);
+        if let Ok(code) = code {
             phases[code / 2] += 1;
             if code >= 4 { post.get_or_insert(at); }
             if last_code != Some(code) {
@@ -538,7 +574,7 @@ async fn verify_recovery(
                 change = at;
             }
         } else {
-            invalid.push((at - first) as f64 / 90.);
+            invalid.push(((at - first) as f64 / 90., code.unwrap_err()));
         }
     }
     longest_hold = longest_hold.max(last - change);
@@ -597,6 +633,7 @@ async fn x11_pulse_hls_video_recovery() -> Result<()> {
         sleep(Duration::from_millis(100)).await;
     }
     let window = MarkerWindow::new()?;
+    recovery_cursor(&window).await?;
     let dir = tempfile::tempdir()?;
     let listener = output::fixture_http_listener()?;
     let port = listener.local_addr()?.port();
