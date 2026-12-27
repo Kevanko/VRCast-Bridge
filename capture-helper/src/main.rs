@@ -94,6 +94,21 @@ struct CapturePool {
     session: GraphicsCaptureSession,
 }
 
+// Two successful in-place recoveries may be needed close together. Keep
+// the same long-run ceiling of two attempts per minute, with no polling.
+#[derive(Default)]
+struct ReopenBudget([Option<Instant>; 2]);
+
+impl ReopenBudget {
+    fn reserve(&mut self, now: Instant) -> bool {
+        if self.0[0].is_some_and(|t| now.duration_since(t) < Duration::from_secs(60)) {
+            return false;
+        }
+        self.0 = [self.0[1], Some(now)];
+        true
+    }
+}
+
 impl Drop for CapturePool {
     fn drop(&mut self) {
         // Also release the border on early returns and failed recovery.
@@ -324,8 +339,8 @@ fn run() -> Result<()> {
         Ok(pool)
     };
     let mut pool = start_pool(item_size)?;
-    let mut last_reopen: Option<Instant> = None;
-    let mut awaiting_frame = false;
+    let mut reopen_budget = ReopenBudget::default();
+    let mut reopened: Option<Instant> = None;
 
     let mut staging: Option<(u32, u32, ID3D11Texture2D)> = None;
     let mut pool_size = item_size;
@@ -392,7 +407,7 @@ fn run() -> Result<()> {
         && std::env::var("VRCAST_SYNTHETIC_WGC_DRAIN").as_deref() == Ok("1");
     #[cfg(feature="motion-trace")]
     let test_loss = motion_trace.is_some()
-        && matches!(std::env::var("VRCAST_SYNTHETIC_WGC_LOSS").as_deref(), Ok("1" | "2"));
+        && matches!(std::env::var("VRCAST_SYNTHETIC_WGC_LOSS").as_deref(), Ok("1" | "2" | "3"));
     #[cfg(not(feature="motion-trace"))]
     let force_drain = false;
     #[cfg(feature="motion-trace")]
@@ -433,18 +448,18 @@ fn run() -> Result<()> {
         let frame = match capture_result(pool.frames.TryGetNextFrame()) {
             Ok(frame) => frame,
             Err(error) if error.code() == RO_E_CLOSED && has_frame
-                && last_reopen.is_none_or(|t| t.elapsed() >= Duration::from_secs(30))
+                && reopened.is_none()
                 && !stop.load(Ordering::Relaxed) && selectable(hwnd, expected_pid)
-                && !unsafe { IsIconic(hwnd).as_bool() } => {
+                && !unsafe { IsIconic(hwnd).as_bool() }
+                && reopen_budget.reserve(Instant::now()) => {
                 // Reopen only this capture item, with the original device and
                 // dimensions. Keep stdout, FFmpeg and the audio clock alive.
                 // Repeat failure or a missing first frame goes to the bounded
                 // producer retry path rather than looping on a dead session.
                 unsafe { device.GetDeviceRemovedReason()?; }
-                last_reopen = Some(Instant::now());
+                reopened = Some(Instant::now());
                 drop(pool);
                 pool = start_pool(pool_size)?;
-                awaiting_frame = true;
                 cadence.last_output = None;
                 None
             }
@@ -598,11 +613,11 @@ fn run() -> Result<()> {
                 }
             }
         }
-        if let Some(started) = last_reopen.filter(|_| awaiting_frame) {
+        if let Some(started) = reopened {
             let wait = started.elapsed();
             if fresh {
                 eprintln!("capture_pool recovered_ms={}", wait.as_millis());
-                awaiting_frame = false;
+                reopened = None;
             } else if wait >= Duration::from_secs(2) {
                 return Err(windows::core::Error::from_hresult(RO_E_CLOSED));
             }
@@ -859,6 +874,18 @@ mod tests {
         assert_eq!(nv12[0], 16);
         assert!(nv12[width - 1] >= 234);
         Ok(())
+    }
+
+    #[test]
+    fn capture_pool_recovery_accepts_a_short_burst_but_never_loops() {
+        let mut budget = ReopenBudget::default();
+        let now = Instant::now();
+        assert!(budget.reserve(now));
+        assert!(budget.reserve(now + Duration::from_millis(700)));
+        assert!(!budget.reserve(now + Duration::from_secs(59)));
+        assert!(budget.reserve(now + Duration::from_secs(60)));
+        assert!(!budget.reserve(now + Duration::from_millis(60_500)));
+        assert!(budget.reserve(now + Duration::from_millis(60_700)));
     }
 
     #[test]

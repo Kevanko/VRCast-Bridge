@@ -493,6 +493,14 @@ pub(super) async fn frozen(
 pub(super) struct Failures(VecDeque<Instant>);
 
 impl Failures {
+    pub fn capture_retry(&mut self) -> Option<Duration> {
+        // A camera or window may recover immediately. Give the first
+        // replacement a chance on the next health tick and back off if
+        // it keeps failing. Same retry ceiling and total three-second wait.
+        if !self.retry() { return None; }
+        Some(Duration::from_millis([100,700,2200][self.0.len()-1]))
+    }
+
     pub fn retry(&mut self) -> bool {
         while self.0.front().is_some_and(|t| t.elapsed().as_secs() >= 60) { self.0.pop_front(); }
         if self.0.len() >= 3 { return false; }
@@ -540,6 +548,11 @@ mod tests {
 
     #[test]
     fn retries_are_bounded_and_live_sources_cannot_be_seeked() {
+        let mut capture = Failures::default();
+        for ms in [100,700,2200] {
+            assert_eq!(capture.capture_retry(),Some(Duration::from_millis(ms)));
+        }
+        assert!(capture.capture_retry().is_none());
         let mut retries = Failures::default();
         for _ in 0..3 { assert!(retries.retry()); }
         assert!(!retries.retry());

@@ -754,9 +754,9 @@ impl Session {
                 self.started = Some(Instant::now());
                 self.advanced = false;
             }
-        } else if failed.source.capture().is_some() && self.source_failures.retry() {
+        } else if failed.source.capture().is_some() && let Some(delay)=self.source_failures.capture_retry() {
             self.fallback();
-            self.retry = Some(Instant::now() + Duration::from_secs(1));
+            self.retry = Some(Instant::now() + delay);
             self.last_error = error;
             self.publish_status(true);
             return;

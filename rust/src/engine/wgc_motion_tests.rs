@@ -650,7 +650,7 @@ impl Viewer {
         println!("WGC_AUDIO losses={losses} checked_ms={} peak_pts_error_samples={peak_gap} max_missing_tone_ms={} max_quiet_ms={:.3}",
             selected.len()/48, longest*10, silent as f64 / 48.);
         ensure!(peak_gap <= 2, "audio timestamp discontinuity of {peak_gap} samples");
-        let limit = if losses == 2 { 300 } else { 3 };
+        let limit = if losses == 3 { 100 } else { 3 };
         ensure!(longest <= limit && silent <= limit * 480, "lost decoded recovery tone for {} ms", longest * 10);
         Ok(())
     }
@@ -830,7 +830,7 @@ impl Viewer {
         // Keep collecting the second phase even if the first was corrupt.
         // Each bad frame still fails this trial, after both helpers report.
         self.frame_errors += corrupt as usize + reversals;
-        if recovered && std::env::var("VRCAST_SYNTHETIC_WGC_LOSS").as_deref() == Ok("1") {
+        if recovered && matches!(std::env::var("VRCAST_SYNTHETIC_WGC_LOSS").as_deref(), Ok("1" | "2")) {
             ensure!(preroll == preroll_other_phase,
                 "in-place recovery inserted {} non-source frames", preroll - preroll_other_phase);
         }
@@ -1022,9 +1022,10 @@ async fn windows_hls_motion_recovery() -> Result<()> {
         let losses = match std::env::var("VRCAST_SYNTHETIC_WGC_LOSS").as_deref() {
             Ok("1") => 1,
             Ok("2") => 2,
+            Ok("3") => 3,
             _ => 0,
         };
-        let in_place = losses == 1;
+        let in_place = matches!(losses, 1 | 2);
         let loss = losses != 0;
         let requested = Instant::now();
         if loss {
