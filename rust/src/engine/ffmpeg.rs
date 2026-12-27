@@ -385,7 +385,7 @@ pub(super) fn pts_expression(speed: f64, fps:u32) -> String {
 pub(super) fn queue(
     settings:&Value, media:&Value, p:Profile, position:f64, features:Features, control:Option<Control>,
 )->Result<Vec<String>> {
-    Ok(queue_plan(settings,media,p,position,features,control,false)?.args)
+    Ok(queue_plan(settings,media,p,position,features,control,Pacing::Normal)?.args)
 }
 
 pub(super) struct QueuePlan {
@@ -393,7 +393,10 @@ pub(super) struct QueuePlan {
     pub audio_overlap:bool,
 }
 
-fn pace_finite(chain:&mut String, media:&str, catch_up:bool) {
+#[derive(Clone,Copy,PartialEq,Eq)]
+pub(super) enum Pacing { Normal, CatchUp, Preload }
+
+fn pace_finite(chain:&mut String, media:&str, pacing:Pacing) {
     // Nothing from the old desktop may be sent during a file open. Its
     // replacement takes the very next PTS, so an independent realtime
     // gate starting at the first decoded frame would keep that cold-open
@@ -401,10 +404,17 @@ fn pace_finite(chain:&mut String, media:&str, catch_up:bool) {
     // N is frames for video and samples for audio. Truncate in whole
     // input ticks, restore the exact original PTS before the encoder.
     // The Rust mux is always paced by the original presentation clock.
-    let advance="trunc(min(N/6,0.300/TB))";
-    if catch_up { chain.push_str(&format!(",{media}setpts='PTS-{advance}'")); }
+    let advance=match pacing {
+        Pacing::Normal=>None,
+        Pacing::CatchUp=>Some("trunc(min(N/6,0.300/TB))"),
+        // The inverse for an early local preload. Spread the first
+        // 200 ms of work over 1 s so a second x264 cannot starve the
+        // outgoing clip. This path has at least 1.5 s of advance notice.
+        Pacing::Preload=>Some("(-trunc(min(4*N,0.800/TB)))"),
+    };
+    if let Some(shift)=advance { chain.push_str(&format!(",{media}setpts='PTS-{shift}'")); }
     chain.push_str(&format!(",{media}realtime=limit=8"));
-    if catch_up { chain.push_str(&format!(",{media}setpts='PTS+{advance}'")); }
+    if let Some(shift)=advance { chain.push_str(&format!(",{media}setpts='PTS+{shift}'")); }
 }
 
 pub(super) fn queue_plan(
@@ -414,7 +424,7 @@ pub(super) fn queue_plan(
     position: f64,
     features: Features,
     control: Option<Control>,
-    catch_up: bool,
+    pacing: Pacing,
 ) -> Result<QueuePlan> {
     let mut args = base();
     push(&mut args, &["-fflags", "+genpts"]);
@@ -489,8 +499,8 @@ pub(super) fn queue_plan(
         // Pace both tracks before encoding. A full OS pipe is still a
         // hard bound, but should not be the normal way to throttle workers.
         // The limit is the stall recovery window, not additional buffering.
-        pace_finite(&mut tail,"",catch_up);
-        pace_finite(&mut af,"a",catch_up);
+        pace_finite(&mut tail,"",pacing);
+        pace_finite(&mut af,"a",pacing);
     }
     if let Some(control) = control {
         tail.push_str(&control.video_filter());
@@ -613,17 +623,18 @@ mod tests {
     }
 
     #[test]
-    fn only_a_finite_cold_cut_has_a_bounded_pacing_adjustment() {
+    fn pacing_offsets_surround_only_the_sleep_filter_of_a_finite_cut() {
         let p=Profile::from_settings(&Value::Null,Encoder::Cpu,Limits::default());
-        for (live,catch_up) in [(true,true),(false,true),(false,false)] {
+        for (live,pacing) in [(true,Pacing::CatchUp),(false,Pacing::CatchUp),(false,Pacing::Normal),
+            (true,Pacing::Preload),(false,Pacing::Preload)] {
             let media=json!({"combinedUrl":"https://example.test/clip.mp4","live":live});
-            let args=queue_plan(&Value::Null,&media,p,0.,Features::default(),None,catch_up).unwrap().args;
+            let args=queue_plan(&Value::Null,&media,p,0.,Features::default(),None,pacing).unwrap().args;
             for (option_name,kind) in [("-vf",""),("-af","a")] {
                 let filter=option(&args,option_name);
                 assert_eq!(filter.contains("realtime=limit=8"),!live);
-                let advance="trunc(min(N/6,0.300/TB))";
+                let advance=if pacing==Pacing::Preload{"(-trunc(min(4*N,0.800/TB)))"}else{"trunc(min(N/6,0.300/TB))"};
                 let gate=format!("{kind}setpts='PTS-{advance}',{kind}realtime=limit=8,{kind}setpts='PTS+{advance}'");
-                assert_eq!(filter.contains(&gate),catch_up && !live);
+                assert_eq!(filter.contains(&gate),pacing!=Pacing::Normal && !live);
             }
         }
     }

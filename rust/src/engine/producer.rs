@@ -77,7 +77,7 @@ impl Source {
 
 #[derive(Clone)]
 pub(super) struct Setup {
-    pub catch_up: bool,
+    pub pacing: ffmpeg::Pacing,
     pub tools: Tools,
     pub settings: Value,
     pub profile: Profile,
@@ -259,7 +259,7 @@ async fn encode(setup:&Setup, source:&Source, sender:&mpsc::Sender<Message>) -> 
         }
         Source::Queue { media, position, .. } => {
             let control = if features.zmq { Control::allocate().await.ok() } else { None };
-            let plan = ffmpeg::queue_plan(settings, media, profile, *position, features, control,setup.catch_up)?;
+            let plan = ffmpeg::queue_plan(settings, media, profile, *position, features, control,setup.pacing)?;
             let child = tools.ffmpeg().args(plan.args).spawn().context("FFmpeg не запустился.")?;
             (child, control, None, Visibility::Visible, plan.audio_overlap)
         }

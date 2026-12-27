@@ -241,7 +241,7 @@ impl Session {
     fn setup(&self) -> Setup {
         let profile=self.profile();
         Setup {
-            catch_up:false,
+            pacing:ffmpeg::Pacing::Normal,
             tools: self.state.tools.clone(),
             profile,
             concurrent_gpu:profile.encoder!=Encoder::Cpu && self.playing.as_ref()
@@ -435,7 +435,7 @@ impl Session {
         }
         let mut incoming = preroll.unwrap_or_else(|| {
             let mut setup=self.setup();
-            setup.catch_up=local_cut;
+            if local_cut {setup.pacing=ffmpeg::Pacing::CatchUp;}
             Producer::open(setup,source.clone())
         });
         incoming.opened = Instant::now();
@@ -573,8 +573,16 @@ impl Session {
         if self.preroll.is_some() || self.pending.is_some() || self.paused || self.playing.is_none() { return; }
         let Some(next) = self.next.clone() else { return; };
         let Some(duration) = self.wanted.as_ref().and_then(Source::duration) else { return; };
-        if (duration - self.elapsed()) / speed(&self.settings) <= 1.8 {
-            self.preroll = Some(Producer::open(self.setup(), next));
+        let remaining=(duration - self.elapsed()) / speed(&self.settings);
+        if remaining <= 1.8 {
+            let mut setup=self.setup();
+            if remaining>=1.5 && setup.profile.encoder==Encoder::Cpu && setup.profile.light
+                && matches!(&next,Source::Queue{media,..} if media["live"]!=true
+                    && ffmpeg::media_source(media).is_some_and(|path|std::path::Path::new(&path).is_absolute()))
+            {
+                setup.pacing=ffmpeg::Pacing::Preload;
+            }
+            self.preroll = Some(Producer::open(setup, next));
         }
     }
 
