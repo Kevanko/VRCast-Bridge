@@ -1,5 +1,6 @@
 use crate::{
-    Bridge,edit::Edit,geometry::Rect,model::{Panel,Quality,Tab,string},painting::{Hit,Role},settings::SECTIONS
+    Bridge,edit::Edit,geometry::Rect,model::{Panel,Quality,Tab,string},painting::{Hit,Role},
+    settings::{PRIMARY_THEME_COUNT,SECTIONS,THEMES},
 };
 use gpui::{
     ClipboardItem,Context,ExternalPaths,KeyDownEvent,MouseButton,MouseDownEvent,MouseMoveEvent,
@@ -21,6 +22,58 @@ fn global_paste_accepts_only_one_complete_web_link(){
     for bad in ["http://","http:thing","https://a https://b","https://a\nhttps://b","file://a","plain"]{
         assert!(pasted_link(bad).is_none());
     }
+}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum AppearanceGroup {
+    PrimaryThemes,
+    MoreThemes,
+    Fonts,
+}
+
+impl AppearanceGroup {
+    fn for_control(id:&str)->Option<Self>{
+        let (kind,key)=id.split_once(':')?;
+        match kind {
+            "theme"=>{
+                let i=THEMES.iter().position(|(theme,_)|*theme==key)?;
+                Some(if i<PRIMARY_THEME_COUNT{Self::PrimaryThemes}else{Self::MoreThemes})
+            }
+            "font"=>Some(Self::Fonts),
+            _=>None,
+        }
+    }
+
+    fn selected(self,id:&str,theme:&str,font:&str)->bool{
+        let key=id.split_once(':').map_or("",|(_,key)|key);
+        match self {
+            Self::PrimaryThemes|Self::MoreThemes=>key==theme,
+            Self::Fonts=>key==font,
+        }
+    }
+}
+
+fn radio_target<'a>(ids:&[&'a str],current:&str,key:&str)->Option<&'a str>{
+    let i=ids.iter().position(|id|*id==current)?;
+    let next=match key {
+        "home"=>0,
+        "end"=>ids.len()-1,
+        "up"|"left"=>(i+ids.len()-1)%ids.len(),
+        _=>(i+1)%ids.len(),
+    };
+    Some(ids[next])
+}
+
+#[test]
+fn appearance_groups_keep_independent_keyboard_navigation(){
+    assert_eq!(AppearanceGroup::for_control("theme:minimal"),Some(AppearanceGroup::PrimaryThemes));
+    assert_eq!(AppearanceGroup::for_control("theme:stage"),Some(AppearanceGroup::MoreThemes));
+    assert_eq!(AppearanceGroup::for_control("font:"),Some(AppearanceGroup::Fonts));
+    assert_eq!(AppearanceGroup::for_control("font:mono"),Some(AppearanceGroup::Fonts));
+    let basic=["theme:midnight","theme:minimal-light","theme:minimal"];
+    assert_eq!(radio_target(&basic,"theme:midnight","left"),Some("theme:minimal"));
+    assert_eq!(radio_target(&basic,"theme:minimal","home"),Some("theme:midnight"));
+    assert_eq!(radio_target(&basic,"theme:stage","right"),None);
 }
 
 pub struct QueueDrag {
@@ -67,16 +120,15 @@ impl Bridge{
         if let Some(hit)=hit{
             if hit.role==Role::Slider{self.slider(&hit,ev.position,false,cx);}
             if hit.role==Role::Input{
-                let pos=if same{self.cursor_at(ev.position)}else{None};
                 if let Some(e)=self.active_edit(){
-                    if ev.click_count>=2{e.all();}
-                    else{e.select(pos.unwrap_or(e.value.len()),ev.modifiers.shift);}
+                    e.pointer_down(ev.position,ev.click_count,same && ev.modifiers.shift);
+                    w.notify_text_selection_changed(&self.handle);
                 }
             }
         }
         cx.notify();
     }
-    pub fn mouse_move(&mut self,ev:&MouseMoveEvent,_:&mut Window,cx:&mut Context<Self>){
+    pub fn mouse_move(&mut self,ev:&MouseMoveEvent,w:&mut Window,cx:&mut Context<Self>){
         let key=self.hit(ev.position).map(|h|h.id.as_str()).unwrap_or("");
         if key!=self.ui.hover{
             self.ui.hover=key.to_owned();
@@ -100,8 +152,10 @@ impl Bridge{
         if ev.pressed_button==Some(MouseButton::Left) && !self.ui.pressed.is_empty(){
             if let Some(h)=self.hits.iter().find(|h|h.id==self.ui.pressed && h.role==Role::Slider).cloned(){
                 self.slider(&h,ev.position,false,cx);
-            }else if self.ui.pressed==self.ui.focus && let Some(i)=self.cursor_at(ev.position) && let Some(e)=self.active_edit(){
-                e.select(i,true);cx.notify();
+            }else if self.ui.pressed==self.ui.focus && let Some(e)=self.active_edit(){
+                e.pointer_drag(ev.position);
+                w.notify_text_selection_changed(&self.handle);
+                cx.notify();
             }
         }
     }
@@ -254,7 +308,7 @@ impl Bridge{
             self.close_select();
         }else if key=="tab"{
             self.commit_field(cx);
-            let targets=self.keyboard_hits().iter().filter(|h|h.focusable()).collect::<Vec<_>>();
+            let targets=self.tab_targets();
             if !targets.is_empty(){
                 let n=targets.len();
                 let i=targets.iter().position(|h|h.id==self.ui.focus)
@@ -270,7 +324,7 @@ impl Bridge{
                     let text=&field.value[field.selection()];
                     if !text.is_empty(){
                         cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
-                        if key=="x"||key=="ч"{field.delete(true);}
+                        if key=="x"||key=="ч"{field.delete(true,false);}
                     }
                 },
                 (true,"v"|"м")=>{
@@ -280,9 +334,9 @@ impl Bridge{
                 },
                 (true,"z"|"я")=>field.undo(shift),
                 (true,"y"|"н")=>field.undo(true),
-                (_,"backspace")=>field.delete(false),
-                (_,"delete")=>field.delete(true),
-                (_,"left"|"right")=>field.step(key=="right",shift),
+                (_,"backspace")=>field.delete(false,ctrl),
+                (_,"delete")=>field.delete(true,ctrl),
+                (_,"left"|"right")=>field.step(key=="right",shift,ctrl),
                 (_,"home")=>field.select(0,shift),
                 (_,"end")=>field.select(field.value.len(),shift),
                 (_,"enter")=>{
@@ -312,7 +366,8 @@ impl Bridge{
         }else if matches!(key,"left"|"right"|"up"|"down"|"home"|"end"|"pageup"|"pagedown")
             && self.keyboard_hits().iter().any(|h|h.id==self.ui.focus && h.enabled && h.role==Role::Slider){
             self.slider_key(key,cx);
-        }else if matches!(key,"left"|"right"|"up"|"down"|"home"|"end"){
+        }else if matches!(key,"left"|"right"|"up"|"down"|"home"|"end")
+            && !(ks.modifiers.control || ks.modifiers.alt || ks.modifiers.platform){
             self.radio_key(key,w,cx);
         }else if ctrl && matches!(key,"v"|"м") && self.ui.panel==Panel::None{
             if self.desktop.is_some() && self.ui.data["adding"]!=true
@@ -358,28 +413,47 @@ impl Bridge{
         }
     }
 
-    fn radio_key(&mut self,key:&str,w:&mut Window,cx:&mut Context<Self>){
-        for group in [
-            &["queueTab","screenTab"][..], &["auto","eco","max"],&["quality480p","quality720p","quality1080p"],
-            &["fps30","fps60"],&["videoBitrate0","videoBitrate1500","videoBitrate2500","videoBitrate4500","videoBitrate8000"],
-            &["capture:monitor","capture:window"],&["capture:region","capture:desktop"],
-            &["audio:process","audio:system","audio:output","audio:device","audio:none"],
-            &["lang:auto","lang:ru","lang:en"],&["closeActiontray","closeActionexit"],&["encoderModeauto","encoderModegpu","encoderModecpu"],
-            &["scale:0.9","scale:1","scale:1.1","scale:1.2"],&["important","all","debug"],
-            &["subStyle:small","subStyle:normal","subStyle:large"],&["scope:one","scope:from","scope:all"],
-            &["animeQ:1080","animeQ:720","animeQ:480","animeQ:360"],&["localAppVolume:100","localAppVolume:35","localAppVolume:15","localAppVolume:5"],
-            &["setNet","setLook","setPhone","setDisk","setApp","setHelp"],
-        ]{
-            if !group.contains(&self.ui.focus.as_str()){continue;}
-            let group=group.iter().copied().filter(|id|self.keyboard_hits().iter().any(|h|h.id==*id && h.focusable())).collect::<Vec<_>>();
-            let Some(i)=group.iter().position(|s|*s==self.ui.focus)else{continue};
-            let next=match key{"home"=>0,"end"=>group.len()-1,"up"|"left"=>(i+group.len()-1)%group.len(),_=>(i+1)%group.len()};
-            self.ui.focus=group[next].into();
-            self.ui.keyboard=true;
-            self.reveal_focus();
-            self.activate(group[next],w,cx);
-            break;
+    fn tab_targets(&self)->Vec<&Hit>{
+        let hits=self.keyboard_hits();
+        let focus=self.ui.focus.as_str();
+        let mut stops=[None;3];
+        for hit in hits.iter().filter(|h|h.focusable()){
+            if let Some(group)=AppearanceGroup::for_control(&hit.id){
+                let stop=&mut stops[group as usize];
+                if stop.is_none() || hit.id==focus || (*stop!=Some(focus)
+                    && group.selected(&hit.id,&self.ui.prefs.theme,&self.ui.prefs.font)){
+                    *stop=Some(hit.id.as_str());
+                }
+            }
         }
+        hits.iter().filter(|hit|hit.focusable() && AppearanceGroup::for_control(&hit.id)
+            .is_none_or(|group|stops[group as usize]==Some(hit.id.as_str()))).collect()
+    }
+
+    fn radio_key(&mut self,key:&str,w:&mut Window,cx:&mut Context<Self>){
+        let focus=self.ui.focus.as_str();
+        let members=if let Some(group)=AppearanceGroup::for_control(focus){
+            self.keyboard_hits().iter().filter(|hit|hit.focusable() && AppearanceGroup::for_control(&hit.id)==Some(group))
+                .map(|hit|hit.id.as_str()).collect::<Vec<_>>()
+        }else{
+            let Some(group)=[
+                &["queueTab","screenTab"][..], &["auto","eco","max"],&["quality480p","quality720p","quality1080p"],
+                &["fps30","fps60"],&["videoBitrate0","videoBitrate1500","videoBitrate2500","videoBitrate4500","videoBitrate8000"],
+                &["capture:monitor","capture:window"],&["capture:region","capture:desktop"],
+                &["audio:process","audio:system","audio:output","audio:device","audio:none"],
+                &["lang:auto","lang:ru","lang:en"],&["closeActiontray","closeActionexit"],&["encoderModeauto","encoderModegpu","encoderModecpu"],
+                &["scale:0.9","scale:1","scale:1.1","scale:1.2"],&["important","all","debug"],
+                &["subStyle:small","subStyle:normal","subStyle:large"],&["scope:one","scope:from","scope:all"],
+                &["animeQ:1080","animeQ:720","animeQ:480","animeQ:360"],&["localAppVolume:100","localAppVolume:35","localAppVolume:15","localAppVolume:5"],
+                &["setNet","setLook","setPhone","setDisk","setApp","setHelp"],
+            ].into_iter().find(|group|group.contains(&focus))else{return};
+            group.iter().copied().filter(|id|self.keyboard_hits().iter().any(|h|h.id==*id && h.focusable())).collect()
+        };
+        let Some(next)=radio_target(&members,focus,key).filter(|next|*next!=focus).map(str::to_owned)else{return};
+        self.ui.focus=next.clone();
+        self.ui.keyboard=true;
+        self.reveal_focus();
+        self.activate(&next,w,cx);
     }
     pub fn files_dropped(&mut self,paths:&ExternalPaths,w:&mut Window,cx:&mut Context<Self>){
         if self.setup.is_some(){return;}

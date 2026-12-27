@@ -13,6 +13,7 @@ pub const THEMES:[(&str,&str);9]=[
     ("stage","Сцена"),("terminal","Терминал"),("matrix","Матрица"),
     ("night","Ночной мир"),("broadcast","Эфирная"),("projector","Глина"),
 ];
+pub const PRIMARY_THEME_COUNT:usize=3;
 pub const FONTS:[(&str,&str);9]=[
     ("","Как в теме"),("unbounded","Unbounded"),("exo","Exo 2"),("rubik","Rubik"),
     ("comfortaa","Comfortaa"),("serif","Playfair"),("lora","Lora"),("mono","JetBrains Mono"),("pixel","VT323")
@@ -185,7 +186,7 @@ impl Bridge{
                 f.segments(lang,&[("lang:auto","Авто · Auto"),("lang:ru","Русский"),("lang:en","English")],&format!("lang:{}",ui.prefs.lang),&[97.,79.,69.]);
                 y+=56.;
                 let card_height=96.+18.19*f.scale;
-                f.theme_choices(b.row(y,card_height),&THEMES[..3]);
+                f.theme_choices(b.row(y,card_height),&THEMES[..PRIMARY_THEME_COUNT]);
                 y+=card_height+39.;
                 let ambient=b.row(y,40.);
                 f.hit("ambientToggle",ambient,Role::Button,true,"Живой фон и подсветка плеера");
@@ -203,7 +204,7 @@ impl Bridge{
                     let line=18.19*f.scale;
                     f.text(b.row(y+4.,line),"Другие темы",13.,600.,p.muted);
                     y+=12.+line;
-                    f.theme_choices(b.row(y,2.*card_height+10.),&THEMES[3..]);
+                    f.theme_choices(b.row(y,2.*card_height+10.),&THEMES[PRIMARY_THEME_COUNT..]);
                     y+=2.*card_height+36.;
                     f.text(b.row(y,line),"Шрифт",13.,600.,p.muted);
                     y+=line+16.;

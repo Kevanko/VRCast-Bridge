@@ -76,16 +76,21 @@ class Live(Desktop):
         assert UI.GetForegroundWindow()==hwnd.value, 'Only the disposable GPUI window is allowed'
         return hwnd
 
-    def tap(self, x, y):
+    def tap(self, x, y, clicks=1):
         if not WINDOWS:
+            if clicks > 1:
+                return xdo('mousemove', x, y, 'click', '--repeat', clicks, '--delay', 60, 1)
             return xdo('mousemove', x, y, 'mousedown', 1, 'mouseup', 1)
         hwnd = self.window()
         assert UI.GetAncestor(wt.HWND(UI.WindowFromPoint(wt.POINT(x,y))), 2)==hwnd.value
         assert UI.SetCursorPos(x,y)
         time.sleep(.04)
-        UI.mouse_event(2,0,0,0,0)
-        time.sleep(.04)
-        UI.mouse_event(4,0,0,0,0)
+        for i in range(clicks):
+            if i:
+                time.sleep(.06)
+            UI.mouse_event(2,0,0,0,0)
+            time.sleep(.04)
+            UI.mouse_event(4,0,0,0,0)
 
     def reopen_existing(self):
         state=self.frame()['state']
@@ -126,13 +131,21 @@ class Live(Desktop):
     def key(self, key):
         if WINDOWS:
             self.window()
-            code = ord(key) if len(key)==1 and key.isdigit() else {
+            *modifiers, key = key.split('+')
+            modifier_codes = [{'ctrl':0x11, 'shift':0x10}[name] for name in modifiers]
+            code = ord(key.upper()) if len(key)==1 and key.isascii() and key.isalnum() else {
                 'Escape':0x1B, 'Home':0x24, 'End':0x23, 'Return':0x0D, 'space':0x20,
-                'Up':0x26, 'Down':0x28, 'Left':0x25, 'Right':0x27, 'Tab':0x09,
+                'Up':0x26, 'Down':0x28, 'Left':0x25, 'Right':0x27, 'Tab':0x09, 'BackSpace':0x08,
             }[key]
             flags = int(0x23 <= code <= 0x28)
-            UI.keybd_event(code,0,flags,0)
-            UI.keybd_event(code,0,flags | 2,0)
+            for modifier in modifier_codes:
+                UI.keybd_event(modifier,0,0,0)
+            try:
+                UI.keybd_event(code,0,flags,0)
+                UI.keybd_event(code,0,flags | 2,0)
+            finally:
+                for modifier in reversed(modifier_codes):
+                    UI.keybd_event(modifier,0,2,0)
         else:
             xdo('key', key)
         time.sleep(.06)
@@ -152,7 +165,7 @@ class Live(Desktop):
                 raise RuntimeError(f'{name} panel={frame["panel"]} state={state}')
             time.sleep(.13)
 
-    def click(self, name, fraction=.5):
+    def click(self, name, fraction=.5, clicks=1):
         frame = self.frame()
         matches = [key for key in frame['rects'] if key.startswith(name)] if name.endswith(':') else [name]
         assert matches and matches[0] in frame['rects'], (name, frame['panel'], frame['state'])
@@ -160,7 +173,7 @@ class Live(Desktop):
         left, top, width, height = self.bounds()
         dx, dy = round(x+w*fraction), round(y+h*.5)
         assert 0 < dx < width and 0 < dy < height, (name, dx, dy)
-        self.tap(left+dx, top+dy)
+        self.tap(left+dx, top+dy, clicks)
         time.sleep(.23)
 
     def ready(self):
@@ -437,6 +450,115 @@ def collections(app):
     app.wait('collection list closed', lambda f,s:f['panel']=='None')
 
 
+def appearance_keys(app):
+    def focused(target, theme=None, font=None):
+        app.wait('appearance keyboard ' + target, lambda f,s: f['panel']=='Settings'
+                 and f['focus']==target and (theme is None or f['theme']==theme)
+                 and (font is None or s['font']==font) and not s['pending'], 6)
+
+    app.click('theme:minimal-light')
+    focused('theme:minimal-light', theme='minimal-light')
+    app.key('End')
+    focused('theme:minimal', theme='minimal')
+    app.key('Right')
+    focused('theme:midnight', theme='midnight')
+    app.key('Tab')
+    app.key('Tab')
+    focused('moreLookSummary')
+    app.key('Return')
+    app.key('Tab')
+    focused('theme:stage', theme='midnight')
+    app.key('End')
+    focused('theme:projector', theme='projector')
+    app.key('Home')
+    focused('theme:stage', theme='stage')
+    app.key('Tab')
+    focused('font:', font='')
+    app.key('End')
+    focused('font:pixel', font='pixel')
+    app.key('Home')
+    focused('font:', font='')
+    app.key('shift+Tab')
+    app.key('shift+Tab')
+    focused('moreLookSummary')
+    app.key('Return')
+    app.click('theme:midnight')
+    focused('theme:midnight', theme='midnight', font='')
+
+
+def text_editing(app):
+    def paste(fixture):
+        app.frame(edit_fixture=fixture)
+        app.key('ctrl+v')
+
+    def expect(name, match):
+        app.wait(name, lambda f,s: f['focus']=='heroUrl' and not s['queue']
+                 and s.get('editFixture', {}).get(match) is True, 5)
+
+    app.click('heroUrl')
+    try:
+        paste('words')
+        expect('synthetic text entered by keyboard paste', 'words')
+        app.key('ctrl+shift+Left')
+        expect('one Unicode word selected', 'lastWord')
+        app.key('BackSpace')
+        expect('only selected word deleted', 'wordRemoved')
+        app.key('ctrl+BackSpace')
+        expect('emoji deleted as one word', 'emojiRemoved')
+        app.key('ctrl+a')
+        paste('long')
+        app.wait('long input scrolled to its last word', lambda f,s: 'editProbeWord' in f['rects'], 5)
+        app.click('editProbeWord', clicks=2)
+        expect('double click selects scrolled word only', 'longWord')
+        app.key('BackSpace')
+        expect('scrolled word removed', 'longWordRemoved')
+        app.click('queueTab')
+        app.click('heroUrl', fraction=.01)
+        expect('first click after refocus places caret at the left edge', 'cursorStart')
+    finally:
+        if app.p.poll() is None:
+            frame = app.frame(edit_fixture='clear')
+            if frame['focus']!='heroUrl' and 'heroUrl' in frame['rects']:
+                app.click('heroUrl')
+            app.key('ctrl+a')
+            app.key('BackSpace')
+    expect('synthetic text cleared without enqueuing a source', 'empty')
+
+
+def playback_menus(app):
+    for panel, field, initial, changed, forward, backward in (
+        ('Loop', 'loopMode', 'once', 'one', 'shift+Tab', 'Tab'),
+        ('Speed', 'playbackSpeed', 1, 1.25, 'Tab', 'shift+Tab'),
+    ):
+        prefix = panel.lower()
+        anchor, menu = prefix+'Select', prefix+'Menu'
+
+        def opened(value):
+            app.wait(panel + ' opens at current choice', lambda f,s: f['panel']==panel
+                     and menu in f['rects'] and f['focus']==f'{prefix}:{value}'
+                     and s['running'] and s['paused'] and s[field]==value, 6)
+
+        def closed(value):
+            app.wait(panel + ' returns focus to opener', lambda f,s: f['panel']=='None'
+                     and menu not in f['rects'] and f['focus']==anchor
+                     and s['running'] and s['paused'] and s[field]==value, 8)
+
+        app.click(anchor)
+        opened(initial)
+        app.key(forward)
+        app.key('Return')
+        closed(changed)
+        app.key('Return')
+        opened(changed)
+        app.escape()
+        closed(changed)
+        app.key('Return')
+        opened(changed)
+        app.key(backward)
+        app.key('Return')
+        closed(initial)
+
+
 def run():
     check_environment()
     PROFILE.mkdir(mode=0o700)
@@ -471,11 +593,10 @@ def run():
         app.click('openSettings')
         app.click('setLook')
         app.wait('appearance tab', lambda f, s: f['section'] == 'setLook' and f['panel'] == 'Settings')
-        for theme in ('minimal-light', 'midnight'):
-            app.click('theme:' + theme)
-            app.wait('apply ' + theme, lambda f, s: f['theme'] == theme and not s['pending'])
+        appearance_keys(app)
         app.escape()
         app.wait('back from appearance',lambda f,s:f['panel']=='None')
+        text_editing(app)
         app.click('deliveryButton')
         app.click('deliveryAdvancedSummary')
         app.click('remote')
@@ -663,6 +784,7 @@ def run():
                  and s['profile']==before['profile'] and s['elapsed']>=before['elapsed'])
         app.click('togglePause')
         app.wait('on-air pause', lambda f, s: s['paused'] and s['running'] and not s['meter'] and s['energy']==0)
+        playback_menus(app)
         app.click('trackAudio')
         app.click('option:0')
         app.wait('on-air track change keeps pause',lambda f,s:s['track']==0 and not s['tracksPending'] and s['paused'] and s['running'])

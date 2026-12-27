@@ -5,6 +5,13 @@ use gpui::{Context,Window,px,size};
 use serde_json::{Value,json};
 use std::io::{BufRead,Write};
 
+const EDIT_WORDS:&str="Кино 👩‍🚀 се\u{301}рия";
+const EDIT_LAST_WORD:&str="се\u{301}рия";
+const EDIT_LONG_PREFIX:&str=concat!("https://example.invalid/",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "/");
+const EDIT_LONG_WORD:&str="tailcheck";
+
 pub fn require_disposable_profile()->anyhow::Result<()>{
     use std::{env,path::PathBuf};
     anyhow::ensure!(env::var("GITHUB_ACTIONS").as_deref()==Ok("true")
@@ -52,6 +59,15 @@ impl Bridge{
                     if v.desktop.is_some(){
                         if let Some(i)=cmd["paste_example"].as_u64().filter(|n|*n<=24){
                             let text=format!("  HtTp://127.0.0.1:9/track-{i}.m3u8\r\n");
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                        }
+                        let edit_fixture=match cmd["edit_fixture"].as_str(){
+                            Some("words")=>Some(EDIT_WORDS.to_owned()),
+                            Some("long")=>Some(format!("{EDIT_LONG_PREFIX}{EDIT_LONG_WORD}")),
+                            Some("clear")=>Some(String::new()),
+                            _=>None,
+                        };
+                        if let Some(text)=edit_fixture{
                             cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
                         }
                         if cmd["import_test_clip"]==true{
@@ -106,14 +122,14 @@ impl Bridge{
             w.request_animation_frame();
             return;
         }
-        let marks:std::collections::BTreeMap<_,_>=frame.marks.iter().map(|(k,r)|{
+        let mut marks:std::collections::BTreeMap<_,_>=frame.marks.iter().map(|(k,r)|{
             // In a visual comparison the row includes its expanded tracks.
             // In the interactive probe only the row itself selects a file.
             // The center of an expanded outline can be a subtitle selector.
             let r=if self.desktop.is_some() && k.starts_with("item:"){
                 self.hits.iter().find(|h|h.id==*k).map_or(r,|h|&h.area)
             }else{r};
-            (k,[r.x,r.y,r.w,r.h])
+            (k.as_str(),[r.x,r.y,r.w,r.h])
         }).collect();
         let s=&self.ui.status;
         let groups=s["collections"]["collections"].as_array().map(Vec::as_slice).unwrap_or_default();
@@ -170,6 +186,25 @@ impl Bridge{
         info["manualRestarts"]=s["performance"]["quality"]["manualRestarts"].clone();
         info["handoffs"]=s["performance"]["quality"]["handoffApplied"].clone();
         info["replacing"]=s["playback"]["busy"].clone();
+        info["loopMode"]=s["playback"]["loopMode"].clone();
+        info["playbackSpeed"]=s["playback"]["speed"].clone();
+        info["font"]=json!(self.ui.prefs.font);
+        if self.desktop.is_some() && let Some(edit)=self.inputs.get("heroUrl").filter(|edit|!edit.secret){
+            // Report only matches against the known fixture. The input and
+            // clipboard contents themselves never enter diagnostic output.
+            let selected=edit.value.get(edit.selection());
+            let suffix=edit.value.strip_prefix(EDIT_LONG_PREFIX);
+            info["editFixture"]=json!({"empty":edit.value.is_empty(),"words":edit.value==EDIT_WORDS,
+                "lastWord":selected==Some(EDIT_LAST_WORD),"wordRemoved":edit.value=="Кино 👩‍🚀 ",
+                "emojiRemoved":edit.value=="Кино ","longWord":selected==Some(EDIT_LONG_WORD),
+                "longWordRemoved":suffix==Some(""),"cursorStart":edit.caret==0 && edit.anchor==0});
+            if self.ui.focus=="heroUrl" && edit.offset>0. && suffix==Some(EDIT_LONG_WORD)
+                && let Some((r,line))=self.edit_line.as_ref(){
+                let left=f32::from(line.x_for_index(EDIT_LONG_PREFIX.len()));
+                let right=f32::from(line.width);
+                marks.insert("editProbeWord",[r.x+left,r.y,right-left,r.h]);
+            }
+        }
         let data=json!({"name":stem,"rects":marks,"theme":self.ui.prefs.theme,"state":info,
             "focus":self.ui.focus,"section":self.ui.section,"panel":format!("{:?}",self.ui.panel),
             "tab":format!("{:?}",self.ui.tab),"dpi":w.scale_factor()});

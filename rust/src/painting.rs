@@ -68,7 +68,7 @@ impl Transition {
     pub fn rest() -> Self {
         Self { zoom:1., alpha:1., ..Self::default() }
     }
-    fn map(self, r:Rect) -> Rect {
+    pub(crate) fn map(self, r:Rect) -> Rect {
         if self.zoom==1. && self.dy==0. {r} else {r.zoom(self.anchor,self.zoom,self.dy)}
     }
 }
@@ -335,7 +335,8 @@ impl Frame {
         self.system.shape_line(text.into(),px,&[run],None)
     }
     pub fn edit(&mut self, r:Rect, line:ShapedLine) {
-        self.push(Primitive::Label(self.transform.map(r),line.clone(),TextAlign::Left));
+        let r=self.transform.map(r);
+        self.push(Primitive::Label(r,line.clone(),TextAlign::Left));
         self.edit_line=Some((r,line));
     }
     pub fn measure(&self,text:&str,size:f32,weight:f32)->f32{
