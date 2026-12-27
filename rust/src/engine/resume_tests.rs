@@ -87,19 +87,33 @@ fn tone_blocks(audio:&mut fs::File,first:usize,end:usize,fps:usize,tone:i32)->Re
     ensure!(end>first+2*skip);
     let blocks=(end-first-2*skip)*10/fps;
     audio.seek(SeekFrom::Start(((first+skip)*RATE/fps*2) as u64))?;
-    for _ in 0..blocks {
+    let (mut quiet,mut longest,mut mark)=(0,0,0);
+    for index in 0..blocks {
         audio.read_exact(&mut block)?;
         let mut previous = 0;
         let mut high = 0;
         let mut rising = 0;
-        for sample in block.chunks_exact(2) {
+        let mut energy=0_i64;
+        for (i,sample) in block.chunks_exact(2).enumerate() {
             let s = i32::from(i16::from_le_bytes([sample[0],sample[1]]));
             high = high.max(s.abs());
+            energy+=i64::from(s)*i64::from(s);
+            if s.abs()<100 { quiet+=1; } else { quiet=0; }
+            if quiet>longest {
+                longest=quiet;
+                mark=(first+skip)*RATE/fps+index*RATE/10+i+1-quiet;
+            }
             if previous<0 && s>=0 { rising+=1; }
             previous=s;
         }
-        if high<100 || (rising*10_i32-tone).abs()>40 { bad+=1; }
+        if high<100 || (rising*10_i32-tone).abs()>40 {
+            if bad<6 {println!("PCM_GAP at_ms={} peak={high} rms={:.0} rising={rising} tone={tone}",
+                (first+skip)*1000/fps+index*100,(energy as f64/(RATE/10) as f64).sqrt());}
+            bad+=1;
+        }
     }
+    println!("PCM_TONE quiet_max_ms={:.3} start_ms={:.3} windows={blocks} bad={bad}",
+        longest as f64*1000./RATE as f64,mark as f64*1000./RATE as f64);
     Ok((bad,blocks))
 }
 
@@ -168,6 +182,7 @@ pub(super) async fn relay(tools:Tools,edge:tunnel::Edge,tag:String,stop:Arc<Atom
     let from=first+16*fps;
     let mut steps=0;
     let mut wraps=0;
+    let mut dropouts=0;
     for (name,start,finish) in [("initial",first,first+6*fps),("steady",from,end)]{
         let mut previous=None;
         let mut irregular=Vec::new();
@@ -175,7 +190,10 @@ pub(super) async fn relay(tools:Tools,edge:tunnel::Edge,tag:String,stop:Arc<Atom
             let mark=picture.filter(|m|!m.second && m.number<360)
                 .with_context(||format!("{tag} {name} bad color guards or frame stamp at {i}"))?;
             if let Some(last)=previous.replace(mark.number){
-                if mark.number<last{wraps+=1;}
+                if mark.number<last{
+                    if wraps<6 {println!("RELAY_CUT {tag} at_ms={}",(start+i)*1000/fps);}
+                    wraps+=1;
+                }
                 if (mark.number-last).rem_euclid(360)!=60/fps as i32 && irregular.len()<8{
                     irregular.push((i,last,mark.number));
                 }
@@ -184,7 +202,8 @@ pub(super) async fn relay(tools:Tools,edge:tunnel::Edge,tag:String,stop:Arc<Atom
         }
         let (bad,blocks)=tone_blocks(&mut audio,start,finish,fps,617)?;
         println!("RELAY_DECODE {tag} {name} frames={} bad_audio={bad}/{blocks} steps={steps} wraps={wraps} irregular={irregular:?}",finish-start);
-        ensure!(irregular.is_empty() && bad==0,"{tag} {name} motion or audio discontinuity");
+        ensure!(irregular.is_empty(),"{tag} {name} motion discontinuity");
+        dropouts+=bad;
     }
     // Both streams are measured on the demuxer's presentation clock. Use
     // complete marker intervals, with one second of room at either edge.
@@ -201,7 +220,9 @@ pub(super) async fn relay(tools:Tools,edge:tunnel::Edge,tag:String,stop:Arc<Atom
     ensure!(offsets.len()>=duration.saturating_sub(24) as usize && wraps>=duration.saturating_sub(23) as usize/6,
         "{tag} incomplete active run");
     println!("RELAY_DECODE {tag} requests={:?} pictures={end} frame_arrival_peak_ms={:.1}",edge.requests(),seen.worst_gap*1000.);
-    tunnel::check_offsets(&format!("relay-{tag}"),&offsets)
+    tunnel::check_offsets(&format!("relay-{tag}"),&offsets)?;
+    ensure!(dropouts==0,"{tag} {dropouts} failed audio windows");
+    Ok(())
 }
 
 async fn viewer(tools:Tools, url:String, label:&'static str, stop:Arc<AtomicBool>,
