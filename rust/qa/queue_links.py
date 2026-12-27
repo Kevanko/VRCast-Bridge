@@ -1,5 +1,6 @@
 """Two new links during a real broadcast. Hosted runner, generated media only."""
 import contextlib
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from http.client import HTTPConnection
 import json
@@ -209,6 +210,50 @@ def subscribe(port,output):
     return sp.Popen(cmd)
 
 
+def stream_continuity(tracks):
+    """Check all the decoded samples between successful cue detections."""
+    for label,seq,step in [('video',tracks[256],3000),('audio',tracks[257],1920)]:
+        gaps=[(i,round((t-seq[0])/90),round((u-t)/90,2)) for i,(t,u) in enumerate(zip(seq,seq[1:]))
+              if abs(u-t-step)>9]
+        print('LINK_PTS',label,'packets',len(seq),'irregular',len(gaps),gaps[:6],flush=True)
+    # On Windows the decoder may be terminated in the middle of the final
+    # write. Score whole frames and 20 ms audio blocks only.
+    raw=np.fromfile(ROOT/'seen.rgb',np.uint8)
+    frames=raw[:len(raw)//6912*6912].reshape(-1,36,64,3)
+    center=frames[:,17:19,30:34].mean((1,2))
+    dist=np.abs(center[:,None,:]-np.asarray(COLORS)).max(axis=2)
+    video=np.argmin(dist,axis=1)
+    video[dist.min(axis=1)>42]=-1
+    samples=np.fromfile(ROOT/'seen.pcm','<i2').astype(float)
+    windows=np.lib.stride_tricks.sliding_window_view(samples,160)[::80]
+    bins=np.abs(np.fft.rfft(windows*np.hanning(160),axis=1))
+    distance=np.abs((bins.argmax(axis=1)*50)[:,None]-np.asarray(TONES))
+    tones=distance.argmin(axis=1)
+    tones[(windows.std(axis=1)<120)|(distance.min(axis=1)>35)]=-1
+    sounding=np.flatnonzero(np.abs(samples)>120)
+    longest=np.diff(sounding).argmax()
+    quiet=round((sounding[longest+1]-sounding[longest]-1)/8,3)
+
+    def changes(values,period):
+        events=[]
+        for i,k in enumerate(values[:-2]):
+            if k>=0 and (not events or events[-1][0]!=k) and values[i+1]==k==values[i+2]:
+                events.append((int(k),round(i*period,1)))
+        return events
+    pictures=changes(video,1000/30)
+    audio=changes(tones,10)
+    offsets=[round(a-v,1) for (j,a),(k,v) in zip(audio,pictures) if j==k]
+    print('LINK_CONTINUITY frames',len(frames),'invalid',int(np.count_nonzero(video<0)),
+          'quiet_ms',quiet,'at_ms',round(sounding[longest]/8),'relative_audio_ms',offsets,flush=True)
+    print('LINK_CUES video',pictures[:16],'audio',audio[:16],flush=True)
+    expected=[0,2,3,0,3,4,5,1,2,1]
+    assert [i for i,_ in pictures]==[i for i,_ in audio]==expected
+    assert len(tracks[256])>500 and len(tracks[257])>800
+    assert np.all(video>=0) and quiet<=25 and max(map(abs,offsets))<=85
+    assert all(abs(u-t-step)<=9 for pid,step in ((256,3000),(257,1920))
+               for t,u in zip(tracks[pid],tracks[pid][1:]))
+
+
 def verify_input_change(app,viewer):
     # Independent marker within the 720p source. A resized SD image and a
     # correctly changed encoder profile alone cannot pass this assertion.
@@ -328,8 +373,11 @@ def exercise(app,port):
     app.wait('original file live',lambda f,s:s['running'] and s['current']==0 and (s['elapsed'] or 0)>.4)
     viewer=subscribe(port,ROOT)
     failed=[]
+    stop=threading.Event()
+    pool=ThreadPoolExecutor(max_workers=1)
     try:
         assert observe(viewer,0,12)
+        wire=pool.submit(ui.source_packets,port,stop)
         order=seed['state']['queueOrder']
         def append(index):
             nonlocal order
@@ -412,9 +460,12 @@ def exercise(app,port):
             assert observe(viewer,index)
         print('LINK_RECOVERY refused_once=true notice=true previous_audio_video=true next_previous=true',flush=True)
     finally:
+        stop.set()
         if viewer.poll() is None:
             viewer.terminate()
         viewer.wait(timeout=6)
+        pool.shutdown()
+    stream_continuity(wire.result())
     app.click('stopLive')
     app.wait('stop mixed queue',lambda f,s:not s['running'] and s['queue']==6)
     return order
