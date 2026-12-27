@@ -142,6 +142,93 @@ async fn decoder_contract_pipeline() -> Result<()> {
         }
     }
     rejected_parallel_encoder(&tools).await?;
+    let mut failures=0;
+    for (video,audio) in [(true,true),(false,true),(true,false)] {
+        if let Err(error)=direct_manifest(&tools,video,audio).await {
+            println!("DIRECT_HLS video={video} audio={audio} failed={error:#}");
+            failures+=1;
+        }
+    }
+    ensure!(failures==0,"{failures} direct playlist variants failed to start or decode");
+    Ok(())
+}
+
+// Start with an unprobed URL, as when a viewer pastes an HLS playlist.
+// Verify both encoded tracks and decode the picture and tone independently.
+async fn direct_manifest(tools:&Tools,video:bool,audio:bool)->Result<()> {
+    use axum::{http::header,routing::get};
+    use producer::{Message,Producer,Setup};
+    use std::sync::{Arc,atomic::{AtomicUsize,Ordering}};
+    let mut cmd=tools.ffmpeg();
+    cmd.args(["-v","error","-f","lavfi","-i","testsrc2=size=320x180:rate=30",
+        "-f","lavfi","-i","sine=frequency=617:sample_rate=48000","-t","3"]);
+    if video {cmd.args(["-map","0:v","-c:v","libx264","-preset","ultrafast","-threads:v","2"]);}
+    if audio {cmd.args(["-map","1:a","-c:a","aac"]);}
+    cmd.args(["-f","mpegts","pipe:1"]);
+    let source=ffmpeg::collect(cmd,None,20).await?;
+    ensure!(source.status.success() && !source.stdout.is_empty(),"fixture creation failed");
+    let bytes=Bytes::from(source.stdout);
+    let hits=Arc::new(AtomicUsize::new(0));
+    let counter=hits.clone();
+    let routes=Router::new().route("/stream.m3u8",get(move || {
+        counter.fetch_add(1,Ordering::Relaxed);
+        async { ([(header::CONTENT_TYPE,"application/vnd.apple.mpegurl")],
+            "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:3\n#EXTINF:3,\npart.ts\n#EXT-X-ENDLIST\n") }
+    })).route("/part.ts",get(move ||{
+        let body=bytes.clone();
+        async move { ([(header::CONTENT_TYPE,"video/mp2t")],body) }
+    }));
+    let socket=TcpListener::bind("127.0.0.1:0").await?;
+    let url=format!("http://{}/stream.m3u8",socket.local_addr()?);
+    let _server=tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move{axum::serve(socket,routes).await}));
+    let lib=crate::library::Library::open(tools.data.join(format!("manifest-{video}-{audio}")),tools.directory.clone())?;
+    lib.request("POST","/api/queue",json!({"url":url})).await?;
+    let id=lib.queue()[0]["id"].as_str().context("missing manifest id")?.to_owned();
+    let media=lib.resolve(&id).await?;
+    ensure!(media["live"]==true && hits.load(Ordering::Relaxed)==0,"unexpected manifest probe before playback");
+    let config=settings(0);
+    let profile=profile::Profile::from_settings(&config,profile::Encoder::Cpu,profile::Limits::default());
+    let setup=Setup{tools:tools.clone(),settings:config,profile,concurrent_gpu:false,
+        features:ffmpeg::Features::default(),audio:screen::Audio::default()};
+    let mut producer=Producer::open(setup,Source::from_media(id,media,0.)?);
+    let mut mux=transport::Mux::default();
+    let mut data=Vec::new();
+    let mut counts=[0usize,0];
+    tokio::time::timeout(Duration::from_secs(12),async {
+        while let Some(message)=producer.receiver.recv().await {
+            let frame=match message{
+                Message::First(frame,..)|Message::Unit{frame,..}=>frame,
+                Message::Error(reason,_)=>anyhow::bail!("producer: {reason}"),
+                Message::End=>break,
+                #[cfg(windows)]
+                Message::ReplaceCapture=>anyhow::bail!("unexpected window recovery"),
+            };
+            counts[usize::from(!frame.video)]+=1;
+            let time=frame.pts;
+            data.extend_from_slice(&mux.emit(frame,time));
+            ensure!(data.len()<8*1024*1024,"unbounded manifest output");
+        }
+        Ok::<(),anyhow::Error>(())
+    }).await??;
+    lib.shutdown();
+    ensure!((85..=98).contains(&counts[0]) && (134..=150).contains(&counts[1]),"unexpected duration {counts:?}");
+    let mut video_cmd=tools.ffmpeg();
+    video_cmd.args(["-v","error","-xerror","-i","pipe:0","-an","-vf","scale=64:36,format=gray",
+        "-threads:v","1","-f","rawvideo","pipe:1"]);
+    let image=ffmpeg::collect(video_cmd,Some(&data),10).await?;
+    ensure!(image.status.success() && image.stdout.len()>=80*64*36,"picture did not decode");
+    let moving=image.stdout.chunks_exact(64*36).filter(|frame|frame.iter().any(|&v|v>100)).count();
+    let mut audio_cmd=tools.ffmpeg();
+    audio_cmd.args(["-v","error","-xerror","-i","pipe:0","-vn","-ac","1","-ar","48000","-f","s16le","pipe:1"]);
+    let pcm=ffmpeg::collect(audio_cmd,Some(&data),10).await?;
+    ensure!(pcm.status.success() && pcm.stdout.len()>=2*48000*2,"audio did not decode");
+    let loud=pcm.stdout.chunks_exact(960).filter(|block|block.chunks_exact(2)
+        .any(|v|i16::from_le_bytes([v[0],v[1]]).unsigned_abs()>500)).count();
+    let requests=hits.load(Ordering::Relaxed);
+    println!("DIRECT_HLS video={video} audio={audio} requests={requests} frames={counts:?} pattern={moving} tone_10ms={loud}");
+    ensure!(if video {moving>=80}else{moving==0});
+    ensure!(if audio {loud>=280}else{loud==0});
+    ensure!(requests==if video && audio {1}else{2},"unexpected number of playlist opens");
     Ok(())
 }
 

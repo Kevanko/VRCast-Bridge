@@ -1060,7 +1060,8 @@ fn voice_tracks_prefer_exact_team_then_translation() {
 fn extracted_headers_are_limited_to_public_request_metadata() {
     let media = sources::format_media(&json!({
         "requested_formats":[
-            {"url":"https://example.invalid/video.mp4", "vcodec":"h264", "acodec":"none",
+            {"url":"https://example.invalid/video.mp4", "vcodec":"avc1.640028", "acodec":"none",
+                "fps":59.94,"width":1920,"height":1080,
                 "http_headers":{"Referer":"https://example.invalid/","Cookie":"fixture","User-Agent":"bad\r\nvalue"}},
             {"url":"https://example.invalid/audio.aac","vcodec":"none","acodec":"aac"}
         ]
@@ -1068,6 +1069,9 @@ fn extracted_headers_are_limited_to_public_request_metadata() {
     assert_eq!(media["hasVideo"], true);
     assert_eq!(media["hasAudio"], true);
     assert_eq!(media["headers"], json!({"Referer":"https://example.invalid/"}));
+    assert_eq!(media["videoCodec"], "h264");
+    assert_eq!(media["width"], 1920);
+    assert_eq!(media["fps"], 59.94);
 }
 
 #[tokio::test]

@@ -411,6 +411,16 @@ pub(super) fn queue_plan(
     ensure!(real_video || real_audio, "Нет звуковой или видеодорожки.");
     let hw = p.encoder != Encoder::Cpu && real_video;
     let path = media_source(media).context("Не задан источник видео.")?;
+    let source_fps=number(&media["fps"],0.);
+    // Frame-threaded AVC holds additional decoded pictures per worker.
+    // Restrict only the known software video input. Never apply this to
+    // a separate audio input, a synthetic source, or the output encoder.
+    if real_video && !hw && media["videoCodec"]=="h264" && source_fps>0. && source_fps<=60.
+        && matches!(media["width"].as_u64(),Some(1..=1920))
+        && matches!(media["height"].as_u64(),Some(1..=1080))
+    {
+        push(&mut args,&["-threads:v","2"]);
+    }
     if let (Some(v), Some(a), true) = (video, audio, split) {
         input(&mut args, media, &v, position, hw)?;
         input(&mut args, media, &a, position, false)?;
@@ -435,7 +445,6 @@ pub(super) fn queue_plan(
         pts_expression(tempo,p.fps),p.fps);
     // Drop surplus input pictures before resizing. For slower inputs,
     // resize once before duplication. Captions need original file time.
-    let source_fps=number(&media["fps"],0.);
     if real_video && (split || media["subtitle"]["kind"].is_null())
         && source_fps*tempo>f64::from(p.fps)
     {
@@ -586,6 +595,29 @@ mod tests {
         assert!(option(&build(0.5,None),"-af").contains("atempo@media_tempo=0.5"));
         let hot=build(1.,Some(Control::allocate().await.unwrap()));
         assert!(option(&hot,"-af").contains("atempo@media_tempo=1,"));
+    }
+
+    #[test]
+    fn decoder_limit_is_scoped_to_known_software_avc_input() {
+        let p=Profile::from_settings(&Value::Null,Encoder::Cpu,Limits::default());
+        let media=json!({"videoUrl":"https://example.test/clip.mp4","audioUrl":"https://example.test/a.aac",
+            "videoCodec":"h264","width":1920,"height":1080,"fps":59.94});
+        let args=make(media.clone(),p);
+        let input=args.iter().position(|v|v=="-i").unwrap();
+        assert_eq!(option(&args[..input],"-threads:v"),"2");
+        assert!(!args[input..].iter().any(|v|v=="-threads:v"));
+        assert!(args[input..].iter().any(|v|v=="-threads"));
+        for (key,value) in [("fps",json!(120)),("fps",Value::Null),("height",json!(2160)),
+            ("width",json!(3840)),("width",Value::Null),("videoCodec",json!("av1"))] {
+            let mut other=media.clone();
+            other[key]=value;
+            assert!(!make(other,p).iter().any(|v|v=="-threads:v"));
+        }
+        assert!(!make(media.clone(),Profile{encoder:Encoder::Nvenc,..p}).iter().any(|v|v=="-threads:v"));
+        let mut audio=media;
+        audio["videoUrl"]=Value::Null;
+        audio["hasVideo"]=json!(false);
+        assert!(!make(audio,p).iter().any(|v|v=="-threads:v"));
     }
 
     #[test]

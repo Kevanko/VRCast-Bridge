@@ -409,6 +409,8 @@ pub(super) fn format_media(data: &Value, item: &Value) -> Result<Value> {
     let headers = video.and_then(|v| v.get("http_headers")).or_else(|| audio.and_then(|a| a.get("http_headers")))
         .unwrap_or(&data["http_headers"]);
     let rendition = video.unwrap_or(data);
+    let codec = rendition["vcodec"].as_str().unwrap_or("").split('.').next().unwrap_or("");
+    let avc = ["h264", "avc1", "avc3"].iter().any(|name| codec.eq_ignore_ascii_case(name));
     let mut media = json!({
         "title": data["title"].as_str().filter(|t| !t.trim().is_empty()).map(|s| truncate(s, 500))
             .map(Value::String).unwrap_or_else(|| item["title"].clone()),
@@ -416,7 +418,9 @@ pub(super) fn format_media(data: &Value, item: &Value) -> Result<Value> {
         "thumbnail": artwork(data).or_else(|| item["thumbnail"].as_str()),
         "combinedUrl": combined, "videoUrl": video_url, "audioUrl": audio_url,
         "hasVideo": has_video, "hasAudio": has_audio,
+        "width": rendition["width"].as_u64().unwrap_or(0),
         "height": rendition["height"].as_u64().unwrap_or(0), "fps": number(&rendition["fps"]),
+        "videoCodec": if has_video && avc { "h264" } else { "" },
         "headers": safe_headers(headers), "cached": false, "live": data["is_live"] == true
     });
     media::controls(item, &mut media);
