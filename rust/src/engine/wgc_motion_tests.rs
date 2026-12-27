@@ -501,11 +501,14 @@ struct Viewer {
     pixels: [u8; WIDTH * HEIGHT * 3],
     decoded: usize,
     frame_errors: usize,
+    sound: std::path::PathBuf,
+    audio_pts: Arc<std::sync::Mutex<Vec<(i64, usize)>>>,
 }
 
 impl Viewer {
     fn open(tools: &Tools, url: &str) -> Result<Self> {
         let mut cmd = tools.ffmpeg();
+        let sound = tools.data.join("decoded-synthetic-tone.pcm");
         cmd.env_remove("http_proxy");
         cmd.args([
             "-nostdin",
@@ -538,7 +541,10 @@ impl Viewer {
             "-f",
             "rawvideo",
             "pipe:1",
-        ]);
+            "-map", "0:a:0", "-vn",
+            "-af", "aformat=sample_fmts=s16:sample_rates=48000:channel_layouts=mono,asettb=1/48000,ashowinfo",
+            "-c:a", "pcm_s16le", "-flush_packets", "1", "-f", "s16le",
+        ]).arg(&sound);
         let mut child = cmd.spawn()?;
         let pipe = child.stdout.take().context("missing decoded video pipe")?;
         let stderr = child
@@ -546,6 +552,8 @@ impl Viewer {
             .take()
             .context("missing decoder timestamp pipe")?;
         let (send, timestamps) = mpsc::channel(64);
+        let audio_pts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let times = audio_pts.clone();
         let logs = tokio::spawn(async move {
             let mut lines = BufReader::new(stderr).lines();
             while let Ok(Some(line)) = lines.next_line().await {
@@ -557,6 +565,12 @@ impl Viewer {
                         if send.send(pts).await.is_err() {
                             break;
                         }
+                    }
+                } else if line.contains("Parsed_ashowinfo") {
+                    let value = |key: &str| line.split_whitespace().find_map(|s| s.strip_prefix(key));
+                    if let (Some(pts), Some(size)) = (value("pts:").and_then(|v| v.parse::<i64>().ok()),
+                        value("nb_samples:").and_then(|v| v.parse::<usize>().ok())) {
+                        times.lock().unwrap().push((pts, size));
                     }
                 } else if line.contains("Error") || line.contains("Invalid") {
                     eprintln!("WGC_MOTION decoder {line}");
@@ -571,7 +585,59 @@ impl Viewer {
             pixels: [0; WIDTH * HEIGHT * 3],
             decoded: 0,
             frame_errors: 0,
+            sound,
+            audio_pts,
         })
+    }
+
+    fn check_sound(&self, before: f64, after: f64, losses: i32) -> Result<()> {
+        // The same FFmpeg instance reads both tracks. Never fill gaps with
+        // silence or discard timestamps just because PCM arrived contiguously.
+        let bytes = std::fs::read(&self.sound)?;
+        let mut offset = 0;
+        let mut previous_end: Option<i64> = None;
+        let mut selected = Vec::new();
+        let mut peak_gap = 0;
+        let from = ((before - 1.) * 48000.).round() as i64;
+        let to = ((after - 0.6) * 48000.).round() as i64;
+        for &(pts, count) in self.audio_pts.lock().unwrap().iter() {
+            let Some(frame) = bytes.get(offset..offset + count * 2) else { break; };
+            offset += count * 2;
+            if pts >= to { break; }
+            if pts < from { continue; }
+            let expected = previous_end.unwrap_or(from);
+            if previous_end.is_some() {
+                peak_gap = peak_gap.max((pts - expected).abs());
+            }
+            previous_end = Some(pts + count as i64);
+            selected.extend(frame.chunks_exact(2).map(|p| i16::from_le_bytes([p[0],p[1]])));
+        }
+        ensure!(previous_end.is_some_and(|v| v >= to) && selected.len() as i64 >= to-from-2048,
+            "incomplete audio across WGC recovery: expected {from}..{to}, got {previous_end:?} samples={}",selected.len());
+        let mut missing = 0;
+        let mut longest = 0;
+        let mut quiet = 0;
+        let mut silent = 0;
+        for block in selected.chunks_exact(480) {
+            // 10 ms contains exactly ten cycles of the input. Reject
+            // non-silent garbage as well as a lost or muted audio track.
+            let (mut x, mut y) = (0.,0.);
+            for (n, &sample) in block.iter().enumerate() {
+                let phase = (n % 48) as f64 * std::f64::consts::TAU / 48.;
+                x += sample as f64 * phase.cos();
+                y += sample as f64 * phase.sin();
+                quiet = if sample.unsigned_abs() < 90 { quiet+1 } else { 0 };
+                silent = silent.max(quiet);
+            }
+            missing = if x.hypot(y) < 480.*350. { missing+1 } else { 0 };
+            longest = longest.max(missing);
+        }
+        println!("WGC_AUDIO losses={losses} checked_ms={} peak_pts_error_samples={peak_gap} max_missing_tone_ms={} max_quiet_ms={:.3}",
+            selected.len()/48, longest*10, silent as f64 / 48.);
+        ensure!(peak_gap <= 2, "audio timestamp discontinuity of {peak_gap} samples");
+        let limit = if losses == 2 { 300 } else { 3 };
+        ensure!(longest <= limit && silent <= limit * 480, "lost decoded recovery tone for {} ms", longest * 10);
+        Ok(())
     }
 
     async fn phase(
@@ -887,6 +953,7 @@ async fn windows_hls_motion_recovery() -> Result<()> {
     config["videoBitrate"] = json!(bitrate);
     config["autoQuality"] = json!(false);
     config["captureMode"] = json!("window");
+    config["fixtureWgcTone"] = json!(true);
     config["captureWindowHandle"] = json!(&pattern.hwnd);
     config["audioProcessId"] = json!(std::process::id());
     let engine = Engine::new(tools.data.clone(), tools.directory.clone(), config)?;
@@ -966,11 +1033,12 @@ async fn windows_hls_motion_recovery() -> Result<()> {
         ensure!(resumed["performance"]["outputProfile"] == active["performance"]["outputProfile"]);
         println!("WGC_RECOVERY automatic={loss} in_place={in_place} control_ms={} same_url=true",requested.elapsed().as_millis());
         recovered.store(true, Ordering::Relaxed);
-        viewer.phase(epoch, Some(first), &paints, &case).await?;
+        let last = viewer.phase(epoch, Some(first), &paints, &case).await?;
         ensure!(engine.status()["localPlaybackUrl"] == url);
         ensure!(engine.status()["playback"]["revision"] == resumed["playback"]["revision"],
             "capture producer changed during the recovered phase");
         viewer.child.kill().await?;
+        viewer.check_sound(first.1,last.1,losses)?;
         ensure!(viewer.frame_errors==0, "{} invalid or reversed decoded frames",viewer.frame_errors);
         Ok::<_, anyhow::Error>(())
     }

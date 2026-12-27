@@ -383,7 +383,12 @@ pub(super) async fn spawn(tools: &Tools, settings: &Value, p: Profile, features:
             // The desktop input (including the hidden-window fallback) already
             // supplies the clock. A second -re clock here can block both encoders
             // for the default -shortest buffer on the second WGC picture.
-            push(args, &["-f", "lavfi", "-i", ffmpeg::SILENCE]);
+            let signal = ffmpeg::SILENCE;
+            #[cfg(all(windows,test))]
+            let signal = if settings["fixtureWgcTone"] == true {
+                "sine=frequency=1000:sample_rate=48000,pan=stereo|c0=c0|c1=c0"
+            } else { signal };
+            push(args, &["-f", "lavfi", "-i", signal]);
         }
         #[cfg(windows)]
         "device" => push(args, &["-f", "dshow", "-i", &format!("audio={}", setting(settings, "captureAudioDevice", ""))]),
