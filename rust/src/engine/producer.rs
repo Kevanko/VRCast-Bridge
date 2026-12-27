@@ -143,15 +143,43 @@ impl Drop for Producer {
     fn drop(&mut self) { self.task.abort(); }
 }
 
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum Absent { Video, Audio }
+
+impl Absent {
+    fn field(self)->&'static str {
+        match self { Self::Video=>"hasVideo",Self::Audio=>"hasAudio" }
+    }
+
+    fn retry_source(source:&Source)->bool {
+        let Source::Queue{media,..}=source else{return false;};
+        // A direct live manifest is deliberately not opened at queue time.
+        // Never reinterpret a requested audio track or a failed split URL.
+        media["live"]==true && media["combinedUrl"].is_string()
+            && media["videoUrl"].is_null() && media["audioUrl"].is_null()
+            && media["hasVideo"]==true && media["hasAudio"]==true
+            && number(&media["audioTrack"],0.)==0. && media["subtitle"]["kind"].is_null()
+    }
+}
+
 /// Drain all stderr but retain only diagnostic classes. File paths, auth
 /// headers, usernames and expiring media URLs must not escape this boundary.
-async fn classify(mut stderr: impl AsyncRead + Unpin) -> (String, bool) {
+async fn classify(mut stderr: impl AsyncRead + Unpin) -> (String, bool, Option<Absent>) {
     let mut gpu = false;
+    let mut missing=None;
     let mut reason = "FFmpeg не смог открыть или обработать источник.";
     let mut buffer = [0; 4096];
-    while let Ok(n) = stderr.read(&mut buffer).await {
+    let mut kept=0;
+    while let Ok(n) = stderr.read(&mut buffer[kept..]).await {
         if n == 0 { break; }
-        let line = String::from_utf8_lossy(&buffer[..n]).to_ascii_lowercase();
+        let len=kept+n;
+        let line = String::from_utf8_lossy(&buffer[..len]).to_ascii_lowercase();
+        // A diagnostic may straddle two pipe reads. Keep only a bounded
+        // prefix for the next match, even for an unterminated log line.
+        kept=len.min(96);
+        buffer.copy_within(len-kept..len,0);
+        if line.contains("stream map '0:v:0' matches no streams.") {missing=Some(Absent::Video);}
+        if line.contains("stream map '0:a:0' matches no streams.") {missing=Some(Absent::Audio);}
         if ["nvenc", "h264_amf", "h264_qsv", "cuda_error", "cannot load nvcuda", "device lost",
             "device creation failed", "failed to initialise vaapi", "no capable devices", "ddagrab",
             "desktop duplication", "d3d11va"].iter().any(|key| line.contains(key))
@@ -170,22 +198,31 @@ async fn classify(mut stderr: impl AsyncRead + Unpin) -> (String, bool) {
             reason = "В этой сборке FFmpeg отсутствует нужный фильтр.";
         }
     }
-    (reason.to_owned(), gpu)
+    (reason.to_owned(), gpu,missing)
 }
 
-enum Run { Done, ParallelRejected }
+enum Run { Done, ParallelRejected, Missing(Absent) }
 
-async fn process(mut setup: Setup, source: Source, sender: &mpsc::Sender<Message>) -> Result<()> {
+async fn process(mut setup: Setup, mut source: Source, sender: &mpsc::Sender<Message>) -> Result<()> {
     if let Source::Screen(selected)=&source {
         screen::apply_selection(&mut setup.settings,selected);
     }
-    if let Run::ParallelRejected=encode(&setup,&source,sender).await? {
-        // A working GPU may only have room for one encoder. Prepare this
-        // replacement in software before the scheduled cut. Never rewind
-        // a running producer or blacklist the next non-overlapping open.
-        setup.profile.encoder=Encoder::Cpu;
-        setup.concurrent_gpu=false;
-        encode(&setup,&source,sender).await?;
+    while !sender.is_closed() {
+        match encode(&setup,&source,sender).await? {
+            Run::Done=>break,
+            Run::ParallelRejected=>{
+                // A working GPU may only have room for one encoder. Prepare
+                // this replacement in software before the scheduled cut.
+                setup.profile.encoder=Encoder::Cpu;
+                setup.concurrent_gpu=false;
+            }
+            Run::Missing(track)=>{
+                // Disable exactly one missing map for this open only. A
+                // later restart can pick up a newly added live track.
+                let Source::Queue{media,..}=&mut source else{unreachable!()};
+                media[track.field()]=Value::Bool(false);
+            }
+        }
     }
     Ok(())
 }
@@ -229,7 +266,10 @@ async fn encode(setup:&Setup, source:&Source, sender:&mpsc::Sender<Message>) -> 
     if status.success() && started {
         let _ = sender.send(Message::End).await;
     } else {
-        let (reason, gpu) = diagnostic.await?;
+        let (reason, gpu, missing) = diagnostic.await?;
+        if !started && !gpu && let Some(track)=missing && Absent::retry_source(source) {
+            return Ok(Run::Missing(track));
+        }
         if !started && gpu && profile.encoder!=Encoder::Cpu && setup.concurrent_gpu && !sender.is_closed() {
             return Ok(Run::ParallelRejected);
         }
@@ -525,6 +565,26 @@ impl Failures {
 mod tests {
     use serde_json::json;
     use super::*;
+
+    #[tokio::test]
+    async fn absent_track_retry_requires_an_exact_unpublished_live_map() {
+        let mut bytes=vec![b' ';4080];
+        bytes.extend_from_slice(b"Stream map '0:V:0' matches no streams.\n");
+        assert_eq!(classify(bytes.as_slice()).await.2,Some(Absent::Video));
+        assert_eq!(classify(&b"Stream map '0:a:0' matches no streams.\n"[..]).await.2,Some(Absent::Audio));
+        assert_eq!(classify(&b"Stream map '0:a:1' matches no streams.\n"[..]).await.2,None);
+        assert_eq!(classify(&b"401 unauthorized\n"[..]).await.2,None);
+        let original=json!({"combinedUrl":"https://example.test/stream.m3u8","live":true,
+            "hasAudio":true,"hasVideo":true});
+        let check=|media|Absent::retry_source(&Source::from_media("hls".into(),media,0.).unwrap());
+        assert!(check(original.clone()));
+        for (field,change) in [("hasVideo",json!(false)),("hasAudio",json!(false)),("live",json!(false)),
+            ("audioTrack",json!(1)),("audioUrl",json!("https://example.test/audio.aac"))] {
+            let mut media=original.clone();
+            media[field]=change;
+            assert!(!check(media));
+        }
+    }
 
     #[test]
     fn adjacent_aac_keeps_its_payload_across_timestamp_rounding_but_not_real_gaps(){

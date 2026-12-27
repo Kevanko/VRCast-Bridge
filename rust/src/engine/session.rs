@@ -753,6 +753,11 @@ impl Session {
                     let queued=self.frame.as_ref().map(|(t,f)|(*t,f.video));
                     println!("CAPTURE_CUT previous_v={:?} previous_a={:?} queued={queued:?} target={target} incoming_pts={}",
                         self.mux.video,self.mux.audio,frame.pts);
+                    if let (Some(old),Some(last))=(&self.playing,self.mux.video) {
+                        println!("CAPTURE_CLOCK outgoing_frame={} queue_late_us={} wall_us={}",
+                            (last-old.delta)/old.profile.frame_ticks(),(self.clock()-target)*1_000_000/TICKS,
+                            SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_micros());
+                    }
                 }
                 if same_capture.is_some() {self.finish_capture_audio(&incoming,target);}
                 if handoff.is_some() {

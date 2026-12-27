@@ -172,6 +172,8 @@ struct CaptureStats {
     max_capture: Duration,
     max_write: Duration,
     max_frame_age_us: i64,
+    #[cfg(feature="motion-trace")]
+    tail: [i64;16],
 }
 
 impl CaptureStats {
@@ -356,6 +358,11 @@ fn run() -> Result<()> {
         Ok(pool)
     };
     let mut pool = start_pool(item_size)?;
+    #[cfg(feature="motion-trace")]
+    if trace_enabled {
+        eprintln!("capture_clock begin pid={} wall_us={}",std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_micros());
+    }
     #[cfg(feature="motion-trace")]
     if let Some(control) = threading {
         eprintln!("capture_motion threading after_start={}",unsafe { control.GetMultithreadProtected().as_bool() });
@@ -668,6 +675,13 @@ fn run() -> Result<()> {
         has_frame |= fresh;
         if has_frame || capture_started.elapsed() >= Duration::from_secs(1) {
             let write_started = stats.as_ref().map(|_| Instant::now());
+            #[cfg(feature="motion-trace")]
+            if trace_enabled && stats.as_ref().is_some_and(|s|s.submitted==0) {
+                eprintln!("capture_clock first pid={} frame_us={} qpc_us={} wall_us={}",
+                    std::process::id(),cadence.last_output.unwrap_or(0)/10,
+                    counter_frequency.and_then(frame_time_now).unwrap_or(0)/10,
+                    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_micros());
+            }
             let written = stdout.write_all(&latest).and_then(|_| stdout.flush());
             if let (Some(stats), Some(frame), Some(write)) = (stats.as_mut(), frame_started, write_started) {
                 let elapsed = write.elapsed();
@@ -678,6 +692,8 @@ fn run() -> Result<()> {
                         written.is_ok());
                 }
                 if written.is_ok() {
+                    #[cfg(feature="motion-trace")]
+                    if trace_enabled {stats.tail[stats.submitted as usize%16]=cadence.last_output.unwrap_or(0)/10;}
                     stats.submitted += 1;
                     stats.repeated += (!fresh) as u64;
                     if fresh && stats.first_ms.is_none() {
@@ -712,6 +728,10 @@ fn run() -> Result<()> {
     if let Some(cost) = process_cost { cost.report(); }
     drop(pool);
     if let Some(stats) = stats {
+        #[cfg(feature="motion-trace")]
+        if trace_enabled {
+            eprintln!("capture_clock end pid={} count={} tail_us={:?}",std::process::id(),stats.submitted,stats.tail);
+        }
         stats.report(stats_stage, capture_started.elapsed());
     }
     #[cfg(feature="motion-trace")]
