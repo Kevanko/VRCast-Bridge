@@ -17,6 +17,13 @@ async fn browser_playout() -> Result<()> {
     ensure!(matches!(idle,0|12|600|1200|1860|3600));
     let mut sandbox=Sandbox::start(&tools,720,30).await?;
     let result=async {
+        let direct=std::env::var("VRCAST_WATCH_PATH").as_deref()==Ok("direct");
+        if !direct {
+            sandbox.config["outputMode"]=json!("tunnel");
+            sandbox.config["tunnelBudgetKbps"]=json!(4500);
+            sandbox.config["tunnelStartOffset"]=json!(2.);
+            sandbox.engine.configure(sandbox.config.clone()).await?;
+        }
         // The script and all media have the same browser origin. Both media
         // clients must cross the paced link, including the first probe.
         let edge=tunnel::Edge::with_routes(&sandbox.base,6400,45,crate::phone::viewer_routes()).await?;
@@ -76,7 +83,7 @@ async fn browser_playout() -> Result<()> {
             Ok::<_,anyhow::Error>(())
         }).await??;
         ensure!(engine.status()["performance"]["quality"]["manualRestarts"]==1);
-        println!("WATCH idle_s={idle} simulated_link_kbps=6400 delay_ms=45..255 requests={:?}",edge.requests());
+        println!("WATCH idle_s={idle} direct={direct} simulated_link_kbps=6400 delay_ms=45..255 requests={:?}",edge.requests());
         Ok::<_,anyhow::Error>(())
     }.await;
     sandbox.close().await?;

@@ -1,4 +1,5 @@
 """Rendered video and retry behavior on the disposable /watch origin."""
+import json
 import os
 from pathlib import Path
 import re
@@ -16,8 +17,29 @@ if not (__debug__ and sys.platform == "linux" and os.environ.get("GITHUB_ACTIONS
     raise SystemExit("Only enabled for the isolated Linux job")
 ORIGIN = sys.argv[1]
 IDLE = int(sys.argv[2])
+BOUNDARY = os.environ.get("VRCAST_WATCH_BOUNDARY")=="1"
 assert re.fullmatch(r"http://127\.0\.0\.1:\d{1,5}", ORIGIN)
 REFERENCE = Path(__file__).resolve().parents[2] / "public" / "watch.html"
+
+TRACE = """() => {
+  const m=window.trace={events:[],segments:[]};
+  for(const name of ["loadedmetadata","seeking","seeked","waiting","playing","error","pause"]){
+    document.addEventListener(name,e=>{
+      const v=e.target;
+      if(v.tagName!=="VIDEO" || m.events.length>=24) return;
+      const b=v.buffered;
+      m.events.push([name,Math.round(performance.now()),Math.round(v.currentTime*1000),
+        b.length?Math.round((b.end(b.length-1)-v.currentTime)*1000):0]);
+    },true);
+  }
+  new PerformanceObserver(list=>{
+    for (const e of list.getEntries()){
+      const n=e.name.match(/segment-(\\d+)\\.ts/);
+      if(n && m.segments.length<10)
+        m.segments.push([Number(n[1]),Math.round(e.startTime),Math.round(e.responseEnd),e.decodedBodySize]);
+    }
+  }).observe({type:"resource",buffered:true});
+}"""
 
 # Observe actual video frames submitted to the compositor. Read just 72x40
 # pixels with two color guards and the ten-bit counter shared by FFmpeg tests.
@@ -101,6 +123,13 @@ def player(browser, *, reference=False, fail_first=False):
             return route.abort()
         if reference and url==ORIGIN+"/watch":
             return route.fulfill(path=REFERENCE,content_type="text/html; charset=utf-8")
+        if BOUNDARY and url==ORIGIN+"/watch":
+            # Test a single option in the vendored player before enabling it.
+            response=route.fetch()
+            body=response.text()
+            marker="new Hls({ liveSyncDurationCount: 3"
+            assert body.count(marker)==1
+            return route.fulfill(response=response,body=body.replace(marker,marker+", startOnSegmentBoundary: true"))
         if url.split("?")[0]==ORIGIN+"/stream/live.m3u8":
             manifests.append(route.request.resource_type)
             if fail_first and len(manifests)==2:
@@ -110,6 +139,7 @@ def player(browser, *, reference=False, fail_first=False):
                                      body="incomplete manifest")
         return route.continue_()
 
+    page.add_init_script("("+TRACE+")()")
     page.route("**/*",serve)
     page.goto(ORIGIN+"/watch",wait_until="domcontentloaded",timeout=12000)
     assert page.evaluate("() => window.Hls && Hls.isSupported()"), "AVC playback unavailable"
@@ -126,7 +156,6 @@ def player(browser, *, reference=False, fail_first=False):
     page.wait_for_function(PLAYING,timeout=12000)
     print(f"WATCH playing=true release={reference} failed_manifest={fail_first} manifests={len(manifests)}")
     if not reference:
-        import json
         page.evaluate(COLLECT.replace("%WORKLET%",json.dumps(WORKLET)))
     return page
 
@@ -141,6 +170,8 @@ def metrics(page,label,play):
     before=[row for row in frames if row[2]<play]
     frames=[row for row in frames if row[2]>=play]
     sound=[row for row in sound if row[1]>=play]
+    trace=page.evaluate("window.trace")
+    print(f"WATCH start={label} events_name_ms_position_ahead={trace['events']} segments_id_start_end_bytes={trace['segments']}")
     groups=[[row for row in frames if row[0]==k] for k in (0,1)]
     gaps=[right[2]-left[2] for left,right in zip(frames,frames[1:])]
     print(f"WATCH client={label} before={len(before)} shown={[len(g) for g in groups]} peak_ms={max(gaps,default=0)} stats={result}")
@@ -158,22 +189,24 @@ def metrics(page,label,play):
           f"max={max(lag):.0f} first_s={statistics.median(lag[:30]):.0f} last_s={statistics.median(lag[-30:]):.0f}")
     # Validate that the tone, not merely the audio clock, survived. Check
     # the center of each title away from AAC priming at entry and cut.
+    broken=False
     for k,group in enumerate(groups):
         body=[row for row in sound if group[0][2]+300<row[1]<group[-1][2]-300]
         missing=max([(b[0]-a[0])//48-10 for a,b in zip(body,body[1:])],default=0)
         hz=sum(row[3] for row in body)*100/max(1,len(body))
         print(f"WATCH audio={label} title={k} blocks={len(body)} tone_hz={hz:.1f} max_silence_ms={missing}")
-        assert len(body)>140 and abs(hz-(883 if k else 617))<35 and missing<100
+        broken |= len(body)<=140 or abs(hz-(883 if k else 617))>=35 or missing>=100
     peaks=[row[1] for prev,row in zip(sound,sound[1:]) if prev[2]<.14<=row[2]]
     flashes=[at-(n%60-18)*1000/60 for _,n,at in frames if 18<=n%60<27]
     offsets=[at-min(flashes,key=lambda x:abs(x-at)) for at in peaks
              if flashes and flashes[0]-200<=at<=flashes[-1]+200]
     print(f"WATCH cues={label} count={len(offsets)} audio_minus_video_ms={[round(x) for x in offsets[:28]]}")
-    assert len(offsets)>=10 and max(map(abs,offsets))<200, "missing or displaced browser audio marker"
-    return {(clip,n):at for clip,n,at in frames}
+    broken |= len(offsets)<10 or max(map(abs,offsets),default=1000)>=200
+    return {(clip,n):at for clip,n,at in frames},broken
 
 
 def run():
+    print(f"WATCH trial path={os.environ.get('VRCAST_WATCH_PATH','tunnel')} boundary={BOUNDARY} idle={IDLE}")
     chrome=shutil.which("google-chrome") or shutil.which("google-chrome-stable")
     assert chrome, "Google Chrome is required for the AVC/AAC browser test"
     with sync_playwright() as pw:
@@ -200,12 +233,13 @@ def run():
                 if all(page.evaluate(done) for page in [first,late]):
                     break
                 first.wait_for_timeout(200)
-            a=metrics(first,"recovered",play)
-            b=metrics(late,"late",play)
+            a,x=metrics(first,"recovered",play)
+            b,y=metrics(late,"late",play)
             delta=[abs(a[k]-b[k]) for k in a.keys() & b.keys()]
             assert len(delta)>100, "too few common displayed pictures"
             print(f"WATCH matched={len(delta)} display_delta_ms median={statistics.median(delta)} "
                   f"p99={sorted(delta)[int(.99*len(delta))]} max={max(delta)}")
+            assert not x and not y, "missing audio, discontinuity or displaced browser marker"
         finally:
             browser.close()
 

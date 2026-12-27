@@ -99,9 +99,22 @@ jobs:
         working-directory: rust
         env:
           VRCAST_WATCH_IDLE: ${{ contains(github.event.head_commit.message, '(short)') && '12' || contains(github.event.head_commit.message, '(extended)') && '3600' || '1860' }}
+          WATCH_TRIAL: ${{ contains(github.event.head_commit.message, '(watch-ab)') && '1' || '0' }}
         run: |
           python -m pip install -q playwright
-          cargo test --locked --lib engine::tests::soak::resume::viewer::browser_playout -- --ignored --exact --nocapture
+          observe() {
+            cargo test --locked --lib engine::tests::soak::resume::viewer::browser_playout -- --ignored --exact --nocapture
+          }
+          if [[ "$WATCH_TRIAL" == 1 && "$VRCAST_WATCH_IDLE" == 12 ]]; then
+            result=0
+            for path in direct tunnel; do
+              for boundary in 0 1 1 0; do
+                VRCAST_WATCH_PATH="$path" VRCAST_WATCH_BOUNDARY="$boundary" observe || result=1
+              done
+            done
+            exit "$result"
+          fi
+          observe
       - name: Stable link and decoded A/V across idle, resume and next item
         if: startsWith(matrix.path, 'idle-')
         working-directory: rust
