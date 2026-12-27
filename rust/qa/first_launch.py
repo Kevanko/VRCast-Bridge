@@ -169,7 +169,7 @@ class Session:
             if owner.value not in self.processes:
                 continue
             name = text(hwnd)
-            kind = name if name in (SETUP, MAIN) else "other"
+            kind = name if name in (SETUP, MAIN, "Обновление VRCast Bridge") else "other"
             if text(hwnd, UI.GetClassNameW) == "#32770":
                 kind = "system-dialog"
             sample = dict(kind=kind, **geometry(hwnd))

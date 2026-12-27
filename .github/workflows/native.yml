@@ -189,6 +189,12 @@ jobs:
           $env:VRCAST_FONTS = (Resolve-Path -LiteralPath target/fonts).Path
           $env:VRCAST_BUNDLE = "$env:RUNNER_TEMP/package"
           python -X utf8 -u qa/upgrade.py test
+      - name: Rehearse native install, failed activation, retry and double-click with a disposable test identity
+        if: always() && steps.previous.outcome == 'success' && steps.optimized.outcome == 'success' && contains(github.event.head_commit.message, '(setup)')
+        timeout-minutes: 36
+        env:
+          VRCAST_SETUP_GUEST: ${{ runner.environment }}
+        run: python -X utf8 -u qa/install_trial.py
   typefaces:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
