@@ -13,6 +13,10 @@ const H: usize = 40;
 const RATE: usize = 8000;
 
 async fn fixture(tools: &Tools, second: bool) -> Result<Value> {
+    timed_clip(tools,second,12).await
+}
+
+pub(super) async fn timed_clip(tools: &Tools, second: bool,seconds:u32) -> Result<Value> {
     let (left, right, hz) = if second { ("blue","red",883) } else { ("red","blue",617) };
     let clip = tools.data.join(format!("resume-{hz}.mp4"));
     let image = with_counter(&format!("testsrc2=size=854x480:rate=60,\
@@ -25,11 +29,11 @@ async fn fixture(tools: &Tools, second: bool) -> Result<Value> {
     let audio=format!("aevalsrc='(0.10+0.38*between(mod(n,48000),14400,21599))*sin(2*PI*{hz}*t)':s=48000");
     let mut cmd = tools.ffmpeg();
     cmd.args(["-hide_banner","-loglevel","error","-f","lavfi","-i",&image,
-        "-f","lavfi","-i",&audio,"-t","12",
+        "-f","lavfi","-i",&audio,"-t",&seconds.to_string(),
         "-c:v","libx264","-preset","ultrafast","-threads","2","-c:a","aac","-ac","2","-y"]).arg(&clip);
     let output = ffmpeg::collect(cmd,None,40).await?;
     ensure!(output.status.success(),"fixture encoding: {}",String::from_utf8_lossy(&output.stderr));
-    Ok(json!({"combinedUrl":clip,"cached":true,"fps":60,"hasVideo":true,"hasAudio":true,"duration":12.}))
+    Ok(json!({"combinedUrl":clip,"cached":true,"fps":60,"hasVideo":true,"hasAudio":true,"duration":seconds as f64}))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -73,11 +77,36 @@ struct Decoded {
     arrivals: Arrivals,
 }
 
+// Read actual 100 ms PCM windows with bounded memory. A valid AAC cadence
+// alone cannot prove that a continuous, audible source made it through.
+fn tone_blocks(audio:&mut fs::File,first:usize,end:usize,fps:usize,tone:i32)->Result<(usize,usize)>{
+    use std::io::{Read,Seek,SeekFrom};
+    let mut bad = 0;
+    let mut block = [0;RATE/5];
+    let skip = fps/3;
+    ensure!(end>first+2*skip);
+    let blocks=(end-first-2*skip)*10/fps;
+    audio.seek(SeekFrom::Start(((first+skip)*RATE/fps*2) as u64))?;
+    for _ in 0..blocks {
+        audio.read_exact(&mut block)?;
+        let mut previous = 0;
+        let mut high = 0;
+        let mut rising = 0;
+        for sample in block.chunks_exact(2) {
+            let s = i32::from(i16::from_le_bytes([sample[0],sample[1]]));
+            high = high.max(s.abs());
+            if previous<0 && s>=0 { rising+=1; }
+            previous=s;
+        }
+        if high<100 || (rising*10_i32-tone).abs()>40 { bad+=1; }
+    }
+    Ok((bad,blocks))
+}
+
 impl Decoded {
     // Cross-check source identity, frame progression and tone *inside* the
     // decoded picture interval. Accept AAC priming only at the two edges.
     fn inspect(&self, label:&str, pcm:&Path, fps:usize, idle:u64, late:bool) -> Result<()> {
-        use std::io::{Read,Seek,SeekFrom};
         let mut audio = fs::File::open(pcm)?;
         let mut runs:Vec<(usize,usize,bool)> = Vec::new();
         for (i,picture) in self.frames.iter().enumerate() {
@@ -113,27 +142,7 @@ impl Decoded {
             let min = steps.iter().copied().min().unwrap_or_default();
             let irregular = steps.iter().filter(|&&n|n!=expected).count();
             let tone = if second {883} else {617};
-            // Analyze 100 ms of samples at a time, keeping RAM independent
-            // of session length. Missing/completely silent blocks fail too.
-            let mut bad = 0;
-            let mut blocks = 0;
-            let mut block = [0;RATE/5];
-            let skip = fps/3;
-            audio.seek(SeekFrom::Start(((first+skip)*RATE/fps*2) as u64))?;
-            for _ in 0..(end-first-2*skip)*10/fps {
-                audio.read_exact(&mut block)?;
-                let mut previous = 0;
-                let mut high = 0;
-                let mut rising = 0;
-                for sample in block.chunks_exact(2) {
-                    let s = i32::from(i16::from_le_bytes([sample[0],sample[1]]));
-                    high = high.max(s.abs());
-                    if previous<0 && s>=0 { rising+=1; }
-                    previous=s;
-                }
-                if high<100 || (rising*10_i32-tone).abs()>40 { bad+=1; }
-                blocks+=1;
-            }
+            let (bad,blocks)=tone_blocks(&mut audio,first,end,fps,tone)?;
             println!("RESUME {label} run={i} tone_hz={tone} bad_blocks={bad}/{blocks} \
                 frame_step={expected} min={min} max={peak} irregular={irregular}/{}",steps.len());
             ensure!(bad==0,"{label} broken or missing audio during source {i}");
@@ -142,6 +151,57 @@ impl Decoded {
         }
         Ok(())
     }
+}
+
+// Third viewer on its own paced edge. Observe every decoded picture from the
+// last deliberate seek through manual recovery and all later queue changes.
+pub(super) async fn relay(tools:Tools,edge:tunnel::Edge,tag:String,stop:Arc<AtomicBool>,
+                         fps:usize,duration:u64)->Result<()> {
+    let seen=decode(tools.clone(),edge.playlist(),"relay",stop,false).await?;
+    let first=seen.frames.iter().position(Option::is_some).context("no relay source pictures")?;
+    let end=seen.frames.len();
+    ensure!(end-first>=(duration as usize-5)*fps,"{tag} decoded only {} source seconds",(end-first)/fps);
+    let mut audio=fs::File::open(tools.data.join("relay.pcm"))?;
+    let mut cues=fs::read(tools.data.join("relay.video"))?;
+    cues.extend(fs::read(tools.data.join("relay.audio"))?);
+    let (flashes,tones)=tunnel::markers(&cues);
+    let from=first+16*fps;
+    let mut steps=0;
+    let mut wraps=0;
+    for (name,start,finish) in [("initial",first,first+6*fps),("steady",from,end)]{
+        let mut previous=None;
+        let mut irregular=Vec::new();
+        for (i,picture) in seen.frames[start..finish].iter().enumerate(){
+            let mark=picture.filter(|m|!m.second && m.number<360)
+                .with_context(||format!("{tag} {name} bad color guards or frame stamp at {i}"))?;
+            if let Some(last)=previous.replace(mark.number){
+                if mark.number<last{wraps+=1;}
+                if (mark.number-last).rem_euclid(360)!=60/fps as i32 && irregular.len()<8{
+                    irregular.push((i,last,mark.number));
+                }
+                steps+=1;
+            }
+        }
+        let (bad,blocks)=tone_blocks(&mut audio,start,finish,fps,617)?;
+        println!("RELAY_DECODE {tag} {name} frames={} bad_audio={bad}/{blocks} steps={steps} wraps={wraps} irregular={irregular:?}",finish-start);
+        ensure!(irregular.is_empty() && bad==0,"{tag} {name} motion or audio discontinuity");
+    }
+    // Both streams are measured on the demuxer's presentation clock. Use
+    // complete marker intervals, with one second of room at either edge.
+    let active=|t:f64|t>=from as f64/fps as f64+1. && t<end as f64/fps as f64-1.;
+    let mut offsets=Vec::new();
+    for &flash in flashes.iter().filter(|&&t|active(t)){
+        let mut hits=tones.iter().copied().filter(|&t|(t-flash).abs()<0.25);
+        offsets.push((hits.next().context("missing relay audio marker")?-flash)*1000.);
+        ensure!(hits.next().is_none(),"duplicate relay audio marker");
+    }
+    for &tone in tones.iter().filter(|&&t|active(t)){
+        ensure!(flashes.iter().any(|t|(*t-tone).abs()<0.25),"missing relay picture marker");
+    }
+    ensure!(offsets.len()>=duration.saturating_sub(24) as usize && wraps>=duration.saturating_sub(23) as usize/6,
+        "{tag} incomplete active run");
+    println!("RELAY_DECODE {tag} requests={:?} pictures={end} frame_arrival_peak_ms={:.1}",edge.requests(),seen.worst_gap*1000.);
+    tunnel::check_offsets(&format!("relay-{tag}"),&offsets)
 }
 
 async fn viewer(tools:Tools, url:String, label:&'static str, stop:Arc<AtomicBool>,
@@ -253,7 +313,7 @@ async fn decode(tools:Tools, url:String, label:&'static str, stop:Arc<AtomicBool
             // metadata one frame ahead of the raw video pipe. Finish in
             // the quiet part of the second, retaining every complete cue.
             let Some(Some(mark))=seen.frames.last() else{break;};
-            if !mark.second || (36..=42).contains(&(mark.number%60)){break;}
+            if (!mark.second && label!="relay") || (36..=42).contains(&(mark.number%60)){break;}
             ensure!(finishing.get_or_insert_with(Instant::now).elapsed()<Duration::from_secs(4),
                 "{label} could not finish between markers");
         }

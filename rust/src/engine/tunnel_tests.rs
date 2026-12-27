@@ -335,8 +335,8 @@ pub(super) fn check_offsets(label:&str,differences:&[f64]) -> Result<()> {
     let early = percentile(&differences[..4],0.5);
     let late = percentile(&differences[differences.len()-4..],0.5);
     let peak = differences.iter().map(|d| d.abs()).fold(0.,f64::max);
-    println!("SYNC {label} marks={} early_ms={early:.1} late_ms={late:.1} abs_peak_ms={peak:.1} offsets_ms={differences:.1?}",
-        differences.len());
+    println!("SYNC {label} marks={} early_ms={early:.1} late_ms={late:.1} abs_peak_ms={peak:.1} first_offsets_ms={:.1?}",
+        differences.len(),&differences[..differences.len().min(28)]);
     ensure!(peak < 80. && (late-early).abs() < 60., "decoded audio/video mismatch in {label}");
     Ok(())
 }
@@ -434,6 +434,12 @@ async fn two_edges(tools:&Tools,media:&Value,height:u32,fps:u32,duration:u64,tri
     }
     let mut events = engine.subscribe();
     let pressure = Pressure::new();
+    let stop=Arc::new(AtomicBool::new(false));
+    let decoded=if media["fps"]==60 {
+        let link=Edge::new(&sandbox.base,slow,slow_ms).await?;
+        Some(AbortOnDropHandle::new(tokio::spawn(resume::relay(
+            tools.clone(),link,tag.clone(),stop.clone(),fps as usize,duration))))
+    }else{None};
     let start = Instant::now();
     let a = AbortOnDropHandle::new(tokio::spawn(a.receive(duration,false,false)));
     let b = AbortOnDropHandle::new(tokio::spawn(b.receive(duration,false,false)));
@@ -466,6 +472,10 @@ async fn two_edges(tools:&Tools,media:&Value,height:u32,fps:u32,duration:u64,tri
         } else if edits == 2 && seconds > 13.5 {
             engine.seek(2.5).await?;
             edits += 1;
+        } else if decoded.is_some() && edits==3 && seconds>20. {
+            let revision=engine.status()["playback"]["revision"].as_u64().context("missing live item")?;
+            engine.recover_video(revision).await?;
+            edits+=1;
         }
         let status = engine.status();
         let profile = &status["performance"]["outputProfile"];
@@ -475,8 +485,15 @@ async fn two_edges(tools:&Tools,media:&Value,height:u32,fps:u32,duration:u64,tri
         sleep(Duration::from_millis(100)).await;
     }
     drop(pressure);
+    stop.store(true,Ordering::Release);
     let (a,b,arrivals) = tokio::try_join!(a,b,arrivals)?;
     let (a,b,[picture,sound]) = (a?,b?,arrivals?);
+    let decoded=if let Some(viewer)=decoded{
+        let q=&engine.status()["performance"]["quality"];
+        ensure!(q["manualRestarts"]==1 && q["handoffApplied"].as_u64().unwrap_or_default()>0,
+            "manual video replacement did not complete: {q}");
+        viewer.await?
+    }else{Ok(())};
     sandbox.close().await?;
     picture.describe(&tag,"video");
     sound.describe(&tag,"audio");
@@ -497,7 +514,7 @@ async fn two_edges(tools:&Tools,media:&Value,height:u32,fps:u32,duration:u64,tri
     b.verify(&format!("{tag}_B"),fps,duration)?;
     ensure!(cuts >= 3 && skew.len() >= (duration as usize * 7 / 10).saturating_sub(3));
     ensure!(growth < 0.6 && overruns == 0,"viewers fell behind the shared playout point");
-    Ok(())
+    decoded
 }
 
 pub(in super::super) async fn all() -> Result<()> {
@@ -506,8 +523,12 @@ pub(in super::super) async fn all() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let tools = Tools { data:dir.path().to_path_buf(),directory:dir.path().join("tools") };
     let clip = dir.path().join("pattern.mp4");
-    synthesize(&tools,&clip).await?;
-    let media = json!({"combinedUrl":clip,"cached":true,"hasVideo":true,"hasAudio":true,"duration":6.});
+    let media=if std::env::var("VRCAST_FULL_DECODE").as_deref()==Ok("1"){
+        resume::timed_clip(&tools,false,6).await?
+    }else{
+        synthesize(&tools,&clip).await?;
+        json!({"combinedUrl":clip,"cached":true,"hasVideo":true,"hasAudio":true,"duration":6.})
+    };
     let mut failures = vec![];
     let compare=std::env::var("VRCAST_SEGMENT_TRIAL").as_deref()==Ok("1");
     let measure=std::env::var("VRCAST_MEASURED_LINK").as_deref()==Ok("1");
