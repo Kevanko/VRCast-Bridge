@@ -58,11 +58,13 @@ function checkStart() {
         // receipt so that fast initial append doesn't shorten their time.
         const budget = Math.min(2100, Math.max(1000, clock.received + 2250 - now));
         deadline = now + budget;
-        fallback = setTimeout(() => { checkStart(); begin(); }, budget);
+        // A browser timer may fire just before its fractional deadline.
+        // In that case still consume the available skip before playing.
+        fallback = setTimeout(() => { deadline = 0; checkStart(); begin(); }, budget);
       }
       const error = lag - clock.target;
       const skip = Math.min(error, Math.max(0, ahead - 940));
-      if (now >= deadline || (error >= -25 && ahead - error >= 910)) return begin(skip);
+      if (now >= deadline || (error >= -25 && ahead >= 910 && error - skip <= 150)) return begin(skip);
       clearTimeout(timer);
       timer = error < -25 ? setTimeout(checkStart, -error) : undefined;
       return;
