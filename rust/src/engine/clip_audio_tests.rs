@@ -37,14 +37,23 @@ async fn packet_boundaries()->Result<()> {
     let dir=tempfile::tempdir()?;
     let tools=Tools{data:dir.path().to_path_buf(),directory:dir.path().join("tools")};
     let media=timed_clip(&tools,false,6).await?;
+    let mut raw=tools.ffmpeg();
+    raw.args(ffmpeg::base()).args(["-i",media["combinedUrl"].as_str().unwrap(),"-vn",
+        "-ac","1","-ar","48000","-f","s16le","pipe:1"]);
+    let source=ffmpeg::collect(raw,None,10).await?;
+    ensure!(source.status.success());
+    let samples:Vec<_>=source.stdout.chunks_exact(2).map(|p|i16::from_le_bytes([p[0],p[1]])).collect();
+    describe("source",&samples[..1920]);
+    println!("AUDIO_SOURCE length={}",samples.len());
+    describe("source_end",&samples[samples.len()-1920..]);
     let detected=ffmpeg::Features::detect(&tools).await;
     println!("AUDIO_FEATURES priming={} aloop={} controls={}",detected.priming,detected.aloop,detected.zmq);
     let config=settings(4717);
     let profile=profile::Profile::from_settings(&config,profile::Encoder::Cpu,profile::Limits::default());
     for (name,warm,tempo,limiter) in [
-        ("cold",false,false,true),("warm",true,false,true),
-        ("hot_controls",false,true,true),("warm_controls",true,true,true),
-        ("no_limiter",false,false,false),("warm_unlimited",true,false,false)
+        ("cold",false,false,true),("warm",true,false,true),("hot_controls",false,true,true),
+        ("hot_trim",false,true,true),("hot_skip",false,true,true),("long",false,false,true),
+        ("short",false,false,true),("unlimited",false,false,false)
     ] {
         let options=ffmpeg::Features{aloop:warm,..detected};
         let mut args=ffmpeg::queue(&config,&media,profile,0.,options,None)?;
@@ -52,6 +61,10 @@ async fn packet_boundaries()->Result<()> {
             *arg=arg.replace(",realtime=limit=8","").replace(",arealtime=limit=8","");
             if tempo {*arg=arg.replace(",volume@media_volume=",",atempo@media_tempo=1,volume@media_volume=");}
             if !limiter {*arg=arg.replace(",alimiter=limit=0.97:level=disabled:latency=1","");}
+            if name=="hot_trim" {*arg=arg.replace("atempo@media_tempo=1","atempo@media_tempo=1,atrim=start_sample=480");}
+            if name=="hot_skip" {*arg=arg.replace("atempo@media_tempo=1,","");}
+            if name=="short" {*arg=arg.replace("asetpts=N/SR/TB","atrim=start_sample=480,asetpts=N/SR/TB");}
+            if name=="long" {*arg=arg.replace("asetpts=N/SR/TB","adelay=1024S:all=1,asetpts=N/SR/TB");}
         }
         let mut cmd=tools.ffmpeg();
         cmd.args(args);
@@ -67,15 +80,18 @@ async fn packet_boundaries()->Result<()> {
         let count=sound.len();
         ensure!(count>270);
         println!("AUDIO_PACKETS {name} total={count} first_pts={} last_pts={}",sound[0].pts-pts,sound[count-1].pts-pts);
-        for extra in [false,true] {
+        let pairs:&[(usize,usize)]=if name=="cold"||name=="hot_controls"{
+            &[(0,0),(0,1),(0,2),(1,0),(1,1),(1,2),(2,0),(2,1)]
+        }else{&[(0,0)]};
+        for &(end_skip,start_skip) in pairs {
             let mut data=Vec::new();
-            for frame in &sound[count-12..] {data.extend_from_slice(frame.as_ref());}
-            if extra {data.extend_from_slice(sound[count-1].as_ref());}
-            let boundary=(12+usize::from(extra))*1024;
-            for frame in &sound[..12] {data.extend_from_slice(frame.as_ref());}
+            let last=count-end_skip;
+            for frame in &sound[last-12..last] {data.extend_from_slice(frame.as_ref());}
+            let boundary=12*1024;
+            for frame in &sound[start_skip..start_skip+12] {data.extend_from_slice(frame.as_ref());}
             let samples=pcm(&tools,&data).await?;
             ensure!(samples.len()==boundary+12*1024,"unexpected AAC frame size");
-            describe(&format!("{name} tail={extra}"),&samples[boundary-960..boundary+960]);
+            describe(&format!("{name} skipped={end_skip}/{start_skip}"),&samples[boundary-960..boundary+960]);
         }
     }
     Ok(())

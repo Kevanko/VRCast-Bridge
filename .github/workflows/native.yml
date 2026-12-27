@@ -68,7 +68,8 @@ jobs:
                 '["rtsp","relay","idle-600-480","idle-1200-480","idle-1860-720","idle-3600-720","idle-1860-1080","idle-3600-1080","watch"]') ||
             contains(github.event.head_commit.message, '(resume)') &&
               (contains(github.event.head_commit.message, '(short)') &&
-                '["idle-12"]' || '["idle-600","idle-1200","idle-1860","idle-3600"]') ||
+                (contains(github.event.head_commit.message, '(aac)') && '["idle-12","aac"]' || '["idle-12"]') ||
+                '["idle-600","idle-1200","idle-1860","idle-3600"]') ||
             contains(github.event.head_commit.message, '(soak)') &&
               (contains(github.event.head_commit.message, '(decode)') && '["rtsp","relay","aac"]' || '["rtsp","relay"]') || '["watch"]') }}
     runs-on: ubuntu-24.04
