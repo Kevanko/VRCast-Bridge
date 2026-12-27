@@ -572,6 +572,11 @@ impl Session {
         let gain_restart = selected.as_ref().is_some_and(|s| screen::gain_restart(s,&self.settings,&config));
         let controls_changed = ["captureVolume","localAppVolume","muteLocalApp"].into_iter()
             .any(|k| self.settings[k] != config[k]);
+        if controls_changed || gain_restart {
+            for producer in self.playing.iter_mut().chain(self.pending.iter_mut()) {
+                producer.capture_audio_unchanged=false;
+            }
+        }
         let quality_changed = ["quality", "fps", "mediaQuality", "mediaFps", "encoderMode", "outputMode", "videoBitrate", "autoQuality"]
             .iter().any(|k| self.settings[*k] != config[*k]);
         if quality_changed { self.limits = Limits::default(); }
@@ -696,6 +701,29 @@ impl Session {
         Ok(())
     }
 
+    // Complete a video-only cut with an as yet unpublished AAC unit, if
+    // the same live capture has already produced it. Never wait for data,
+    // replay an emitted sample, bridge a mute, or move the video clock.
+    // Called only immediately before discarding the outgoing producer.
+    fn finish_capture_audio(&mut self, incoming:&Producer, target:i64) {
+        let Some(slot)=self.mux.capture_cut_slot(target) else {return;};
+        let Some(old)=self.playing.as_mut() else {return;};
+        if !old.capture_audio_unchanged || !incoming.capture_audio_unchanged {return;}
+        for _ in 0..4 {
+            let (time,unit) = if let Some(frame)=self.frame.take() {frame}
+                else if let Ok(Message::Unit{frame,due})=old.receiver.try_recv() {(old.delta+due,frame)}
+                else {break;};
+            if unit.video {continue;}
+            let Some(due)=self.mux.audio_slot(time) else {continue;};
+            if due==slot {
+                #[cfg(test)]
+                println!("CAPTURE_AUDIO_CUT queued={time} slot={slot} target={target}");
+                self.commit(slot,unit);
+            }
+            break;
+        }
+    }
+
     fn arrival(&mut self, message: Message) {
         let Some(mut incoming) = self.pending.take() else { return; };
         match message {
@@ -709,15 +737,24 @@ impl Session {
                 self.join_audio=(self.advanced || handoff.is_some()) && self.still.is_none()
                     && incoming.source.duration().is_some() && self.audio_tail.is_some();
                 if !self.join_audio {self.audio_tail=None;}
+                let same_capture=self.playing.as_ref().filter(|old|
+                    old.published && old.source.capture().is_some() && old.source.capture()==incoming.source.capture()
+                    && self.still.is_none() && self.picture_gap.is_none() && !self.paused
+                ).map(|old|old.profile);
                 let target=if let Some(plan)=handoff && self.playing.is_some() {
                     plan.target
-                } else { self.target(incoming.profile) };
+                } else {
+                    // Finish the outgoing picture at its own cadence. The new
+                    // period starts at the incoming IDR, including 60 -> 30.
+                    self.target(same_capture.unwrap_or(incoming.profile))
+                };
                 #[cfg(test)]
                 if incoming.source.capture().is_some() && self.playing.is_some() {
                     let queued=self.frame.as_ref().map(|(t,f)|(*t,f.video));
                     println!("CAPTURE_CUT previous_v={:?} previous_a={:?} queued={queued:?} target={target} incoming_pts={}",
                         self.mux.video,self.mux.audio,frame.pts);
                 }
+                if same_capture.is_some() {self.finish_capture_audio(&incoming,target);}
                 if handoff.is_some() {
                     self.quality.handoff_applied+=1;
                     self.wanted=Some(incoming.source.clone());

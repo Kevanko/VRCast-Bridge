@@ -110,6 +110,9 @@ pub(super) struct Producer {
     pub visibility: Visibility,
     pub published: bool,
     pub handoff: Option<Handoff>,
+    // A gain/mute change can leave pre-change samples in the bounded pipe.
+    // Do not use any of them to complete a later video-only switch.
+    pub capture_audio_unchanged: bool,
     pub tempo: f64,
     pub delta: i64,
     task: JoinHandle<()>,
@@ -129,7 +132,8 @@ impl Producer {
             }
         });
         Self { source, profile, requested_encoder:profile.encoder, receiver, opened: Instant::now(), control: None,
-            visibility: Visibility::Visible, published: false, handoff: None, tempo, delta: 0, task }
+            visibility: Visibility::Visible, published: false, handoff: None, capture_audio_unchanged:true,
+            tempo, delta: 0, task }
     }
 }
 

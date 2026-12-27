@@ -279,6 +279,13 @@ impl Mux {
         (slots > 0).then_some(last + slots * AUDIO_TICKS)
     }
 
+    /// There is exactly one not-yet-sent AAC unit before the new video
+    /// encoder's origin. The old capture may already have it in its pipe.
+    pub fn capture_cut_slot(&self, target:i64) -> Option<i64> {
+        let next = self.audio? + AUDIO_TICKS;
+        (self.audio_slot(target)? == next + AUDIO_TICKS).then_some(next)
+    }
+
     pub fn emit(&mut self, frame: Frame, time: i64) -> Bytes {
         let delta = time - frame.pts;
         if frame.video { self.video = Some(time); } else { self.audio = Some(time); }
@@ -337,6 +344,24 @@ impl AsRef<[u8]> for Frame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_capture_cut_only_takes_one_new_unit_on_the_old_aac_grid() {
+        let mut mux = Mux::default();
+        assert_eq!(mux.capture_cut_slot(789000),None);
+        for (last, target, queued) in [(739200,742500,740520),(785280,789000,788100),(737280,741000,738600)] {
+            mux.audio=Some(last);
+            let slot=mux.capture_cut_slot(target).unwrap();
+            assert_eq!(slot,last+AUDIO_TICKS);
+            assert_eq!(mux.audio_slot(queued),Some(slot));
+            assert_eq!(mux.capture_cut_slot(target-AUDIO_TICKS),None);
+            assert_eq!(mux.capture_cut_slot(target+AUDIO_TICKS),None);
+            mux.audio=Some(slot);
+            assert_eq!(mux.capture_cut_slot(target),None);
+            assert_eq!(mux.audio_slot(queued),None);
+            assert_eq!(mux.audio_slot(target),Some(slot+AUDIO_TICKS));
+        }
+    }
 
     #[test]
     fn pending_pause_silence_never_pushes_video_or_duplicates_audio() {
