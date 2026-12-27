@@ -696,6 +696,12 @@ jobs:
             $env:VRCAST_WGC_MOTION_PRESSURE='1'
             $env:VRCAST_WGC_MOTION_SECONDS='16'
           }
+          if ($env:VRCAST_SYNTHETIC_WGC_TRACE -eq '1' -and '${{ contains(github.event.head_commit.message, '(capture-arrival)') }}' -eq 'true') {
+            $rates=@('60-60')
+            $trials=@('cadence','cadence-event','cadence-flush-event','cadence-flush','cadence-flush','cadence-flush-event','cadence-event','cadence')
+            $env:VRCAST_WGC_MOTION_PRESSURE='1'
+            $env:VRCAST_WGC_MOTION_SECONDS='15'
+          }
           if ('${{ contains(github.event.head_commit.message, '(capture-reference)') }}' -eq 'true') {
             # Only the capture executable changes. Use the same guest, source,
             # FFmpeg command, broadcast route, restart and decoded client.
@@ -722,6 +728,8 @@ jobs:
               $env:VRCAST_SYNTHETIC_WGC_INTERVAL = if ($trial -match 'interval') { '1' } elseif ($trial -match 'paced') { '12' } elseif ($trial -match '^near') { '15' } elseif ($trial -match '^(cadence|closed|drain)') { 'production' } else { 'default' }
               $env:VRCAST_WGC_SWAP = if ($trial -match 'blt') { 'blt' } elseif ($trial -match 'triple') { 'triple' } elseif ($trial -match '-seq') { 'sequential' } else { 'flip' }
               $env:VRCAST_WGC_SOURCE_PIXELS = if ($trial -match '-verify') { '1' } else { '0' }
+              $env:VRCAST_WGC_SOURCE_FLUSH = if ($trial -match '-flush') { '1' } else { '0' }
+              $env:VRCAST_SYNTHETIC_WGC_ARRIVAL = if ($trial -match '-event') { '1' } else { '0' }
               $env:VRCAST_SYNTHETIC_WGC_SLOTS = if ($trial -match 'single') { '1' } elseif ($trial -match '^(?:near|cadence)-([34])$') { $Matches[1] } else { '2' }
               $env:VRCAST_WGC_WAITABLE_SOURCE = if ($trial -match 'wait') { '1' } else { '0' }
               cargo test --locked --lib engine::tests::desktop::motion::windows_hls_motion_recovery -- --ignored --exact --nocapture

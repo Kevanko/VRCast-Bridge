@@ -92,6 +92,8 @@ fn capture_result<T>(result: Result<T>) -> Result<Option<T>> {
 struct CapturePool {
     frames: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
+    #[cfg(feature="motion-trace")]
+    arrival: Option<motion_trace::ArrivalProbe>,
 }
 
 // Two successful in-place recoveries may be needed close together. Keep
@@ -111,6 +113,8 @@ impl ReopenBudget {
 
 impl Drop for CapturePool {
     fn drop(&mut self) {
+        #[cfg(feature="motion-trace")]
+        if let Some(probe)=&self.arrival {probe.stop(&self.frames);}
         // Also release the border on early returns and failed recovery.
         let _ = self.session.Close();
         let _ = self.frames.Close();
@@ -345,7 +349,9 @@ fn run() -> Result<()> {
         }
         #[cfg(not(feature="motion-trace"))]
         tune_capture(&session, fps);
-        let pool = CapturePool { frames, session };
+        #[cfg(feature="motion-trace")]
+        let arrival=if trace_enabled {motion_trace::ArrivalProbe::listen(&frames)?}else{None};
+        let pool = CapturePool { frames, session, #[cfg(feature="motion-trace")] arrival };
         pool.session.StartCapture()?;
         Ok(pool)
     };
@@ -460,7 +466,13 @@ fn run() -> Result<()> {
             eprintln!("capture_motion fault=closed_pool result={:?}",
                 pool.frames.TryGetNextFrame().err().map(|error| error.code()));
         }
-        let frame = match capture_result(pool.frames.TryGetNextFrame()) {
+        #[cfg(feature="motion-trace")]
+        let read=if let Some(probe)=&mut pool.arrival {
+            probe.read(&pool.frames,next_frame)
+        }else{capture_result(pool.frames.TryGetNextFrame())};
+        #[cfg(not(feature="motion-trace"))]
+        let read=capture_result(pool.frames.TryGetNextFrame());
+        let frame = match read {
             Ok(frame) => frame,
             Err(error) if error.code() == RO_E_CLOSED && has_frame
                 && reopened.is_none()

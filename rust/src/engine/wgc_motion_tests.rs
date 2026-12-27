@@ -292,6 +292,7 @@ mod dxgi {
 
     struct SwapChain {
         chain: IDXGISwapChain1,
+        flush_present: bool,
         audit: Option<PresentAudit>,
         verify: Option<SourceReadback>,
         frame_ready: Option<OwnedHandle>,
@@ -467,7 +468,8 @@ mod dxgi {
                 (chain, frame_ready, context, verify)
             };
             let audit=(verify_pixels || std::env::var("VRCAST_SYNTHETIC_WGC_HELD").as_deref()==Ok("1")).then(PresentAudit::default);
-            Ok(Self { chain, audit, verify, frame_ready, context, width, height, upload: vec![0; width * height] })
+            let flush_present=std::env::var("VRCAST_WGC_SOURCE_FLUSH").as_deref()==Ok("1");
+            Ok(Self { chain, flush_present, audit, verify, frame_ready, context, width, height, upload: vec![0; width * height] })
         }
 
         fn present(&mut self, width: usize, height: usize, pixels: &[u32; COLS * ROWS], tick:u32) -> Result<Duration> {
@@ -506,10 +508,15 @@ mod dxgi {
                 }
                 let present_started = Instant::now();
                 let status = self.chain.Present(1, DXGI_PRESENT(0));
-                let elapsed = present_started.elapsed();
                 status.ok().context("DXGI Present(1)")?;
                 ensure!(status == S_OK, "DXGI Present(1) did not queue the frame: {status:?}");
-                elapsed
+                // This fence covers only this synthetic presenter's work.
+                // It cannot synchronize an arbitrary captured application.
+                if self.flush_present {
+                    let result=windows_sys::Win32::Graphics::Dwm::DwmFlush();
+                    ensure!(result>=0,"source DwmFlush failed {result}");
+                }
+                present_started.elapsed()
             };
             if let Some(audit)=&mut self.audit {audit.record(&self.chain,tick);}
             Ok(present_elapsed)

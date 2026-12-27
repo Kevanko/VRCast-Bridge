@@ -3,6 +3,55 @@ use super::*;
 use std::collections::VecDeque;
 use windows::Graphics::Capture::Direct3D11CaptureFrame;
 
+// Measure the cost of waiting a fraction of a tick on an empty pool. The
+// WinRT callback never reads a surface or blocks on the encoder thread.
+pub(super) struct ArrivalProbe {
+    token: i64,
+    receiver: std::sync::mpsc::Receiver<()>,
+    empty: u32,
+    caught: u32,
+    total_us: u128,
+    worst_us: u128,
+}
+
+impl ArrivalProbe {
+    pub(super) fn listen(pool: &Direct3D11CaptureFramePool) -> Result<Option<Self>> {
+        use windows::{core::IInspectable, Foundation::TypedEventHandler};
+        if std::env::var("VRCAST_SYNTHETIC_WGC_ARRIVAL").as_deref()!=Ok("1") {return Ok(None);}
+        let (sender,receiver)=std::sync::mpsc::sync_channel(1);
+        let handler=TypedEventHandler::<Direct3D11CaptureFramePool,IInspectable>::new(move |_,_| {
+            let _=sender.try_send(());
+            Ok(())
+        });
+        let token=pool.FrameArrived(&handler)?;
+        Ok(Some(Self{token,receiver,empty:0,caught:0,total_us:0,worst_us:0}))
+    }
+
+    pub(super) fn read(&mut self, pool:&Direct3D11CaptureFramePool, deadline:Instant) -> Result<Option<Direct3D11CaptureFrame>> {
+        let _=self.receiver.try_recv();
+        let first=capture_result(pool.TryGetNextFrame())?;
+        if first.is_some() {return Ok(first);}
+        let start=Instant::now();
+        let remaining=(deadline+Duration::from_millis(3)).saturating_duration_since(start);
+        if remaining.is_zero() {return Ok(None);}
+        self.empty+=1;
+        let arrival=if self.receiver.recv_timeout(remaining).is_ok() {
+            capture_result(pool.TryGetNextFrame())?
+        }else{None};
+        let waited=start.elapsed().as_micros();
+        self.total_us+=waited;
+        self.worst_us=self.worst_us.max(waited);
+        self.caught+=u32::from(arrival.is_some());
+        Ok(arrival)
+    }
+
+    pub(super) fn stop(&self, pool:&Direct3D11CaptureFramePool) {
+        let _=pool.RemoveFrameArrived(self.token);
+        eprintln!("capture_motion arrival empty={} caught={} total_us={} worst_us={}",
+            self.empty,self.caught,self.total_us,self.worst_us);
+    }
+}
+
 // Measure only this helper. The producer, stress thread, encoder, viewer
 // and compositor are separate processes. Cycles are not elapsed time.
 pub(super) struct ProcessCost {
