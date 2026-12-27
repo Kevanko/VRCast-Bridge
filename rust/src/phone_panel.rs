@@ -10,7 +10,78 @@ pub struct PhonePanel {
     generation:u64,
     pending:bool,
     port:Option<u64>,
-    pub code:Option<qrcode::QrCode>,
+    code:Option<PairingCode>,
+}
+
+// Keep the byte-mode layout and visual mask preference of the bundled
+// public/vendor/qrcode.js. The library produces every QR module including
+// format metadata. Only the visual ranking of the eight candidates differs.
+struct PairingCode {
+    size:usize,
+    dark:Vec<bool>,
+}
+
+impl PairingCode {
+    fn new(text:&str)->Option<Self>{
+        use qrcode::{bits::Bits,canvas::{Canvas,MaskPattern::*},EcLevel,Version};
+        let level=EcLevel::M;
+        // LAN addresses fit the small standard versions. For an unusually
+        // long address leave version and mask selection to the library.
+        for n in 1..=6 {
+            let version=Version::Normal(n);
+            let mut bits=Bits::new(version);
+            if text.len()*8+12>bits.max_len(level).ok()?{continue;}
+            bits.push_byte_data(text.as_bytes()).ok()?;
+            bits.push_terminator(level).ok()?;
+            let (data,check)=qrcode::ec::construct_codewords(&bits.into_bytes(),version,level).ok()?;
+            let mut base=Canvas::new(version,level);
+            base.draw_all_functional_patterns();
+            base.draw_data(&data,&check);
+            let size=17+4*n as usize;
+            return [Checkerboard,HorizontalLines,VerticalLines,DiagonalLines,LargeCheckerboard,Fields,Diamonds,Meadow]
+                .into_iter().map(|mask|{
+                    let mut canvas=base.clone();
+                    canvas.apply_mask(mask);
+                    let dark=(0..size*size).map(|i|canvas.get((i%size) as i16,(i/size) as i16).is_dark()).collect();
+                    Self{size,dark}
+                }).min_by_key(Self::score);
+        }
+        let code=qrcode::QrCode::new(text.as_bytes()).ok()?;
+        let size=code.width();
+        let dark=(0..size*size).map(|i|code[(i%size,i/size)]==qrcode::Color::Dark).collect();
+        Some(Self{size,dark})
+    }
+
+    fn score(&self)->usize{
+        let n=self.size;
+        // The reference evaluates contrast with the format modules blank,
+        // before filling them with the selected mask's identifier.
+        let metadata=|i:usize|(i<9 && i!=6) || i>=n-8;
+        let bits:Vec<_>=self.dark.iter().enumerate().map(|(i,&dark)|{
+            let (x,y)=(i%n,i/n);
+            dark && !(x==8 && metadata(y) || y==8 && metadata(x))
+        }).collect();
+        let mut points=0;
+        for y in 0..n{
+            for x in 0..n{
+                let i=y*n+x;
+                let mut same=0;
+                for row in y.saturating_sub(1)..=(y+1).min(n-1){
+                    for col in x.saturating_sub(1)..=(x+1).min(n-1){
+                        same+=usize::from(bits[row*n+col]==bits[i]);
+                    }
+                }
+                if same>=7{points+=same-3;}
+                if x+1<n && y+1<n && [i+1,i+n,i+n+1].iter().all(|&j|bits[j]==bits[i]){points+=3;}
+                let finder=|step:usize|[true,false,true,true,true,false,true].into_iter()
+                    .enumerate().all(|(k,bit)|bits[i+step*k]==bit);
+                if x+7<=n && finder(1){points+=40;}
+                if y+7<=n && finder(n){points+=40;}
+            }
+        }
+        let dark=bits.into_iter().filter(|b|*b).count();
+        points*n*n+100*(dark*2).abs_diff(n*n)
+    }
 }
 
 fn visible(ui:&Ui,shown:bool)->bool{
@@ -48,7 +119,7 @@ impl PhonePanel {
             && pin.len()==6 && pin.as_bytes().iter().all(u8::is_ascii_digit){
             let text=format!("{base}/m#{pin}");
             if ui.data["phoneQr"]==text{return false;}
-            self.code=qrcode::QrCode::new(text.as_bytes()).ok();
+            self.code=PairingCode::new(&text);
             ui.data["phoneUrl"]=format!("{base}/m").into();
             ui.data["phoneQr"]=text.into();
             ui.data["pin"]=format!("{} {}",&pin[..3],&pin[3..]).into();
@@ -107,16 +178,16 @@ impl Bridge{
         f.mark("phoneQr",area);
         f.fill(area,12.,rgb(0xffffff));
         if let Some(code)=&self.phone.code{
-            let width=code.width();
+            let width=code.size;
             let pos=|n:usize|10.+(136.*n as f32/width as f32).round();
             // Merge adjacent dark modules into uninterrupted horizontal runs.
             // Rounded shared boundaries avoid seams on fractional DPI scales.
             for y in 0..width{
                 let mut x=0;
                 while x<width{
-                    if code[(x,y)]!=qrcode::Color::Dark{x+=1;continue;}
+                    if !code.dark[y*width+x]{x+=1;continue;}
                     let start=x;
-                    while x<width && code[(x,y)]==qrcode::Color::Dark{x+=1;}
+                    while x<width && code.dark[y*width+x]{x+=1;}
                     f.fill(area.at(pos(start),pos(y),pos(x)-pos(start),pos(y+1)-pos(y)),0.,rgb(0));
                 }
             }

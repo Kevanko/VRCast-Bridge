@@ -275,7 +275,18 @@ def run():
                         for label, pixels in [('reference',original),('native',native)]:
                             codes = zxingcpp.read_barcodes(np.ascontiguousarray(pixels[:,:,1]))
                             assert any(code.text == expected for code in codes), (label,'Unreadable QR',w,h)
-                        print('QR decoded both fixture images',w,h,flush=True)
+                        # The disposable 30-byte pairing URL is a 29x29 QR.
+                        # Compare centers separately from SVG edge antialiasing.
+                        assert 26<len(expected.encode())<=42
+                        def modules(image,rect):
+                            x,y,width,height=rect
+                            points=(np.arange(29)+.5)/29
+                            xs=(x+10+points*(width-20)).astype(int)
+                            ys=(y+10+points*(height-20)).astype(int)
+                            return image[ys[:,None],xs,1]<128
+                        different=np.count_nonzero(modules(original,metrics['phoneQr']['r'])!=modules(native,frame['rects']['phoneQr']))
+                        print('QR decoded both fixture images',w,h,'different_modules',different,flush=True)
+                        assert different==0, ('pairing QR visual layout',different)
                     # In 0.62.6 the notification takes the main grid row and a
                     # tool download can grow the window beyond its client area.
                     # Keep both raw diffs and separately enforce usable controls.
