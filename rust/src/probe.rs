@@ -196,6 +196,7 @@ impl Bridge{
         info["encoder"]=s["performance"]["encoder"].clone();
         info["manualRestarts"]=s["performance"]["quality"]["manualRestarts"].clone();
         info["handoffs"]=s["performance"]["quality"]["handoffApplied"].clone();
+        info["edgeLagSec"]=s["performance"]["edgeLagSec"].clone();
         info["replacing"]=s["playback"]["busy"].clone();
         info["loopMode"]=s["playback"]["loopMode"].clone();
         info["playbackSpeed"]=s["playback"]["speed"].clone();

@@ -300,6 +300,9 @@ impl Session {
     }
 
     fn fallback(&mut self) {
+        if self.pending.as_ref().and_then(|p|p.poster_deadline).is_some_and(|t|t>Instant::now()) {
+            return;
+        }
         if self.playing.is_none() && let Some(cache) = self.standby.clone() {
             self.still = Some(cache.start(self.target(cache.profile)));
         }
@@ -382,11 +385,15 @@ impl Session {
             self.outgoing_clock=Some((outgoing.position(),anchor));
         }
         // Never continue showing a desktop after a switch away from screen.
-        if self.quality.freeze.is_some() || (self.playing.as_ref().is_some_and(|p| p.source.capture().is_some())
-            && source.capture().is_none())
-        {
+        let leaving_screen=self.playing.as_ref().is_some_and(|p| p.source.capture().is_some())
+            && source.capture().is_none();
+        let local_cut=leaving_screen && self.quality.freeze.is_none() && self.still.is_none()
+            && self.last_emit.is_some_and(|last|last.elapsed()<Duration::from_millis(100))
+            && matches!(&source,Source::Queue{media,..} if media["live"]!=true
+                && ffmpeg::media_source(media).is_some_and(|path|std::path::Path::new(&path).is_absolute()));
+        if self.quality.freeze.is_some() || leaving_screen {
             self.clear_playing();
-            self.fallback();
+            if !local_cut { self.fallback(); }
         }
         self.advanced = advanced;
         self.paused = false;
@@ -401,6 +408,12 @@ impl Session {
         }
         let mut incoming = preroll.unwrap_or_else(|| Producer::open(self.setup(), source.clone()));
         incoming.opened = Instant::now();
+        if local_cut {
+            // The desktop and its queued frame are already gone. Let a
+            // local IDR take the very next PTS instead of inserting a few
+            // poster frames. A slow disk still gets a bounded fallback.
+            incoming.poster_deadline=Some(incoming.opened+Duration::from_millis(280));
+        }
         self.wanted = Some(source);
         self.pending = Some(incoming);
     }
@@ -1052,6 +1065,8 @@ impl Session {
             pts
         } else if let Some(time)=self.pending_pause_audio() {
             time
+        } else if self.playing.is_none() && self.still.is_none() && self.standby.is_some() {
+            return self.pending.as_ref()?.poster_deadline;
         } else if self.playing.is_none() || self.quality.freeze.is_some() {
             self.still.as_ref()?.time()
         } else { return None; };
@@ -1192,6 +1207,9 @@ impl Session {
         {
             self.write(time,silence);
             return;
+        }
+        if self.still.is_none() && self.pending.as_ref().is_some_and(|p|p.poster_deadline.is_some()) {
+            self.fallback();
         }
         // Idle standby and pause need no frame timer per audio sample block.
         // One wake-up delivers up to 40 ms of the same pre-encoded image.

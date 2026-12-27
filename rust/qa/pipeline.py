@@ -435,7 +435,7 @@ def live_source_controls(app,port):
                         s['sourceKind']==kind and not s['replacing'] and s['running'] and s['linkCopied'])['state']
                     assert active['manualRestarts']==before['manualRestarts'] and active['queue']==before['queue']
                     print('LIVE_SOURCE kind',kind,'applied_ms',round((time.monotonic()-clicked)*1000),
-                          'same_link',active['linkCopied'],flush=True)
+                          'same_link',active['linkCopied'],'lag_ms',round(active['edgeLagSec']*1000),flush=True)
                     if kind=='screen':
                         assert active['captureAudio']=='none'
                         time.sleep(1.3)
@@ -444,6 +444,11 @@ def live_source_controls(app,port):
                         reference=np.asarray(ImageOps.pad(ImageGrab.grab().convert('RGB'),(96,54),
                                                             method=Image.Resampling.BOX),dtype=np.int16)
                         time.sleep(2.)
+                    else:
+                        for delay in (1.,3.):
+                            time.sleep(delay)
+                            sample=app.wait('measure queue pacing',lambda f,s:s['sourceKind']=='queue' and s['running'])['state']
+                            print('LIVE_SOURCE running_sec',round(sample['elapsed'],2),'lag_ms',round(sample['edgeLagSec']*1000),flush=True)
                 raw,log=read.result(timeout=30)
             finally:
                 if client.poll() is None:
@@ -484,6 +489,7 @@ def live_source_controls(app,port):
     print('LIVE_SOURCE decoded',len(frames),'frames_by_source',visible,'tone_10ms',tone,
           'peak_pts_step_ms',gap,'min_screen_mae',round(float(min(diff)),2),flush=True)
     assert min(visible)>40 and min(tone[0],tone[2])>120 and tone[1]==0 and b>a+150
+    assert [kind for kind,_ in runs]==['video','screen','video'], runs[:12]
     assert all(min(np.diff(t))>0 for t in (video,audio)) and gap[0]<50 and gap[1]<25
 
 

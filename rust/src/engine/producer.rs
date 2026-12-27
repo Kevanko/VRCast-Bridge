@@ -110,6 +110,7 @@ pub(super) struct Producer {
     pub requested_encoder: Encoder,
     pub receiver: mpsc::Receiver<Message>,
     pub opened: Instant,
+    pub poster_deadline: Option<Instant>,
     pub control: Option<Control>,
     pub visibility: Visibility,
     pub published: bool,
@@ -139,7 +140,7 @@ impl Producer {
                 let _ = sender.send(Message::Error(error.to_string(), false)).await;
             }
         });
-        Self { source, profile, requested_encoder:profile.encoder, receiver, opened: Instant::now(), control: None,
+        Self { source, profile, requested_encoder:profile.encoder, receiver, opened: Instant::now(), poster_deadline:None, control: None,
             visibility: Visibility::Visible, published: false, handoff: None, capture_audio_unchanged:true,
             #[cfg(windows)]
             window_clock:None,
