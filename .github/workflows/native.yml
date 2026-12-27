@@ -87,6 +87,7 @@ jobs:
         working-directory: rust
         env:
           IDLE_CASE: ${{ matrix.path }}
+          VRCAST_IDLE_HEIGHT: ${{ contains(github.event.head_commit.message, '(matrix)') && (contains(fromJSON('["idle-600","idle-1200"]'), matrix.path) && '480' || '1080') || '720' }}
         run: VRCAST_IDLE_SECONDS="${IDLE_CASE#idle-}" cargo test --locked --lib engine::tests::resume_pipeline -- --ignored --exact --nocapture
       - name: Stall recovery
         if: matrix.path == 'rtsp'

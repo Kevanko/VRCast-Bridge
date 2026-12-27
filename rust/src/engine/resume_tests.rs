@@ -55,10 +55,16 @@ fn identify(rgb: &[u8]) -> Option<Mark> {
     source_number(&bits).map(|number| Mark{second,number})
 }
 
+// Keep the newest observation per source number. Replaying the same first
+// title after idle replaces its earlier entries, so late joiners are compared
+// against the same pictures without saving a clock sample per idle picture.
+type Arrivals = HashMap<(bool,i32),Instant>;
+
 #[derive(Default)]
 struct Decoded {
     frames: Vec<Option<Mark>>,
     worst_gap: f64,
+    arrivals: Arrivals,
 }
 
 impl Decoded {
@@ -125,7 +131,7 @@ impl Decoded {
             println!("RESUME {label} run={i} tone_hz={tone} bad_blocks={bad}/{blocks} \
                 frame_step={expected} min={min} max={peak} irregular={irregular}/{}",steps.len());
             ensure!(bad==0,"{label} broken or missing audio during source {i}");
-            ensure!(min>=0 && peak<=3*expected && irregular<=steps.len()/25+2,
+            ensure!(irregular==0,
                 "{label} irregular decoded cadence in source {i}");
         }
         Ok(())
@@ -133,7 +139,7 @@ impl Decoded {
 }
 
 async fn viewer(tools:Tools, url:String, label:&'static str, stop:Arc<AtomicBool>,
-    fps:usize, idle:u64, late:bool) -> Result<()> {
+    fps:usize, idle:u64, late:bool) -> Result<Arrivals> {
     let pcm=tools.data.join(format!("{label}.pcm"));
     let seen=decode(tools,url,label,stop).await?;
     seen.inspect(label,&pcm,fps,idle,late)?;
@@ -154,7 +160,33 @@ async fn viewer(tools:Tools, url:String, label:&'static str, stop:Arc<AtomicBool
         ensure!(tones.windows(2).any(|p|p[1]-p[0]>=idle as f64-1.),
             "{label} no matching standby interval in sound");
     }
-    tunnel::check_offsets(&format!("resume-{label}"),&offsets)
+    tunnel::check_offsets(&format!("resume-{label}"),&offsets)?;
+    Ok(seen.arrivals)
+}
+
+fn delivery_delta(label:&str, first:&Arrivals, other:&Arrivals, fps:u32) -> Result<()> {
+    // Measure decode availability, not monitor presentation. HLS demuxers
+    // read in bursts and the actual VRChat playback buffer is outside CI.
+    let mut matched=Vec::new();
+    let mut early=Vec::new();
+    let mut late=Vec::new();
+    for (key,a) in first {
+        let Some(b)=other.get(key) else { continue; };
+        let delta=if b>=a { (*b-*a).as_secs_f64() } else { -(*a-*b).as_secs_f64() };
+        if !key.0 && (60..300).contains(&key.1) { early.push(delta); }
+        if key.0 { late.push(delta); }
+        matched.push(delta.abs());
+    }
+    let p99=percentile(&matched,0.99);
+    let growth=percentile(&late,0.5)-percentile(&early,0.5);
+    println!("VIEWERS {label} identical_frames={} median_ms={:.1} p99_ms={:.1} \
+        early_ms={:.1} late_ms={:.1} growth_ms={:.1}",
+        matched.len(),percentile(&matched,0.5)*1000.,p99*1000.,
+        percentile(&early,0.5)*1000.,percentile(&late,0.5)*1000.,growth*1000.);
+    ensure!(matched.len()>=12*fps as usize && early.len()>=fps as usize && late.len()>=fps as usize,
+        "too few matching {label} pictures");
+    ensure!(p99<2.5 && growth.abs()<1., "{label} viewers drifting apart");
+    Ok(())
 }
 
 async fn decode(tools:Tools, url:String, label:&'static str, stop:Arc<AtomicBool>) -> Result<Decoded> {
@@ -194,7 +226,9 @@ async fn decode(tools:Tools, url:String, label:&'static str, stop:Arc<AtomicBool
         let now = Instant::now();
         if !seen.frames.is_empty() { seen.worst_gap=seen.worst_gap.max((now-last).as_secs_f64()); }
         last=now;
-        seen.frames.push(identify(&picture));
+        let mark=identify(&picture);
+        if let Some(frame)=mark { seen.arrivals.insert((frame.second,frame.number), now); }
+        seen.frames.push(mark);
     }
     child.start_kill()?;
     let output = child.wait_with_output().await?;
@@ -271,21 +305,26 @@ pub(in super::super) async fn picture_loss() -> Result<()> {
 pub(in super::super) async fn run() -> Result<()> {
     let idle = std::env::var("VRCAST_IDLE_SECONDS").ok()
         .and_then(|s|s.parse::<u64>().ok()).unwrap_or(12).clamp(10,4200);
-    let fps = if idle==1200 || idle==3600 { 60 } else { 30 };
+    let height = match std::env::var("VRCAST_IDLE_HEIGHT").as_deref() {
+        Ok("480")=>480, Ok("1080")=>1080, _=>720,
+    };
+    let fps = if matches!(idle,1200|3600) || idle==12 && height==1080 { 60 } else { 30 };
     let dir = tempfile::tempdir()?;
     let tools = Tools { data:dir.path().to_path_buf(),directory:dir.path().join("tools") };
     let a = fixture(&tools,false).await?;
     let b = fixture(&tools,true).await?;
-    let mut sandbox = Sandbox::start(&tools,720,fps).await?;
+    let mut sandbox = Sandbox::start(&tools,height,fps).await?;
+    let rate=profile::Profile::from_settings(&sandbox.config,profile::Encoder::Cpu,profile::Limits::default()).bitrate;
+    let link=(rate+300)*8/5;
     sandbox.config["outputMode"]=json!("tunnel");
-    sandbox.config["tunnelBudgetKbps"]=json!(6000);
+    sandbox.config["tunnelBudgetKbps"]=json!(rate.max(4500));
     sandbox.config["tunnelStartOffset"]=json!(2.5);
     let engine = &sandbox.engine;
     engine.configure(sandbox.config.clone()).await?;
     let stop = Arc::new(AtomicBool::new(false));
     // Both FFmpeg processes keep the same public-facing address, including
     // the late join. Only the local relay injects jitter and body pacing.
-    let edge=tunnel::Edge::new(&sandbox.base,9600,45).await?;
+    let edge=tunnel::Edge::new(&sandbox.base,link,45).await?;
     let playlist=edge.playlist();
     let connect = |label,url,late|AbortOnDropHandle::new(tokio::spawn(viewer(
         tools.clone(),url,label,stop.clone(),fps as usize,idle,late)));
@@ -294,11 +333,16 @@ pub(in super::super) async fn run() -> Result<()> {
     let observer = AbortOnDropHandle::new(tokio::spawn(Observer::watch_until(
         sandbox.base.clone(),idle+90,Some(stop.clone()))));
     sleep(Duration::from_secs(3)).await;
+    let sample=||AbortOnDropHandle::new(tokio::spawn(observe_delivery(
+        engine.subscribe_transport(),Instant::now(),5)));
+    let pressure=Pressure::new();
+    let cold=sample();
     engine.play("initial".into(),a.clone(),0.).await?;
     wait_for(engine,"initial frames",10,|s|s["progress"]["elapsed"].as_f64().unwrap_or(0.)>6.).await?;
     engine.stop().await?;
+    drop(pressure);
     let start = Instant::now();
-    println!("RESUME idle_s={idle} profile=720p{fps} same URLs, continuous TCP, simulated HLS 9600kbps delay=45..255ms, direct segment observer");
+    println!("RESUME idle_s={idle} profile={height}p{fps} bitrate={rate} same URLs, continuous TCP, simulated HLS {link}kbps delay=45..255ms, direct segment observer");
     while start.elapsed().as_secs()<idle {
         sleep(Duration::from_secs(1)).await;
         if observer.is_finished() || hls.is_finished() || rtsp.is_finished() {
@@ -311,11 +355,14 @@ pub(in super::super) async fn run() -> Result<()> {
         ensure!(status["rtsp"]["url"]==sandbox.rtsp && status["stream"]["ready"]==true
             && status["rtsp"]["live"]==true,"link changed or expired during standby");
     }
+    let pressure=Pressure::new();
+    let warm=sample();
     engine.play("resumed".into(),a,0.).await?;
     engine.queue_next("other".into(),b).await?;
     wait_for(engine,"resume",10,|s|s["progress"]["elapsed"].as_f64().unwrap_or(0.)>2.).await?;
     let late = connect("late",playlist,true);
     let before = wait_for(engine,"restart point",6,|s|s["progress"]["elapsed"].as_f64().unwrap_or(0.)>5.).await?;
+    let restart=sample();
     engine.recover_video(before["playback"]["revision"].as_u64().unwrap()).await?;
     let recovered = wait_for(engine,"replacement IDR",5,|s|s["performance"]["quality"]["handoffApplied"]==1
         && s["playback"]["busy"]==false).await?;
@@ -323,12 +370,26 @@ pub(in super::super) async fn run() -> Result<()> {
     wait_for(engine,"queued successor",18,|s|s["currentId"]=="other"
         && s["progress"]["elapsed"].as_f64().unwrap_or(0.)>7.).await?;
     let status=engine.status();
+    let profile=&status["performance"]["outputProfile"];
+    ensure!(profile["fps"]==fps && profile["quality"]==format!("{height}p") && profile["bitrateKbps"]==rate,
+        "profile changed during the test: {profile}");
     println!("RESUME quality={} peak_lag_s={}",status["performance"]["quality"],status["performance"]["maxLiveLatencySec"]);
     ensure!(status["rtsp"]["url"]==sandbox.rtsp && status["rtsp"]["live"]==true);
     stop.store(true,Ordering::Release);
+    drop(pressure);
     let mut failures = Vec::new();
+    let mut clients=Vec::new();
     for job in [hls,rtsp,late] {
-        if let Err(error) = job.await? { failures.push(format!("{error:#}")); }
+        match job.await? {
+            Ok(arrivals)=>clients.push(arrivals),
+            Err(error)=>failures.push(format!("{error:#}")),
+        }
+    }
+    for (name,job) in [("cold",cold),("resumed",warm),("restart",restart)] {
+        let [picture,sound]=job.await??;
+        picture.describe(name,"video");
+        sound.describe(name,"audio");
+        if picture.peak.0>=0.65 || sound.peak.0>=0.65 { failures.push(format!("{name} producer stalled")); }
     }
     let segments=observer.await??;
     segments.detail("resume");
@@ -336,5 +397,7 @@ pub(in super::super) async fn run() -> Result<()> {
     ensure!(segments.header_changes==0, "SPS or PPS changed across standby, resume or recovery");
     sandbox.close().await?;
     ensure!(failures.is_empty(),"{}",failures.join(" | "));
+    delivery_delta("HLS-late_HLS",&clients[0],&clients[2],fps)?;
+    delivery_delta("RTSP-HLS",&clients[1],&clients[0],fps)?;
     Ok(())
 }
