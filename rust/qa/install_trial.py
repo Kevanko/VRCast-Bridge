@@ -9,6 +9,7 @@ from ctypes import wintypes as w
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import socket
 import subprocess as sp
@@ -33,12 +34,18 @@ def package(work):
     # publisher pin and all caches remain separate from this test.
     source = work / "source"
     crate = source / "rust"
-    inputs = ["rust/build.rs", "rust/src/watch_start.js", "public/index.html", "public/standby.png",
+    inputs = ["rust/build.rs", "public/index.html", "public/standby.png",
               "public/watch.html", "public/vendor/hls.min.js", "server/install.sh",
               "src/diagnostics.js", "launcher/assets/vrcast-icon.ico",
               "launcher/assets/vrcast-icon.png"]
     inputs += ["public/m/" + f for f in ("index.html", "logo.svg", "m.css", "themes.css",
                                           "m.js", "i18n.js", "en.js", "quality.js")]
+    # Keep viewer fragments synchronized with the shipping embed list.
+    # Only literal watch_*.js sources in this crate may enter the fixture.
+    build = (RUST / "build.rs").read_text("utf-8")
+    fragments = set(re.findall(r'include_str!\(\s*"(src/watch_[a-z0-9_]+\.js)"\s*\)', build))
+    assert {"src/watch_start.js", "src/watch_health.js"} <= fragments, "missing viewer embed"
+    inputs += ["rust/" + name for name in sorted(fragments)]
     inputs += [p.relative_to(RUST.parent) for p in (RUST / "src").rglob("*.rs")]
     for rel in inputs:
         path = RUST.parent / rel
