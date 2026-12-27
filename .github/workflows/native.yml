@@ -567,6 +567,9 @@ jobs:
           VRCAST_QA_SMALL_WINDOW: '1'
         timeout-minutes: 2
         run: python -X utf8 -u qa/pipeline.py
+      - name: Extract the Windows capture helper from the verified published installer
+        if: runner.os == 'Windows' && steps.windows-media.outcome == 'success' && contains(github.event.head_commit.message, '(capture-reference)')
+        run: python -X utf8 -u qa/upgrade.py capture-reference
       - name: Decode moving WGC frames on one HLS client across a manual video restart
         if: always() && runner.os == 'Windows' && steps.windows-media.outcome == 'success' && contains(github.event.head_commit.message, '(capture)')
         shell: pwsh
@@ -672,11 +675,22 @@ jobs:
             $env:VRCAST_SYNTHETIC_WGC_HELD = '1'
             $trials = @('cadence','cadence-triple','cadence-blt','cadence-gdi','cadence-gdi','cadence-blt','cadence-triple','cadence')
           }
+          $currentHelper=$env:VRCAST_CAPTURE_HELPER
+          if ('${{ contains(github.event.head_commit.message, '(capture-reference)') }}' -eq 'true') {
+            # Only the capture executable changes. Use the same guest, source,
+            # FFmpeg command, broadcast route, restart and decoded client.
+            $referenceHelper=(Resolve-Path -LiteralPath (Join-Path $env:RUNNER_TEMP 'vrcast-upgrade/Program Files/VRCast Bridge/tools/VRCast.WindowCapture.exe')).Path
+            $rates=@('30-30','60-60')
+            $trials=@('published','cadence','cadence','published')
+            $env:VRCAST_WGC_MOTION_PRESSURE='1'
+            $env:VRCAST_WGC_MOTION_SECONDS='15'
+          }
           $failed = @()
           foreach ($ratesPair in $rates) {
             $env:VRCAST_WGC_MOTION_SOURCE_FPS, $env:VRCAST_WGC_MOTION_FPS = $ratesPair -split '-'
             foreach ($trial in $trials) {
               Write-Host "WGC_TRIAL selection=$trial rates=$ratesPair"
+              $env:VRCAST_CAPTURE_HELPER=if ($trial -eq 'published') { $referenceHelper } else { $currentHelper }
               $env:VRCAST_WGC_MOTION_SOURCE = if ($trial -eq 'cadence-gdi') { 'gdi' } else { 'dxgi' }
               $env:VRCAST_SYNTHETIC_WGC_PROTECT = if ($trial -eq 'cadence-protected') { '1' } else { '0' }
               $env:VRCAST_SYNTHETIC_WGC_SKIP_DISCARD_READBACK = if ($trial -eq 'cadence-skip') { '1' } else { '0' }

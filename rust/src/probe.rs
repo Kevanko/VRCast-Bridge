@@ -74,6 +74,11 @@ impl Bridge{
                             let dir=vrcast_bridge::library::default_data_dir();
                             v.request("POST","/api/queue/local",json!({"paths":[dir.join("clip.mp4"),dir.join("next.mp4")]}));
                         }
+                    }else if cmd["keep"]==true && cmd["status_event"].is_object(){
+                        // Exercise the same live update path with a preserved
+                        // first-run view. Only the offline visual probe can
+                        // supply a synthetic status.
+                        v.ui.on_status(cmd["status_event"].clone());
                     }else if cmd["keep"]!=true{
                         v.ui=Ui::initial();
                         v.checks.fixture(&cmd["fixture"]["check"]);

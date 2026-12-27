@@ -324,9 +324,42 @@ def small_navigation():
     assert not issues, 'small viewport controls clipped or overlapping'
 
 
+def first_link_replacement(app):
+    """Same GPUI window, real pointer, no dismissal before the link changes."""
+    first=reference.scenario('tunnel')
+    before=app.send('tunnel',980,640,250,fixture=first)['rects']
+    assert 'linkChanged' not in before and 'hintDeck' in before and 'heroUrl' in before
+
+    def replace(name,changed_at,previous):
+        state=reference.scenario('newLink')['status']
+        state['playbackUrl']=f'https://{name}.invalid/stream/live.m3u8'
+        state['tunnel']['url']=state['playbackUrl']
+        state['delivery']['tunnel'].update(changedAt=changed_at,previousUrl=previous,reason='dropped')
+        return app.send(name,980,640,250,keep=True,status_event=state)['rects']
+
+    old=first['status']['playbackUrl']
+    shown=replace('replacement',1000,old)
+    assert shown['linkChanged'][3]==53 and 'hintDeck' in shown
+    for key in ('heroUrl','heroAdd','hintDeck','linkChangedClose'):
+        x,y,w,h=shown[key]
+        assert x>=0 and y>=0 and w>=24 and h>=24 and x+w<=980.1 and y+h<=640.1,(key,shown[key])
+    assert sum(shown['linkChangedClose'][1::2])<=shown['toolbar'][1]+.1
+    app.click('linkChangedClose')
+    restored=replace('replacement',1000,old)
+    assert 'linkChanged' not in restored
+    for key in ('heroUrl','hintDeck','monitor'):
+        assert before[key]==restored[key],(key,before[key],restored[key])
+    again=replace('successor',2000,'https://replacement.invalid/stream/live.m3u8')
+    assert again['linkChanged']==shown['linkChanged'] and 'heroUrl' in again
+    print('FIRST_LINK first_input',before['heroUrl'],'banner',shown['linkChanged'],
+          'close',shown['linkChangedClose'],'input',shown['heroUrl'],'restored',restored['heroUrl'],
+          'same_event_stays_closed new_event_visible', flush=True)
+
+
 def compact_navigation():
     app=CompactWindow()
     try:
+        first_link_replacement(app)
         fixture=reference.scenario('newLink')
         status=fixture['status']
         status.update(running=True,activeKind='screen')

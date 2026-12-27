@@ -64,12 +64,10 @@ def snapshot():
     return {str(p.relative_to(WORK)): digest(p) for p in files}
 
 
-def prepare():
+def unpack_release():
     WORK.mkdir()
     ROOT.mkdir(parents=True)
     DATA.mkdir(parents=True)
-    assert TOOLS.is_dir() and TOOLS.resolve().is_relative_to(TEMP)
-    assert all((TOOLS / p).is_file() for p in PARTS if p != "plink.exe")
     sp.run(["curl.exe", "--fail", "--silent", "--show-error", "--location", "--retry", "4",
             "--proto", "=https", "--proto-redir", "=https", "--max-filesize", str(512 << 20),
             "--output", str(PUBLISHED), URL], check=True, timeout=180, cwd=WORK)
@@ -98,6 +96,12 @@ def prepare():
     assert (ROOT / "current.txt").read_text(encoding="utf-8-sig").strip() == "0.62.6"
     assert (ROOT / "app" / "0.62.6" / ".payload").is_file()
     assert (ROOT / "app" / "0.62.6" / "src" / "server.js").is_file()
+
+
+def prepare():
+    assert TOOLS.is_dir() and TOOLS.resolve().is_relative_to(TEMP)
+    assert all((TOOLS / p).is_file() for p in PARTS if p != "plink.exe")
+    unpack_release()
     plink = ROOT / "tools" / "plink.exe"
     assert 65536 < plink.stat().st_size < 32 << 20
     assert digest(plink) == PLINK_SHA, "unexpected PuTTY 0.85 helper"
@@ -231,7 +235,12 @@ def test():
 if __name__ == "__main__":
     if sys.argv[1:] == ["prepare"]:
         prepare()
+    elif sys.argv[1:] == ["capture-reference"]:
+        unpack_release()
+        capture=ROOT / "tools" / "VRCast.WindowCapture.exe"
+        assert capture.is_file() and capture.resolve().is_relative_to(WORK)
+        print("WGC_REFERENCE release=0.62.6 sha256=matched embedded_publisher=matched helper_sha256="+digest(capture))
     elif sys.argv[1:] == ["test"]:
         test()
     else:
-        raise SystemExit("usage: upgrade.py [prepare|test]")
+        raise SystemExit("usage: upgrade.py [prepare|test|capture-reference]")
