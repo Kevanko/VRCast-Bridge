@@ -24,6 +24,19 @@ fn pid(packet: &[u8]) -> u16 {
     u16::from_be_bytes([packet[1] & 31, packet[2]])
 }
 
+pub(super) fn is_audio(unit: &[u8]) -> bool {
+    unit.chunks_exact(SIZE).map(pid).find(|&id| id == AUDIO || id == VIDEO) == Some(AUDIO)
+}
+
+/// One AAC-LC access unit, excluding the ADTS header and optional CRC.
+pub(super) fn adts(data: &[u8]) -> Result<(&[u8], &[u8])> {
+    ensure!(data.len() >= 7 && data[0] == 0xff && data[1] & 0xf6 == 0xf0, "AAC ADTS");
+    let header = if data[1] & 1 == 1 { 7 } else { 9 };
+    let size = (usize::from(data[3] & 3) << 11) | (usize::from(data[4]) << 3) | usize::from(data[5] >> 5);
+    ensure!(size > header && size <= data.len(), "AAC packet length");
+    Ok((&data[header..size], &data[size..]))
+}
+
 fn pts(p: &[u8]) -> i64 {
     (i64::from(p[0] & 14) << 29)
         | (i64::from(p[1]) << 22)

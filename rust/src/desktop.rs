@@ -34,6 +34,7 @@ pub struct View {
     pub preview:bool,
     pub screen:bool,
     pub sound:bool,
+    pub meter:bool,
     pub log:Option<(vrcast_bridge::journal::Filter,bool)>,
 }
 pub struct Desktop {
@@ -43,6 +44,7 @@ pub struct Desktop {
     pub commands:Sender<Command>,
     pub preferences:watch::Sender<Preferences>,
     pub view:watch::Sender<View>,
+    pub energy:watch::Receiver<u8>,
     pub snapshots:Receiver<Snapshot>,
     pub replies:Receiver<Reply>,
     pub images:Receiver<Option<Arc<RenderImage>>>,
@@ -66,6 +68,7 @@ struct Worker {
     commands:Receiver<Command>,
     preferences:watch::Receiver<Preferences>,
     view:watch::Receiver<View>,
+    energy:watch::Sender<u8>,
     snapshots:Sender<Snapshot>,
     replies:Sender<Reply>,
     images:Sender<Option<Arc<RenderImage>>>,
@@ -126,6 +129,7 @@ pub fn start()->Result<(Runtime,Desktop)>{
     let initial=preferences(&data);
     let (prefs,pr)=watch::channel(initial.clone());
     let (view,vr)=watch::channel(View{visible:true,active:true,..View::default()});
+    let (levels,energy)=watch::channel(0);
     // Each of these channels owns at most one undisplayed frame. A slow
     // renderer can skip stale snapshots without dropping command replies.
     let (snap_tx,snapshots)=async_channel::bounded(1);
@@ -138,7 +142,7 @@ pub fn start()->Result<(Runtime,Desktop)>{
     let worker=Worker{
         tray:tray.clone(),
         art:visible_art,pictures:art_tx,
-        commands:rx,preferences:pr,view:vr,snapshots:snap_tx,
+        commands:rx,preferences:pr,view:vr,energy:levels,snapshots:snap_tx,
         replies:out.clone(),images:frame_tx,stop:stop.clone(),
     };
     let thread=thread::Builder::new().name("vrcast-controller".into()).spawn(move||{
@@ -154,7 +158,7 @@ pub fn start()->Result<(Runtime,Desktop)>{
             let _=out.try_send(Reply{path:"/native/start".into(),revision:None,result:Err(error)});
         }
     })?;
-    Ok((Runtime{thread:Some(thread),stop},Desktop{tray,art,pictures,commands,preferences:prefs,view,snapshots,replies,images}))
+    Ok((Runtime{thread:Some(thread),stop},Desktop{tray,art,pictures,commands,preferences:prefs,view,energy,snapshots,replies,images}))
 }
 
 impl Worker {
@@ -184,6 +188,7 @@ impl Worker {
         let mut tasks=JoinSet::new();
         tasks.spawn(snapshots(service.clone(),updater.clone(),self.view.clone(),self.snapshots));
         tasks.spawn(thumbnails(service.clone(),self.art,self.pictures));
+        tasks.spawn(meter(service.clone(),self.view.clone(),self.energy));
         tasks.spawn(images(service.clone(),self.view,self.images.clone()));
         let mut prefs=self.preferences;
         let mut pending_prefs=false;
@@ -391,6 +396,16 @@ async fn thumbnails(service:Service,mut wanted:watch::Receiver<Vec<String>>,out:
                         && out.send((uri,image)).await.is_err(){break;}
                 }
             }
+        }
+    }
+}
+
+async fn meter(service:Service,mut view:watch::Receiver<View>,levels:watch::Sender<u8>){
+    while view.wait_for(|v|v.meter).await.is_ok(){
+        let engine=service.engine();
+        tokio::select!{
+            _=engine.monitor_energy(&levels)=>return,
+            _=view.wait_for(|v|!v.meter)=>{levels.send_replace(0);}
         }
     }
 }

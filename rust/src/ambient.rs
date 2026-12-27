@@ -33,6 +33,12 @@ fn reflected_light(theme:&str)->bool{
 }
 
 impl Bridge{
+    pub(crate) fn reactive_background(&self,visible:bool,reduced:bool)->bool{
+        visible && !reduced && self.ui.prefs.ambient && self.setup.is_none()
+            && self.ui.running() && self.ui.status["playback"]["paused"]!=true
+            && self.ui.animation_ms.is_none() && alive(&self.ui.prefs.theme)
+    }
+
     pub fn update_ambient(&mut self,w:&Window,cx:&mut Context<Self>){
         let theme=self.ui.prefs.theme.as_str();
         let show=self.ui.prefs.ambient && self.setup.is_none();
@@ -51,8 +57,7 @@ impl Bridge{
         if moving{
             let dt=a.last.replace(now).map_or(0.,|last|now.duration_since(last).as_secs_f32());
             a.elapsed+=Duration::from_secs_f32(dt);
-            let db=self.ui.status["audio"]["levelDb"].as_f64().unwrap_or(-90.) as f32;
-            let target=((db+58.)/55.).clamp(0.,1.);
+            let target=self.desktop.as_ref().map_or(0.,|d|f32::from(*d.energy.borrow())/100.);
             let decay:f32=if target>a.energy{0.70}else{0.955};
             a.energy+=(target-a.energy)*(1.-decay.powf(dt*20.));
         }else{

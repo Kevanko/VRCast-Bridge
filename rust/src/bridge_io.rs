@@ -173,6 +173,7 @@ impl Bridge{
                 software:self.software,
                 preview:self.ui.prefs.preview,screen:self.ui.tab==Tab::Screen,
                 sound:!self.ui.prefs.muted,
+                meter:self.reactive_background(!hidden && w.is_visible() && w.is_window_active(),cx.reduce_motion()),
                 log:(self.ui.panel==Panel::Logs).then(||(
                     vrcast_bridge::journal::Filter::from_name(string(&self.ui.data["level"],"important")),
                     crate::language::english(&self.ui.prefs.lang))),

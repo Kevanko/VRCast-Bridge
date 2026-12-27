@@ -293,14 +293,11 @@ impl Track {
 
     fn audio(&mut self, out: &mut BytesMut, mut time: u32, mut data: &[u8]) -> Result<()> {
         while !data.is_empty() {
-            ensure!(data.len() >= 7 && data[0] == 0xff && data[1] & 0xf6 == 0xf0, "AAC ADTS");
-            let header_len = if data[1] & 1 == 1 { 7 } else { 9 };
-            let size = (usize::from(data[3] & 3) << 11) | (usize::from(data[4]) << 3) | usize::from(data[5] >> 5);
-            ensure!(size > header_len && size <= data.len(), "AAC packet length");
-            let len = (((size - header_len) as u16) << 3).to_be_bytes();
-            self.packet(out, time, true, &[0, 16, len[0], len[1]], &data[header_len..size]);
+            let (unit,rest) = transport::adts(data)?;
+            let len = ((unit.len() as u16) << 3).to_be_bytes();
+            self.packet(out, time, true, &[0, 16, len[0], len[1]], unit);
             time = time.wrapping_add(1024);
-            data = &data[size..];
+            data = rest;
         }
         Ok(())
     }

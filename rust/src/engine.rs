@@ -10,6 +10,7 @@ mod output;
 mod preview;
 mod producer;
 mod profile;
+mod meter;
 mod rtsp;
 mod screen;
 mod session;

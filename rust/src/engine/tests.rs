@@ -576,10 +576,17 @@ async fn live_pipeline() -> Result<()> {
     check_hls(&base).await?;
     let url = output["rtsp"]["url"].as_str().context("RTSP URL")?.to_owned();
     let viewer = tokio::spawn(view_rtsp(tools.clone(), url));
+    let (levels,mut energy)=tokio::sync::watch::channel(0);
+    let stream=engine.clone();
+    let meter=tokio::spawn(async move{stream.monitor_energy(&levels).await;});
     let media = json!({"combinedUrl":file,"cached":true,"hasVideo":true,"hasAudio":true,"duration":6.0});
     engine.play("first".into(), media.clone(), 0.).await?;
     let playing = |v:&Value| v["activeKind"] == "queue" && v["playback"]["busy"] == false;
     wait_for(&engine, "play", 10, playing).await?;
+    let level=*tokio::time::timeout(Duration::from_secs(2),energy.wait_for(|v|*v>25)).await??;
+    eprintln!("WALLPAPER viewer_aac_level={level}");
+    meter.abort();
+    let _=meter.await;
     let frame = engine.preview().await?;
     ensure!(frame.starts_with(&[0xff, 0xd8]) && frame.ends_with(&[0xff, 0xd9]));
     sleep(Duration::from_millis(700)).await;
