@@ -42,17 +42,18 @@ impl Bridge {
         f.hover=ui.hover.clone();f.focus=ui.focus.clone();f.feedback=self.controls.current();f.keyboard=ui.keyboard;
         let (w,h)=(f.window.w,f.window.h);
         let mut l=Layout::new(w,h,0.);
+        let (deck_x,deck_y)=deck_padding(&f,l);
+        let inner=l.toolbar.w-2.*deck_x;
+        let copy_room=inner-deck_indent(inner);
         let deck_height=if ui.first() && !ui.prefs.hide_hint{
-            let pad=if f.theme=="stage"{10.}else if l.short{34.}else{42.};
-            let width=l.toolbar.w-124.-pad-help_width(&f);
+            let width=copy_room-64.-help_width(&f);
             let (title,body)=hint_heights(&f,width);
-            (title+4.+body).max(44.)+if l.short{26.}else{34.}
+            (title+4.+body).max(44.)+2.*deck_y
         }else if ui.tab==Tab::Screen{
-            let pad=if f.theme=="stage"{10.}else if l.short{34.}else{42.};
-            let (sub,_,highlight,refresh)=self.screen_description(&f);
-            let width=l.toolbar.w-pad-92.-highlight-refresh;
+            let (sub,_,highlight,refresh)=self.screen_description(&f,copy_room);
+            let width=copy_room-32.-highlight-refresh;
             let lines=f.wrapped(&sub,width,12.,400.).len() as f32;
-            (24.+lines*16.).max(44.)+if l.short{26.}else{34.}
+            (24.+lines*16.).max(44.)+2.*deck_y
         }else if ui.transport(){
             if l.short{96.}else{108.}
         }else{0.};
@@ -298,9 +299,22 @@ impl Bridge {
 
     fn toolbar(&self,f:&mut Frame,l:Layout){
         let p=f.palette;
-        let tab_width=|label,tab|56.+f.control_width(label,14.,if self.ui.tab==tab{600.}else{500.});
+        let perf=&self.ui.status["performance"];
+        let active=if self.ui.running(){&perf["outputProfile"]}else{&perf["desiredProfile"]};
+        let q=self.ui.quality();
+        let label=format!("{} · {}",string(&active["quality"],&format!("{}p",q.height)),active["fps"].as_u64().unwrap_or(q.fps));
+        let small=l.narrow || (l.window.w<=1400. && self.ui.running() && self.checks.visible());
+        let extra=if small{0.}else{f.control_width("Качество",13.,500.)+8.};
+        let width=f.control_width(&label,13.,600.)+extra+52.;
+        let reserved=if !self.ui.running(){8.}else if self.checks.visible(){104.}else{56.};
+        let room=l.toolbar.w-width-reserved;
+        let tab_width=|name,tab|f.control_width(name,14.,if self.ui.tab==tab{600.}else{500.});
         let video=tab_width("Видео",Tab::Queue);
         let screen=tab_width("Экран",Tab::Screen);
+        let with_icons=video+screen+122.<=room;
+        let icons_only=video+screen+58.>room;
+        let tab=|label:f32|if icons_only{40.}else{label+if with_icons{56.}else{24.}};
+        let (video,screen)=(tab(video),tab(screen));
         let size=video+screen+10.;
         let tabs=l.toolbar.left(size).centered(size,40.);
         f.mark("tabs",tabs);
@@ -313,16 +327,13 @@ impl Bridge {
             let active=self.ui.tab==tab;
             if active{f.fill(b,8.,p.sel);}
             let color=if active{p.text}else{mix(p.muted,p.text,f.heat(id))};
-            f.symbol_text(b,icon,16.,label,14.,if active{600.}else{500.},color,if active{p.accent_strong}else{color});
+            let ink=if active{p.accent_strong}else{color};
+            let weight=if active{600.}else{500.};
+            if icons_only{f.icon(b,icon,16.,ink);}
+            else if with_icons{f.symbol_text(b,icon,16.,label,14.,weight,color,ink);}
+            else{f.center(b,label,14.,weight,color);}
             f.transform=outer;
         }
-        let perf=&self.ui.status["performance"];
-        let active=if self.ui.running(){&perf["outputProfile"]}else{&perf["desiredProfile"]};
-        let q=self.ui.quality();
-        let label=format!("{} · {}",string(&active["quality"],&format!("{}p",q.height)),active["fps"].as_u64().unwrap_or(q.fps));
-        let small=l.narrow || (l.window.w<=1400. && self.ui.running() && self.checks.visible());
-        let extra=if small{0.}else{f.control_width("Качество",13.,500.)+8.};
-        let width=f.control_width(&label,13.,600.)+extra+52.;
         let b=l.toolbar.end(width).centered(width,40.);
         f.hit("playerSettings",b,Role::Button,true,"Что уходит в эфир");
         let outer=f.press("playerSettings",b,0.96);
@@ -363,7 +374,10 @@ impl Bridge {
             let light=f.theme=="minimal-light";
             f.dashed(r,16.,if light{p.bg}else{mix(rgb(0),p.bg,0.70)},if light{p.edge}else{p.edge_strong});
             let width=(r.w-50.).clamp(0.,620.);
-            let font_size=24.;
+            // A work area smaller than the normal window minimum can leave
+            // very little height after the first-use hint and link banner.
+            let compact=(l.window.w<980. || l.window.h<640.) && r.h<274.*f.scale;
+            let font_size=if compact{20.}else{24.};
             let (face,weight,spacing)=match f.theme.as_str(){
                 "minimal"|"minimal-light"=>("Playfair Display",600.,-0.01),
                 "terminal"=>(f.font,400.,-0.03),
@@ -377,17 +391,30 @@ impl Bridge {
                 let advance=f.measure_face(&text,face,font_size,weight,spacing);
                 f.mark("headingAdvance",rect(0.,0.,advance,line_height));
             }
-            let lines=f.wrap_face(title_text,width,face,font_size,weight,spacing);
-            let title_height=line_height*lines.len().max(1) as f32;
+            let title_width=if compact{width.min((r.w-92.).max(1.))}else{width};
+            let lines=f.wrap_face(title_text,title_width,face,font_size,weight,spacing);
+            let mut title_height=line_height*lines.len().max(1) as f32;
             let tile_height=74.+37.8*f.scale;
-            let hero=r.centered(width,title_height+18.+48.+18.+tile_height);
+            let gap=if compact{8.}else{18.};
+            let form_height=if compact && r.h<190.{40.}else{48.};
+            let inline=compact && title_height+form_height+2.*gap+tile_height+12.>r.h;
+            let tile_height=if inline{44.}else{tile_height};
+            // In the smallest viewport keep all three primary actions
+            // reachable even if the heading must use one line.
+            let brief=inline && title_height+form_height+2.*gap+tile_height+8.>r.h;
+            if brief{title_height=(r.h-form_height-2.*gap-tile_height-8.).clamp(0.,line_height);}
+            let hero=r.centered(width,title_height+gap+form_height+gap+tile_height);
             f.mark("dropHero",hero);
             let title=hero.row(0.,title_height);
             f.mark("H1",title);
-            for (i,line) in lines.iter().enumerate(){
-                f.tracked(title.row(i as f32*line_height,line_height),line,face,font_size,weight,p.text,TextAlign::Center,spacing);
+            if brief{
+                if title_height>=16.{f.center(title.centered(title_width,title_height),title_text,14.,weight,p.text);}
+            }else{
+                for (i,line) in lines.iter().enumerate(){
+                    f.tracked(title.row(i as f32*line_height,line_height),line,face,font_size,weight,p.text,TextAlign::Center,spacing);
+                }
             }
-            let form=hero.row(title_height+18.,48.);
+            let form=hero.row(title_height+gap,form_height);
             f.mark("heroForm",form);
             let submit=form.end(46.+f.control_width("Добавить",15.,500.));
             self.inputs.entry("heroUrl".into()).or_default().paint(f,"heroUrl",form.trim(submit.w+8.),"Ссылка на видео, плейлист или аниме",15.);
@@ -397,7 +424,7 @@ impl Bridge {
             f.button_bg(submit,12.,heat);
             f.center(submit,"Добавить",15.,500.,mix(p.soft,p.text,heat));
             f.transform=outer;
-            let tiles=hero.row(title_height+84.,tile_height);
+            let tiles=hero.row(title_height+gap*2.+form_height,tile_height);
             f.mark("hero-tiles",tiles);
             let tile_width=(tiles.w-12.)/2.;
             for (id,tile,icon,title,sub) in [
@@ -409,9 +436,13 @@ impl Bridge {
                 let outer=f.press(id,r,0.96);
                 let heat=f.heat(id);
                 f.dashed(r,14.,p.surface.opacity(heat),mix(p.edge_strong,p.accent_line,heat));
-                f.icon(r.row(19.,24.),icon,24.,p.accent_strong);
-                f.center(r.row(49.,21.*f.scale),title,15.,600.,p.text);
-                f.center(r.row(55.+21.*f.scale,16.8*f.scale),sub,12.,400.,p.muted);
+                if inline{
+                    f.symbol_text(r,icon,20.,title,15.,600.,p.text,p.accent_strong);
+                }else{
+                    f.icon(r.row(19.,24.),icon,24.,p.accent_strong);
+                    f.center(r.row(49.,21.*f.scale),title,15.,600.,p.text);
+                    f.center(r.row(55.+21.*f.scale,16.8*f.scale),sub,12.,400.,p.muted);
+                }
                 f.transform=outer;
             }
         }else if let Some(image)=&self.preview{
@@ -518,7 +549,7 @@ impl Bridge {
         f.palette=p;
     }
 
-    fn screen_description(&self,f:&Frame)->(String,&'static str,f32,f32){
+    fn screen_description(&self,f:&Frame,room:f32)->(String,&'static str,f32,f32){
         let window=self.ui.config()["captureMode"]=="window";
         let (_,audio)=self.capture_labels();
         let sub=if window{format!("{audio} · чужие окна поверх него в кадр не попадут")}else{audio.to_string()};
@@ -526,23 +557,30 @@ impl Bridge {
         let default=!cfg!(windows) && !f.english && f.font=="Golos Text" && f.scale==1.;
         let highlight=if default{if window{166.}else{131.}}else{54.+f.measure(label,13.,500.)};
         let refresh=if default{151.}else{54.+f.measure("Обновить кадр",13.,500.)};
+        if f.window.w<980. && room-highlight-refresh-32.<150. {
+            return (sub,label,40.,40.);
+        }
         (sub,label,highlight,refresh)
     }
 
     fn deck_content(&self,f:&mut Frame,l:Layout){
         let p=f.palette;
-        let r=l.deck.inset(if f.theme=="stage"{5.}else if l.short{17.}else{21.},if l.short{13.}else{17.});
+        let (x,y)=deck_padding(f,l);
+        let r=l.deck.inset(x,y);
         if self.ui.transport(){self.transport(f,r,l);return;}
         let screen=self.ui.tab==Tab::Screen;
         f.mark(if screen{"screenDeck"}else{"hintDeck"},l.deck);
-        let tile=r.left(44.).square(44.);
-        f.fill(tile,10.,p.raise);
-        f.icon(tile,if screen{"display"}else{"link"},20.,p.accent_strong);
+        let indent=deck_indent(r.w);
+        if indent>0. {
+            let tile=r.left(44.).square(44.);
+            f.fill(tile,10.,p.raise);
+            f.icon(tile,if screen{"display"}else{"link"},20.,p.accent_strong);
+        }
         let help=help_width(f);
         if screen{
             let (title,_)=self.capture_labels();
-            let (sub,label,highlight,refresh)=self.screen_description(f);
-            let copy=r.skip(60.).trim(highlight+refresh+32.);
+            let (sub,label,highlight,refresh)=self.screen_description(f,r.w-indent);
+            let copy=r.skip(indent).trim(highlight+refresh+32.);
             let height=f.wrapped(&sub,copy.w,12.,400.).len() as f32*16.;
             let text=copy.centered(copy.w,24.+height);
             f.mark("deck-copy",text);
@@ -550,10 +588,13 @@ impl Bridge {
             f.text(text.row(0.,20.),&title,15.,600.,p.text);
             f.mark("captureSub",text.row(24.,height));
             f.paragraph(text.row(24.,height),&sub,12.,400.,16.,p.muted,false);
-            f.button("highlightSource",r.trim(refresh+16.).end(highlight).centered(highlight,36.),"target",label,Button::Normal,true,"");
-            f.button("refreshPreview",r.end(refresh).centered(refresh,36.),"refresh","Обновить кадр",Button::Normal,true,"");
+            let action=|s|if refresh==40.{("",s)}else{(s,"")};
+            let (text,tip)=action(label);
+            f.button("highlightSource",r.trim(refresh+16.).end(highlight).centered(highlight,36.),"target",text,Button::Normal,true,tip);
+            let (text,tip)=action("Обновить кадр");
+            f.button("refreshPreview",r.end(refresh).centered(refresh,36.),"refresh",text,Button::Normal,true,tip);
         }else{
-            let copy=r.skip(60.).trim(help+64.);
+            let copy=r.skip(indent).trim(help+64.);
             let (title,body)=hint_heights(f,copy.w);
             let text=copy.centered(copy.w,title+4.+body);
             f.mark("deck-copy",text);
@@ -624,6 +665,12 @@ impl Bridge {
         }
     }
 }
+
+// The measured height and the painted rows must use the same content width.
+fn deck_padding(f:&Frame,l:Layout)->(f32,f32){
+    (if f.theme=="stage"{5.}else if l.short{17.}else{21.},if l.short{13.}else{17.})
+}
+fn deck_indent(inner:f32)->f32{if inner<495.{0.}else{60.}}
 
 fn help_width(f:&Frame)->f32{
     if !cfg!(windows) && !f.english && f.font=="Golos Text" && f.scale==1.{119.}

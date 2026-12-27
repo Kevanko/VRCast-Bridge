@@ -280,6 +280,7 @@ def small_navigation():
             if 'screenDeck' in r:
                 for name in ('highlightSource','refreshPreview','captureTitle','captureSub'):
                     contains('screenDeck',name)
+                assert r['captureTitle'][2]>=150 and r['monitor'][3]>=170, (scenario,r['captureTitle'],r['monitor'])
             row=[name for name in ('queueTab','screenTab','recoverVideo','checkChip','playerSettings') if name in r]
             for name in row:
                 contains('toolbar',name)
