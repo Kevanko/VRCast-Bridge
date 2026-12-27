@@ -14,7 +14,7 @@ import numpy as np
 
 import pipeline as ui
 
-ROOT = ui.TMP / 'vrcast-video-links'
+ROOT = ui.TMP / 'vrcast-video-links' / 'vrcast-ui-profile'
 TOOLS = ROOT / 'tools'
 WHEEL = 'yt-dlp==2026.12.6 --hash=sha256:68889fa4cd4a5fc89487cd0c53bb7e33ec1ec8213df249604a6a6bb7adde1992'
 TAGS = ('old', 'second-local', 'one', 'two', 'audio', 'expired')
@@ -151,7 +151,9 @@ def exercise(app,port):
     failed=[]
     try:
         assert observe(viewer,0,12)
-        for index in (2,3,4,5):
+        order=seed['state']['queueOrder']
+        def append(index):
+            nonlocal order
             app.click('mediaUrl')
             app.frame(edit_fixture='link-'+TAGS[index])
             app.key('ctrl+v')
@@ -160,9 +162,16 @@ def exercise(app,port):
             else:
                 app.key('Return')
             app.wait('add '+TAGS[index],lambda f,s:s['queue']==index+1 and not s['adding'] and s['running'])
-        order=app.frame()['state']['queueOrder']
-        assert len(set(order))==6
+            updated=app.frame()['state']['queueOrder']
+            assert updated[:-1]==order and len(set(updated))==index+1
+            order=updated
+            print('LINK_ADD',TAGS[index],len(order),flush=True)
+        append(2)
+        append(3)
         for index in (2,3,0,4,5,1):
+            if index==4:
+                append(4)
+                append(5)
             frame=app.frame()
             assert frame['state']['queueOrder']==order and frame['state']['running']
             app.click('item:'+order[index],fraction=.44)
@@ -194,7 +203,7 @@ def exercise(app,port):
 def main():
     ui.check_environment()
     assert os.environ['VRCAST_QA_LINKS']=='1'
-    ROOT.mkdir(mode=0o700)
+    ROOT.mkdir(mode=0o700,parents=True)
     with ThreadingHTTPServer(('127.0.0.1',0), Origin) as server:
         app_port=fixtures(server.server_port)
         threading.Thread(target=server.serve_forever,daemon=True).start()
