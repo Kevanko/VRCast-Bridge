@@ -258,8 +258,9 @@ fn run() -> Result<()> {
         .then(|| synthetic_motion_trace(hwnd, expected_pid)).flatten();
     let buffers = 2;
     #[cfg(feature="motion-trace")]
-    let buffers = if motion_trace.is_some() && std::env::var("VRCAST_SYNTHETIC_WGC_SINGLE").as_deref()==Ok("1") {
-        1
+    let buffers = if motion_trace.is_some() {
+        std::env::var("VRCAST_SYNTHETIC_WGC_SLOTS").ok()
+            .and_then(|n| n.parse::<i32>().ok()).filter(|n| (1..=4).contains(n)).unwrap_or(buffers)
     } else { buffers };
     let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
         &winrt_device, DirectXPixelFormat::B8G8R8A8UIntNormalized, buffers, item_size)?;

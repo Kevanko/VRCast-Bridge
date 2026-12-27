@@ -34,9 +34,10 @@ impl ProcessCost {
 
     pub(super) fn report(self) {
         if let Some(end) = Self::read() {
-            eprintln!("capture_motion cost wall_us={} cpu_100ns={} cycles={}",
+            let report = format!("capture_motion cost wall_us={} cpu_100ns={} cycles={}",
                 (end.measured - self.measured).as_micros(), end.ticks.saturating_sub(self.ticks),
                 end.cycles.saturating_sub(self.cycles));
+            eprintln!("{report}");
         }
     }
 }
