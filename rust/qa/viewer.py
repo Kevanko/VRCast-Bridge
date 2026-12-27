@@ -1,16 +1,20 @@
 """Rendered video and retry behavior on the disposable /watch origin."""
 import json
 from bisect import bisect_left
+from contextlib import ExitStack, contextmanager
 import os
 from pathlib import Path
 import re
 import select
 import shutil
+import signal
+import socket
 import statistics
+import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import time
-
-from playwright.sync_api import sync_playwright
+from urllib.request import ProxyHandler, build_opener
 
 if not (__debug__ and sys.platform == "linux" and os.environ.get("GITHUB_ACTIONS") == "true"
         and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
@@ -20,6 +24,7 @@ ORIGIN = sys.argv[1]
 IDLE = int(sys.argv[2])
 CLOCK = os.environ.get("VRCAST_WATCH_CLOCK")!="0"
 PROBE_DROP = os.environ.get("VRCAST_WATCH_PROBE_DROP")=="1"
+PLAIN = os.environ.get("VRCAST_WATCH_PLAIN")=="1"
 TITLES = int(os.environ.get("VRCAST_WATCH_TITLES","2"))
 assert TITLES in (2,10,30,302)
 assert re.fullmatch(r"http://127\.0\.0\.1:\d{1,5}", ORIGIN)
@@ -283,15 +288,14 @@ def metrics(page,label,play,samples):
     return {(clip,n):at for clip,n,at in frames},broken
 
 
-def browser_pss(groups=None):
-    # Playwright launches the browser through a child driver. Sum the
-    # proportional resident memory of this worker's descendants only.
-    waiting=[(os.getpid(),0)]
+def browser_pss(groups=None, *, plain_pid=None, exclude=None):
+    # Measure the driver tree and the unmanaged browser tree separately.
+    waiting=[(plain_pid or os.getpid(),0)]
     seen=set()
     total=0
     while waiting:
         pid,depth=waiting.pop()
-        if pid in seen:
+        if pid in seen or pid==exclude:
             continue
         seen.add(pid)
         proc=Path("/proc")/str(pid)
@@ -301,7 +305,7 @@ def browser_pss(groups=None):
                     waiting.extend((int(child),depth+1) for child in entry.read_text().split())
                 except OSError:
                     pass
-            if pid!=os.getpid():
+            if plain_pid or depth:
                 for line in (proc/"smaps_rollup").read_text().splitlines():
                     if line.startswith("Pss:"):
                         kb=int(line.split()[1])
@@ -321,9 +325,9 @@ def browser_pss(groups=None):
             pass
     return round(total/1024,1)
 
-def memory_sample(page,phase,elapsed):
+def memory_sample(page,phase,elapsed,plain=None):
     groups={}
-    total=browser_pss(groups)
+    total=browser_pss(groups,exclude=plain.worker.pid if plain else None)
     stats=page.evaluate("""() => ({
         heap_mib:Math.round((performance.memory?.usedJSHeapSize||0)/1048576),
         dom:document.getElementsByTagName("*").length,
@@ -332,10 +336,109 @@ def memory_sample(page,phase,elapsed):
     })""")
     breakdown={k:round(v/1024,1) for k,v in sorted(groups.items())}
     print(f"WATCH_MEMORY {phase} elapsed_s={elapsed:.0f} pss_mib={total} components={breakdown} page={stats}",flush=True)
+    if plain:
+        pss=browser_pss(plain_pid=plain.pid)
+        assert pss>0 and breakdown.get("driver",0)>0 and total>breakdown["driver"], "incomplete PSS sample"
+        driver=breakdown["driver"]
+        print(f"WATCH_PLAIN_MEMORY {phase} elapsed_s={elapsed:.0f} pss_mib={pss} "
+              f"playwright_browser_pss_mib={total-driver:.1f} playwright_driver_pss_mib={driver} "
+              f"media={plain.last}",flush=True)
     return total
 
 
-def standby(first):
+def plain_worker(chrome):
+    # A separate supervisor sees EOF even when the Rust timeout kills the
+    # Python runner. The Chrome group leader stays unreaped until cleanup.
+    signal.signal(signal.SIGTERM,lambda sig,_frame: sys.exit(128+sig))
+    root=Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
+    with TemporaryDirectory(prefix="watch-plain-",dir=root) as profile, socket.socket() as blocked:
+        blocked.bind(("127.0.0.1",0))  # Keep the proxy port reserved and closed.
+        env=dict(os.environ,XDG_CACHE_HOME=profile,XDG_CONFIG_HOME=profile,TMPDIR=profile)
+        chrome_child=subprocess.Popen([
+            chrome,"--headless=new",f"--user-data-dir={profile}","--window-size=980,860",
+            "--no-first-run","--no-default-browser-check","--disable-background-networking",
+            "--disable-component-update","--disable-features=MediaRouter","--disable-quic",
+            "--disable-breakpad","--disable-crash-reporter","--disable-dev-shm-usage",
+            "--disable-backgrounding-occluded-windows","--disable-renderer-backgrounding",
+            "--disable-background-timer-throttling","--autoplay-policy=no-user-gesture-required",
+            "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+            f"--proxy-server=http://127.0.0.1:{blocked.getsockname()[1]}",
+            "--proxy-bypass-list=<-loopback>;127.0.0.1",
+            "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
+            ORIGIN+"/watch-plain"], env=env, start_new_session=True,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+        pid=chrome_child.pid
+
+        def exited():
+            return os.waitid(os.P_PID,pid,os.WEXITED|os.WNOHANG|os.WNOWAIT)
+
+        try:
+            print(pid,flush=True)
+            while not select.select([sys.stdin],[],[],0.5)[0]:
+                status=exited()
+                if status is not None:
+                    raise RuntimeError(f"plain Chrome exited: {status.si_status}")
+        finally:
+            try:
+                os.killpg(pid,signal.SIGTERM)
+                until=time.monotonic()+2
+                while exited() is None and time.monotonic()<until:
+                    time.sleep(.05)
+                os.killpg(pid,signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            finally:
+                chrome_child.wait(timeout=3)
+
+
+class PlainWatch:
+    def __init__(self,worker,pid):
+        self.worker=worker
+        self.pid=pid
+        self.last=None
+        self.next_check=0
+        self.advanced=time.monotonic()
+        self.http=build_opener(ProxyHandler({}))
+
+    def observe(self, *, force=False):
+        now=time.monotonic()
+        assert self.worker.poll() is None, "plain Chrome supervisor exited"
+        if not force and now<self.next_check:
+            return self.last
+        self.next_check=now+1.5
+        with self.http.open(ORIGIN+"/watch-plain/metrics",timeout=2) as reply:
+            row=json.load(reply)
+        if row is not None:
+            assert row["viewport"]==[960,760] and not row["error"], row
+            assert row["max_history"]<36, row
+            if self.last is None:
+                if row["ready"] and row["frames"]>0 and row["ahead"]>0:
+                    self.advanced=now
+                    self.last=row
+            elif row["ms"]>self.last["ms"]:
+                if row["at"]>self.last["at"] and row["frames"]>self.last["frames"]:
+                    self.advanced=now
+                self.last=row
+        assert self.last is None or now-self.advanced<6, f"plain playback stopped: {self.last}"
+        return self.last
+
+
+@contextmanager
+def plain_browser(chrome):
+    worker=subprocess.Popen([sys.executable,"-u",__file__,ORIGIN,str(IDLE),"--plain-worker",chrome],
+                            stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
+    try:
+        pid=worker.stdout.readline()
+        assert pid, "plain Chrome did not start"
+        yield PlainWatch(worker,int(pid))
+    finally:
+        worker.stdin.close()
+        worker.stdout.close()
+        worker.wait(timeout=8)
+    assert worker.returncode==0, "plain Chrome supervisor failed"
+
+
+def standby(first,plain=None):
     # Keep servicing intercepts throughout real-time standby and sample
     # retained media without saving frames or PCM from the idle interval.
     deadline=time.monotonic()+IDLE+20
@@ -345,6 +448,8 @@ def standby(first):
     while not select.select([sys.stdin],[],[],0)[0]:
         assert time.monotonic()<deadline, "no start signal"
         first.wait_for_timeout(120)
+        if plain:
+            plain.observe()
         if time.monotonic()>=next_check:
             wall=time.monotonic()
             check=first.evaluate("""() => {
@@ -359,9 +464,9 @@ def standby(first):
                 assert abs((wall-samples[0][0])-(check[0]-samples[0][1]))<2, "standby latency drift"
             samples.append([wall]+check)
             if len(samples)%4==1:
-                memory.append(memory_sample(first,"standby",wall-samples[0][0]))
+                memory.append(memory_sample(first,"standby",wall-samples[0][0],plain))
             else:
-                memory.append(browser_pss())
+                memory.append(browser_pss(exclude=plain.worker.pid if plain else None))
             next_check=wall+30
     if samples:
         print(f"WATCH standby samples={len(samples)} behind_s={[round(a[2]) for a in samples[::4]]} "
@@ -374,10 +479,12 @@ def standby(first):
 
 
 def run():
+    from playwright.sync_api import sync_playwright
+
     print(f"WATCH trial path={os.environ.get('VRCAST_WATCH_PATH','tunnel')} clock={CLOCK} idle={IDLE}")
     chrome=shutil.which("google-chrome") or shutil.which("google-chrome-stable")
     assert chrome, "Google Chrome is required for the AVC/AAC browser test"
-    with sync_playwright() as pw:
+    with sync_playwright() as pw, ExitStack() as cleanup:
         browser=pw.chromium.launch(headless=True,executable_path=chrome,args=[
             "--disable-backgrounding-occluded-windows","--disable-renderer-backgrounding",
             "--disable-background-timer-throttling","--disable-background-networking",
@@ -385,9 +492,22 @@ def run():
         try:
             original=player(browser,reference=True,fail_first=True)
             original.context.close()
+            plain=cleanup.enter_context(plain_browser(chrome)) if PLAIN else None
             first=player(browser,fail_first=True)
+            if plain:
+                deadline=time.monotonic()+14
+                while plain.observe() is None:
+                    assert time.monotonic()<deadline, "plain viewer did not confirm playback"
+                    first.wait_for_timeout(120)
+                plain_before=plain.last
+                memory_sample(first,"ready",0,plain)
             print("WATCH_READY",flush=True)
-            play=standby(first)
+            play=standby(first,plain)
+            if plain:
+                resumed=plain.observe(force=True)
+                if IDLE:
+                    assert resumed["at"]-plain_before["at"]>IDLE-3 and resumed["frames"]>plain_before["frames"], resumed
+                memory_sample(first,"resume",IDLE,plain)
             first.wait_for_timeout(2100)
             late=player(browser)
             started=time.monotonic()
@@ -396,6 +516,8 @@ def run():
             samples=[([],[]),([],[])]
             done=f"() => window.sample.frames.some(([clip,n])=>clip==={TITLES-1} && n>=330)"
             while time.monotonic()<end:
+                if plain:
+                    plain.observe()
                 if all(page.evaluate(done) for page in [first,late]):
                     break
                 if time.monotonic()>=next_batch and time.monotonic()<end-12:
@@ -403,11 +525,14 @@ def run():
                     assert all(not row["overflow"] and row["history"]<36 for row in summary), summary
                     elapsed=time.monotonic()-started
                     if elapsed<32 or elapsed%120<24:
-                        total=memory_sample(first,"active",elapsed)
+                        total=memory_sample(first,"active",elapsed,plain)
                         print(f"WATCH active_s={elapsed:.0f} history_s={[round(r['history'],1) for r in summary]} "
                               f"titles={[r['title'] for r in summary]} pss_mib={total}",flush=True)
                     next_batch+=24
                 first.wait_for_timeout(200)
+            if plain:
+                final=plain.observe(force=True)
+                memory_sample(first,"final",time.monotonic()-started,plain)
             a,x=metrics(first,"recovered",play,samples[0])
             b,y=metrics(late,"late",play,samples[1])
             delta=[abs(a[k]-b[k]) for k in a.keys() & b.keys()]
@@ -422,9 +547,16 @@ def run():
                 print(f"WATCH signed_delta_per_minute_ms first={medians[0]} last={medians[-1]} "
                       f"min={min(medians)} max={max(medians)} count={len(medians)}")
             assert not x and not y, "missing audio, discontinuity or displaced browser marker"
+            if plain:
+                assert final["ready"] and final["at"]-resumed["at"]>8 and final["frames"]-resumed["frames"]>60, final
+                assert {480,720}.issubset(final["heights"]), final
         finally:
             browser.close()
 
 
 if __name__=="__main__":
-    run()
+    if len(sys.argv)==5 and sys.argv[3]=="--plain-worker":
+        assert PLAIN
+        plain_worker(sys.argv[4])
+    else:
+        run()

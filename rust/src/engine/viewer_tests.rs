@@ -1,6 +1,71 @@
-//! Use the actual browser entry point and the real hls.js bundle. The two
-//! players run on the same guest as the broadcaster, without a public URL.
+//! Use the actual browser entry point and the real hls.js bundle. All players
+//! run on the same guest as the broadcaster, without a public URL.
 use super::*;
+
+const PLAIN_WATCH: &str = r#"<!doctype html>
+<meta charset="utf-8">
+<title>Watch memory trial</title>
+<style>body{margin:0;overflow:hidden}iframe{display:block;border:0}</style>
+<iframe src="/watch" width="960" height="760" allow="autoplay" title="Watch"></iframe>
+<script>
+const frame = document.querySelector('iframe');
+const heights = new Set();
+let lastFrames = 0, lastPicture = 0, longestFreeze = 0, maxHistory = 0;
+async function report() {
+  try {
+    const v = frame.contentDocument?.getElementById('v');
+    if (!v) return;
+    const {totalVideoFrames, droppedVideoFrames} = v.getVideoPlaybackQuality();
+    const frames = totalVideoFrames - droppedVideoFrames;
+    const now = performance.now();
+    if (frames > lastFrames) lastPicture = now;
+    if (lastPicture) longestFreeze = Math.max(longestFreeze, now - lastPicture);
+    lastFrames = frames;
+    const b = v.buffered, at = v.currentTime;
+    const history = b.length ? Math.max(0, at - b.start(0)) : 0;
+    const ahead = b.length ? Math.max(0, b.end(b.length - 1) - at) : 0;
+    maxHistory = Math.max(maxHistory, history);
+    if (v.videoHeight) heights.add(v.videoHeight);
+    await fetch('/watch-plain/metrics', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({ms:Math.round(now), at, frames, dropped:droppedVideoFrames,
+        history, ahead, max_history:maxHistory, freeze_ms:Math.round(longestFreeze),
+        heights:[...heights], viewport:[frame.contentWindow.innerWidth,frame.contentWindow.innerHeight],
+        ready:!v.paused && v.readyState >= 2 && at > 0.1, error:v.error?.code || 0})
+    });
+  } finally {
+    setTimeout(report, 1000);
+  }
+}
+report();
+</script>"#;
+
+fn plain_watch_routes(routes: axum::Router) -> axum::Router {
+    use axum::{Json, extract::DefaultBodyLimit, http::{StatusCode, header}, routing::get};
+    use serde_json::Value;
+    use std::sync::Mutex;
+
+    let latest = Arc::new(Mutex::new(Value::Null));
+    routes
+        .route("/watch-plain", get(|| async {
+            ([(header::CONTENT_TYPE, "text/html; charset=utf-8"),
+              (header::CACHE_CONTROL, "no-store"),
+              (header::CONTENT_SECURITY_POLICY, "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-src 'self'; connect-src 'self'; frame-ancestors 'none'")], PLAIN_WATCH)
+        }))
+        .route("/watch-plain/metrics", get({
+            let latest = Arc::clone(&latest);
+            move || {
+                let latest = Arc::clone(&latest);
+                async move { Json(latest.lock().expect("plain watch metrics").clone()) }
+            }
+        }).post(move |Json(update): Json<Value>| {
+            let latest = Arc::clone(&latest);
+            async move {
+                *latest.lock().expect("plain watch metrics") = update;
+                StatusCode::NO_CONTENT
+            }
+        }).layer(DefaultBodyLimit::max(2048)))
+}
 
 #[tokio::test(flavor="multi_thread",worker_threads=2)]
 #[ignore="GitHub Linux guest with Chrome and Playwright"]
@@ -26,9 +91,12 @@ async fn browser_playout() -> Result<()> {
             sandbox.config["tunnelStartOffset"]=json!(2.);
             sandbox.engine.configure(sandbox.config.clone()).await?;
         }
-        // The script and all media have the same browser origin. Both media
-        // clients must cross the paced link, including the first probe.
-        let edge=tunnel::Edge::with_routes(&sandbox.base,6400,45,crate::phone::viewer_routes()).await?;
+        // Mount the asset routes directly on this loopback edge. The phone
+        // guard's frame-ancestors policy stays in place on the real server.
+        let plain=std::env::var("VRCAST_WATCH_PLAIN").as_deref()==Ok("1");
+        let routes=crate::phone::viewer_routes();
+        let routes=if plain { plain_watch_routes(routes) } else { routes };
+        let edge=tunnel::Edge::with_routes(&sandbox.base,6400,45,routes).await?;
         let playlist=edge.playlist();
         let origin=playlist.strip_suffix("/stream/live.m3u8").context("local origin")?;
         let mut chrome=ffmpeg::command("python");
@@ -43,28 +111,38 @@ async fn browser_playout() -> Result<()> {
             bail!("Browser did not confirm playback");
         };
         let probes=std::env::var("VRCAST_WATCH_PROBE_DROP").as_deref()==Ok("1");
-        timeout(Duration::from_secs(if probes{100}else{52}),startup).await??;
+        let startup_secs=(if probes{100}else{52})+if plain{16}else{0};
+        timeout(Duration::from_secs(startup_secs),startup).await??;
         let engine=&sandbox.engine;
         if idle>0 {
             engine.play("initial".into(),a.clone(),0.).await?;
             wait_for(engine,"watch initial",10,|s|s["progress"]["elapsed"].as_f64().unwrap_or_default()>6.).await?;
             engine.stop().await?;
             let started=Instant::now();
+            let mut poll=tokio::time::interval(Duration::from_secs(1));
+            poll.reset();
             let mut last=edge.requests();
-            while started.elapsed().as_secs()<idle {
-                sleep(Duration::from_secs(1)).await;
-                let status=engine.status();
-                ensure!(status["rtsp"]["url"]==sandbox.rtsp && status["stream"]["ready"]==true
-                    && status["rtsp"]["live"]==true,"link expired during browser standby");
-                if child.try_wait()?.is_some() {
-                    while let Some(line)=out.next_line().await?{println!("{line}");}
-                    bail!("browser exited during standby");
-                }
-                if started.elapsed().as_secs()%30==0 {
-                    let now=edge.requests();
-                    println!("WATCH standby_s={} manifests={} segments={}",started.elapsed().as_secs(),now[0],now[1]);
-                    ensure!(now[1]>last[1],"no new segments requested");
-                    last=now;
+            let mut next_log=30;
+            loop {
+                tokio::select! {
+                    line=out.next_line()=>match line? {
+                        Some(line)=>println!("{line}"),
+                        None=>bail!("browser exited during standby"),
+                    },
+                    _=poll.tick()=>{
+                        let elapsed=started.elapsed().as_secs();
+                        let status=engine.status();
+                        ensure!(status["rtsp"]["url"]==sandbox.rtsp && status["stream"]["ready"]==true
+                            && status["rtsp"]["live"]==true,"link expired during browser standby");
+                        if elapsed>=next_log {
+                            let now=edge.requests();
+                            println!("WATCH standby_s={elapsed} manifests={} segments={}",now[0],now[1]);
+                            ensure!(now[1]>last[1],"no new segments requested");
+                            last=now;
+                            next_log=elapsed+30;
+                        }
+                        if elapsed>=idle { break; }
+                    }
                 }
             }
         }
