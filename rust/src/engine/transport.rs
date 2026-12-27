@@ -92,6 +92,12 @@ pub(super) struct Frame {
 }
 
 impl Frame {
+    /// Relabel only a complete audio PES already emitted by this mux. Its
+    /// embedded timestamps now refer to the outgoing clock, not the input.
+    pub fn emitted_audio(pts:i64, packets:Bytes)->Self {
+        Self { pts,video:false,key:false,config:None,packets }
+    }
+
     pub fn validate_key(&mut self) -> bool {
         if !self.key {return true;}
         let Some(picture)=elementary(&self.packets) else{return false;};

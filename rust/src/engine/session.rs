@@ -91,6 +91,8 @@ struct Session {
     outputs: Outputs,
     hls: Segmenter,
     mux: Mux,
+    audio_tail: Option<Frame>,
+    join_audio: bool,
     origin: Option<Instant>,
     last_emit: Option<Instant>,
     picture_gap: Option<PictureGap>,
@@ -146,6 +148,7 @@ pub(super) async fn run(state: Arc<Shared>, settings: Value, mut commands: mpsc:
         state, settings, signals,
         hardware: Encoder::Cpu, gpu_failed: false, features: Features::default(),
         limits: Limits::default(), audio: Audio::default(), mux: Mux::default(),
+        audio_tail: None, join_audio: false,
         origin: None, last_emit: None, picture_gap: None, wanted: None, next: None, playing: None, pending: None,
         preroll: None, frame: None, advanced: false, started: None, paused: false, frozen_source: None,
         first_still_pts: None, revision: 0,
@@ -335,6 +338,7 @@ impl Session {
     }
 
     fn invalidate(&mut self) {
+        self.join_audio=false;
         self.revision = self.revision.wrapping_add(1);
         self.controls = None;
         self.window = None;
@@ -347,6 +351,7 @@ impl Session {
     }
 
     fn stop(&mut self) {
+        self.audio_tail=None;
         self.invalidate();
         self.clear_playing();
         self.started = None;
@@ -552,6 +557,7 @@ impl Session {
         let old_position = self.elapsed();
         let old_speed = speed(&self.settings);
         let old_volume = level(&self.settings);
+        if old_volume!=level(&config) {self.audio_tail=None;}
         let selected = self.wanted.as_ref().and_then(Source::capture).cloned();
         let gain_restart = selected.as_ref().is_some_and(|s| screen::gain_restart(s,&self.settings,&config));
         let controls_changed = ["captureVolume","localAppVolume","muteLocalApp"].into_iter()
@@ -689,6 +695,9 @@ impl Session {
                     self.quality.note("encoder","Второй кодировщик видеокарты недоступен. Для этого запуска выбран процессор.");
                 }
                 let handoff = incoming.handoff.take();
+                self.join_audio=(self.advanced || handoff.is_some()) && self.still.is_none()
+                    && incoming.source.duration().is_some() && self.audio_tail.is_some();
+                if !self.join_audio {self.audio_tail=None;}
                 let target=if let Some(plan)=handoff && self.playing.is_some() {
                     plan.target
                 } else { self.target(incoming.profile) };
@@ -955,21 +964,29 @@ impl Session {
             return;
         }
         let Some(slot) = self.mux.audio_slot(time) else { return; };
-        // A source ending just before a picture boundary may be short by
-        // one AAC unit. Preserve the sample clock with known encoded silence.
-        // Never attempt an unbounded fill on a corrupted or stalled source.
+        // A finite clip can end between AAC units. Filling that one slot
+        // with encoded silence also zeros the overlap of the next MDCT
+        // window. Conceal only this exact, scheduled join using the tail
+        // of the outgoing clip. Never replay a capture, seek, mute, pause,
+        // an arbitrary missing packet within a clip or a longer gap.
+        let join=std::mem::take(&mut self.join_audio);
         if let Some(last) = self.mux.audio
             && (2*AUDIO_TICKS..=5*AUDIO_TICKS).contains(&(slot-last))
-            && let Some(silence) = self.standby.as_ref().and_then(Still::silence)
         {
+            let tail=if join && slot-last==2*AUDIO_TICKS {
+                self.audio_tail.take().filter(|unit|unit.pts==last)
+            } else {None};
+            let fill=tail.or_else(||self.standby.as_ref().and_then(Still::silence));
             let mut next = last + AUDIO_TICKS;
             #[cfg(test)]
             if std::env::var("VRCAST_FULL_DECODE").as_deref()==Ok("1") && next<=40*TICKS {
                 println!("AAC_FILL at_ms={:.3} packets={}",next as f64*1000./TICKS as f64,(slot-next)/AUDIO_TICKS);
             }
-            while next < slot {
-                self.commit(next, silence.clone());
-                next += AUDIO_TICKS;
+            if let Some(fill)=fill {
+                while next < slot {
+                    self.commit(next, fill.clone());
+                    next += AUDIO_TICKS;
+                }
             }
         }
         self.commit(slot, frame);
@@ -986,7 +1003,14 @@ impl Session {
             // readers in MediaMTX and resets both RTP sequence spaces.
             ((profile.height,profile.fps),headers)
         });
+        let audio=!frame.video;
         let bytes = self.mux.emit(frame, time);
+        if audio {
+            self.audio_tail=(self.still.is_none() && (self.next.is_some()
+                || self.pending.as_ref().is_some_and(|p|p.handoff.is_some()))
+                && self.playing.as_ref().is_some_and(|p|p.source.duration().is_some()))
+                .then(|| Frame::emitted_audio(time,bytes.clone()));
+        }
         self.hls.push(time,idr,&bytes);
         let _ = self.state.transport.send(bytes);
         self.last_emit = Some(Instant::now());
