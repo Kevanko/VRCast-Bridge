@@ -748,6 +748,10 @@ jobs:
           export XDG_RUNTIME_DIR="$RUNNER_TEMP/desktop"
           mkdir -m 700 -p "$XDG_RUNTIME_DIR"
           echo "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR" >> "$GITHUB_ENV"
+      - name: Compare live input buffering and identical decoded frames across thread counts
+        if: always() && contains(github.event.head_commit.message, '(decoder)') && ((runner.os == 'Windows' && steps.windows-media.outcome == 'success') || (steps.display.outcome == 'success' && steps.media.outcome == 'success'))
+        timeout-minutes: 4
+        run: python -X utf8 -u qa/decode_pacing.py
       - name: GPUI mouse and keyboard to real broadcast and back
         if: always() && steps.display.outcome == 'success' && steps.media.outcome == 'success'
         timeout-minutes: 4
