@@ -320,6 +320,8 @@ fn run() -> Result<()> {
     let mut cadence = FrameCadence::new(frame_duration);
     let mut next_frame = Instant::now();
     let capture_started = Instant::now();
+    #[cfg(feature="motion-trace")]
+    let process_cost = motion_trace.as_ref().and_then(|_| motion_trace::ProcessCost::read());
     let mut resize_after = capture_started;
     let mut resize = None;
     let mut last_report = capture_started;
@@ -551,6 +553,8 @@ fn run() -> Result<()> {
     }
     // Явно закрываем сессию и пул: так Windows снимает жёлтую рамку сразу,
     // а не когда доберётся до окна следующая перерисовка.
+    #[cfg(feature="motion-trace")]
+    if let Some(cost) = process_cost { cost.report(); }
     let _ = session.Close();
     let _ = frame_pool.Close();
     if let Some(stats) = stats {

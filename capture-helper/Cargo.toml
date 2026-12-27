@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [features]
-motion-trace = []
+motion-trace = ["windows/Win32_System_Threading", "windows/Win32_System_WindowsProgramming"]
 
 [dependencies]
 windows = { version = "0.61.3", features = [

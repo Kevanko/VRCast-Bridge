@@ -106,6 +106,7 @@ jobs:
           VRCAST_WATCH_IDLE: ${{ contains(github.event.head_commit.message, '(short)') && '12' || contains(github.event.head_commit.message, '(extended)') && '3600' || '1860' }}
           WATCH_TRIAL: ${{ contains(github.event.head_commit.message, '(watch-ab)') && '1' || '0' }}
           VRCAST_WATCH_PROBE_DROP: ${{ contains(github.event.head_commit.message, '(watch-probe)') && '1' || '0' }}
+          VRCAST_WATCH_PLAIN: ${{ contains(github.event.head_commit.message, '(watch-plain)') && '1' || '0' }}
           VRCAST_WATCH_TITLES: ${{ contains(github.event.head_commit.message, '(watch-hour)') && contains(github.event.head_commit.message, '(short)') && '302' || contains(github.event.head_commit.message, '(watch-long)') && (contains(github.event.head_commit.message, '(extended)') && '30' || '10') || '2' }}
         run: |
           python -m pip install -q playwright
@@ -542,7 +543,7 @@ jobs:
       - name: Decode moving WGC frames on one HLS client across a manual video restart
         if: always() && runner.os == 'Windows' && steps.windows-media.outcome == 'success' && contains(github.event.head_commit.message, '(capture)')
         shell: pwsh
-        timeout-minutes: 6
+        timeout-minutes: 8
         run: |
           if ('${{ contains(github.event.head_commit.message, '(trace)') }}' -eq 'true') {
             cargo build --locked --release --features motion-trace --manifest-path ../capture-helper/Cargo.toml
@@ -587,13 +588,19 @@ jobs:
             $trials = @('cadence','paced','triple-paced','triple','blt','blt-paced')
             $trials = $trials + $trials[5..0]
           }
+          if ($env:VRCAST_SYNTHETIC_WGC_TRACE -eq '1' -and '${{ contains(github.event.head_commit.message, '(capture-cost)') }}' -eq 'true') {
+            $rates = @('60-60')
+            $env:VRCAST_WGC_MOTION_PRESSURE = '1'
+            $env:VRCAST_WGC_MOTION_SECONDS = '18'
+            $trials = @('cadence','near','paced','paced','near','cadence')
+          }
           $failed = @()
           foreach ($ratesPair in $rates) {
             $env:VRCAST_WGC_MOTION_SOURCE_FPS, $env:VRCAST_WGC_MOTION_FPS = $ratesPair -split '-'
             foreach ($trial in $trials) {
               Write-Host "WGC_TRIAL selection=$trial rates=$ratesPair"
               $env:VRCAST_SYNTHETIC_WGC_DRAIN = if ($trial -eq 'drain') { '1' } else { '0' }
-              $env:VRCAST_SYNTHETIC_WGC_INTERVAL = if ($trial -match 'interval') { '1' } elseif ($trial -match 'paced') { '12' } else { '0' }
+              $env:VRCAST_SYNTHETIC_WGC_INTERVAL = if ($trial -match 'interval') { '1' } elseif ($trial -match 'paced') { '12' } elseif ($trial -eq 'near') { '15' } else { '0' }
               $env:VRCAST_WGC_SWAP = if ($trial -match 'blt') { 'blt' } elseif ($trial -match 'triple') { 'triple' } else { 'flip' }
               $env:VRCAST_SYNTHETIC_WGC_SINGLE = if ($trial -match 'single') { '1' } else { '0' }
               $env:VRCAST_WGC_WAITABLE_SOURCE = if ($trial -match 'wait') { '1' } else { '0' }

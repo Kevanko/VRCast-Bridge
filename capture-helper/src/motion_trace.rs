@@ -3,12 +3,51 @@ use super::*;
 use std::collections::VecDeque;
 use windows::Graphics::Capture::Direct3D11CaptureFrame;
 
+// Measure only this helper. The producer, stress thread, encoder, viewer
+// and compositor are separate processes. Cycles are not elapsed time.
+pub(super) struct ProcessCost {
+    measured: Instant,
+    ticks: u64,
+    cycles: u64,
+}
+
+impl ProcessCost {
+    pub(super) fn read() -> Option<Self> {
+        use windows::Win32::{
+            Foundation::FILETIME,
+            System::{Threading::{GetCurrentProcess, GetProcessTimes}, WindowsProgramming::QueryProcessCycleTime},
+        };
+        let mut creation = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        let mut cycles = 0;
+        // Process pseudo-handle, valid for these synchronous queries only.
+        unsafe {
+            let handle = GetCurrentProcess();
+            GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user).ok()?;
+            QueryProcessCycleTime(handle, &mut cycles).ok()?;
+        }
+        let count = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+        Some(Self { measured: Instant::now(), ticks: count(user) + count(kernel), cycles })
+    }
+
+    pub(super) fn report(self) {
+        if let Some(end) = Self::read() {
+            eprintln!("capture_motion cost wall_us={} cpu_100ns={} cycles={}",
+                (end.measured - self.measured).as_micros(), end.ticks.saturating_sub(self.ticks),
+                end.cycles.saturating_sub(self.cycles));
+        }
+    }
+}
+
 // Probe the optional Windows 11 24H2 property only on a verified synthetic
 // source. A write request alone does not establish the effective rate.
 pub(super) fn measure_interval(session: &windows::Graphics::Capture::GraphicsCaptureSession) {
     let ms = match std::env::var("VRCAST_SYNTHETIC_WGC_INTERVAL").as_deref() {
         Ok("1") => 1,
         Ok("12") => 12,
+        Ok("15") => 15,
         _ => 0,
     };
     let read = || session.MinUpdateInterval().ok().map(|value| value.Duration);
