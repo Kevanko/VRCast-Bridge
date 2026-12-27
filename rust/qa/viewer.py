@@ -17,7 +17,7 @@ if not (__debug__ and sys.platform == "linux" and os.environ.get("GITHUB_ACTIONS
     raise SystemExit("Only enabled for the isolated Linux job")
 ORIGIN = sys.argv[1]
 IDLE = int(sys.argv[2])
-BOUNDARY = os.environ.get("VRCAST_WATCH_BOUNDARY")=="1"
+CLOCK = os.environ.get("VRCAST_WATCH_CLOCK")!="0"
 assert re.fullmatch(r"http://127\.0\.0\.1:\d{1,5}", ORIGIN)
 REFERENCE = Path(__file__).resolve().parents[2] / "public" / "watch.html"
 
@@ -123,13 +123,6 @@ def player(browser, *, reference=False, fail_first=False):
             return route.abort()
         if reference and url==ORIGIN+"/watch":
             return route.fulfill(path=REFERENCE,content_type="text/html; charset=utf-8")
-        if BOUNDARY and url==ORIGIN+"/watch":
-            # Test a single option in the vendored player before enabling it.
-            response=route.fetch()
-            body=response.text()
-            marker="new Hls({ liveSyncDurationCount: 3"
-            assert body.count(marker)==1
-            return route.fulfill(response=response,body=body.replace(marker,marker+", startOnSegmentBoundary: true"))
         if url.split("?")[0]==ORIGIN+"/stream/live.m3u8":
             manifests.append(route.request.resource_type)
             if fail_first and len(manifests)==2:
@@ -237,7 +230,7 @@ def standby(first):
 
 
 def run():
-    print(f"WATCH trial path={os.environ.get('VRCAST_WATCH_PATH','tunnel')} boundary={BOUNDARY} idle={IDLE}")
+    print(f"WATCH trial path={os.environ.get('VRCAST_WATCH_PATH','tunnel')} clock={CLOCK} idle={IDLE}")
     chrome=shutil.which("google-chrome") or shutil.which("google-chrome-stable")
     assert chrome, "Google Chrome is required for the AVC/AAC browser test"
     with sync_playwright() as pw:

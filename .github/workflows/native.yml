@@ -108,8 +108,8 @@ jobs:
           if [[ "$WATCH_TRIAL" == 1 && "$VRCAST_WATCH_IDLE" == 12 ]]; then
             result=0
             for path in direct tunnel; do
-              for boundary in 0 1 1 0; do
-                VRCAST_WATCH_PATH="$path" VRCAST_WATCH_BOUNDARY="$boundary" observe || result=1
+              for clock in 0 1 1 0; do
+                VRCAST_WATCH_PATH="$path" VRCAST_WATCH_CLOCK="$clock" observe || result=1
               done
             done
             exit "$result"

@@ -288,6 +288,11 @@ async fn serve(State(hls): State<Hls>, Path(name): Path<String>) -> Response {
     };
     let mut response = Response::new(body);
     let headers = response.headers_mut();
+    // Same clock as EXT-X-PROGRAM-DATE-TIME. Same-origin browser viewers
+    // can join at a common position without trusting the viewer's wall clock.
+    if name=="live.m3u8" {
+        headers.insert("x-vrcast-clock-ms",(epoch().as_millis() as u64).into());
+    }
     headers.insert(header::CONTENT_TYPE, content_type.parse().unwrap());
     headers.insert(header::CACHE_CONTROL, "no-cache, no-store, must-revalidate".parse().unwrap());
     for name in ["cdn-cache-control", "cloudflare-cdn-cache-control", "surrogate-control"] {

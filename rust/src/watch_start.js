@@ -5,15 +5,32 @@ const player = hls;
 video.autoplay = false;
 const pendingStart = new AbortController();
 const { signal } = pendingStart;
-let timer;
+let timer, deadline, fallback, clock;
+// Use the playlist request already made by Hls.js. Only the publisher's
+// clock and the browser's monotonic clock are compared. A proxy may remove
+// the header or serve a stale playlist, in which case retain normal startup.
+player.once(Hls.Events.LEVEL_LOADED, (_, { stats, details, networkDetails }) => {
+  const stamp = Number(networkDetails?.getResponseHeader?.('x-vrcast-clock-ms')
+    ?? networkDetails?.headers?.get?.('x-vrcast-clock-ms'));
+  const { start, first } = stats?.loading ?? {};
+  const rtt = first - start;
+  const offset = -details?.startTimeOffset * 1000;
+  if (!(stamp > 0 && rtt >= 0 && rtt < 1500 && offset >= 1000 && offset <= 4000)) return;
+  clock = {
+    delta: stamp - (start + first) / 2,
+    target: Math.max(offset + 750, rtt < 25 ? 2200 : 2600),
+  };
+});
 function cancelStart() {
   pendingStart.abort();
   clearTimeout(timer);
+  clearTimeout(fallback);
   player.off(Hls.Events.FRAG_BUFFERED, checkStart);
 }
-function begin() {
+function begin(skip = 0) {
   if (signal.aborted || hls !== player) return;
   cancelStart();
+  if (skip > 50) video.currentTime += skip / 1000;
   video.play().catch(() => {});
 }
 function checkStart() {
@@ -24,7 +41,25 @@ function checkStart() {
     if (at + .03 < buffered.start(i) || at >= buffered.end(i)) continue;
     // Allow a 1 s segment to arrive while the first one plays. Extra wait
     // ends immediately on append. Never turn this into a recurring delay.
-    const wait = 1000 - 1000 * (buffered.end(i) - at);
+    const ahead = 1000 * (buffered.end(i) - at);
+    const now = performance.now();
+    const lag = clock && now + clock.delta - player.playingDate?.getTime();
+    if (lag > 0 && lag < 8000) {
+      // Align once, before the first play. Never correct a running player
+      // with periodic jumps or pitch/rate changes. Leave a full segment of
+      // reserve and bound extra startup time even if a request is stalled.
+      if (deadline === undefined) {
+        deadline = now + 1200;
+        fallback = setTimeout(() => { checkStart(); begin(); }, 1200);
+      }
+      const error = lag - clock.target;
+      const skip = Math.min(error, Math.max(0, ahead - 1000));
+      if (now >= deadline || (error >= -25 && ahead - error >= 970)) return begin(skip);
+      clearTimeout(timer);
+      timer = error < -25 ? setTimeout(checkStart, -error) : undefined;
+      return;
+    }
+    const wait = 1000 - ahead;
     if (wait <= 30) begin();
     else if (timer === undefined) timer = setTimeout(begin, wait);
     return;

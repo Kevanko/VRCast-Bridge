@@ -54,6 +54,7 @@ async fn forward(State(link):State<Shape>,Route(name):Route<String>,RawQuery(que
     };
     if !result.status().is_success() { return result.status().into_response(); }
     let kind = result.headers().get(header::CONTENT_TYPE).cloned();
+    let clock = result.headers().get("x-vrcast-clock-ms").cloned();
     let Ok(data) = result.bytes().await else { return StatusCode::BAD_GATEWAY.into_response(); };
     let jitter = match n.map(|v|v%13) {
         Some(1) => 210, Some(7) => 120, Some(i) => i*3, None => 0,
@@ -72,6 +73,9 @@ async fn forward(State(link):State<Shape>,Route(name):Route<String>,RawQuery(que
         Some((Ok::<_,Infallible>(bytes.slice(at..end)),(bytes,end)))
     });
     let mut response = Response::new(Body::from_stream(paced));
+    if let Some(value) = clock && std::env::var("VRCAST_WATCH_CLOCK").as_deref()!=Ok("0") {
+        response.headers_mut().insert("x-vrcast-clock-ms",value);
+    }
     if let Some(kind) = kind { response.headers_mut().insert(header::CONTENT_TYPE,kind); }
     response.headers_mut().insert(header::CONTENT_LENGTH,size.into());
     response
