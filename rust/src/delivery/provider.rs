@@ -56,6 +56,7 @@ pub(super) struct Session {
 }
 
 impl Session {
+    pub fn owner(&self)->Option<u32> { self.child.id() }
     pub async fn wait(&mut self) { let _ = self.child.wait().await; }
     pub async fn stop(&mut self) { stop_child(&mut self.child).await; }
 

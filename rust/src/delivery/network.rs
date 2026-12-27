@@ -23,7 +23,7 @@ pub(super) struct Probe {
     pub path: SocketPath,
 }
 
-/// Evidence from this application's successful RTSP connection only. A
+/// Evidence from this application's successful publishing connection. A
 /// dormant virtual interface does not prove that the OS used it. Do not read
 /// other processes' connections, sniff traffic or retain the peer's address.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -52,6 +52,60 @@ impl SocketPath {
         if source.is_loopback() { return Some(false); }
         adapters.iter().find(|a| a.address == source).map(|a| a.vpn)
     }
+}
+
+// Do not label wildcard, ambiguous or local-only sockets as a VPN. The
+// source identifies the interface used by the sender, not what a separate
+// proxy may do with the packets after they enter that interface.
+fn unambiguous_source(endpoints:impl IntoIterator<Item=(Ipv4Addr,u16)>)->Route {
+    let mut result=None;
+    for (address,port) in endpoints {
+        if port==0 || address.is_unspecified() {return None;}
+        if address.is_loopback() {continue;}
+        if result.is_some_and(|seen|seen!=address) {return None;}
+        result=Some(address);
+    }
+    result
+}
+
+pub(super) fn tunnel_source(owner:u32, destination:u16, udp:bool)->Route {
+    if owner==0 || !matches!(destination,22|443|7844) {return None;}
+    #[cfg(windows)]
+    let endpoints=super::owned_flow::windows(owner,destination,udp);
+    #[cfg(target_os="linux")]
+    let endpoints=linux_endpoints(owner,destination,udp);
+    #[cfg(not(any(windows,target_os="linux")))]
+    let endpoints={let _=udp; Vec::new()};
+    unambiguous_source(endpoints)
+}
+
+#[cfg(target_os="linux")]
+fn linux_endpoints(owner:u32, destination:u16, udp:bool)->Vec<(Ipv4Addr,u16)> {
+    use std::{collections::HashSet,fs,io::{BufRead,BufReader,Read}};
+    let base=std::path::PathBuf::from(format!("/proc/{owner}"));
+    let Ok(fds)=fs::read_dir(base.join("fd")) else{return vec![];};
+    let sockets:HashSet<u64>=fds.take(1024).flatten().filter_map(|fd|{
+        let link=fs::read_link(fd.path()).ok()?;
+        link.to_str()?.strip_prefix("socket:[")?.strip_suffix(']')?.parse().ok()
+    }).collect();
+    if sockets.is_empty(){return vec![];}
+    let Ok(table)=fs::File::open(base.join(if udp{"net/udp"}else{"net/tcp"})) else{return vec![];};
+    // procfs exposes a namespace-wide table. Match an inode belonging to
+    // this child before interpreting an endpoint. Retain no destination IP.
+    let mut result=Vec::new();
+    for row in BufReader::new(table.take(4*1024*1024)).lines().map_while(std::result::Result::ok).skip(1) {
+        if !row.split_whitespace().nth(9).and_then(|n|n.parse::<u64>().ok())
+            .is_some_and(|inode|sockets.contains(&inode)){continue;}
+        let mut fields=row.split_whitespace().skip(1);
+        let Some((addr,port))=fields.next().and_then(|local|local.split_once(':')) else{continue;};
+        if fields.next().and_then(|remote|remote.split_once(':'))
+            .and_then(|(_,p)|u16::from_str_radix(p,16).ok())!=Some(destination)
+            || fields.next()!=Some("01") {continue;}
+        if let (Ok(ip),Ok(port))=(u32::from_str_radix(addr,16),u16::from_str_radix(port,16)) {
+            result.push((Ipv4Addr::from(ip.to_ne_bytes()),port));
+        }
+    }
+    result
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -426,6 +480,34 @@ impl Drop for Bridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tunnel_evidence_requires_a_single_real_source(){
+        let a=Ipv4Addr::new(192,168,0,2);
+        let b=Ipv4Addr::new(198,18,0,8);
+        assert_eq!(unambiguous_source([(Ipv4Addr::UNSPECIFIED,7),(Ipv4Addr::LOCALHOST,5)]),None);
+        assert_eq!(unambiguous_source([(a,43000),(a,43001)]),Some(a));
+        assert_eq!(unambiguous_source([(a,43000),(b,43001)]),None);
+        assert_eq!(tunnel_source(0,7844,false),None);
+    }
+
+    #[cfg(target_os="linux")]
+    #[test]
+    fn linux_connector_matches_its_own_real_tcp_and_udp_ports(){
+        use std::{net::{TcpListener,TcpStream,UdpSocket},process};
+        let listener=TcpListener::bind((Ipv4Addr::LOCALHOST,0)).unwrap();
+        let peer=listener.local_addr().unwrap();
+        let tcp=TcpStream::connect(peer).unwrap();
+        let _hold=listener.accept().unwrap();
+        let local=(Ipv4Addr::LOCALHOST,tcp.local_addr().unwrap().port());
+        assert!(linux_endpoints(process::id(),peer.port(),false).contains(&local));
+        assert!(!linux_endpoints(process::id(),peer.port()-1,false).contains(&local));
+        let udp=UdpSocket::bind((Ipv4Addr::LOCALHOST,0)).unwrap();
+        udp.connect(peer).unwrap();
+        let local=(Ipv4Addr::LOCALHOST,udp.local_addr().unwrap().port());
+        assert!(linux_endpoints(process::id(),peer.port(),true).contains(&local));
+        assert!(linux_endpoints(0,peer.port(),true).is_empty());
+    }
 
     fn nic(name: &str, address: [u8; 4], ms: u32) -> Adapter {
         let address = Ipv4Addr::from(address);

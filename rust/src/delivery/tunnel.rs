@@ -23,6 +23,7 @@ fn ms(n: u64) -> Duration { Duration::from_millis(n) }
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Settings {
+    pub observe_path: bool,
     preferred: Option<Provider>,
     routes: Vec<Route>,
     speeds: Value,
@@ -37,6 +38,7 @@ impl Settings {
             reach.get(string(&s["id"])).is_some_and(|p| p.reachable));
         Self {
             preferred: Provider::ALL.into_iter().find(|p| p.key() == string(&config["tunnelProvider"])),
+            observe_path:false,
             speeds: config["tunnelSpeeds"].clone(), routes, testing, tools:tools.clone(),
             own_server: own.map(|s| string(&s["name"]).to_owned()).unwrap_or_default(),
         }
@@ -56,6 +58,7 @@ pub(super) struct Status {
     watch: Value,
     events: VecDeque<Value>,
     pub bind: Route,
+    pub path: network::SocketPath,
     pub budget: u32,
     ttfb: u32,
 }
@@ -67,7 +70,7 @@ impl Default for Status {
             metrics: Value::Null, error: String::new(), options: vec![], speeds: json!({}),
             watch: json!({"state":"checking","service":"","url":"","since":0,"lastProbeAt":0,
                 "lastError":"","changedAt":0,"previousUrl":"","reason":"","friendsReason":"","ownServerOffer":""}),
-            events: VecDeque::new(), bind: None, budget: 0, ttfb: 0,
+            events: VecDeque::new(), bind: None, path:network::SocketPath::default(), budget: 0, ttfb: 0,
         }
     }
 }
@@ -163,6 +166,7 @@ impl Stage {
 }
 
 struct Slot {
+    owner: Option<u32>,
     serial: u64,
     stage: Stage,
     bind: Route,
@@ -187,7 +191,7 @@ struct Slot {
 impl Slot {
     fn new(serial: u64, bind: Route) -> Self {
         Self {
-            serial, stage: Stage::Starting, bind, viewer:None, base:String::new(), started:Instant::now(),
+            serial, stage: Stage::Starting, bind, owner:None, viewer:None, base:String::new(), started:Instant::now(),
             metrics_port:None, error:String::new(), speed:Speed::default(),
             process:None, ping:None, ping_at:None, ping_fails:0, measurement:None, measured:false,
             retry:None, crashes:0, bad_protocol:0, quic:false,
@@ -196,7 +200,8 @@ impl Slot {
 }
 
 enum Event {
-    Verifying(Provider, u64),
+    Verifying(Provider, u64, Option<u32>),
+    Source(u64, Route),
     AwaitingDns(Provider, u64),
     Ready(Provider, u64, String, Option<u16>),
     RouteReady(Provider, u64, String, Option<u16>, Air, Sample),
@@ -226,6 +231,8 @@ struct Pool {
     grace: Instant,
     video_at: Option<Instant>,
     video_job: Option<Task>,
+    path_job: Option<Task>,
+    path_at: Instant,
     video_fails: u32,
     demand_job: Option<Task>,
     last_request: Option<Demand>,
@@ -240,7 +247,8 @@ impl Pool {
             status:Status::starting(),
             serial:0, active_epoch:0, manual_switch:false, deadline:None, hold:None, previous:None,
             recovery:VecDeque::new(), pause_until:None, grace:Instant::now(), video_at:None,
-            video_job:None, video_fails:0, demand_job:None, last_request:None,
+            video_job:None, video_fails:0, path_job:None, path_at:Instant::now(),
+            demand_job:None, last_request:None,
             next_demand:Instant::now(), budget:Budget::default(),
         }
     }
@@ -272,7 +280,7 @@ impl Pool {
                 let viewer = viewer.map_err(|_| provider::Error {
                     message:"Не удалось проверить ссылку с выбранной карты", retry:true, startup:true })?;
                 let mut session = provider::launch(&opts, p, bind, quic, fallback).await?;
-                let _ = tx.send(Event::Verifying(p, serial)).await;
+                let _ = tx.send(Event::Verifying(p, serial, session.owner())).await;
                 let waiting = || { let _ = tx.try_send(Event::AwaitingDns(p, serial)); };
                 #[cfg(all(test, target_os = "linux"))]
                 let verification = if let Some(stop) = &opts.marker_stop {
@@ -486,6 +494,9 @@ impl Pool {
 
     fn reset_probes(&mut self) {
         self.active_epoch += 1;
+        self.path_job=None;
+        self.path_at=Instant::now();
+        self.status.path=network::SocketPath::default();
         self.video_job = None;
         self.demand_job = None;
         self.video_at = None;
@@ -720,20 +731,31 @@ impl Pool {
                 return;
             }
             Event::RouteReady(..) => {}
-            Event::Verifying(p, serial) | Event::AwaitingDns(p, serial)
+            Event::Verifying(p, serial, pid) if self.route_matches(*p,*serial) => {
+                if let Some((_,slot))=&mut self.trial {slot.owner=*pid;}
+                return;
+            }
+            Event::Verifying(p, serial, _) | Event::AwaitingDns(p, serial)
             | Event::Ready(p, serial, ..) | Event::Failed(p, serial, _)
             | Event::Speed(p, serial, _) | Event::Ping(p, serial, _) => {
                 if self.slots.get(p).is_none_or(|s| s.serial != *serial || s.stage == Stage::Failed) { return; }
             }
-            Event::Video(epoch, ..) | Event::Demand(epoch, ..) => {
+            Event::Video(epoch, ..) | Event::Demand(epoch, ..) | Event::Source(epoch, _) => {
                 if *epoch != self.active_epoch || self.status.provider.is_none() { return; }
             }
         }
         match event {
             Event::RouteReady(p, serial, base, port, sampled, sample) =>
                 self.commit_route(p, serial, base, port, sampled, sample),
-            Event::Verifying(p, _) => {
-                if let Some(slot) = self.slots.get_mut(&p) { slot.stage = Stage::Verifying; }
+            Event::Verifying(p, _, owner) => {
+                if let Some(slot) = self.slots.get_mut(&p) {
+                    slot.stage = Stage::Verifying;
+                    slot.owner = owner;
+                }
+            }
+            Event::Source(_,source)=>{
+                self.path_job=None;
+                self.status.path.source=source;
             }
             Event::AwaitingDns(p, _) => {
                 if let Some(slot) = self.slots.get_mut(&p) && slot.stage == Stage::Verifying {
@@ -836,6 +858,31 @@ impl Pool {
         }
     }
 
+    // Sample only the active connector, never the public viewer probe. A
+    // present TUN is not evidence that the sender actually used it. No
+    // additional timer, subprocess or changes to the OS routing table.
+    fn observe_path(&mut self, now:Instant) {
+        if !self.settings.observe_path || self.status.bind.is_some()
+            || !self.air.running || !self.status.confirmed() {
+            self.status.path=network::SocketPath::default();
+            self.path_at=now;
+            return;
+        }
+        if self.path_job.is_some() || now<self.path_at {return;}
+        let Some(p)=self.status.provider else{return;};
+        let Some(slot)=self.slots.get(&p) else{return;};
+        let Some(pid)=slot.owner else{return;};
+        let port=match p {Provider::Cloudflare=>7844, Provider::Serveo=>22, Provider::Pinggy=>443};
+        let udp=p==Provider::Cloudflare && slot.quic;
+        let (tx,epoch)=(self.tx.clone(),self.active_epoch);
+        self.path_at=now+secs(30);
+        self.path_job=Some(Task(tokio::spawn(async move {
+            let source=tokio::task::spawn_blocking(move||network::tunnel_source(pid,port,udp))
+                .await.ok().flatten();
+            let _=tx.send(Event::Source(epoch,source)).await;
+        })));
+    }
+
     fn tick(&mut self) {
         let now = Instant::now();
         let due: Vec<_> = self.slots.iter().filter(|(_, s)| s.retry.is_some_and(|at| at <= now))
@@ -845,6 +892,7 @@ impl Pool {
         }
         self.ensure_fallback();
         self.choose();
+        self.observe_path(now);
         for (&p, slot) in &mut self.slots {
             if slot.stage != Stage::Ready { continue; }
             let serial = slot.serial;
@@ -1122,12 +1170,47 @@ mod tests {
         let mut pool = pool();
         assert_eq!(pool.status.provider, Some(Provider::Serveo));
         let before = pool.active_epoch;
+        pool.handle(Event::Source(before,Some(std::net::Ipv4Addr::new(198,18,0,9))));
+        assert!(pool.status.path.source.is_some());
         pool.activate(Provider::Cloudflare);
         pool.activate(Provider::Serveo);
+        pool.handle(Event::Source(before,Some(std::net::Ipv4Addr::new(198,18,0,9))));
+        assert!(pool.status.path.source.is_none());
         pool.handle(Event::Video(before, pool.air.clone(), Err(failure())));
         assert_eq!(pool.video_fails, 0);
         assert!(pool.status.serves.is_none());
         assert_eq!(pool.status.watch["reason"], "switched");
+    }
+
+    #[tokio::test]
+    async fn own_connector_is_observed_only_for_a_confirmed_unbound_live_link(){
+        let mut pool=pool();
+        let slot=pool.slots.get_mut(&Provider::Serveo).unwrap();
+        slot.owner=Some(std::process::id());
+        pool.status.serves=Some(true);
+        pool.air.running=true;
+        pool.observe_path(Instant::now());
+        assert!(pool.path_job.is_none());
+        pool.settings.observe_path=true;
+        pool.status.bind=Some(std::net::Ipv4Addr::LOCALHOST);
+        pool.observe_path(Instant::now());
+        assert!(pool.path_job.is_none());
+        pool.status.bind=None;
+        pool.air.running=false;
+        pool.observe_path(Instant::now());
+        assert!(pool.path_job.is_none());
+        pool.air.running=true;
+        pool.observe_path(Instant::now());
+        assert!(pool.path_job.is_some());
+        let source=std::net::Ipv4Addr::new(198,18,0,2);
+        pool.handle(Event::Source(pool.active_epoch,Some(source)));
+        assert!(pool.path_job.is_none());
+        pool.observe_path(Instant::now()+secs(10));
+        assert_eq!(pool.status.path.source,Some(source));
+        assert!(pool.path_job.is_none());
+        pool.air.running=false;
+        pool.observe_path(Instant::now());
+        assert!(pool.status.path.source.is_none());
     }
 
     #[tokio::test]

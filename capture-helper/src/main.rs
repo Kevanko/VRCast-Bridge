@@ -356,6 +356,9 @@ fn run() -> Result<()> {
         if let Ok(frame) = frame_pool.TryGetNextFrame() {
             let mut timestamp = frame_time(&frame);
             let now = counter_frequency.and_then(frame_time_now);
+            #[cfg(feature="motion-trace")]
+            let mut trace_frame = motion_trace.as_mut()
+                .map(|trace| trace.frame(timestamp, capture_started.elapsed(), frame_duration));
             let newer = if force_drain || cadence.wants_newer(timestamp, now) {
                 frame_pool.TryGetNextFrame().ok()
             } else {
@@ -364,23 +367,23 @@ fn run() -> Result<()> {
             let frame = match newer {
                 Some(newer) => {
                     #[cfg(feature="motion-trace")]
-                    if let Some(trace) = &mut motion_trace {
-                        trace.timestamp(&frame, frame_duration);
-                        if trace.discard(&frame, &device, &context).is_err() {
-                            trace.discarded.invalid += 1;
-                        }
+                    let newer_dequeue = motion_trace.as_ref().map(|_| capture_started.elapsed());
+                    #[cfg(feature="motion-trace")]
+                    if let (Some(trace), Some(stamp)) = (&mut motion_trace, trace_frame) {
+                        trace.dropped(&cadence, timestamp, now, force_drain);
+                        trace.discard(&frame, stamp, &device, &context);
                     }
                     drop(frame);
                     if let Some(stats) = stats.as_mut() { stats.queue_replaced += 1; }
                     timestamp = frame_time(&newer);
+                    #[cfg(feature="motion-trace")]
+                    if let (Some(trace), Some(dequeued)) = (&mut motion_trace, newer_dequeue) {
+                        trace_frame = Some(trace.frame(timestamp, dequeued, frame_duration));
+                    }
                     newer
                 }
                 None => frame,
             };
-            #[cfg(feature="motion-trace")]
-            if let Some(trace) = &mut motion_trace {
-                trace.timestamp(&frame, frame_duration);
-            }
             let surface = frame.Surface()?;
             let access: IDirect3DDxgiInterfaceAccess = surface.cast()?;
             let source: ID3D11Texture2D = unsafe { access.GetInterface()? };
@@ -439,8 +442,8 @@ fn run() -> Result<()> {
                         // Держим ресурс открытым только на время копирования в память процесса.
                         let copied = unsafe {
                             #[cfg(feature="motion-trace")]
-                            if let Some(trace) = &mut motion_trace {
-                                trace.chosen.observe(motion_marker_bgra(&mapped, source_width, source_height));
+                            if let (Some(trace), Some(stamp)) = (&mut motion_trace, trace_frame) {
+                                trace.chosen(motion_marker_bgra(&mapped, source_width, source_height), stamp);
                             }
                             let copied = copy_bgra(&mapped, source_width, source_height, output_width, output_height, &mut bgra, &mut sampling);
                             context.Unmap(readback, 0);
@@ -460,6 +463,13 @@ fn run() -> Result<()> {
                 stats.incomplete += 1;
             }
             if fresh {
+                #[cfg(feature="motion-trace")]
+                if let Some(trace) = &mut motion_trace {
+                    if let (Some(stamp), true) = (trace_frame, gpu.is_some()) {
+                        trace.chosen_gpu(&frame, stamp, &device, &context);
+                    }
+                    trace.set_output_frame(trace_frame);
+                }
                 cadence.last_output = timestamp;
                 if let (Some(stats), Some(now), Some(timestamp)) = (&mut stats, now, timestamp) {
                     stats.max_frame_age_us = stats.max_frame_age_us.max(now.saturating_sub(timestamp) / 10);
@@ -512,7 +522,8 @@ fn run() -> Result<()> {
             #[cfg(feature="motion-trace")]
             if let Some(trace) = &mut motion_trace {
                 let width = output_width as usize;
-                trace.pipe.observe(motion_marker(width, output_height as usize, |x, y| latest[y * width + x]));
+                let rows = motion_marker(width, output_height as usize, |x, y| latest[y * width + x]);
+                trace.pipe(rows, capture_started.elapsed());
             }
         }
         // Пока нет первого кадра, также соблюдаем частоту эфира.

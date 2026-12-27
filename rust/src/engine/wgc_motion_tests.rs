@@ -906,21 +906,22 @@ async fn windows_hls_motion_recovery() -> Result<()> {
         viewer.phase(epoch, Some(first), &paints, &case).await?;
         ensure!(engine.status()["localPlaybackUrl"] == url);
         viewer.child.kill().await?;
-        // Let the recovered helper close its pipe and report its final
-        // trace before the test runtime shuts down its background tasks.
-        engine.stop().await?;
-        if std::env::var("VRCAST_SYNTHETIC_WGC_TRACE").as_deref()==Ok("1") {
-            tokio::time::sleep(Duration::from_millis(700)).await;
-        }
         Ok::<_, anyhow::Error>(())
     }
     .await;
+    // Collect the last WGC and pipe samples even if the viewer detected
+    // damage before the first restart. Preserve the original failure.
+    let stopped = engine.stop().await;
+    if std::env::var("VRCAST_SYNTHETIC_WGC_TRACE").as_deref()==Ok("1") {
+        tokio::time::sleep(Duration::from_millis(700)).await;
+    }
     let shutdown = engine.shutdown().await;
     if let Some((hwnd, key)) = trace_window {
         unsafe { windows_sys::Win32::UI::WindowsAndMessaging::RemovePropW(hwnd, key) };
     }
     ensure!(!paints.overflow.load(Ordering::Relaxed), "synthetic source marker counter exhausted before teardown");
     result?;
+    stopped?;
     shutdown?;
     Ok(())
 }

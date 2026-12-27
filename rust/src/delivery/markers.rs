@@ -2,7 +2,7 @@
 //! Only individual short opaque markers and the standard probe are served.
 //! No application, player, media pipeline, profile or control router exists.
 use super::{Air, Event, Options, Pool, Provider, Reach, Settings, Task, ms, secs};
-use crate::delivery::{PLAYER, Tools, limited_body, provider::transport_category, speed};
+use crate::delivery::{PLAYER, Tools, limited_body, network, provider::transport_category, speed};
 use anyhow::{Context, Result, anyhow, ensure};
 use axum::{
     Router, body::Body, extract::State, http::{HeaderMap, HeaderValue, Method, Request, StatusCode},
@@ -150,6 +150,15 @@ async fn exchange(pool: &mut Pool, rx: &mut mpsc::Receiver<Event>, state: &Marke
     println!("CF-START stage=verified elapsed_ms={open}");
     ensure!(pool.status.provider == Some(Provider::Cloudflare) && pool.status.bind.is_none()
         && allowed(&pool.status.base), "unexpected connector address");
+    // Inspect only the running connector. Never log addresses, socket
+    // numbers, network names or the ephemeral URL.
+    let slot = &pool.slots[&Provider::Cloudflare];
+    let pid = slot.owner.context("running connector has no PID")?;
+    let source = network::tunnel_source(pid, 7844, slot.quic);
+    let adapters = network::refresh_adapters(false).await?;
+    let matched = adapters.iter().any(|nic| Some(nic.address) == source);
+    println!("CF-PATH quic={} source_known={} matching_interface={matched}", slot.quic, source.is_some());
+    ensure!(source.is_none() || matched, "reported connector source missing on host");
     let url = &pool.status.base;
     let (a, b) = (state.client()?, state.client()?);
     let mut slowest = 0;

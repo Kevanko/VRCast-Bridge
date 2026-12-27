@@ -109,7 +109,10 @@ pub fn adapter_options(ui:&Ui)->Vec<Value>{
         json!({"label":"Авто","patch":{"routeAuto":true,"remoteBindAddress":"","remoteBindName":""}}),
         json!({"label":"Как в системе","patch":{"routeAuto":false,"remoteBindAddress":"","remoteBindName":""}}),
     ];
-    let available=|a:&Value|a["vpn"]!=true && (a["online"]==true || net["chosen"]==a["address"])
+    // The optional RTT target can be unavailable while this same adapter
+    // is already serving verified media. Keep that working choice usable.
+    let available=|a:&Value|a["vpn"]!=true && (a["online"]==true || net["chosen"]==a["address"]
+            || (net["bound"]==a["address"] && ui.status["delivery"]["friendsCanSee"]==true))
         && a["address"].as_str().is_some_and(|s|!s.is_empty());
     let mut cards:Vec<_>=rows(&net["adapters"]).iter().collect();
     cards.sort_by_key(|card|!available(card));
@@ -192,7 +195,8 @@ pub fn speed_note(performance:&Value)->String{
 pub fn tunnel_problem(status:&Value)->Option<&str>{
     let net=&status["network"];
     let vpn=net["vpn"].as_str().filter(|name|!name.is_empty())?;
-    if !string(&net["chosen"],"").is_empty(){return None;}
+    if !string(&net["chosen"],"").is_empty() || !string(&net["bound"],"").is_empty()
+        || net["route"]=="direct" {return None;}
     rows(&status["tunnel"]["options"]).iter().any(|row|row["key"]=="cloudflare" && row["state"]=="failed")
         .then_some(vpn)
 }
@@ -249,6 +253,14 @@ mod tests{
         assert!(tunnel_problem(&ui.status).is_none());
         assert_eq!(provider_label(&ui.status["tunnel"],"cloudflare"),"Cloudflare · сейчас ~3,4 Мбит/с");
         ui.status["tunnel"]["options"][0]["state"]="failed".into();
+        assert!(tunnel_problem(&ui.status).is_none());
+        ui.status["network"]["adapters"][1]["online"]=false.into();
+        ui.status["delivery"]=json!({"friendsCanSee":true});
+        assert_eq!(adapter_options(&ui)[2]["disabled"],false);
+        ui.status["network"]["bound"]="".into();
+        ui.status["network"]["route"]="direct".into();
+        assert!(tunnel_problem(&ui.status).is_none());
+        ui.status["network"]["route"]="vpn".into();
         assert_eq!(tunnel_problem(&ui.status),Some("test"));
         ui.status["network"]["chosen"]="127.0.0.1".into();
         assert!(tunnel_problem(&ui.status).is_none());

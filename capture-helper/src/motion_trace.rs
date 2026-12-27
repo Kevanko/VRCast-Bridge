@@ -1,5 +1,6 @@
 //! Additional readback of synthetic counters on disposable Windows CI only.
 use super::*;
+use std::collections::VecDeque;
 use windows::Graphics::Capture::Direct3D11CaptureFrame;
 
 // Never sample ordinary windows, even when the general capture statistics are enabled.
@@ -22,25 +23,77 @@ pub(super) fn synthetic_motion_trace(hwnd: HWND, expected_pid: Option<u32>) -> O
     Some(MotionTrace::default())
 }
 
-pub(super) struct MotionMarkers {
+#[derive(Clone, Copy)]
+pub(super) struct TraceFrame {
+    number: u64,
+    timestamp: Option<i64>,
+    dequeue_us: u128,
+}
+
+#[derive(Clone, Copy)]
+struct MarkerPoint {
+    tick: u16,
+    stage: &'static str,
+    frame: Option<TraceFrame>,
+    observed_us: u128,
+}
+
+#[derive(Default)]
+struct MarkerTimeline {
+    history: [VecDeque<MarkerPoint>; 2],
+    reversals: [u64; 2],
+}
+
+impl MarkerTimeline {
+    fn record(&mut self, phase: usize, stage: &str, point: MarkerPoint) {
+        use std::fmt::Write as _;
+
+        let history = &mut self.history[phase];
+        let reversed = history.back()
+            .is_some_and(|last| (point.tick.wrapping_sub(last.tick) & 0x0fff) > 0x0800);
+        if history.len() == 5 { let _ = history.pop_front(); }
+        history.push_back(point);
+        if !reversed { return; }
+        self.reversals[phase] += 1;
+        if self.reversals[phase] > 4 { return; }
+
+        let mut points = String::new();
+        let mut previous_qpc: Option<i64> = None;
+        for sample in history {
+            let timestamp = sample.frame.and_then(|frame| frame.timestamp);
+            let delta = timestamp.zip(previous_qpc).map(|(now, last)| now.saturating_sub(last) / 10);
+            previous_qpc = timestamp;
+            let _ = write!(points, " {}[tick={},frame={:?},qpc_delta_us={delta:?},dequeue_us={:?},observed_us={}]",
+                sample.stage, sample.tick, sample.frame.map(|frame| frame.number),
+                sample.frame.map(|frame| frame.dequeue_us), sample.observed_us);
+        }
+        let phase = if phase == 0 { "initial" } else { "recovered" };
+        eprintln!("capture_motion reverse stage={stage} phase={phase} history={points}");
+    }
+}
+
+struct MotionMarkers {
     seen: [[u64; 64]; 2],
     valid: u64,
-    pub(super) invalid: u64,
+    invalid: u64,
     mixed: u64,
     first_mixed: Option<[u16; 4]>,
+    timeline: MarkerTimeline,
 }
 
 impl Default for MotionMarkers {
     fn default() -> Self {
-        Self { seen: [[0; 64]; 2], valid: 0, invalid: 0, mixed: 0, first_mixed: None }
+        Self { seen: [[0; 64]; 2], valid: 0, invalid: 0, mixed: 0, first_mixed: None, timeline: MarkerTimeline::default() }
     }
 }
 
 impl MotionMarkers {
-    pub(super) fn observe(&mut self, rows: Option<[u16; 4]>) {
+    fn observe(&mut self, stage: &'static str, rows: Option<[u16; 4]>, frame: Option<TraceFrame>, observed_us: u128)
+        -> Option<(usize, MarkerPoint)>
+    {
         let Some(rows) = rows else {
             self.invalid += 1;
-            return;
+            return None;
         };
         let first = rows[0];
         if rows.iter().any(|&row| row != first) {
@@ -48,12 +101,17 @@ impl MotionMarkers {
             self.first_mixed.get_or_insert(rows);
         } else if first.count_ones() % 2 == 0 {
             let phase = usize::from((first >> 12) & 1);
-            let tick = usize::from(first & 0x0fff);
-            self.seen[phase][tick / 64] |= 1 << (tick % 64);
+            let tick = first & 0x0fff;
+            let index = usize::from(tick);
+            self.seen[phase][index / 64] |= 1 << (index % 64);
             self.valid += 1;
+            let point = MarkerPoint { tick, stage, frame, observed_us };
+            self.timeline.record(phase, stage, point);
+            return Some((phase, point));
         } else {
             self.invalid += 1;
         }
+        None
     }
 
     fn report(&self, stage: &str) {
@@ -75,11 +133,24 @@ impl MotionMarkers {
 }
 
 #[derive(Default)]
+struct DropReasons {
+    forced: u64,
+    startup: u64,
+    age: u64,
+    step: u64,
+    reversed: u64,
+    missing: u64,
+}
+
+#[derive(Default)]
 pub(super) struct MotionTrace {
-    pub(super) chosen: MotionMarkers,
-    pub(super) discarded: MotionMarkers,
-    pub(super) pipe: MotionMarkers,
-    discard_readback: Option<(u32, u32, ID3D11Texture2D)>,
+    chosen: MotionMarkers,
+    discarded: MotionMarkers,
+    pipe: MotionMarkers,
+    wgc_timeline: MarkerTimeline,
+    drop_reasons: DropReasons,
+    output_frame: Option<TraceFrame>,
+    trace_readback: Option<(u32, u32, ID3D11Texture2D)>,
     last_timestamp: Option<i64>,
     frame_count: u64,
     timestamp_gaps: u64,
@@ -87,24 +158,68 @@ pub(super) struct MotionTrace {
 }
 
 impl MotionTrace {
-    pub(super) fn timestamp(&mut self, frame: &Direct3D11CaptureFrame, period: Duration) {
+    pub(super) fn frame(&mut self, timestamp: Option<i64>, dequeued: Duration, period: Duration) -> TraceFrame {
         self.frame_count += 1;
-        let Ok(time) = frame.SystemRelativeTime() else { return };
-        if let Some(previous) = self.last_timestamp.replace(time.Duration) {
-            let gap = time.Duration - previous;
-            self.max_gap = self.max_gap.max(gap);
-            self.timestamp_gaps += (gap > (period.as_nanos() / 100) as i64 * 3 / 2) as u64;
+        if let Some(timestamp) = timestamp {
+            if let Some(previous) = self.last_timestamp.replace(timestamp) {
+                let gap = timestamp.saturating_sub(previous);
+                self.max_gap = self.max_gap.max(gap);
+                self.timestamp_gaps += (gap > (period.as_nanos() / 100) as i64 * 3 / 2) as u64;
+            }
+        }
+        TraceFrame { number: self.frame_count, timestamp, dequeue_us: dequeued.as_micros() }
+    }
+
+    pub(super) fn dropped(&mut self, cadence: &FrameCadence, first: Option<i64>, now: Option<i64>, forced: bool) {
+        let reasons = &mut self.drop_reasons;
+        match (forced, first, now, cadence.last_output) {
+            (true, ..) => reasons.forced += 1,
+            (_, None, ..) | (_, _, None, _) => reasons.missing += 1,
+            (_, Some(first), Some(now), _) if now < first => reasons.reversed += 1,
+            (_, _, _, None) if self.output_frame.is_some_and(|frame| frame.timestamp.is_none()) => reasons.missing += 1,
+            (_, _, _, None) => reasons.startup += 1,
+            (_, Some(first), _, Some(last)) if first < last => reasons.reversed += 1,
+            (_, Some(first), Some(now), _) if now.saturating_sub(first) > cadence.maximum_age => reasons.age += 1,
+            _ => reasons.step += 1,
         }
     }
 
-    pub(super) fn discard(&mut self, frame: &Direct3D11CaptureFrame, device: &ID3D11Device, context: &ID3D11DeviceContext) -> Result<()> {
+    pub(super) fn chosen(&mut self, rows: Option<[u16; 4]>, frame: TraceFrame) {
+        if let Some((phase, point)) = self.chosen.observe("wgc_cpu", rows, Some(frame), frame.dequeue_us) {
+            self.wgc_timeline.record(phase, "wgc_dequeued", point);
+        }
+    }
+
+    pub(super) fn set_output_frame(&mut self, frame: Option<TraceFrame>) {
+        self.output_frame = frame;
+    }
+
+    pub(super) fn pipe(&mut self, rows: Option<[u16; 4]>, written: Duration) {
+        let _ = self.pipe.observe("pipe", rows, self.output_frame, written.as_micros());
+    }
+
+    pub(super) fn chosen_gpu(&mut self, frame: &Direct3D11CaptureFrame, stamp: TraceFrame, device: &ID3D11Device, context: &ID3D11DeviceContext) {
+        let rows = self.read_bgra(frame, device, context).ok().flatten();
+        self.chosen(rows, stamp);
+    }
+
+    pub(super) fn discard(&mut self, frame: &Direct3D11CaptureFrame, stamp: TraceFrame, device: &ID3D11Device, context: &ID3D11DeviceContext) {
+        let rows = self.read_bgra(frame, device, context).ok().flatten();
+        if let Some((phase, point)) = self.discarded.observe("discarded", rows, Some(stamp), stamp.dequeue_us) {
+            self.wgc_timeline.record(phase, "wgc_dequeued", point);
+        }
+    }
+
+    fn read_bgra(&mut self, frame: &Direct3D11CaptureFrame, device: &ID3D11Device, context: &ID3D11DeviceContext)
+        -> Result<Option<[u16; 4]>>
+    {
         let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
         let source: ID3D11Texture2D = unsafe { access.GetInterface()? };
         let content = frame.ContentSize()?;
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { source.GetDesc(&mut desc); }
         if !complete_content(content, &desc) { return Err(windows::core::Error::empty()); }
-        if !matches!(&self.discard_readback, Some((w, h, _)) if (*w, *h) == (desc.Width, desc.Height)) {
+        if !matches!(&self.trace_readback, Some((w, h, _)) if (*w, *h) == (desc.Width, desc.Height)) {
             let staging = D3D11_TEXTURE2D_DESC {
                 Usage: D3D11_USAGE_STAGING,
                 BindFlags: 0,
@@ -114,22 +229,29 @@ impl MotionTrace {
             };
             let mut texture = None;
             unsafe { device.CreateTexture2D(&staging, None, Some(&mut texture))?; }
-            self.discard_readback = texture.map(|texture| (desc.Width, desc.Height, texture));
+            self.trace_readback = texture.map(|texture| (desc.Width, desc.Height, texture));
         }
-        let (_, _, readback) = self.discard_readback.as_ref().ok_or_else(windows::core::Error::empty)?;
+        let (_, _, readback) = self.trace_readback.as_ref().ok_or_else(windows::core::Error::empty)?;
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        unsafe {
+        let rows = unsafe {
             context.CopyResource(readback, &source);
             context.Map(readback, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
-            self.discarded.observe(motion_marker_bgra(&mapped, content.Width as usize, content.Height as usize));
+            let rows = motion_marker_bgra(&mapped, content.Width as usize, content.Height as usize);
             context.Unmap(readback, 0);
-        }
-        Ok(())
+            rows
+        };
+        Ok(rows)
     }
 
     pub(super) fn report(&self) {
         eprintln!("capture_motion wgc_frames={} gaps_over_1_5_periods={} max_gap_us={}",
             self.frame_count, self.timestamp_gaps, self.max_gap / 10);
+        let reasons = &self.drop_reasons;
+        eprintln!("capture_motion drop_reasons age={} step={} reversed={} missing={} startup={} forced={}",
+            reasons.age, reasons.step, reasons.reversed, reasons.missing, reasons.startup, reasons.forced);
+        eprintln!("capture_motion reversals initial_recovered wgc_dequeued={:?} wgc_cpu={:?} discarded={:?} pipe={:?}",
+            self.wgc_timeline.reversals, self.chosen.timeline.reversals,
+            self.discarded.timeline.reversals, self.pipe.timeline.reversals);
         self.chosen.report("wgc_cpu");
         self.discarded.report("discarded");
         self.pipe.report("pipe");

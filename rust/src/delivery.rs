@@ -3,6 +3,8 @@
 mod media;
 mod measurements;
 mod network;
+#[cfg(windows)]
+mod owned_flow;
 mod provider;
 mod servers;
 mod speed;
@@ -503,6 +505,9 @@ impl Runner {
     }
 
     fn socket_path(&self, air: &Air) -> network::SocketPath {
+        if self.active.0==Mode::Tunnel && self.tunnel.confirmed() && air.running {
+            return self.tunnel.path;
+        }
         let Some(server) = self.target() else { return network::SocketPath::default() };
         if air.pushing && air.remote_bind == self.bind() && air.remote_url == servers::play_url(server)
             && air.remote_path != network::SocketPath::default() {
@@ -841,8 +846,9 @@ impl Runner {
             self.tunnel = tunnel::Status::starting();
             return;
         }
-        let settings = tunnel::Settings::new(&self.config, self.routes(), &self.reach,
+        let mut settings = tunnel::Settings::new(&self.config, self.routes(), &self.reach,
             self.test_job.is_some(), &self.opts.tools);
+        settings.observe_path=self.adapters.iter().any(|card|card.vpn);
         if let Some((_, sender)) = self.pool.as_ref() {
             sender.send_if_modified(|current| {
                 if *current == settings { return false; }
