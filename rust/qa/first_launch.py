@@ -127,14 +127,6 @@ class Session:
         self.data = path / "profile"
         self.program = executable.parent if instrumented else path / "program"
         self.port = free_port()
-        if instrumented:
-            self.endpoint = free_port()
-            while self.endpoint == self.port:
-                self.endpoint = free_port()
-            # Playwright's WebView2 test fixture isolates both the port
-            # and the renderer profile. These settings are child-only.
-            settings["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = f"--remote-debugging-port={self.endpoint}"
-            settings["WEBVIEW2_USER_DATA_FOLDER"] = str(path / "WebView2-probe")
         self.installed = self.program / (MAIN + ".exe")
         self.processes = {}
         self.observed = []
@@ -142,6 +134,11 @@ class Session:
         assert not self.data.exists()
         if instrumented:
             assert executable == self.installed and (self.program/"vrcast.installed").is_file()
+            # Only the second, disposable 0.62.6 backend sees the mock.
+            # Neither the installed payload nor WebView's options change.
+            fixture = path / "status-fixture.cjs"
+            fixture.write_text(STATUS_FIXTURE,encoding="utf-8")
+            settings["NODE_OPTIONS"] = f'--require="{fixture.as_posix()}"'
         else:
             assert not self.program.exists()
         env = dict(os.environ, VRCAST_DATA_DIR=str(self.data), VRCAST_PROGRAM_DIR=str(self.program),
@@ -264,6 +261,10 @@ $controls = @{
     'Закрыть подсказку' = 'hintClose'
     'Как включить' = 'hintHelp'
     'Ссылка для друзей обновилась — скопируйте её снова' = 'linkChanged'
+    'Закрыть' = 'close'
+    'Close' = 'close'
+    'https://first.invalid/stream/live.m3u8' = 'firstUrl'
+    'https://replacement.invalid/stream/live.m3u8' = 'replacementUrl'
     'Новая версия' = 'updateDialog'
     'Позже' = 'updateLater'
     'Paste a link or drop a file' = 'hero'
@@ -279,6 +280,11 @@ $names = foreach ($name in $controls.Keys) {
         [Windows.Automation.AutomationElement]::NameProperty, $name
     )
 }
+$names += foreach ($id in @('linkChanged','linkChangedClose','playbackUrl')) {
+    [Windows.Automation.PropertyCondition]::new(
+        [Windows.Automation.AutomationElement]::AutomationIdProperty, $id
+    )
+}
 $condition = [Windows.Automation.OrCondition]::new([Windows.Automation.Condition[]]$names)
 $visible = @{}
 foreach ($element in $root.FindAll([Windows.Automation.TreeScope]::Descendants, $condition)) {
@@ -286,6 +292,8 @@ foreach ($element in $root.FindAll([Windows.Automation.TreeScope]::Descendants, 
     $bounds = $state.BoundingRectangle
     if ($state.IsOffscreen -or $bounds.IsEmpty -or $bounds.Width -le 0 -or $bounds.Height -le 0) { continue }
     $key = $controls[$state.Name]
+    if ($state.AutomationId -eq 'linkChanged') { $key = 'bannerBox' }
+    if ($state.AutomationId -eq 'linkChangedClose') { $key = 'bannerClose' }
     if (-not $key) { continue }
     # The dialog and its title can both expose the same accessible name.
     $last = $visible[$key]
@@ -459,77 +467,86 @@ def stable_browser_probe(app, shape):
             browser.close()
 
 
-def installed_renderer(app, shape, hwnd, endpoint):
-    # A direct relaunch in a separate disposable profile, never
-    # the unaided startup case or any existing browser on the machine.
-    # Require the loopback listener to belong to this launcher's WebView.
-    last_observation = None
-    def owned_listener():
-        nonlocal last_observation
-        app.track()
-        stats = {"children":0,"test_port_flag":0,"test_profile":0,"unreadable_args":0,
-                 "unreadable_sockets":0,"listeners":0,
-                 "test_data":(app.path/"WebView2-probe").is_dir(),
-                 "regular_data":(app.data/"WebView2").is_dir(),"broker":0}
-        verified = False
-        for child in list(app.processes.values()):
-            try:
-                if child.name().lower() != "msedgewebview2.exe":
-                    continue
-            except psutil.Error:
-                continue
-            stats["children"] += 1
-            try:
-                # The browser broker and sandboxed renderers have different
-                # access rules. Command line diagnostics are optional. Never
-                # skip the PID/loopback check on their account.
-                for conn in child.net_connections(kind="tcp"):
-                    if conn.status != psutil.CONN_LISTEN:
-                        continue
-                    stats["listeners"] += 1
-                    if conn.laddr.port == endpoint:
-                        assert conn.laddr.ip == "127.0.0.1"
-                        verified = True
-            except psutil.Error:
-                stats["unreadable_sockets"] += 1
-            try:
-                args = child.cmdline()
-            except psutil.Error:
-                stats["unreadable_args"] += 1
-            else:
-                stats["test_port_flag"] += int(f"--remote-debugging-port={endpoint}" in args)
-                stats["test_profile"] += int(any("WebView2-probe" in a for a in args))
-                stats["broker"] += int(not any(arg.startswith("--type=") for arg in args))
-        if stats != last_observation:
-            record("stable-owned-renderer",stats)
-            last_observation = stats
-        return verified
+# CI-only response fixture. The installed browser polls its genuine backend
+# as usual. Only its loopback status response gets the two recorded watchdog
+# snapshots, supplied one at a time by the test. No test listener or DevTools.
+STATUS_FIXTURE = r"""
+const path = require('node:path');
+const fs = require('node:fs');
+if (process.env.RUNNER_ENVIRONMENT === 'github-hosted' &&
+    process.env.VRCAST_NO_TOOL_DOWNLOAD === '1' &&
+    process.argv[1] && path.resolve(process.argv[1])===path.join(process.cwd(),'src','server.js')) {
+  const snapshot = path.join(__dirname, 'watchdog.json');
+  fs.writeFileSync(path.join(__dirname,'active'), 'ready');
+  require('node:diagnostics_channel').subscribe('http.server.request.start', ({request, response})=>{
+    if(request.method!=='GET'||request.url.split('?')[0]!=='/api/status'||
+       String(request.socket.localPort)!==process.env.VRCAST_PORT||
+       !['127.0.0.1','::ffff:127.0.0.1'].includes(request.socket.remoteAddress)||
+       !fs.existsSync(snapshot)) return;
+    const target = JSON.parse(fs.readFileSync(snapshot,'utf8'));
+    const end = response.end.bind(response);
+    response.end = (body,...args)=>{
+      if(response.statusCode===200 && typeof body==='string'){
+        const data=JSON.parse(body);
+        data.config.outputMode='tunnel';
+        Object.assign(data.tunnel,{ready:true,url:target.url});
+        data.delivery.tunnel=target;
+        body=JSON.stringify(data);
+      }
+      return end(body,...args);
+    };
+  });
+}
+"""
 
-    wait("isolated installed WebView did not expose a loopback test endpoint", owned_listener)
+
+def installed_renderer(app, shape, hwnd, controls):
+    assert (app.path/"active").is_file(), "missing loopback status fixture on the installed backend"
     origin = f"http://127.0.0.1:{app.port}"
-    with sync_playwright() as pw:
-        browser = pw.chromium.connect_over_cdp(f"http://127.0.0.1:{endpoint}",no_defaults=True,timeout=10000)
-        pages = [page for context in browser.contexts for page in context.pages
-                 if page.url.startswith(origin+"/")]
-        assert len(pages)==1, "expected one installed WebView at the verified origin"
-        page = pages[0]
-        page.set_default_timeout(10000)
+    state = json.loads(request(app.port,"/api/status?logs=0"))
+    if not (state["tools"].get("cloudflared") or state["tools"].get("plink")):
+        with NET.open(Request(origin+"/api/delivery/auto",data=b'{"auto":true}',
+                headers={"Content-Type":"application/json","Origin":origin}),timeout=4) as response:
+            assert response.status == 200 and response.read()
         state = json.loads(request(app.port,"/api/status?logs=0"))
-        # A non-default test port disables startup timers in 0.62.6.
-        # Invoke its actual auto-delivery decision without opening any
-        # external tunnel. The renderer fixture below supplies only URLs.
-        if not (state["tools"].get("cloudflared") or state["tools"].get("plink")):
-            response = NET.open(Request(origin+"/api/delivery/auto",data=b'{"auto":true}',
-                headers={"Content-Type":"application/json","Origin":origin}),timeout=4)
-            with response:
-                assert response.status == 200 and response.read()
-            state = json.loads(request(app.port,"/api/status?logs=0"))
-            assert state["config"]["outputMode"]=="local"
-            record("stable-installed-auto", {"tools_present":False, "output":"local"})
-        else:
-            record("stable-installed-auto", {"tools_present":True,"skipped_external_start":True})
-        replay_link_states(page, app, shape, "stable-webview", hwnd)
-        assert app.find(MAIN).value == hwnd.value and not page.is_closed()
+        record("stable-installed-auto", {"tools_present":False, "output":state["config"]["outputMode"]})
+    else:
+        record("stable-installed-auto", {"tools_present":True,"skipped_external_start":True})
+
+    def deliver(target):
+        pending=app.path/"pending.json"
+        pending.write_text(json.dumps(target),encoding="utf-8")
+        pending.replace(app.path/"watchdog.json")
+        received=json.loads(request(app.port,"/api/status?logs=0"))
+        assert received["delivery"]["tunnel"]==target and received["tunnel"]["url"]==target["url"]
+
+    initial,replacement=stable_link_states(app)
+    deliver(initial)
+    before=wait("installed first link before any input",lambda:controls("hero","heroInput","hintClose","firstUrl"))
+    assert not {"linkChanged","bannerBox","bannerClose"} & before.keys()
+    record("stable-webview-first", before)
+    deliver(replacement)
+
+    def has_banner():
+        c=controls("replacementUrl")
+        if c and ("bannerBox" in c or "linkChanged" in c) and ("bannerClose" in c or "close" in c):
+            return c
+
+    banner=wait("installed WebView link change during onboarding",has_banner)
+    record("stable-webview-replacement", banner)
+    assert app.find(MAIN).value==hwnd.value and geometry(hwnd)["client"]==shape["client"]
+    left,top,width,height=shape["client"]
+    close=banner.get("bannerClose") or banner["close"]
+    assert within(close,shape["client"]) and close[0]>left+.85*width
+    assert top+.35*height<close[1]+close[3]/2<top+.65*height and close[2]<=.07*width
+    if "bannerBox" in banner:
+        assert banner["bannerBox"][3]>.7*height
+    assert "heroInput" not in banner or not within(banner["heroInput"],shape["client"])
+    click_control(hwnd,close)
+    restored=wait("installed workspace restored after click",lambda:controls("hero","heroInput","hintClose","replacementUrl"))
+    assert not {"linkChanged","bannerBox","bannerClose"} & restored.keys()
+    assert all(restored[key]==before[key] for key in ("hero","heroInput","hintClose"))
+    record("stable-webview-restored",restored)
 
 
 def stable(path, fixture, instrumented=False):
@@ -605,7 +622,7 @@ def stable(path, fixture, instrumented=False):
         assert fixture.release_checks > 0 and fixture.asset_requests == 0
         if instrumented:
             wait("missing installed workspace",lambda: controls_with("hero","heroInput","hintClose"))
-            installed_renderer(app, shape, hwnd, app.endpoint)
+            installed_renderer(app, shape, hwnd, controls_with)
             assert all(item["kind"] in (SETUP,MAIN) for item in app.observed)
             return
 
