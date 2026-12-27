@@ -10,8 +10,16 @@ impl Frame {
         let k=ease(ms/if modal&&!closing{180.}else{140.});
         let p=self.palette;
         let progress=if closing{1.-k}else{k};
-        self.hits.clear();
+        if panel.popup_anchor().is_some(){
+            self.hits.retain(|h|h.role==Role::Button && h.enabled);
+        }else{
+            self.hits.clear();
+        }
         self.hit("outside",self.window,Role::Dismiss,true,"");
+        if self.hits.last().is_some_and(|h|h.id=="outside"){
+            // Background buttons take priority over dismissal. The panel is added last.
+            self.hits.rotate_right(1);
+        }
         if modal{
             let backdrop=if self.midnight(){rgba(0x03040a99)}else{p.shade};
             self.fill(self.window,0.,backdrop.opacity(progress));
@@ -56,7 +64,45 @@ impl Frame {
     }
 }
 
+fn popup_view(window:Rect,menu:Rect,max_height:f32)->Rect{
+    let right=(window.right()-menu.w-8.).max(window.x+8.);
+    let bottom=(window.bottom()-8.).max(window.y);
+    let x=menu.x.clamp(window.x+8.,right);
+    let y=menu.y.clamp(window.y,bottom);
+    rect(x,y,menu.w,menu.h.min(max_height.max(0.)).min(bottom-y))
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+
+    #[test]
+    fn popup_view_keeps_the_anchor_and_limits_content_to_the_window(){
+        let window=rect(0.,0.,980.,640.);
+        let quality=rect(282.,167.,340.,196.);
+        assert_eq!(popup_view(window,quality,496.),quality);
+        let expanded=rect(282.,167.,340.,502.);
+        assert_eq!(popup_view(window,expanded,496.),rect(282.,167.,340.,465.));
+
+        let delivery=rect(-20.,52.5,420.,668.);
+        assert_eq!(popup_view(window,delivery,668.),rect(8.,52.5,420.,579.5));
+    }
+}
+
 impl Bridge {
+    fn popup_scroll(&mut self,f:&mut Frame,id:&'static str,view:Rect,content_height:f32)->f32{
+        let limit=(content_height-view.h).max(0.);
+        self.scroll_limits.insert(id.into(),limit);
+        let offset=self.ui.scroll.entry(id.into()).or_default();
+        *offset=(*offset).clamp(0.,limit);
+        if limit>0.{
+            f.hit(id,view,Role::Scroll,true,"");
+            f.clip=f.clip.intersect(view);
+            f.scroll_scope=Some((id,view));
+        }
+        *offset
+    }
+
     pub fn overlay(&mut self,f:&mut Frame,l:Layout){
         if let Some(parent)=self.ui.parent.as_ref().map(|p|p.0){
             let top=std::mem::replace(&mut self.ui.panel,parent);
@@ -204,6 +250,7 @@ impl Bridge {
             _=>self.secondary(f,l),
         }
         f.clip=l.window;
+        f.scroll_scope=None;
         f.transform=Transition::rest();
         if self.ui.closing{
             f.hits.clear();
@@ -211,7 +258,7 @@ impl Bridge {
         }
     }
 
-    fn quality_menu(&self,f:&mut Frame,l:Layout){
+    fn quality_menu(&mut self,f:&mut Frame,l:Layout){
         let ui=&self.ui;
         let p=f.palette;
         let advanced=ui.expand.contains("qualityAdvancedSummary");
@@ -239,12 +286,15 @@ impl Bridge {
             notices.push("Программа снизила качество для стабильного эфира.");
         }
         let notice=notices.join(" ");
-        let notice_h=if notice.is_empty(){0.}else{10.+18.*f.wrapped(&notice,314.,12.,400.).len() as f32};
+        let width=340_f32.min((l.window.w-16.).max(0.));
+        let notice_h=if notice.is_empty(){0.}else{10.+18.*f.wrapped(&notice,(width-26.).max(1.),12.,400.).len() as f32};
         let extra=if preset=="custom"{0.}else{18.};
         let height=178.59+notice_h+extra+if advanced{240.19}else{0.};
-        let r=rect(l.toolbar.right()-340.,l.toolbar.bottom()+6.,340.,height.min(l.window.h-144.));
-        f.popup("playerMenu",r,ui.panel,ui.panel_elapsed(),false);
-        let b=r.inset(9.,9.);
+        let natural=rect(l.toolbar.right()-width,l.toolbar.bottom()+6.,width,height);
+        let view=popup_view(l.window,natural,l.window.h-144.);
+        f.popup("playerMenu",view,ui.panel,ui.panel_elapsed(),false);
+        let scroll=self.popup_scroll(f,"qualityScroll",view,height);
+        let b=rect(view.x,view.y,view.w,height).inset(9.,9.).offset(0.,-scroll);
         f.mark("qualityStatus",b.row(0.,41.59));
         let balanced=if caption.chars().count()>43{
             caption.replacen(&format!(" · {fps} к/с"),&format!(" · {fps} к/с\n"),1).replace("\n · "," ·\n")
@@ -283,7 +333,7 @@ impl Bridge {
         }
     }
 
-    fn delivery_menu(&self,f:&mut Frame,_l:Layout){
+    fn delivery_menu(&mut self,f:&mut Frame,l:Layout){
         let p=f.palette;
         let ui=&self.ui;
         let state=&ui.status;
@@ -294,23 +344,28 @@ impl Bridge {
         let waiting=recovery || (!ready && d["mode"]!="local" && matches!(d["phase"].as_str(),Some("preparing"|"verifying")));
         let title=if recovery{"Восстанавливаю ссылку для друзей"}else if ready{"Друзья видят картинку"}
             else if waiting{"Готовлю ссылку для друзей"}else{"Друзья пока не видят картинку"};
-        let reason=if matches!(d["routeChange"].as_str(),Some("checking"|"failed"|"ready")){
+        let reason=(if matches!(d["routeChange"].as_str(),Some("checking"|"failed"|"ready")){
             string(&d["friendsReason"],string(&d["error"],""))
-        }else{string(&d["error"],string(&d["friendsReason"],""))};
-        let lines=f.wrapped(reason,390.,13.,400.).len() as f32;
+        }else{string(&d["error"],string(&d["friendsReason"],""))}).to_owned();
+        let width=420_f32.min((l.window.w-16.).max(0.));
+        let lines=f.wrapped(&reason,(width-30.).max(1.),13.,400.).len() as f32;
         let show_fix=!ready&&!waiting;
         let quest=d["quest"]["available"]==true;
         let buttons=(u8::from(show_fix)+u8::from(ui.running())) as f32*44.;
         let base=15.+25.+19.5*lines+12.+buttons+if quest{100.}else{0.};
         let h=base+52.+if advanced{337.17}else{0.};
         let anchor=f.marks["linkbar"];
-        let r=rect((anchor.right()-421.).max(8.),anchor.bottom()+7.,420.,h);
-        f.popup("deliveryMenu",r,ui.panel,ui.panel_elapsed(),false);
-        let b=r.inset(15.,0.);
+        let natural=rect(anchor.right()-width-1.,anchor.bottom()+7.,width,h);
+        let view=popup_view(l.window,natural,h);
+        f.popup("deliveryMenu",view,ui.panel,ui.panel_elapsed(),false);
+        let scroll=self.popup_scroll(f,"deliveryScroll",view,h);
+        let ui=&self.ui;
+        let d=&ui.status["delivery"];
+        let b=rect(view.x,view.y,view.w,h).inset(15.,0.).offset(0.,-scroll);
         f.mark("deliveryTitle",b.row(15.,21.));
         f.text(b.row(15.,21.),title,15.,700.,p.text);
         f.mark("deliveryReason",b.row(40.,lines*19.5));
-        f.paragraph(b.row(40.,19.5*lines),reason,13.,400.,19.5,p.muted,false);
+        f.paragraph(b.row(40.,19.5*lines),&reason,13.,400.,19.5,p.muted,false);
         let mut y=52.+19.5*lines;
         if show_fix{
             f.button("deliveryFix",b.row(y,32.),"","Включить для друзей",Button::Primary,!ui.running()&&!ui.busy,"");

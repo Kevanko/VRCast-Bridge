@@ -10,7 +10,7 @@ import time
 import psutil
 from urllib.request import build_opener, ProxyHandler
 
-from compare import Desktop, TMP, WINDOWS
+from compare import Desktop, TMP, WINDOWS, reference
 
 PROFILE = TMP / 'vrcast-ui-profile'
 if WINDOWS:
@@ -204,6 +204,80 @@ class Live(Desktop):
               'updates',end['updates']-begin['updates'],'fps',round(n/seconds,2),flush=True)
 
 
+class CompactWindow(Live):
+    """Offline UI fixture only. Real pointer, wheel and keyboard input."""
+    def __init__(self):
+        Desktop.__init__(self, '--visual-probe', env=dict(os.environ, VRCAST_DATA_DIR=str(PROFILE)))
+        self.n = 0
+
+    def frame(self):
+        self.n += 1
+        return self.send(str(self.n), 980, 640, 250, keep=True)
+
+    def scroll_to_end(self, area):
+        x,y,w,h = self.frame()['rects'][area]
+        left,top,width,height = self.bounds()
+        dx,dy = round(x+w/2),round(y+h/2)
+        assert 0 < dx < width and 0 < dy < height
+        if WINDOWS:
+            hwnd=self.window()
+            point=wt.POINT(left+dx,top+dy)
+            assert UI.GetAncestor(wt.HWND(UI.WindowFromPoint(point)),2)==hwnd.value
+            assert UI.SetCursorPos(point.x,point.y)
+            time.sleep(.04)
+            for _ in range(10):
+                UI.mouse_event(0x0800,0,0,-120,0)
+                time.sleep(.025)
+        else:
+            xdo('mousemove',left+dx,top+dy,'click','--repeat',10,'--delay',30,5)
+        time.sleep(.18)
+
+
+def compact_navigation():
+    app=CompactWindow()
+    try:
+        fixture=reference.scenario('newLink')
+        status=fixture['status']
+        status.update(running=True,activeKind='screen')
+        status['config'].update(uiFont='rubik',uiScale=1.2)
+        status['performance'].update(outputProfile=status['performance']['desiredProfile'],
+                                     pendingProfile=True,bitrateLimited=True)
+        status['delivery'].update(friendsCanSee=False,phase='failed',
+            error='Ссылка временно недоступна. Проверяем маршрут до сервера и готовность потока для друзей.',
+            quest={'available':True,'url':status['playbackUrl'],'note':'Проверка HTTPS не завершена.'})
+        initial=app.send('newLink',980,640,250,fixture=fixture)['rects']
+        assert initial['linkChanged'][3]==53 and initial['monitor'][3]>100
+        assert initial['linkChangedClose'][1]+initial['linkChangedClose'][3] <= initial['toolbar'][1]+.1
+        app.click('playerSettings')
+        app.click('qualityAdvancedSummary')
+        quality=app.frame()['rects']
+        assert quality['playerMenu'][1]+quality['playerMenu'][3] <= 640
+        if 'qualityScroll' in quality:
+            app.scroll_to_end('qualityScroll')
+        bottom=app.frame()['rects']
+        assert sum(bottom['bitrateHint'][1::2]) <= sum(bottom['playerMenu'][1::2])+.5
+        app.escape()
+        app.wait('quality Escape restores focus',lambda f,s:f['panel']=='None' and f['focus']=='playerSettings')
+        app.click('deliveryButton')
+        app.click('deliveryAdvancedSummary')
+        delivery=app.frame()['rects']
+        assert 'deliveryScroll' in delivery and sum(delivery['deliveryMenu'][1::2])<=640
+        app.scroll_to_end('deliveryScroll')
+        bottom=app.frame()['rects']
+        assert bottom['manageServers'][1] < delivery['manageServers'][1]
+        assert sum(bottom['manageServers'][1::2]) <= sum(bottom['deliveryMenu'][1::2])+.5
+        app.click('manageServers')
+        app.wait('links at bottom of compact popup',lambda f,s:f['panel']=='Settings' and f['section']=='setNet')
+        app.escape()
+        app.wait('back to changed address',lambda f,s:f['panel']=='None' and 'linkChangedClose' in f['rects'])
+        app.click('linkChangedClose')
+        closed=app.wait('53 DIP banner closes without hiding workspace',lambda f,s:'linkChanged' not in f['rects'])
+        assert abs(closed['rects']['monitor'][3]-initial['monitor'][3]-53)<.1
+        print('COMPACT changed_link=53 quality_visible=true links_scroll=true workspace_restored=true',flush=True)
+    finally:
+        app.stop()
+
+
 class SetupWindow(Live):
     title = 'Установка VRCast Bridge'
 
@@ -302,6 +376,7 @@ def run():
     PROFILE.mkdir(mode=0o700)
     if WINDOWS:
         setup_navigation()
+    compact_navigation()
     port = prepare()
     with socket.socket() as blocker:
         if WINDOWS:
@@ -333,13 +408,18 @@ def run():
         for theme in ('minimal-light', 'midnight'):
             app.click('theme:' + theme)
             app.wait('apply ' + theme, lambda f, s: f['theme'] == theme and not s['pending'])
-        app.click('setNet')
-        app.click('serverAdvancedSummary')
-        app.click('addServerToggle')
+        app.escape()
+        app.wait('back from appearance',lambda f,s:f['panel']=='None')
+        app.click('deliveryButton')
+        app.click('deliveryAdvancedSummary')
+        app.click('remote')
+        app.wait('first server opens attachment directly',lambda f,s:f['panel']=='Settings'
+                 and f['section']=='setNet' and 'addServerForm' in f['rects'])
         app.wait('attach form focuses address',lambda f,s: f['focus']=='serverHost' and 'serverKey' in f['rects'])
         app.click('deploy')
         app.wait('server form switch only', lambda f,s: 'serverPassword' in f['rects'] and 'serverKey' not in f['rects'])
         app.click('addServerCancel')
+        app.click('serverAdvancedSummary')
         app.click('addServerToggle')
         start = app.wait('reopen in attach mode',lambda f,s: f['focus']=='serverHost' and 'serverKey' in f['rects'])
         # No credentials or real network changes. Tab past the end of the
@@ -475,10 +555,11 @@ def run():
                        and (not s['meter'] and s['energy']==0 if s['reduced']
                             else s['meter'] and s['energy']>25))['state']
         print('AMBIENT reduced',light['reduced'],'meter',light['meter'],'energy',light['energy'],flush=True)
-        before=app.frame()['state']
+        app.click('playerSettings')
+        before=app.wait('open quality during broadcast',lambda f,s:f['panel']=='Quality')['state']
         app.click('recoverVideo')
         app.wait('video recovery on the same viewer link', lambda f,s:
-                 s['running'] and s['manualRestarts']==before['manualRestarts']+1
+                 f['panel']=='None' and s['running'] and s['manualRestarts']==before['manualRestarts']+1
                  and s['handoffs']>before['handoffs'] and not s['replacing'] and s['linkCopied']
                  and s['current']==before['current'] and s['queue']==before['queue']
                  and s['profile']==before['profile'] and s['elapsed']>=before['elapsed'])
@@ -499,8 +580,11 @@ def run():
         previous = app.frame()['state']['current']
         app.click('nextTrack' if previous == 0 else 'previousTrack')
         app.wait('change track', lambda f, s: s['running'] and s['current'] is not None and s['current'] != previous)
+        app.click('playerSettings')
+        app.wait('open quality before stop',lambda f,s:f['panel']=='Quality')
         app.click('stopLive')
-        app.wait('stopped', lambda f, s: not s['running'] and not s['busy'] and not s['meter'] and s['energy']==0)
+        app.wait('stopped with one click',lambda f,s:f['panel']=='None' and not s['running']
+                 and not s['busy'] and not s['meter'] and s['energy']==0)
         assert 'recoverVideo' not in app.frame()['rects']
         app.measure(5)
         collections(app)

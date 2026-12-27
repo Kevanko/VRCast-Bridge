@@ -30,6 +30,13 @@ impl Panel {
     pub fn dialog(self)->bool{
         matches!(self,Self::Settings|Self::Logs|Self::Add|Self::Confirm|Self::Server|Self::Update)
     }
+    pub fn popup_anchor(self)->Option<&'static str>{
+        match self{
+            Self::Quality=>Some("playerSettings"),
+            Self::Delivery=>Some("deliveryButton"),
+            _=>None,
+        }
+    }
 }
 
 #[derive(Clone,Debug,Deserialize,Serialize,PartialEq)]
@@ -232,7 +239,11 @@ impl Ui {
             self.pressed.clear();
             self.hover.clear();
             self.panel_since=None;
-        }else{self.open(Panel::None);}
+        }else{
+            let anchor=self.panel.popup_anchor();
+            self.open(Panel::None);
+            if let Some(anchor)=anchor{self.focus=anchor.into();}
+        }
     }
     pub fn close(&mut self){
         if self.panel.dialog() && !self.closing && self.animation_ms.is_none(){
@@ -279,6 +290,19 @@ mod tests{
         ui.open(Panel::None);
         ui.open(Panel::Settings);
         assert!(!ui.scroll.contains_key("panelScroll"));
+    }
+    #[test]
+    fn closing_quality_or_delivery_returns_keyboard_focus_to_its_button(){
+        let mut ui=Ui::default();
+        for (panel,anchor) in [(Panel::Quality,"playerSettings"),(Panel::Delivery,"deliveryButton")]{
+            ui.open(panel);
+            ui.focus="menuChild".into();
+            ui.keyboard=true;
+            ui.close();
+            assert_eq!(ui.panel,Panel::None);
+            assert_eq!(ui.focus,anchor);
+            assert!(ui.keyboard);
+        }
     }
     #[test]
     fn quality_changes_only_the_chosen_field_and_synchronizes_sources(){

@@ -13,6 +13,17 @@ impl Bridge{
         self.hits.iter().rev().find(|h|h.area.contains(p))
     }
 
+    fn popup_hit_start(&self)->usize{
+        if self.ui.panel.popup_anchor().is_some(){
+            return self.hits.iter().position(|h|h.id=="panel").unwrap_or(0);
+        }
+        0
+    }
+
+    fn keyboard_hits(&self)->&[Hit]{
+        &self.hits[self.popup_hit_start()..]
+    }
+
     pub fn mouse_down(&mut self,ev:&MouseDownEvent,w:&mut Window,cx:&mut Context<Self>){
         w.focus(&self.handle,cx);
         self.ui.keyboard=false;
@@ -52,14 +63,22 @@ impl Bridge{
     pub fn mouse_up(&mut self,ev:&MouseUpEvent,w:&mut Window,cx:&mut Context<Self>){
         let down=std::mem::take(&mut self.ui.pressed);
         if down.is_empty(){return;}
-        let hit=self.hit(ev.position).cloned().filter(|h|h.enabled);
+        let hit=self.hits.iter().rposition(|h|h.area.contains(ev.position))
+            .filter(|&i|self.hits[i].enabled)
+            .map(|i|(self.hits[i].clone(),i<self.popup_hit_start()));
         if let Some(h)=self.hits.iter().find(|h|h.id==down && h.role==Role::Slider).cloned(){
             self.slider(&h,ev.position,true,cx);
-        }else if let Some(h)=hit{
+        }else if let Some((h,background))=hit{
             if let Some(from)=down.strip_prefix("grip:") && let Some(to)=h.id.split_once(':').map(|r|r.1)
                 && let Some(i)=self.ui.queue().iter().position(|v|v["id"]==to){
                 if from!=to{self.post("/api/queue/move",json!({"id":from,"to":i}));}
             }else if h.id==down && matches!(h.role,Role::Button|Role::Row|Role::Dismiss){
+                if background && h.role==Role::Button{
+                    let opener=self.ui.panel.popup_anchor();
+                    self.ui.close();
+                    if opener==Some(h.id.as_str()){cx.notify();return;}
+                    self.ui.focus=h.id.clone();
+                }
                 self.activate(&h.id,w,cx);
             }
         }
@@ -114,6 +133,7 @@ impl Bridge{
         }else if key=="escape" && self.ui.panel==Panel::Collections && self.ui.data["collEdit"].is_string(){
             self.cancel_collection_edit();
         }else if key=="escape"{
+            if self.ui.panel.popup_anchor().is_some(){self.ui.keyboard=true;}
             if self.ui.panel!=Panel::None{self.dismiss();}else{self.ui.focus.clear();}
         }else if self.ui.panel==Panel::Select && matches!(key,"up"|"down"|"left"|"right"|"home"|"end"|"pageup"|"pagedown"){
             self.focus_option(key);
@@ -122,7 +142,7 @@ impl Bridge{
             self.close_select();
         }else if key=="tab"{
             self.commit_field(cx);
-            let targets=self.hits.iter().filter(|h|h.focusable()).collect::<Vec<_>>();
+            let targets=self.keyboard_hits().iter().filter(|h|h.focusable()).collect::<Vec<_>>();
             if !targets.is_empty(){
                 let n=targets.len();
                 let i=targets.iter().position(|h|h.id==self.ui.focus)
@@ -172,13 +192,13 @@ impl Bridge{
             }
             self.edited(w,cx);
         }else if key=="enter"||key=="space"{
-            if let Some(id)=self.hits.iter().find(|h|h.id==self.ui.focus && h.focusable()).map(|h|h.id.clone()){
+            if let Some(id)=self.keyboard_hits().iter().find(|h|h.id==self.ui.focus && h.focusable()).map(|h|h.id.clone()){
                 self.activate(&id,w,cx);
             }else if self.ui.transport() && self.ui.panel==Panel::None{self.activate("togglePause",w,cx);}
         }else if self.ui.panel==Panel::Collections && matches!(key,"up"|"down"|"home"|"end"){
             self.focus_collection(key);
         }else if matches!(key,"left"|"right"|"up"|"down"|"home"|"end"|"pageup"|"pagedown")
-            && self.hits.iter().any(|h|h.id==self.ui.focus && h.enabled && h.role==Role::Slider){
+            && self.keyboard_hits().iter().any(|h|h.id==self.ui.focus && h.enabled && h.role==Role::Slider){
             self.slider_key(key,cx);
         }else if matches!(key,"left"|"right"|"up"|"down"|"home"|"end"){
             self.radio_key(key,w,cx);
@@ -193,7 +213,7 @@ impl Bridge{
         cx.notify();
     }
     fn reveal_focus(&mut self){
-        if let Some((id,delta))=self.hits.iter().find(|h|h.id==self.ui.focus).and_then(|h|h.reveal)
+        if let Some((id,delta))=self.keyboard_hits().iter().find(|h|h.id==self.ui.focus).and_then(|h|h.reveal)
             && let Some(max)=self.scroll_limits.get(id){
             let at=self.ui.scroll.entry(id.into()).or_default();
             *at=(*at+delta).clamp(0.,*max);
@@ -237,7 +257,7 @@ impl Bridge{
             &["setNet","setLook","setPhone","setDisk","setApp","setHelp"],
         ]{
             if !group.contains(&self.ui.focus.as_str()){continue;}
-            let group=group.iter().copied().filter(|id|self.hits.iter().any(|h|h.id==*id && h.focusable())).collect::<Vec<_>>();
+            let group=group.iter().copied().filter(|id|self.keyboard_hits().iter().any(|h|h.id==*id && h.focusable())).collect::<Vec<_>>();
             let Some(i)=group.iter().position(|s|*s==self.ui.focus)else{continue};
             let next=match key{"home"=>0,"end"=>group.len()-1,"up"|"left"=>(i+group.len()-1)%group.len(),_=>(i+1)%group.len()};
             self.ui.focus=group[next].into();
@@ -385,14 +405,18 @@ impl Bridge{
         self.dismiss();
     }
 
+    fn open_server_form(&mut self){
+        if self.ui.running() || self.ui.data["serverAdding"]==true{return;}
+        self.ui.expand.insert("addServerToggle".into());
+        self.ui.data["deploy"]=false.into();
+        self.ui.focus="serverHost".into();
+    }
+
     pub fn activate(&mut self,id:&str,_w:&mut Window,cx:&mut Context<Self>){
         if self.setup.is_some(){self.setup_action(id,cx);return;}
         if let Some(patch)=Quality::patch(id){self.configure(patch,cx);return;}
         if id=="addServerToggle"{
-            if self.ui.running() || self.ui.data["serverAdding"]==true{return;}
-            self.ui.expand.insert(id.into());
-            self.ui.data["deploy"]=false.into();
-            self.ui.focus="serverHost".into();
+            self.open_server_form();
             return;
         }
         if id.ends_with("Summary"){
@@ -528,7 +552,9 @@ impl Bridge{
             "previousTrack"|"nextTrack"=>self.post("/api/playback",json!({"action":if id=="previousTrack"{"previous"}else{"next"}})),
             "local"|"tunnel"|"remote"=>{
                 if id=="remote"&& self.ui.config()["servers"].as_array().is_none_or(Vec::is_empty){
-                    self.ui.section="setNet".into();self.ui.open(Panel::Settings);
+                    self.ui.section="setNet".into();
+                    self.ui.open(Panel::Settings);
+                    self.open_server_form();
                 }else{self.configure(json!({"outputMode":id}),cx);self.ui.close();}
             },
             "deliveryFix"=>{self.post("/api/delivery/auto",json!({}));self.ui.close();}
