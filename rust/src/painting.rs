@@ -144,6 +144,7 @@ pub struct Frame {
     pub window:Rect,
     pub keyboard:bool,
     pub english:bool,
+    pub backdrop:f32,
     pub edit_line:Option<(Rect,ShapedLine)>,
     pub marks:std::collections::BTreeMap<String,Rect>,
     pub pictures:Vec<String>,
@@ -176,7 +177,7 @@ impl Frame {
             palette:artwork::theme(theme), theme:theme.to_owned(), font:family,
             scale:scale.clamp(0.75,1.5)*boost, transform:Transition::rest(),
             clip:bounds, hits:Vec::with_capacity(48), scroll_scope:None, window:bounds,
-            hover:String::new(),feedback:Default::default(),focus:String::new(),keyboard:false,english:false,
+            hover:String::new(),feedback:Default::default(),focus:String::new(),keyboard:false,english:false,backdrop:0.,
             pixels_per_point:window.scale_factor(),system:window.text_system().clone(),commands:Vec::with_capacity(200),
             edit_line:None,marks:Default::default(),pictures:Vec::new(),subtitle_rows:Vec::new(),
         }
@@ -267,8 +268,27 @@ impl Frame {
     fn shape(&mut self,r:Rect,radius:f32,bg:Background,width:f32,edge:Rgba,style:BorderStyle) {
         if !r.intersect(self.clip).visible(){return;}
         let tr=self.transform;
-        self.push(Primitive::Box(paint_bounds(tr.map(r),self.pixels_per_point),radius*tr.zoom,bg.opacity(tr.alpha),
-            width,edge.opacity(tr.alpha),style));
+        let bounds=paint_bounds(tr.map(r),self.pixels_per_point);
+        let mut fill=tr.alpha;
+        if self.backdrop>0. && r.h<=72. && let Some(solid)=bg.as_solid() && solid.a>0. {
+            self.diffuse(bounds,radius*tr.zoom,Rgba::from(solid));
+            fill*=1.-self.backdrop;
+        }
+        let border=tr.alpha*(1.-self.backdrop*0.9);
+        if fill>0. || (width>0. && edge.a*border>0.) {
+            self.push(Primitive::Box(bounds,radius*tr.zoom,bg.opacity(fill),width,edge.opacity(border),style));
+        }
+    }
+
+    // Midnight uses a 6px backdrop blur. GPUI has no portable backdrop
+    // filter. Use its native Gaussian shadow shader on the projected ink
+    // of small items behind the dialog, with no screen copy, texture
+    // readback, image cache or timer. Keep the dialog itself sharp.
+    fn diffuse(&mut self,r:Rect,radius:f32,color:Rgba) {
+        self.push(Primitive::Shadow(r,radius,BoxShadow{
+            offset:point(px(0.),px(0.)),blur_radius:px(6.),spread_radius:px(0.),
+            color:color.opacity(self.transform.alpha*self.backdrop).into(),inset:false,
+        }));
     }
     pub fn dashed(&mut self,r:Rect,radius:f32,bg:Rgba,edge:Rgba) {
         self.shape(r,radius,bg.into(),1.,edge,BorderStyle::Dashed);
@@ -325,7 +345,11 @@ impl Frame {
     pub fn icon(&mut self,r:Rect,name:&'static str,side:f32,color:Rgba){
         if !name.is_empty() && r.intersect(self.clip).visible() {
             let bounds=paint_bounds(self.transform.map(r.square(side)),self.pixels_per_point);
-            self.push(Primitive::Vector(bounds,name,color.opacity(self.transform.alpha)));
+            if self.backdrop>0. {
+                self.diffuse(bounds,side*0.35,color.opacity(0.24));
+                if self.backdrop>=1. {return;}
+            }
+            self.push(Primitive::Vector(bounds,name,color.opacity(self.transform.alpha*(1.-self.backdrop))));
         }
     }
     pub fn image(&mut self,r:Rect,radius:f32,image:Arc<RenderImage>,cover:bool) {
@@ -476,7 +500,7 @@ impl Frame {
     pub fn tracked(&mut self,r:Rect,text:&str,family:&'static str,size:f32,weight:f32,color:Rgba,align:TextAlign,spacing:f32) {
         if text.is_empty() || !r.intersect(self.clip).visible(){return;}
         let shape=|s:&str|{
-            let line=self.line(s,family,size,weight,color);
+            let line=self.line(s,family,size,weight,color.opacity(1.-self.backdrop));
             if spacing==0.{return line;}
             // GPUI caches shared shaping results. Keep the cached line intact,
             // and space whole clusters, including their combining marks.
@@ -522,6 +546,17 @@ impl Frame {
             let baseline=target.cy()+inline_baseline(height,up/zoom,down/zoom,padded)*zoom;
             let rounded=(baseline*self.pixels_per_point).round()/self.pixels_per_point;
             target.y+=rounded-(target.cy()+(up-down)*0.5);
+        }
+        if self.backdrop>0. {
+            let w=f32::from(line.width).min(target.w);
+            let h=size*self.scale*self.transform.zoom*0.8;
+            let left=match align {
+                TextAlign::Left=>target.x,TextAlign::Center=>target.cx()-w/2.,TextAlign::Right=>target.right()-w,
+            };
+            // Stems cover a larger fraction of a line at heavier weights.
+            let coverage=(0.24+(weight-400.)*0.0004).clamp(0.18,0.44);
+            self.diffuse(rect(left,target.cy()-h/2.,w,h),h*0.25,color.opacity(coverage));
+            if self.backdrop>=1. {return;}
         }
         self.push(Primitive::Label(target,line,align));
     }

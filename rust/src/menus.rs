@@ -4,12 +4,24 @@ use crate::{
 };
 use gpui::{rgb,rgba};
 
+fn panel_progress(modal:bool,ms:f32,closing:bool)->f32{
+    let k=ease(ms/if modal&&!closing{180.}else{140.});
+    if closing{1.-k}else{k}
+}
+
+pub fn backdrop_progress(ui:&crate::model::Ui)->f32{
+    if ui.parent.as_ref().is_some_and(|p|p.0.dialog()) ||
+        (ui.panel==Panel::Select && matches!(ui.data["select"]["parent"].as_str(),Some("settings"|"add"))) {
+        return 1.;
+    }
+    if ui.panel.dialog(){panel_progress(true,ui.panel_elapsed(),ui.closing)}else{0.}
+}
+
 impl Frame {
     pub fn popup(&mut self, id:&str,r:Rect,panel:Panel,ms:f32,closing:bool){
         let modal=panel.dialog();
-        let k=ease(ms/if modal&&!closing{180.}else{140.});
         let p=self.palette;
-        let progress=if closing{1.-k}else{k};
+        let progress=panel_progress(modal,ms,closing);
         if panel.popup_anchor().is_some(){
             self.hits.retain(|h|h.role==Role::Button && h.enabled);
         }else{
@@ -21,6 +33,7 @@ impl Frame {
             self.hits.rotate_right(1);
         }
         if modal{
+            self.backdrop=0.;
             let backdrop=if self.midnight(){rgba(0x03040a99)}else{p.shade};
             self.fill(self.window,0.,backdrop.opacity(progress));
         }
@@ -93,6 +106,27 @@ fn popup_view(window:Rect,menu:Rect,max_height:f32)->Rect{
 #[cfg(test)]
 mod tests{
     use super::*;
+
+    #[test]
+    fn backdrop_follows_the_dialog_and_remains_while_a_child_closes(){
+        let mut ui=crate::model::Ui::default();
+        ui.open(Panel::Quality);
+        assert_eq!(backdrop_progress(&ui),0.);
+        ui.open(Panel::Settings);
+        ui.animation_ms=Some(0.);
+        assert_eq!(backdrop_progress(&ui),0.);
+        ui.animation_ms=Some(17.);
+        assert_eq!(backdrop_progress(&ui),ease(17./180.));
+        ui.open(Panel::Confirm);
+        ui.closing=true;
+        ui.animation_ms=Some(140.);
+        assert_eq!(backdrop_progress(&ui),1.);
+        ui.finish_close();
+        assert_eq!(ui.panel,Panel::Settings);
+        ui.closing=true;
+        ui.animation_ms=Some(140.);
+        assert_eq!(backdrop_progress(&ui),0.);
+    }
 
     #[test]
     fn popup_view_keeps_the_anchor_and_limits_content_to_the_window(){

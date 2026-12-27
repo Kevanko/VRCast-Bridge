@@ -86,6 +86,7 @@ impl Bridge {
         f.fill(l.footer,0.,bar);
         f.fill(l.footer.row(0.,1.),0.,edge);
         let user_scale=f.scale;
+        if f.midnight(){f.backdrop=crate::menus::backdrop_progress(ui);}
         f.scale=user_scale.min(1.);
         self.topbar(&mut f,l);
         self.toolbar(&mut f,l);
@@ -105,6 +106,7 @@ impl Bridge {
         f.symbol_text(logs,"log",16.,"Журнал",12.,500.,p.muted,p.muted);
         f.scale=user_scale;
         self.overlay(&mut f,l);
+        f.backdrop=0.;
         if self.ui.notification.is_none() && self.ui.pressed.is_empty() && window.is_window_active()
             && self.ui.hover_since.is_some_and(|start|start.elapsed().as_millis()>=550)
             && let Some(hit)=f.hits.iter().rev().find(|h|h.id==f.hover && !h.tip.is_empty()){
