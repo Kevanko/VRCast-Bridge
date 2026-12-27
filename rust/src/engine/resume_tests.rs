@@ -5,6 +5,9 @@ use super::*;
 #[path = "adaptive_tests.rs"]
 mod adaptive;
 
+#[path = "viewer_tests.rs"]
+mod viewer;
+
 const W: usize = 72;
 const H: usize = 40;
 const RATE: usize = 8000;

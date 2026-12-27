@@ -526,6 +526,10 @@ jobs:
         if: always() && steps.display.outcome == 'success' && steps.media.outcome == 'success'
         timeout-minutes: 4
         run: VRCAST_NO_GPU=0 xvfb-run -a -s '-screen 0 1600x1000x24' python -u qa/pipeline.py
+      - name: Compare original and native browser playback after a failed manifest
+        if: always() && steps.display.outcome == 'success' && steps.media.outcome == 'success' && contains(github.event.head_commit.message, '(viewer)')
+        timeout-minutes: 3
+        run: cargo test --locked --lib engine::tests::soak::resume::viewer::browser_playout -- --ignored --exact --nocapture
       - name: Compare native GPUI against v0.62.6 on isolated X11
         if: always() && steps.display.outcome == 'success'
         timeout-minutes: 12

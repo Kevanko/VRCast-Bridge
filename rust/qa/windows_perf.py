@@ -15,7 +15,7 @@ import json
 import os
 from pathlib import Path
 import shutil
-import socket
+from ports import free_port
 import statistics
 import struct
 import subprocess as sp
@@ -146,19 +146,7 @@ def profile(name):
             local: true, sourceUrl: process.argv[2], hasVideo: true, hasAudio: true}],
             {activate: true, loopMode: 'one'});
     """, str(data), str(ROOT / "sample.mp4")], check=True, timeout=20)
-    for _ in range(32):
-        with socket.socket() as sock, socket.socket() as rtsp:
-            sock.bind(("127.0.0.1", 0))
-            port = sock.getsockname()[1]
-            if not 1024 <= port < 65400:
-                continue
-            try:
-                rtsp.bind(("127.0.0.1", port+1))
-            except OSError:
-                continue
-            break
-    else:
-        raise RuntimeError('No free HTTP + RTSP pair within the supported configuration range')
+    port = free_port()
     (data / "config.json").write_text(json.dumps({
         "port": port, "outputMode": "local", "deliveryAuto": False, "lanAccess": False,
         "encoderMode": "cpu", "quality": "720p", "mediaQuality": "720p", "videoBitrate": 2500,

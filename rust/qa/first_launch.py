@@ -8,7 +8,6 @@ import json
 import os
 from pathlib import Path
 import shutil
-import socket
 import subprocess
 import tempfile
 import time
@@ -16,6 +15,7 @@ from contextlib import contextmanager, suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 from urllib.request import ProxyHandler, Request, build_opener
+from ports import free_port
 
 if not (os.name == "nt" and __debug__ and os.environ.get("GITHUB_ACTIONS") == "true"
         and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
@@ -64,16 +64,6 @@ def wait(label, check, seconds=35):
 
 def record(phase, evidence):
     print("FIRST_LAUNCH", phase, json.dumps(evidence, ensure_ascii=True, sort_keys=True))
-
-
-def free_port():
-    for _ in range(32):
-        with socket.socket() as sock:
-            sock.bind(("127.0.0.1", 0))
-            port = sock.getsockname()[1]
-            if 1024 <= port <= 65400:
-                return port
-    raise RuntimeError("No compatible loopback port")
 
 
 def request(port, path, *, post=False):
@@ -144,7 +134,7 @@ class Session:
         assert not self.data.exists() and not self.program.exists()
         env = dict(os.environ, VRCAST_DATA_DIR=str(self.data), VRCAST_PROGRAM_DIR=str(self.program),
                    VRCAST_TOOLS_DIR=str(path / "empty-tools"), VRCAST_PORT=str(self.port),
-                   VRCAST_RTSP_PORT=str(free_port()), VRCAST_NO_UPDATE="1", **settings)
+                   VRCAST_RTSP_PORT=str(self.port+1), VRCAST_NO_UPDATE="1", **settings)
         self.launched = subprocess.Popen([str(executable)], cwd=path, env=env,
                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.processes[self.launched.pid] = psutil.Process(self.launched.pid)

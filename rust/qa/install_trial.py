@@ -110,7 +110,7 @@ class Trial(Session):
         # no updater, no tool downloads, no automatic route and no prefetch.
         env = dict(os.environ, LOCALAPPDATA=str(base), VRCAST_OFFLINE="0",
                    VRCAST_NO_UPDATE="1", VRCAST_DATA_DIR=str(self.data),
-                   VRCAST_PORT=str(port), VRCAST_RTSP_PORT=str(free_port()),
+                   VRCAST_PORT=str(port), VRCAST_RTSP_PORT=str(port+1),
                    VRCAST_TOOLS_DIR=str(base / "empty-tools"))
         self.launched = sp.Popen([str(executable)], cwd=base, env=env,
                                  stdout=sp.DEVNULL, stderr=sp.DEVNULL)

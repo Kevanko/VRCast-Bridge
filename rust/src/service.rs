@@ -845,9 +845,16 @@ mod tests{
     }
 
     async fn test_listener()->Result<TcpListener>{
+        // A Windows guest may assign a whole consecutive run of ephemeral
+        // ports above the supported 65400 ceiling. Ask for eligible ports
+        // explicitly, and retain the listener until the test needs it.
         for _ in 0..32 {
-            let socket=TcpListener::bind((Ipv4Addr::LOCALHOST,0)).await?;
-            if (1024..=65400).contains(&socket.local_addr()?.port()) {return Ok(socket);}
+            let port=12000+(uuid::Uuid::new_v4().as_u128()%36000) as u16;
+            match TcpListener::bind((Ipv4Addr::LOCALHOST,port)).await {
+                Ok(socket)=>return Ok(socket),
+                Err(e) if matches!(e.kind(),std::io::ErrorKind::AddrInUse|std::io::ErrorKind::PermissionDenied)=>continue,
+                Err(e)=>return Err(e.into()),
+            }
         }
         anyhow::bail!("no free application port")
     }

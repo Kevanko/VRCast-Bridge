@@ -42,9 +42,22 @@ fn diagnostic_catalog(source:&str)->String{
 
 fn main() {
     println!("cargo:rerun-if-changed=../public/index.html");
+    // Keep the 0.62.6 reference assets byte-for-byte intact. The browser
+    // viewer served by the native origin must reset its playback latch
+    // after a fatal manifest error, otherwise refresh only turns green.
+    println!("cargo:rerun-if-changed=../public/watch.html");
+    let viewer=fs::read_to_string("../public/watch.html").unwrap();
+    let event="hls.on(Hls.Events.ERROR, (_, d) => { if (d.fatal) {";
+    let retry="setTimeout(refresh, 4000)";
+    assert_eq!(viewer.matches(event).count(),1,"review HLS error handling");
+    assert_eq!(viewer.matches(retry).count(),1,"review HLS retry handling");
+    let viewer=viewer.replace(event,
+        "const player = hls; hls.on(Hls.Events.ERROR, (_, d) => { if (d.fatal && hls === player && playing) { playing = false;")
+        .replace(retry,"setTimeout(() => { if (!playing && hls === player) refresh(); }, 4000)");
     println!("cargo:rerun-if-changed=../public/m/themes.css");
     println!("cargo:rerun-if-changed=../public/m/en.js");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    fs::write(out.join("watch.html"),viewer).unwrap();
     println!("cargo:rerun-if-changed=../src/diagnostics.js");
     let diagnostics=fs::read_to_string("../src/diagnostics.js").unwrap();
     fs::write(out.join("diagnostics.rs"),diagnostic_catalog(&diagnostics)).unwrap();

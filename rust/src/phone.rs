@@ -187,7 +187,7 @@ const CSS: &str = "text/css; charset=utf-8";
 
 pub fn viewer_routes() -> Router {
     Router::new()
-        .route("/watch", get(|| async { asset(HTML, include_bytes!("../../public/watch.html")) }))
+        .route("/watch", get(|| async { asset(HTML, include_bytes!(concat!(env!("OUT_DIR"),"/watch.html"))) }))
         .route("/vendor/hls.min.js", get(|| async { asset(JS, include_bytes!("../../public/vendor/hls.min.js")) }))
 }
 

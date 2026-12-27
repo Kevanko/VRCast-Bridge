@@ -11,6 +11,7 @@ import psutil
 from urllib.request import build_opener, ProxyHandler
 
 from compare import Desktop, TMP, WINDOWS, reference
+from ports import free_port
 
 PROFILE = TMP / 'vrcast-ui-profile'
 if WINDOWS:
@@ -38,14 +39,7 @@ def prepare():
                 '-codec:v', 'libx264', '-threads', '2', '-preset', 'ultrafast', '-g', '15',
                 '-codec:a', 'aac', str(PROFILE / name)], check=True)
         (PROFILE / name).with_suffix('.ru.srt').write_text('1\n00:00:00,000 --> 00:00:34,000\nCI subtitles\n\n', encoding='utf-8')
-    for _ in range(32):
-        with socket.socket() as sock:
-            sock.bind(('127.0.0.1', 0))
-            port = sock.getsockname()[1]
-            if 1024 <= port <= 65400:
-                break
-    else:
-        raise RuntimeError('No free port within the supported configuration range')
+    port = free_port()
     (PROFILE / 'config.json').write_text(json.dumps({
         'port': port, 'outputMode': 'local', 'deliveryAuto': False, 'lanAccess': False,
         'encoderMode': 'cpu', 'quality': '720p', 'mediaQuality': '720p', 'videoBitrate': 0,
