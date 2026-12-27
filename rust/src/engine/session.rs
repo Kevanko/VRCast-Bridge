@@ -40,6 +40,33 @@ enum Signal {
 
 type Worker = AbortOnDropHandle<()>;
 
+// Three adjacent media-clock samples. A fixed startup offset, a single
+// delayed timer and a producer already catching up are not overload.
+#[derive(Default)]
+struct EncoderPressure {
+    previous: Option<f64>,
+    rising: u8,
+}
+
+impl EncoderPressure {
+    fn observe(&mut self, lag: f64) -> bool {
+        let growing=self.previous.replace(lag).is_some_and(|last|lag-last>0.025);
+        self.rising=if growing {self.rising.saturating_add(1)} else {0};
+        self.rising>=2 && lag>=0.15
+    }
+}
+
+#[test]
+fn encoder_pressure_distinguishes_drift_from_cold_open_and_recovery() {
+    let mut samples=EncoderPressure::default();
+    for lag in [0.21,0.22,0.20,0.21,0.58,0.41,0.12,0.00,0.02,0.05,0.08,0.01] {
+        assert!(!samples.observe(lag));
+    }
+    assert!(!samples.observe(0.10));
+    assert!(samples.observe(0.18));
+    assert!(!samples.observe(0.14));
+}
+
 #[derive(Default)]
 struct Quality {
     freezes: u64,
@@ -58,6 +85,7 @@ struct Quality {
     worst_ratio: Option<f64>,
     max_lag: f64,
     lag_spells: u32,
+    pressure: EncoderPressure,
     last_change: Option<Instant>,
     last_pressure: u64,
     rate_change: Option<Instant>,
@@ -598,7 +626,13 @@ impl Session {
         }
         let quality_changed = ["quality", "fps", "mediaQuality", "mediaFps", "encoderMode", "outputMode", "videoBitrate", "autoQuality"]
             .iter().any(|k| self.settings[*k] != config[*k]);
-        if quality_changed { self.limits = Limits::default(); }
+        if quality_changed {
+            // Explicit edits always remove resolution/rate caps. Retain the
+            // cheaper x264 preset on the same overloaded CPU for this show.
+            let light=self.limits.light && config["autoQuality"]!=false
+                && config["encoderMode"]==self.settings["encoderMode"];
+            self.limits=Limits{light,..Limits::default()};
+        }
         let changed_route = ["activeServerId", "remotePushUrl", "remoteBindAddress"]
             .iter().any(|k| self.settings[*k] != config[*k]);
         if quality_changed || changed_route {
@@ -806,6 +840,7 @@ impl Session {
                 self.started=self.origin.and_then(|t|t.checked_add(Duration::from_secs_f64(target as f64/TICKS as f64)));
                 self.last_emit = Some(Instant::now());
                 self.quality.lag_spells = 0;
+                self.quality.pressure=EncoderPressure::default();
                 self.last_error.clear();
                 self.publish_status(true);
                 if self.advanced {
@@ -1259,6 +1294,7 @@ impl Session {
             }
         }
         if self.retry.is_some_and(|t| t <= Instant::now()) { self.restart(); }
+        self.check_encoder_pressure();
         self.prefetch();
         let check = self.last_check.elapsed() >= Duration::from_millis(950);
         if check {
@@ -1266,6 +1302,36 @@ impl Session {
             self.monitor();
         }
         if check || self.wanted.is_some() { self.publish_status(false); }
+    }
+
+    fn check_encoder_pressure(&mut self) {
+        // Do not wait for five complete slow HLS segments after an eight
+        // second warmup. That policy can miss an entire short title. Only
+        // change encoder effort here, never the chosen size, rate or FPS.
+        let Some(active)=self.playing.as_ref().filter(|p|
+            p.published && p.profile.encoder==Encoder::Cpu && !p.profile.light
+            && !self.limits.light && self.settings["autoQuality"]!=false
+            && self.pending.is_none() && self.controls.is_none() && self.retry.is_none()
+            && !self.paused && self.still.is_none() && self.quality.freeze.is_none()
+            && self.picture_gap.is_none() && self.last_emit.is_some_and(|t|t.elapsed()<Duration::from_millis(300))
+            && p.source.duration().is_some()
+        ) else {
+            self.quality.pressure=EncoderPressure::default();
+            return;
+        };
+        let lag=self.edge_lag();
+        if !self.quality.pressure.observe(lag)
+            || !matches!(&active.source,Source::Queue{media,..} if media["live"]!=true
+                && ffmpeg::media_source(media).is_some_and(|file|std::path::Path::new(&file).is_absolute()))
+        { return; }
+        #[cfg(test)]
+        println!("ENCODER_PRESSURE lag_ms={:.0} height={} fps={}",lag*1000.,active.profile.height,active.profile.fps);
+        self.limits.light=true;
+        self.quality.slow+=1;
+        self.quality.note("degrade","Кодирование отстаёт. Уменьшаю нагрузку без смены разрешения и частоты кадров.");
+        // Never discard an already warmed successor for the trailing
+        // fraction of a title. The new effort applies to subsequent opens.
+        if self.preroll.is_none() { self.restart(); }
     }
 
     fn monitor(&mut self) {
