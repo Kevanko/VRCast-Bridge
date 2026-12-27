@@ -570,15 +570,19 @@ def run():
                 return rgb[i*2] > 170 and rgb[1] < 65 and rgb[2-i*2] < 65
             app.wait(f'private file {i} displayed in color',picture)
 
+        private_ms=[]
         for attempt in range(6 if os.environ.get('VRCAST_QA_PREVIEWS') == '1' else 1):
             for sequence in ([(1,0,1),(0,)] if attempt%2 else [(0,),(1,),(0,)]):
                 for i in sequence:
+                    started=time.monotonic()
                     app.click(items[i])
                 verify_private(sequence[-1])
+                private_ms.append(round(1000*(time.monotonic()-started)))
             app.click('previewToggle')
             app.wait('clear paused picture', lambda f,s:not s['hasLocal'] and not s['frame'] and not s['preview'])
             app.click('previewToggle')
             verify_private(0)
+        print(f'PREVIEW_UI first_ms={private_ms[0]} max_ms={max(private_ms)} click_to_check_ms={private_ms}',flush=True)
         assert not {'previousTrack','nextTrack','loopSelect','speedSelect'} & app.frame()['rects'].keys()
         # 0.62.6 automatically selects the best matching file on first import.
         app.wait('audio and automatic sidecar', lambda f,s: 'trackAudio' in f['rects']
@@ -586,14 +590,41 @@ def run():
         app.click('trackAudio')
         app.click('option:1')
         app.wait('second audio selected on pause',lambda f,s:s['track']==1 and not s['tracksPending'] and s['paused'])
+        def caption():
+            frame=app.frame()
+            s=frame['state']
+            if not (s['localReady'] and s['frame'] and s['paused'] and not s['previewError']):
+                return None
+            x,y,w,h=frame['rects']['monitor']
+            area=app.grab(*map(round,frame['rects']['app'][2:]))
+            return area[round(y+.63*h):round(y+.98*h),round(x+.25*w):round(x+.75*w)].astype('int16')
+
+        # Compare actual glyphs on the same paused picture. Changing the
+        # selector by itself cannot make these image checks pass.
+        verify_private(0)
+        initial=caption()
+        assert initial is not None
+        def difference(before):
+            current=caption()
+            if current is None or before.shape!=current.shape:
+                return None
+            return int((abs(current-before).max(axis=2)>28).sum())
         app.click('trackSubtitle')
         app.click('option:0')
         app.wait('automatic subtitle off',lambda f,s:s['subtitles'] is None
                  and not s['tracksPending'] and 'enableSidecar' in f['rects'])
+        app.wait('subtitle disappears from paused video',lambda f,s:(difference(initial) or 0)>35)
+        without=caption()
+        assert without is not None
         app.click('enableSidecar')
         app.wait('adjacent subtitle enabled',lambda f,s:s['subtitles']=='external' and not s['tracksPending'])
+        app.wait('subtitle returns to the same paused frame',
+                 lambda f,s: (n:=difference(initial)) is not None and n<=12 and (difference(without) or 0)>35)
+        print('PREVIEW_CAPTION changed_pixels='+str(difference(without)),flush=True)
         app.click('subStyle:large')
         app.wait('subtitle size',lambda f,s:s['subStyle']=='large' and not s['tracksPending'])
+        app.wait('larger glyphs are rendered',lambda f,s:(difference(initial) or 0)>35
+                 and (difference(without) or 0)>35)
         app.click('trackSubtitle')
         app.click('option:0')
         app.wait('subtitle off',lambda f,s:s['subtitles'] is None and not s['tracksPending'])

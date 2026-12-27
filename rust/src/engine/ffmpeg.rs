@@ -293,7 +293,10 @@ fn subtitles(media: &Value, source: &str) -> Option<String> {
         _ => 18,
     };
     let (font, dir) = if cfg!(windows) {
-        ("Arial", Some(format!("{}/Fonts", env::var("WINDIR").unwrap_or_else(|_| "C:/Windows".into()))))
+        // The Windows build of libass uses DirectWrite for system fonts.
+        // fontsdir is for additional files: enumerating the entire system
+        // folder here eagerly loads hundreds of fonts per decoder/encoder.
+        ("Arial", None)
     } else {
         ("DejaVu Sans", ["/usr/share/fonts/truetype/dejavu", "/usr/share/fonts/dejavu", "/usr/share/fonts/TTF"]
             .iter().find(|dir| Path::new(dir).join("DejaVuSans.ttf").is_file()).map(|s| s.to_string()))
@@ -503,12 +506,12 @@ mod tests {
         let sub=temp.path().join("clip.ru.srt");
         std::fs::write(&sub,"1\n00:00:00,000 --> 00:00:03,000\nCI subtitles — первый кадр\n\n")?;
         let case=json!({"subtitle":{"kind":"external","path":sub}});
-        let (original,_)=preview_subtitles(&case,"",0.);
-        let (start,rest)=original.split_once(":fontsdir=").context("missing comparison directory")?;
-        let (_,style)=rest.split_once(":force_style=").context("missing subtitle style")?;
-        let system=format!("{start}:force_style={style}");
+        let (system,_)=preview_subtitles(&case,"",0.);
+        ensure!(system.contains(":force_style=") && !system.contains(":fontsdir="));
+        let fonts=format!("{}/Fonts",env::var("WINDIR")?);
+        let original=system.replacen(":force_style=",&format!(":fontsdir={}:force_style=",escaped(&fonts)),1);
         let mut baseline:Option<Vec<u8>>=None;
-        for (i,filter) in [&original,&system,&system,&original].into_iter().enumerate(){
+        for (i,filter) in [&system,&original,&original,&system].into_iter().enumerate(){
             let mut cmd=command("ffmpeg");
             let vf=format!("{filter}scale=800:450:flags=fast_bilinear,format=bgra");
             cmd.args(["-hide_banner","-nostdin","-nostats","-benchmark","-loglevel","info",
@@ -525,6 +528,8 @@ mod tests {
             let changed=baseline.as_ref().map_or(0,|b|b.iter().zip(&out.stdout).filter(|(l,r)|l!=r).count());
             println!("PREVIEW_FONTS trial={i} directory={} elapsed_ms={ms} directwrite={directwrite} files={font_files} white={lit} changed_bytes={changed} {bench:?}",filter==&original);
             ensure!(out.status.success() && out.stdout.len()==800*450*4 && lit>100,"missing text in trial {i}");
+            ensure!(changed==0,"subtitle pixels changed in trial {i}");
+            if filter==&system {ensure!(directwrite && font_files==0,"unexpected font provider");}
             baseline.get_or_insert(out.stdout);
         }
         Ok(())
@@ -625,6 +630,7 @@ mod tests {
             "subtitle":{"kind":"external","path":"C:\\Tom's [v1], file.srt"}}), p);
         assert!(args.contains(&"0:a:2".to_owned()));
         let filter = option(&args, "-vf");
+        if cfg!(windows){assert!(!filter.contains(":fontsdir="));}
         assert!(filter.contains("settb=expr=1/3600000,setpts@media_pts"));
         assert!(filter.contains("fps=fps=60:round=near,realtime=limit=8"));
         assert!(option(&args,"-af").ends_with(",arealtime=limit=8"));
