@@ -517,6 +517,10 @@ jobs:
             if ($LASTEXITCODE) { $failed += $case }
           }
           if ($failed.Count) { throw "Windows capture regressions in $($failed -join ', ')" }
+      - name: Measure NV12 repacking and verify every decoded pixel on Windows
+        if: always() && runner.os == 'Windows' && steps.windows-media.outcome == 'success' && contains(github.event.head_commit.message, '(pixels)')
+        timeout-minutes: 5
+        run: python -X utf8 -u qa/pixel_format.py
       - name: Compare standby and live H264 decoder parameters on Windows
         if: always() && runner.os == 'Windows' && steps.windows-media.outcome == 'success'
         run: cargo test --locked --lib engine::tests::decoder_contract_pipeline -- --ignored --exact --nocapture
