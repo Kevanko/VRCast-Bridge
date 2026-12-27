@@ -104,7 +104,12 @@ impl Bridge{
         // disposable profile after starting the local synthetic stream.
         let copied=self.desktop.is_some() && self.ui.running() && !self.ui.link().is_empty()
             && cx.read_from_clipboard().and_then(|item|item.text()).as_deref()==Some(self.ui.link());
+        #[cfg(windows)]
+        let icon=self.tray.as_ref().is_some_and(|t|t.icon_present());
+        #[cfg(not(windows))]
+        let icon=false;
         let info=json!({"running":self.ui.running(),"ready":self.ui.ready(),"busy":self.ui.busy,
+            "trayAttached":self.tray.is_some(),"trayIcon":icon,"closeToTray":self.ui.config()["closeToTray"],
             "collectionCount":groups.len(),"collectionBusy":self.ui.data["collBusy"]==true,
             "testName":active.is_some_and(|row|row["name"]=="123"),
             "renamed":active.is_some_and(|row|row["name"]=="456"),

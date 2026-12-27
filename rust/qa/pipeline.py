@@ -55,7 +55,8 @@ def xdo(*args):
 class Live(Desktop):
     def __init__(self):
         env = dict(os.environ, VRCAST_DATA_DIR=str(PROFILE), VRCAST_TOOLS_DIR=str(PROFILE / 'tools'),
-                   VRCAST_NO_UPDATE='1')
+                   VRCAST_NO_UPDATE='1',VRCAST_QA_TRAY='1')
+        self.environment=env
         super().__init__('--pipeline-probe', env=env)
         self.n = 0
 
@@ -85,6 +86,42 @@ class Live(Desktop):
         UI.mouse_event(2,0,0,0,0)
         time.sleep(.04)
         UI.mouse_event(4,0,0,0,0)
+
+    def reopen_existing(self):
+        state=self.frame()['state']
+        assert state['trayAttached']
+        icon=state['trayIcon']
+        hwnd=self.window()
+        if icon:
+            self.click('closeActiontray')
+            self.wait('close to tray enabled',lambda f,s:s['closeToTray'] and not s['pending'])
+            assert UI.PostMessageW(hwnd,0x10,0,0)
+        else:
+            # A Server VM with no notification area must not hide a window.
+            UI.ShowWindow(hwnd,6)
+        until=time.monotonic()+5
+        while time.monotonic()<until:
+            assert self.p.poll() is None
+            hidden = not UI.IsWindowVisible(hwnd) if icon else bool(UI.IsIconic(hwnd))
+            if hidden:
+                break
+            time.sleep(.05)
+        else:
+            raise AssertionError('window did not hide or minimize')
+        # A second launch must restore the existing GPUI window and exit
+        # before creating a service or writing another copy of the profile.
+        duplicate=sp.run(self.p.args, env=self.environment, input=b'', capture_output=True, timeout=12)
+        assert duplicate.returncode==0 and b'VRCAST_FRAME ' not in duplicate.stdout
+        until=time.monotonic()+5
+        while time.monotonic()<until and (not UI.IsWindowVisible(hwnd) or UI.IsIconic(hwnd)):
+            time.sleep(.05)
+        assert UI.IsWindowVisible(hwnd) and not UI.IsIconic(hwnd)
+        assert self.window().value==hwnd.value
+        self.wait('same window and profile after second launch',lambda f,s:s['active'] and f['section']=='setApp')
+        if icon:
+            self.click('closeActionexit')
+            self.wait('restore exit on close',lambda f,s:not s['closeToTray'] and not s['pending'])
+        print('TRAY restored_by_duplicate=true icon_present='+str(icon),flush=True)
 
     def key(self, key):
         if WINDOWS:
@@ -289,6 +326,8 @@ def run():
         app.key('Return')
         app.wait('restore automatic cache', lambda f,s:s['cacheLimit']==0 and not s['pending'])
         app.click('setApp')
+        if WINDOWS:
+            app.reopen_existing()
         app.click('appAdvancedSummary')
         app.click('showLogs')
         app.wait('nested log', lambda f,s: f['panel'] == 'Logs')

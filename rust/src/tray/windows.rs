@@ -147,6 +147,8 @@ pub(super) struct Tray(Rc<State>);
 
 impl Tray {
     pub fn hidden(&self) -> bool { self.0.hidden.get() }
+    #[cfg(feature="qa")]
+    pub(super) fn icon_present(&self)->bool{self.0.present.get()}
 }
 
 impl Drop for Tray {

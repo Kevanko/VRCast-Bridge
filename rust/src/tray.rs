@@ -59,6 +59,14 @@ pub struct Instance {
 }
 
 fn disabled() -> bool {
+    // The full Windows VM test opts in only for the disposable, validated
+    // profile. Render-only captures and regular offline builds stay isolated.
+    #[cfg(all(feature="qa",windows,not(test)))]
+    if std::env::args_os().any(|arg|arg=="--pipeline-probe")
+        && std::env::var("VRCAST_QA_TRAY").as_deref()==Ok("1")
+        && crate::probe::require_disposable_profile().is_ok(){
+        return false;
+    }
     cfg!(any(test, feature = "qa")) || std::env::var("VRCAST_OFFLINE").as_deref() == Ok("1")
 }
 
@@ -159,6 +167,9 @@ impl Tray {
         #[cfg(not(any(windows, target_os = "linux")))]
         false
     }
+
+    #[cfg(all(windows,feature="qa"))]
+    pub fn icon_present(&self)->bool{self.native.icon_present()}
 }
 
 #[cfg(test)]
