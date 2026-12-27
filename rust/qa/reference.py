@@ -165,11 +165,16 @@ def respond(route):
 
 # The same frozen time is passed to the GPUI painter. Capture transition start,
 # intermediate frames and resting state. Browser chrome and mouse cursor are excluded.
-FREEZE = """ms => {
-  for (const a of document.getAnimations()) {
+FREEZE = """async ms => {
+  const animations = document.getAnimations();
+  for (const a of animations) {
     a.pause();
     a.currentTime = a.effect.getTiming().iterations === Infinity ? 0 : ms;
   }
+  // Pausing is pending until Chromium commits the new compositor state.
+  // Sample the painted backdrop and its dialog at the same requested time.
+  await Promise.allSettled(animations.map(a => a.ready));
+  await new Promise(resolve => requestAnimationFrame(() => resolve()));
 }"""
 MEASURE = """() => {
  const result = {};
@@ -244,7 +249,15 @@ def capture(folder, full):
                     # Dispatch via the real handlers. Avoid hover and focus-visible styling.
                     if sel=='#checkChip':
                         page.locator('#checkChip.bad').wait_for(state='visible',timeout=5000)
-                    page.locator(sel).first.evaluate('node => node.click()')
+                    page.locator(sel).first.evaluate("""node => {
+                        node.click();
+                        // Capture CSS animations synchronously. A slow hosted
+                        // desktop can otherwise finish a short transition
+                        // before Playwright has returned from click().
+                        for (const a of document.getAnimations()) {
+                            if (a instanceof CSSAnimation) a.pause();
+                        }
+                    }""")
                 if name == 'screenDirty':
                     page.locator('#monitorSource').dispatch_event('change')
                 if name == 'phoneReady':

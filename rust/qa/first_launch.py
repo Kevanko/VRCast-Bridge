@@ -1,5 +1,6 @@
 """Cold Windows setup and first-window diagnostics on a disposable hosted desktop."""
 
+from base64 import b64encode
 import ctypes as c
 from ctypes import wintypes as w
 import hashlib
@@ -11,11 +12,9 @@ import socket
 import subprocess
 import tempfile
 import time
-from contextlib import closing, contextmanager, suppress
+from contextlib import contextmanager, suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
-from urllib.error import HTTPError, URLError
-from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
 
 if not (os.name == "nt" and __debug__ and os.environ.get("GITHUB_ACTIONS") == "true"
@@ -27,7 +26,7 @@ if not (os.name == "nt" and __debug__ and os.environ.get("GITHUB_ACTIONS") == "t
 
 import psutil
 from PIL import ImageChops, ImageGrab
-from websocket import create_connection
+from playwright.sync_api import sync_playwright
 
 TEMP = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
 STABLE = TEMP / "vrcast-upgrade" / "Program Files" / "VRCast Bridge" / "VRCast Bridge.exe"
@@ -79,8 +78,6 @@ def free_port():
 
 def request(port, path, *, post=False):
     base = f"http://127.0.0.1:{port}"
-    # DevTools discovery is a local HTTP client request, not a document fetch.
-    # Chromium can reject discovery requests that carry a browser Origin.
     req = Request(base + path, data=b"" if post else None, headers={"Origin": base} if post else {})
     try:
         with NET.open(req, timeout=1) as response:
@@ -196,22 +193,36 @@ class Session:
 def release_fixture():
     class Fixture(BaseHTTPRequestHandler):
         def do_GET(self):
+            if self.path != "/release":
+                self.do_HEAD()
+                return
+            self.server.release_checks += 1
             tag = self.server.tag
             body = json.dumps({
                 "tag_name": tag, "body": "Isolated startup fixture",
                 "assets": [{"name": "VRCast.Bridge.exe", "size": 1,
-                            "browser_download_url": "http://127.0.0.1/never-download"}],
+                            "browser_download_url":
+                                f"http://127.0.0.1:{self.server.server_port}/never-download"}],
             }).encode()
             self.send_response(200)
+            self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+
+        def do_HEAD(self):
+            if self.path == "/never-download":
+                self.server.asset_requests += 1
+            self.send_response(404)
+            self.end_headers()
 
         def log_message(self, *_):
             pass
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
         server.tag = "v0.62.6"
+        server.release_checks = 0
+        server.asset_requests = 0
         worker = Thread(target=server.serve_forever)
         worker.start()
         try:
@@ -241,86 +252,158 @@ def install(app):
     assert UI.PostMessageW(w.HWND(buttons["Установить"]), 0x00F5, 0, 0)  # BM_CLICK
 
 
-def web_target(debug_port, app, observed):
-    app_port = app.port
-    raw = b""
-    code = "starting"
-    for host in ("127.0.0.1", "localhost"):
+UIA_SCRIPT = r"""
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+$root = [Windows.Automation.AutomationElement]::FromHandle([IntPtr]__HWND__)
+$controls = @{
+    'Вставьте ссылку или перетащите файл' = 'hero'
+    'Ссылка на видео' = 'heroInput'
+    'Закрыть подсказку' = 'hintClose'
+    'Как включить' = 'hintHelp'
+    'Ссылка для друзей обновилась — скопируйте её снова' = 'linkChanged'
+    'Новая версия' = 'updateDialog'
+    'Позже' = 'updateLater'
+    'Paste a link or drop a file' = 'hero'
+    'Video link' = 'heroInput'
+    'Close the tip' = 'hintClose'
+    'How to turn on' = 'hintHelp'
+    'The link for friends was updated — copy it again' = 'linkChanged'
+    'New version' = 'updateDialog'
+    'Later' = 'updateLater'
+}
+$names = foreach ($name in $controls.Keys) {
+    [Windows.Automation.PropertyCondition]::new(
+        [Windows.Automation.AutomationElement]::NameProperty, $name
+    )
+}
+$condition = [Windows.Automation.OrCondition]::new([Windows.Automation.Condition[]]$names)
+$visible = @{}
+foreach ($element in $root.FindAll([Windows.Automation.TreeScope]::Descendants, $condition)) {
+    $state = $element.Current
+    $bounds = $state.BoundingRectangle
+    if ($state.IsOffscreen -or $bounds.IsEmpty -or $bounds.Width -le 0 -or $bounds.Height -le 0) { continue }
+    $key = $controls[$state.Name]
+    if (-not $key) { continue }
+    # The dialog and its title can both expose the same accessible name.
+    $last = $visible[$key]
+    if (-not $last -or ($bounds.Width * $bounds.Height -gt $last[2] * $last[3])) {
+        $visible[$key] = @([int]$bounds.X, [int]$bounds.Y, [int]$bounds.Width, [int]$bounds.Height)
+    }
+}
+ConvertTo-Json -InputObject $visible -Compress
+"""
+
+
+def stable_controls(hwnd):
+    # The installed WebView stays on its default configuration. UIA observes
+    # only the named controls of the owned window, through Windows itself.
+    script = UIA_SCRIPT.replace("__HWND__", str(hwnd.value))
+    command = b64encode(script.encode("utf-16-le")).decode("ascii")
+    shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    try:
+        result = subprocess.run(
+            [str(shell), "-NoProfile", "-NonInteractive", "-EncodedCommand", command],
+            capture_output=True, timeout=7, creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+    except subprocess.TimeoutExpired:
+        return -1, {}
+    if result.returncode:
+        # A query can race the initial handoff from the splash to the page.
+        # Never print provider output or the contents of the accessibility tree.
+        return result.returncode, {}
+    return 0, json.loads(result.stdout)
+
+
+def within(rect, parent):
+    x, y, width, height = rect
+    left, top, outer_width, outer_height = parent
+    return (left <= x and top <= y and
+            x + width <= left + outer_width and y + height <= top + outer_height)
+
+
+def click_control(hwnd, bounds):
+    x, y, width, height = bounds
+    point = w.POINT(x + width // 2, y + height // 2)
+    assert UI.GetForegroundWindow() == hwnd.value, "stable window lost focus"
+    assert UI.GetAncestor(UI.WindowFromPoint(point), 2) == hwnd.value, "stable target is obscured"
+    assert UI.SetCursorPos(point.x, point.y)
+    UI.mouse_event(2, 0, 0, 0, 0)
+    time.sleep(.06)
+    UI.mouse_event(4, 0, 0, 0, 0)
+
+
+def browser_layout(page):
+    return page.evaluate("""() => {
+        const ids = ['linkChanged','linkChangedClose','hintDeck','untrustedClose',
+                     'firstRun','openSettings','updateDialog','settingsDialog'];
+        const rect = n => {
+            if (!n || !n.getClientRects().length) return null;
+            const r = n.getBoundingClientRect();
+            return [r.x, r.y, r.width, r.height].map(Math.round);
+        };
+        const nodes = Object.fromEntries(ids.map(id => [id, rect(document.getElementById(id))]));
+        return {...nodes, window: [innerWidth, innerHeight],
+                statusbar: rect(document.querySelector('.statusbar')),
+                workspace: rect(document.querySelector('.workspace')),
+                grid: getComputedStyle(document.querySelector('.app')).gridTemplateRows,
+                modal: Array.from(document.querySelectorAll('dialog[open]'), n => ids.includes(n.id) ? n.id : 'other')};
+    }""")
+
+
+def stable_browser_probe(app, shape):
+    # Separate diagnostic renderer at the installed origin and initial viewport.
+    # This browser context has its own blank storage and never drives the WebView.
+    _, _, width, height = shape["client"]
+    scale = shape["dpi"] / 96
+    origin = f"http://127.0.0.1:{app.port}"
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(args=["--disable-background-networking"])
         try:
-            with NET.open(f"http://{host}:{debug_port}/json/list", timeout=1) as response:
-                raw = response.read()
-                code = response.status
-            break
-        except HTTPError as error:
-            code = error.code
-        except (URLError, OSError) as error:
-            reason = getattr(error, "reason", error)
-            code = getattr(reason, "winerror", None) or type(reason).__name__
-    targets = json.loads(raw or "[]")
-    edge = []
-    for child in list(app.processes.values()):
-        with suppress(psutil.Error):
-            if child.name().lower() == "msedgewebview2.exe":
-                edge.append(f"--remote-debugging-port={debug_port}" in child.cmdline())
-    current = (code, len(targets), bool(request(app_port, "/api/status?logs=0")), bool(edge), any(edge))
-    if current not in observed:
-        observed.add(current)
-        record("stable-discovery", dict(status=current[0], targets=current[1], origin=current[2],
-                                        webview=current[3], argument=current[4]))
-    for target in targets:
-        page = urlsplit(target.get("url", ""))
-        if (page.scheme, page.netloc, page.path) != ("http", f"127.0.0.1:{app_port}", "/"):
-            continue
-        ws = urlsplit(target.get("webSocketDebuggerUrl", ""))
-        if (ws.scheme == "ws" and ws.netloc in (f"127.0.0.1:{debug_port}", f"localhost:{debug_port}")
-                and ws.path.startswith("/devtools/page/")):
-            return f"ws://{host}:{debug_port}{ws.path}"
-    return None
+            page = browser.new_page(viewport={"width": round(width / scale), "height": round(height / scale)})
+            page.set_default_timeout(8_000)
+            page.route("**/*", lambda route: route.continue_()
+                       if route.request.url.startswith(origin + "/") else route.abort())
+            page.goto(origin, wait_until="domcontentloaded")
+            page.locator("#firstRun").wait_for(state="visible")
+            page.locator("#hintDeck").wait_for(state="visible")
+            cold = browser_layout(page)
+            record("stable-browser-cold", cold)
+            assert not cold["modal"] and cold["linkChanged"] is None
+            assert cold["workspace"][3] > cold["window"][1] / 2
+            assert cold["hintDeck"][3] < cold["window"][1] / 4
+            assert cold["statusbar"][1] + cold["statusbar"][3] <= cold["window"][1] + 1
+            page.locator("#untrustedClose").click()
+            page.locator("#hintDeck").wait_for(state="hidden")
+            assert page.locator("#firstRun").is_visible()
+            baseline = browser_layout(page)
 
+            # Model a changed tunnel link in this isolated browser's status reads.
+            # The installed app's configuration, storage and transport are untouched.
+            changed_at = time.time_ns() // 1_000_000
 
-class Renderer:
-    def __init__(self, ws):
-        self.ws = ws
-        self.seq = 0
+            def changed_status(route):
+                response = route.fetch()
+                if not response.ok:
+                    route.fulfill(response=response)
+                    return
+                state = response.json()
+                state["config"]["outputMode"] = "tunnel"
+                state["tunnel"].update(ready=True, url=f"{origin}/stream/live.m3u8")
+                state["delivery"].setdefault("tunnel", {})["changedAt"] = changed_at
+                route.fulfill(status=200, json=state)
 
-    def call(self, method, **params):
-        self.seq += 1
-        self.ws.send(json.dumps(dict(id=self.seq, method=method, params=params)))
-        while True:
-            result = json.loads(self.ws.recv())
-            if result.get("id") == self.seq:
-                assert "error" not in result, "DevTools command failed"
-                return result["result"]
-
-    def value(self, expression):
-        reply = self.call("Runtime.evaluate", expression=expression, returnByValue=True)
-        assert "exceptionDetails" not in reply, "startup DOM probe failed"
-        return reply["result"].get("value")
-
-    def click(self, node):
-        x, y = self.value(f"""(() => {{
-            const r = document.getElementById({json.dumps(node)}).getBoundingClientRect();
-            return [r.x + r.width / 2, r.y + r.height / 2];
-        }})()""")
-        for event in ("mousePressed", "mouseReleased"):
-            self.call("Input.dispatchMouseEvent", type=event, x=x, y=y, button="left", clickCount=1)
-
-    def layout(self):
-        return self.value("""(() => {
-            const ids = ['linkChanged','linkChangedClose','hintDeck','untrustedClose',
-                         'firstRun','openSettings','updateDialog','settingsDialog','statusbar'];
-            const rect = n => {
-                if (!n || !n.getClientRects().length) return null;
-                const r = n.getBoundingClientRect();
-                return [r.x, r.y, r.width, r.height].map(Math.round);
-            };
-            const nodes = Object.fromEntries(ids.map(id => [id, rect(document.getElementById(id))]));
-            return {...nodes, window: [innerWidth, innerHeight],
-                    statusbar: rect(document.querySelector('.statusbar')),
-                    workspace: rect(document.querySelector('.workspace')),
-                    grid: getComputedStyle(document.querySelector('.app') || document.body).gridTemplateRows,
-                    modal: Array.from(document.querySelectorAll('dialog[open]'), n => ids.includes(n.id) ? n.id : 'other')};
-        })()""")
+            page.route(f"{origin}/api/status*", changed_status)
+            page.locator("#linkChanged").wait_for(state="visible")
+            banner = browser_layout(page)
+            record("stable-browser-synthetic-link-change", banner)
+            assert banner["linkChanged"][3] > banner["window"][1] / 2
+            assert banner["workspace"][3] <= 40 and not banner["modal"]
+            page.locator("#linkChangedClose").click()
+            page.locator("#linkChanged").wait_for(state="hidden")
+            assert browser_layout(page)["workspace"] == baseline["workspace"], "stable workspace did not recover"
+        finally:
+            browser.close()
 
 
 def stable(path, fixture):
@@ -328,67 +411,77 @@ def stable(path, fixture):
     shutil.copyfile(STABLE, source)
     with source.open("rb") as binary:
         assert hashlib.file_digest(binary, "sha256").hexdigest() == STABLE_SHA
-    debug_port = free_port()
-    app = Session(path, source,
-                  WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=f"--remote-debugging-port={debug_port} --remote-debugging-address=127.0.0.1",
-                  VRCAST_UPDATE_API=f"http://127.0.0.1:{fixture.server_port}/release")
+    app = Session(path, source, VRCAST_UPDATE_API=f"http://127.0.0.1:{fixture.server_port}/release")
     try:
         install(app)
         hwnd = wait("installed main window", lambda: app.find(MAIN), seconds=75)
-        assert not geometry(hwnd)["maximized"], "stable cold main window maximized"
+        shape = geometry(hwnd)
+        assert not shape["maximized"], "stable cold main window maximized"
         assert app.installed.is_file() and (app.program / "vrcast.installed").is_file()
-        discoveries = set()
-        endpoint = wait("stable WebView2 page", lambda: (
-            app.find(MAIN) and web_target(debug_port, app, discoveries)))
-        with closing(create_connection(endpoint, timeout=4, suppress_origin=True)) as ws:
-            browser = Renderer(ws)
-            cold = wait("stable empty workspace and onboarding", lambda: (
-                layout if (layout := browser.layout())["firstRun"] and layout["hintDeck"] else None))
-            record("stable-cold", cold)
-            assert not cold["modal"] and cold["linkChanged"] is None
-            assert cold["workspace"][3] > cold["window"][1] / 2
-            assert cold["hintDeck"][3] < cold["window"][1] / 4
-            assert cold["statusbar"][1] + cold["statusbar"][3] <= cold["window"][1] + 1
-            browser.click("untrustedClose")
-            wait("stable hint dismiss", lambda: browser.layout()["hintDeck"] is None)
-            assert browser.layout()["firstRun"] is not None, "hint dismissal removed the main workspace"
+        wait("stable local origin not ready", lambda: request(app.port, "/api/status?logs=0"))
+        wait("stable foreground", lambda: UI.GetForegroundWindow() == hwnd.value)
 
-            wait("stable startup release check", lambda: json.loads(
-                (request(app.port, "/api/status?logs=0") if app.find(MAIN) else None)
-                or "{}").get("update", {}).get("checked"))
+        probe_status = set()
+
+        def controls_with(*names):
+            assert app.find(MAIN).value == hwnd.value, "stable main HWND changed"
+            status, controls = stable_controls(hwnd)
+            counts = (status, tuple(sorted(controls)))
+            if counts not in probe_status:
+                probe_status.add(counts)
+                record("stable-installed-uia", {"status": status, "visible": counts[1]})
+            return controls if all(name in controls for name in names) else None
+
+        def workspace_restored(*hidden):
+            controls = controls_with("hero", "heroInput")
+            return controls if controls and all(name not in controls for name in hidden) else None
+
+        def verify_cold():
+            cold = wait("stable empty workspace and onboarding were not exposed",
+                        lambda: controls_with("hero", "heroInput", "hintClose", "hintHelp"))
+            record("stable-installed-cold", {"geometry": shape, "controls": cold})
+            assert "updateDialog" not in cold and "linkChanged" not in cold
+            assert all(within(bounds, shape["client"]) for bounds in cold.values())
+            click_control(hwnd, cold["hintClose"])
+            wait("stable hint did not dismiss", lambda: workspace_restored("hintClose", "hintHelp"))
+
+        def update_state():
+            return json.loads(request(app.port, "/api/status?logs=0") or "{}").get("update", {})
+
+        current = wait("stable startup release check", lambda: (
+            state if (state := update_state()).get("checked") else None))
+        assert not current.get("available") and not current.get("error")
+        assert fixture.release_checks > 0 and fixture.asset_requests == 0
+
+        def verify_update():
             fixture.tag = "v0.62.7"
-            assert json.loads(request(app.port, "/api/update/check", post=True))["update"]["available"]
-            wait("stable update dialog", lambda: "updateDialog" in browser.layout()["modal"])
-            update = browser.layout()
-            record("stable-update-offer", update)
-            assert update["updateDialog"][2] <= 481 and update["updateDialog"][3] < update["window"][1] / 2
-            browser.click("updateLater")
-            wait("stable update dismissal", lambda: not browser.layout()["modal"])
+            offer = json.loads(request(app.port, "/api/update/check", post=True))["update"]
+            assert offer["available"] and offer["version"] == "0.62.7" and not offer.get("installing")
+            try:
+                update = wait("stable update controls were not exposed",
+                              lambda: controls_with("updateDialog", "updateLater"))
+                record("stable-installed-update-offer", {"controls": update})
+                _, _, width, height = update["updateDialog"]
+                assert width <= round(481 * shape["dpi"] / 96) and height < shape["client"][3] / 2
+                assert within(update["updateDialog"], shape["client"])
+                assert within(update["updateLater"], update["updateDialog"])
+                click_control(hwnd, update["updateLater"])
+                wait("stable update did not dismiss", lambda: workspace_restored("updateDialog", "updateLater"))
+            finally:
+                record("stable-update-fixture", {"release_checks": fixture.release_checks,
+                                                 "asset_requests": fixture.asset_requests})
+                assert fixture.release_checks >= 2 and fixture.asset_requests == 0
+                assert not update_state().get("installing")
 
-            # Inject route metadata into status reads in this WebView only. No provider
-            # is started and no application files or browser storage are pre-seeded.
-            browser.value("""(() => {
-                const fetchOriginal = window.fetch;
-                const at = Date.now();
-                window.fetch = async (...args) => {
-                    const r = await fetchOriginal(...args);
-                    if (!r.ok || !String(args[0]).startsWith('/api/status')) return r;
-                    const s = await r.json();
-                    s.config.outputMode = 'tunnel';
-                    s.tunnel = {...s.tunnel, ready: true, url: location.origin + '/stream/live.m3u8'};
-                    s.delivery = {...s.delivery, tunnel: {...s.delivery?.tunnel, changedAt: at}};
-                    return new Response(JSON.stringify(s), {headers: {'Content-Type': 'application/json'}});
-                };
-                return true;
-            })()""")
-            banner = wait("stable link-change banner", lambda: (
-                layout if (layout := browser.layout())["linkChanged"] else None))
-            record("stable-changed-link", banner)
-            assert banner["linkChanged"][3] > banner["window"][1] / 2 and banner["workspace"][3] <= 40
-            browser.click("linkChangedClose")
-            wait("stable link-change dismissal", lambda: browser.layout()["linkChanged"] is None)
-            assert browser.layout()["workspace"] == cold["workspace"], "stable workspace did not recover"
-        assert app.find(MAIN).value == hwnd.value, "stable main HWND changed"
+        failures = []
+        for check in (verify_cold, lambda: stable_browser_probe(app, shape), verify_update):
+            try:
+                check()
+            except Exception as error:
+                failures.append(error)
+        if failures:
+            raise ExceptionGroup("Stable first-launch checks failed", failures)
+        assert all(item["kind"] in (SETUP, MAIN) for item in app.observed), "unexpected stable top-level window"
         record("stable-windows", app.observed)
     finally:
         app.close()

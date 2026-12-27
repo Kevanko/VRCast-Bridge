@@ -37,9 +37,14 @@ def prepare():
                 '-codec:v', 'libx264', '-threads', '2', '-preset', 'ultrafast', '-g', '15',
                 '-codec:a', 'aac', str(PROFILE / name)], check=True)
         (PROFILE / name).with_suffix('.ru.srt').write_text('1\n00:00:00,000 --> 00:00:34,000\nCI subtitles\n\n', encoding='utf-8')
-    with socket.socket() as sock:
-        sock.bind(('127.0.0.1', 0))
-        port = sock.getsockname()[1]
+    for _ in range(32):
+        with socket.socket() as sock:
+            sock.bind(('127.0.0.1', 0))
+            port = sock.getsockname()[1]
+            if 1024 <= port <= 65400:
+                break
+    else:
+        raise RuntimeError('No free port within the supported configuration range')
     (PROFILE / 'config.json').write_text(json.dumps({
         'port': port, 'outputMode': 'local', 'deliveryAuto': False, 'lanAccess': False,
         'encoderMode': 'cpu', 'quality': '720p', 'mediaQuality': '720p', 'videoBitrate': 0,
@@ -246,6 +251,8 @@ def run():
     check_environment()
     port = prepare()
     with socket.socket() as blocker:
+        if WINDOWS:
+            blocker.setsockopt(socket.SOL_SOCKET,socket.SO_EXCLUSIVEADDRUSE,1)
         blocker.bind(("127.0.0.1", port))
         blocker.listen(1)
         app = Live()
@@ -392,6 +399,17 @@ def run():
         time.sleep(6)
         app.paint_stats(begin,6,'live')
         app.wait('automatic stream verification', lambda f,s:s['linkVerified'] and not s['checking'],24)
+        assert not app.frame()['state']['meter']
+        app.click('openSettings')
+        app.click('setLook')
+        app.click('ambientToggle')
+        app.wait('enable reactive wallpaper',lambda f,s:s['ambient'])
+        app.escape()
+        light=app.wait('wallpaper follows mixed AAC with private preview off',lambda f,s:
+                       f['panel']=='None' and not s['preview'] and s['running'] and s['active']
+                       and (not s['meter'] and s['energy']==0 if s['reduced']
+                            else s['meter'] and s['energy']>25))['state']
+        print('AMBIENT reduced',light['reduced'],'meter',light['meter'],'energy',light['energy'],flush=True)
         before=app.frame()['state']
         app.click('recoverVideo')
         app.wait('video recovery on the same viewer link', lambda f,s:
@@ -400,12 +418,13 @@ def run():
                  and s['current']==before['current'] and s['queue']==before['queue']
                  and s['profile']==before['profile'] and s['elapsed']>=before['elapsed'])
         app.click('togglePause')
-        app.wait('on-air pause', lambda f, s: s['paused'] and s['running'])
+        app.wait('on-air pause', lambda f, s: s['paused'] and s['running'] and not s['meter'] and s['energy']==0)
         app.click('trackAudio')
         app.click('option:0')
         app.wait('on-air track change keeps pause',lambda f,s:s['track']==0 and not s['tracksPending'] and s['paused'] and s['running'])
         app.click('togglePause')
-        app.wait('on-air resume', lambda f, s: not s['paused'] and s['running'])
+        app.wait('on-air resume', lambda f, s: not s['paused'] and s['running']
+                 and (s['reduced'] or s['meter'] and s['energy']>25))
         app.click('seekBar', .4)
         app.wait('seek applied', lambda f, s: (s['elapsed'] or 0) > 15 and s['running'])
         app.click('previewToggle')
@@ -416,7 +435,7 @@ def run():
         app.click('nextTrack' if previous == 0 else 'previousTrack')
         app.wait('change track', lambda f, s: s['running'] and s['current'] is not None and s['current'] != previous)
         app.click('stopLive')
-        app.wait('stopped', lambda f, s: not s['running'] and not s['busy'])
+        app.wait('stopped', lambda f, s: not s['running'] and not s['busy'] and not s['meter'] and s['energy']==0)
         assert 'recoverVideo' not in app.frame()['rects']
         app.measure(5)
         collections(app)

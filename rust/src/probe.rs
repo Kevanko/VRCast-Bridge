@@ -133,6 +133,10 @@ impl Bridge{
             "active":w.is_window_active(),"visible":w.is_visible(),"pending":!self.ui.pending_config.is_null(),
             "error":self.ui.notification.as_ref().is_some_and(|n|n.1),"startup":s["appVersion"].is_string()});
         info["trayAttached"]=json!(self.tray.is_some());
+        info["ambient"]=json!(self.ui.prefs.ambient);
+        info["reduced"]=json!(cx.reduce_motion());
+        info["meter"]=json!(self.desktop.as_ref().is_some_and(|d|d.view.borrow().meter));
+        info["energy"]=json!(self.desktop.as_ref().map_or(0,|d|*d.energy.borrow()));
         info["localReady"]=s["localPreview"]["ready"].clone();
         info["localVideo"]=s["localPreview"]["hasVideo"].clone();
         info["localIndex"]=json!(self.ui.queue().iter().position(|q|q["id"]==self.ui.local_preview));
