@@ -1,5 +1,5 @@
 //! Viewer-facing diagnostics and Quest compatibility hints.
-use super::{Mode, Options, media, number, process, string};
+use super::{Mode, Options, media, network, number, process, string};
 use anyhow::{Result, anyhow, ensure};
 use serde_json::{Value, json};
 use std::process::Stdio;
@@ -71,21 +71,62 @@ fn codecs(result: &Value) -> Vec<Value> {
     out
 }
 
-/// Probe the local copy of the encoded stream after the public media check.
-/// This avoids downloading the stream twice through a bandwidth-limited tunnel.
-async fn inspect(opts: &Options) -> Result<Value> {
+async fn probe(opts:&Options,args:&[&str],seconds:u64)->Result<Value> {
     let exe = opts.tools.ffprobe.as_deref().ok_or_else(|| anyhow!("FFprobe не найден"))?;
-    let address = format!("http://127.0.0.1:{}/stream/live.m3u8", opts.port);
-    let mut child = process(exe).args(["-v", "error", "-rw_timeout", "15000000", "-show_streams",
-        "-of", "json", "-protocol_whitelist", "http,tcp", "-user_agent", super::PLAYER, &address])
+    let mut child = process(exe).args(["-v", "error", "-show_streams","-of","json"]).args(args)
         .stderr(Stdio::null()).spawn()?;
     let mut output = child.stdout.take().ok_or_else(|| anyhow!("Нет ответа FFprobe"))?.take(4 * 1024 * 1024);
     let mut bytes = vec![];
-    let (_, status) = timeout(Duration::from_secs(20), async {
+    let (_, status) = timeout(Duration::from_secs(seconds), async {
         tokio::try_join!(output.read_to_end(&mut bytes), child.wait())
     }).await??;
     ensure!(status.success(), "Не удалось разобрать поток");
     Ok(serde_json::from_slice(&bytes)?)
+}
+
+/// Inspect the local encoding after verifying a tunnel carried its real
+/// playlist and video segment. Don't download the same segment twice.
+async fn inspect(opts: &Options) -> Result<Value> {
+    let address = format!("http://127.0.0.1:{}/stream/live.m3u8", opts.port);
+    probe(opts,&["-rw_timeout","15000000","-protocol_whitelist","http,tcp",
+        "-user_agent",super::PLAYER,&address],20).await
+}
+
+fn channel_target(playback:&str)->Result<(String,u16,String)> {
+    let parsed=Url::parse(playback)?;
+    let host=parsed.host_str().unwrap_or_default();
+    let channel=parsed.path().strip_prefix('/').unwrap_or_default();
+    let port=parsed.port().unwrap_or(0);
+    ensure!(parsed.scheme()=="rtspt" && parsed.username().is_empty() && parsed.password().is_none()
+        && parsed.query().is_none() && parsed.fragment().is_none() && port>0
+        && network::valid_host(host) && network::valid_channel(channel)
+        && playback==format!("rtspt://{host}:{port}/{channel}"),"Некорректная ссылка зрителя.");
+    Ok((host.to_owned(),port,channel.to_owned()))
+}
+
+/// DESCRIBE can succeed even when a server sends no RTP or accepts only
+/// publishers. Read the actual viewer path, without the publication key.
+/// Run once per link check, never on a background status tick.
+async fn remote_frames(opts:&Options,status:&Value,playback:&str)->Result<Value>{
+    ensure!(!opts.offline && status["rtsp"]["remote"]["url"]==playback,"Нужен адрес сервера.");
+    let (host,port,channel)=channel_target(playback)?;
+    let bound=string(&status["network"]["bound"]);
+    let bridge=if bound.is_empty(){None}else{
+        Some(network::Bridge::open(host.clone(),port,bound.parse()?).await?)
+    };
+    let address=if let Some(listener)=&bridge {
+        format!("rtsp://127.0.0.1:{}/{channel}",listener.port)
+    }else{format!("rtsp://{host}:{port}/{channel}")};
+    let result=probe(opts,&["-rtsp_transport","tcp","-threads","1","-timeout","6000000",
+        "-analyzeduration","1500000","-probesize","2000000","-count_frames",
+        "-read_intervals","%+1.25",&address],10).await?;
+    let tracks=result["streams"].as_array().map(Vec::as_slice).unwrap_or_default();
+    for kind in ["video","audio"] {
+        let count=tracks.iter().filter(|s|s["codec_type"]==kind)
+            .map(|s|number(&s["nb_read_frames"])).max().unwrap_or_default();
+        ensure!(count>=2,"Сервер не передал видео со звуком.");
+    }
+    Ok(result)
 }
 
 pub(super) async fn check(opts: &Options, status: &Value) -> Result<Value> {
@@ -98,7 +139,23 @@ pub(super) async fn check(opts: &Options, status: &Value) -> Result<Value> {
     let hls = if tunnel { public } else { &local };
     let quest = string(&delivery["quest"]["url"]);
     let playback = string(&status["playbackUrl"]);
-    let available = if hls.is_empty() || (opts.offline && tunnel) {
+    let inspect_local = if remote {
+        let announced = status["rtsp"]["remote"]["live"] == true && status["linkReady"] == true;
+        checks.push(item("reachable", announced,
+            if announced { "Сервер подтвердил наличие эфира." } else { "Сервер не подтвердил наличие эфира." },
+            "Проверьте адрес сервера и ключ публикации.",false));
+        if announced {
+            match remote_frames(opts,status,playback).await {
+                Ok(streams)=>{
+                    checks.push(item("external",true,"По ссылке зрителя получены кадры видео и звук.","",false));
+                    checks.extend(codecs(&streams));
+                }
+                Err(_)=>checks.push(item("external",false,"Не удалось получить видео со звуком по ссылке зрителя.",
+                    "Проверьте доступ на чтение RTSP по TCP с выбранного адаптера и наличие FFprobe.",false)),
+            }
+        }
+        false
+    } else if hls.is_empty() || (opts.offline && tunnel) {
         checks.push(item("reachable", false, "Нет ссылки на поток.",
             "Нажмите «Показать в VRChat» и дождитесь статуса «Готово».", false));
         false
@@ -117,13 +174,7 @@ pub(super) async fn check(opts: &Options, status: &Value) -> Result<Value> {
             }
         }
     };
-    if remote {
-        let ok = status["rtsp"]["remote"]["live"] == true && status["linkReady"] == true;
-        checks.push(item("external", ok,
-            if ok { "Свой сервер подтвердил доступность RTSP-канала." } else { "Свой сервер не подтвердил наличие эфира." },
-            "Проверьте адрес сервера и ключ публикации.", false));
-    }
-    if available {
+    if inspect_local {
         match inspect(opts).await {
             Ok(streams) => checks.extend(codecs(&streams)),
             Err(_) => checks.push(item("video-codec", false, "Не удалось разобрать поток.",
@@ -152,6 +203,16 @@ pub(super) async fn check(opts: &Options, status: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_public_playback_target_can_be_checked(){
+        assert!(channel_target("rtspt://server.invalid:8554/channel_1").is_ok());
+        for invalid in ["rtsp://publisher@example.invalid:8554/live","rtspt://user:p@example.invalid:8554/live",
+            "rtspt://example.invalid:8554/live?a=1","rtspt://example.invalid:8554/l%2Fve",
+            "rtspt://example.invalid:8554/../../live","rtspt://example.invalid:8554/live#suffix"]{
+            assert!(channel_target(invalid).is_err());
+        }
+    }
 
     #[test]
     fn quest_requires_https_and_a_compatible_encoding() {

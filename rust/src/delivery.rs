@@ -1045,6 +1045,25 @@ impl TunnelProbe {
     }
 }
 
+#[cfg(all(test,target_os="linux"))]
+pub(crate) async fn check_recovered_viewer(root:&Path,port:u16,peer:u16,playback:&str)->Result<()> {
+    let opts=Options::new(root.to_owned(),root.join("tools"),port,false)?;
+    ensure!(playback==format!("rtspt://127.0.0.1:{peer}/live"));
+    // Both cases have a valid local HLS origin and a positive status latch.
+    // Only the first path has playable media at the viewer's target.
+    for (url,expected) in [(playback.to_owned(),true),(format!("{playback}_missing"),false)] {
+        let status=json!({"delivery":{"mode":"remote"},"network":{"bound":"127.0.0.1"},
+            "rtsp":{"remote":{"url":url,"live":true}},"linkReady":true,"playbackUrl":url});
+        let report=viewer::check(&opts,&status).await?;
+        let checks=report["checks"].as_array().ok_or_else(||anyhow!("no check results"))?;
+        let external=checks.iter().find(|c|c["id"]=="external").ok_or_else(||anyhow!("no viewer read"))?;
+        println!("RTSP_VIEWER published={expected} external={} ok={}",external["ok"],report["ok"]);
+        ensure!(report["ok"]==expected && external["ok"]==expected && report["url"]==url,
+            "incorrect viewer check for loopback media: {checks:?}");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

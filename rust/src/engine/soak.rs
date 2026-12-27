@@ -906,6 +906,8 @@ pub(super) async fn remote() -> Result<()> {
     let peer = Viewer::read(tools.clone(),format!("rtsp://127.0.0.1:{port}/live"),"tcp",4,Instant::now()).await?;
     peer.describe("remote_recovered");
     peer.check(4)?;
+    let local_port=sandbox.config["port"].as_u64().context("missing local port")? as u16;
+    crate::delivery::check_recovered_viewer(&tools.data,local_port,port,&playback).await?;
     let local = viewer.await??;
     local.describe("local_during_pressure");
     local.check(12)?;
