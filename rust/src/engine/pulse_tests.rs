@@ -4,6 +4,8 @@ use super::*;
 use std::{f64::consts::TAU, os::unix::fs::FileTypeExt, process::Stdio};
 use tokio::{io::{AsyncReadExt,AsyncWriteExt}, process::Child};
 use tokio_util::task::AbortOnDropHandle;
+#[path = "pulse_marker_tests.rs"]
+mod markers;
 use x11rb::{
     COPY_FROM_PARENT, connection::Connection,
     protocol::xproto::{AtomEnum, ConnectionExt as _, CreateWindowAux, PropMode, WindowClass},
@@ -148,10 +150,9 @@ fn check_tones(mode: &str, samples: &[i16], expected: [bool; 3]) -> Result<()> {
 }
 
 // Inspect the original FFmpeg output before the session clock and recovery.
-async fn encoder_trace(tools:&Tools, config:&Value, mode:&str, discovery:&str) -> Result<()> {
+async fn encoder_trace(tools:&Tools, config:&Value, mode:&str) -> Result<()> {
     let mut settings=config.clone();
     settings["audioMode"]=json!(mode);
-    settings["fixtureDiscovery"]=json!(discovery);
     let profile=profile::Profile::from_settings(&settings,profile::Encoder::Cpu,Default::default());
     let features=ffmpeg::Features::detect(tools).await;
     let start=Instant::now();
@@ -182,7 +183,7 @@ async fn encoder_trace(tools:&Tools, config:&Value, mode:&str, discovery:&str) -
         if last[0].zip(first_pts[0]).is_some_and(|(at,base)|at-base>=2*transport::TICKS) {break;}
     }
     let _=child.kill().await;
-    println!("PULSE_ENCODER mode={mode} discovery={discovery} first_ms={first:?} first_pts={first_pts:?} count={count:?} max_step_ticks={steps:?} lead_ms={:?} elapsed_ms={}",
+    println!("PULSE_ENCODER mode={mode} first_ms={first:?} first_pts={first_pts:?} count={count:?} max_step_ticks={steps:?} lead_ms={:?} elapsed_ms={}",
         lead.map(|t|t/90),start.elapsed().as_millis());
     let mut cmd=tools.ffmpeg();
     cmd.args(["-v","error","-f","mpegts","-i","pipe:0","-map","0:a:0","-ac","1","-ar","48000","-f","s16le","pipe:1"]);
@@ -190,7 +191,7 @@ async fn encoder_trace(tools:&Tools, config:&Value, mode:&str, discovery:&str) -
     ensure!(decoded.status.success(),"raw tone failed");
     let samples:Vec<_>=decoded.stdout.chunks_exact(2).map(|p|i16::from_le_bytes([p[0],p[1]])).collect();
     let expect=[mode=="system",mode!="system",mode=="output"];
-    check_tones(&format!("raw-{mode}-{discovery}"),&samples,expect)?;
+    check_tones(&format!("raw-{mode}"),&samples,expect)?;
     ensure!(steps==[profile.frame_ticks(),transport::AUDIO_TICKS]
         && lead.into_iter().all(|t|t<transport::TICKS*2/5) && count[1]>=80,
         "{mode}: invalid initial capture timing");
@@ -242,10 +243,9 @@ async fn x11_pulse_audio_pipeline() -> Result<()> {
     let result = async {
         let mut errors=Vec::new();
         if std::env::var("VRCAST_TRACE_PULSE").as_deref()==Ok("1") {
-            for (mode,discovery) in [("system","default"),("output","default"),("output","known"),
-                ("output","limited"),("output","limited"),("output","known"),("output","default"),("process","default")] {
+            for mode in ["system","output","process"] {
                 if let Err(e)=tokio::time::timeout(Duration::from_secs(12),
-                    encoder_trace(&engine.state.tools,&config,mode,discovery)).await? {
+                    encoder_trace(&engine.state.tools,&config,mode)).await? {
                     errors.push(e.to_string());
                 }
             }

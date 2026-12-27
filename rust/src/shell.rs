@@ -144,16 +144,18 @@ impl Bridge {
         f.mark("brand",brand);
         let logo=brand.left(34.);
         f.mark("brand-mark",logo);
-        f.icon(logo,"brand",34.,mix(p.accent_strong,p.accent,0.5));
+        if let Some(image)=&self.brand{f.stretch(logo,image.clone());}
+        else{f.icon(logo,"brand",34.,rgb(0x7a52f5));}
         let running=ui.running();
-        let now=if running {self.started.elapsed().as_secs_f32()} else {0.};
+        let now=if running && ui.animation_ms.is_none(){self.started.elapsed().as_secs_f32()}else{0.};
         for (i,(height,delay,duration,live_duration,alpha)) in
             [(9.,0.8,2.9,1.8,0.8),(16.,2.2,3.6,2.1,1.),(12.,1.4,3.2,1.6,0.9)].into_iter().enumerate(){
             let phase=((now+delay)/if running{live_duration}else{duration}).fract()*5.;
             let keys=[0.5,1.1,0.7,1.,0.6,0.5];
             let j=(phase as usize).min(4);
             let height=height*(keys[j]+(keys[j+1]-keys[j])*ease_in_out(phase.fract()));
-            f.fill(logo.at(8.+i as f32*7.,22.-height,4.,height),2.,p.on_accent.opacity(alpha));
+            let width=(34.-18.-6.)/3.;
+            f.fill(logo.at(9.+i as f32*(width+3.),22.-height,width,height),2.,rgb(0xffffff).opacity(alpha));
         }
         if !l.narrow{f.tracked(brand.skip(44.),"VRCast Bridge",face,16.,weight,p.text,TextAlign::Left,spacing);}
         let settings=row.end(36.).square(36.);

@@ -92,7 +92,11 @@ fn main() {
         }
         assert!(sprites.insert(id, svg).is_none());
     }
-    sprites.insert("brand", r#"<svg xmlns="http://www.w3.org/2000/svg" width="34" height="34" viewBox="0 0 512 512"><path d="M156 52H356A116 116 0 0 1 472 168V280A116 116 0 0 1 356 396H246L132 474L150 396A116 116 0 0 1 40 280V168A116 116 0 0 1 156 52Z"/></svg>"#.to_string());
+    sprites.insert("brand", r##"<svg xmlns="http://www.w3.org/2000/svg" width="34" height="34" viewBox="0 0 512 512">
+        <defs><linearGradient id="brand" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="512" y2="512">
+        <stop stop-color="#b08bff"/><stop offset=".55" stop-color="#7a52f5"/><stop offset="1" stop-color="#3f6dff"/>
+        </linearGradient></defs>
+        <path fill="url(#brand)" d="M156 52H356A116 116 0 0 1 472 168V280A116 116 0 0 1 356 396H246L132 474L150 396A116 116 0 0 1 40 280V168A116 116 0 0 1 156 52Z"/></svg>"##.to_string());
     let mut generated = String::new();
     writeln!(generated, "pub const ICONS: &[(&str, &str)] = &[").unwrap();
     for (name, data) in sprites {

@@ -5,6 +5,13 @@ include!(concat!(env!("OUT_DIR"), "/artwork.rs"));
 
 pub struct Assets;
 
+// Unlike the monochrome toolbar symbols, the brand keeps its own gradient
+// in every theme. Rasterize the mask once. Only the three bars move.
+pub fn brand(cx:&gpui::App)->Option<std::sync::Arc<gpui::RenderImage>>{
+    let svg=Assets.load("brand").ok()??;
+    cx.svg_renderer().render_single_frame(&svg,1.).ok()
+}
+
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> anyhow::Result<Option<Cow<'static, [u8]>>> {
         let name = path.strip_suffix(".svg").unwrap_or(path);

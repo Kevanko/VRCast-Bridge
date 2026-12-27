@@ -156,15 +156,24 @@ fn inspect_audio(label: &str, pcm: &Path, log: &str, begin: f64, end: f64, flash
     }).collect();
     let first = blocks.iter().position(|(peak, _)| *peak > 100).context("no decoded audio")?;
     let last = blocks.iter().rposition(|(peak, _)| *peak > 100).context("no decoded audio")?;
-    let audio_duration = (last - first + 1) as f64 / 10.;
-    ensure!((audio_duration - (end - begin)).abs() < 0.3,
-        "{label} decoded audio duration {audio_duration:.3}s, video {:.3}s", end - begin);
+    ensure!(last>first,"{label} missing sustained tone");
+    let active=|p:&[u8]|i16::from_le_bytes([p[0],p[1]]).unsigned_abs()>500;
+    let onset=samples.chunks_exact(2).position(active).context("missing start of tone")?;
+    let finish=samples.chunks_exact(2).rposition(active).context("missing end of tone")?+1;
+    let audio_duration=(finish-onset) as f64/RATE as f64;
     ensure!(blocks[first + 1..last].iter().all(|(peak, valid)| *peak > 100 && *valid),
         "{label} gap or wrong tone inside the decoded broadcast");
 
-    let clock: Vec<f64> = log.lines().filter(|line| line.contains("Parsed_ashowinfo_"))
-        .filter_map(|line| field(line, "pts_time:")?.parse().ok())
-        .filter(|t| (begin + 0.15..end - 0.15).contains(t)).collect();
+    let stamps: Vec<f64> = log.lines().filter(|line| line.contains("Parsed_ashowinfo_"))
+        .filter_map(|line| field(line, "pts_time:")?.parse().ok()).collect();
+    // Audio can be decoded immediately after PLAY. The first usable RTSP
+    // picture may be up to one GOP later. Compare each endpoint on its
+    // original PTS grid rather than assuming both pipes began at zero.
+    let tone_start=stamps.first().context("missing decoded audio time")?+onset as f64/RATE as f64;
+    let tone_end=tone_start+audio_duration;
+    println!("LIVE_PROFILE {label} tone_range={tone_start:.4}..{tone_end:.4} video_range={begin:.4}..{end:.4}");
+    let early_limit=if label=="rtsp"{0.5+0.1}else{0.12};
+    let clock:Vec<_>=stamps.into_iter().filter(|t|(begin+0.15..end-0.15).contains(t)).collect();
     let gap = clock.windows(2).find(|p| (p[1] - p[0] - 1024. / 48000.).abs() >= 0.001);
     ensure!(clock.len() > 200 && gap.is_none(),
         "{label} irregular decoded AAC timestamps ({} frames, first gap {gap:.6?})", clock.len());
@@ -176,6 +185,8 @@ fn inspect_audio(label: &str, pcm: &Path, log: &str, begin: f64, end: f64, flash
     let skew = peak(flashes, &tones).max(peak(&tones, flashes));
     println!("LIVE_PROFILE {label} tone_s={audio_duration:.3} aac_frames={} flashes={flashes:.3?} audio_cues={tones:.3?} peak_av_ms={:.1}",
         clock.len(), skew * 1000.);
+    ensure!((-0.12..early_limit).contains(&(begin-tone_start)) && (tone_end-end).abs()<0.15,
+        "{label} decoded tone did not cover the picture interval");
     ensure!(flashes.len() >= 5 && tones.len() >= 5 && skew < 0.080,
         "{label} missing or misaligned audio/video cues");
     Ok(())

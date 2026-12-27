@@ -412,13 +412,11 @@ pub(super) async fn spawn(tools: &Tools, settings: &Value, p: Profile, features:
             // Pulse delivers paced PCM. Its initial wall-clock estimates
             // can jump while the monitor negotiates latency, making SWR
             // insert >100 ms of silence into otherwise continuous samples.
-            #[cfg(test)]
-            match settings["fixtureDiscovery"].as_str(){
-                Some("known")=>push(args,&["-nofind_stream_info"]),
-                Some("limited")=>push(args,&["-analyzeduration","1","-probesize","32"]),
-                _=>{}
-            }
-            push(args, &["-f", "pulse", "-wallclock", "0", "-i", &device]);
+            // Read the first buffer before starting X11. Skipping input
+            // discovery entirely allows AAC to run ahead again, while
+            // default probing can add another two seconds of warmup.
+            push(args, &["-f","pulse","-wallclock","0","-analyzeduration","1",
+                "-probesize","32","-i",&device]);
         }
         #[cfg(not(any(windows, target_os = "linux")))]
         _ => bail!("Захват звука на этой платформе недоступен."),
