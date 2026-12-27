@@ -43,12 +43,13 @@ async fn compare(tools:&Tools,p:profile::Profile)->Result<()> {
         ("base",false,0,0), ("fast",true,0,0),
         ("cap",false,0,p.height), ("fast-cap",true,0,p.height),
         ("crf20",false,20,0), ("fast20",true,20,0),
-        ("crf23",false,23,0), ("fast23",true,23,0), ("fast26",true,26,0),
+        ("crf26",false,26,0), ("fast23",true,23,0), ("shipping",false,0,0),
     ] {
         let mut args=ffmpeg::base();
         ffmpeg::push(&mut args,&["-framerate",&p.fps.to_string(),"-f","image2pipe","-i","pipe:0"]);
         let rate=if cap==0{p.bitrate}else{p.bitrate.min(cap)};
-        let mut args=ffmpeg::still(args,profile::Profile{bitrate:rate,..p},ffmpeg::Features::default(),"",None);
+        let kind=if name=="shipping"{ffmpeg::Video::Standby}else{ffmpeg::Video::Pause};
+        let mut args=ffmpeg::still(args,profile::Profile{bitrate:rate,..p},ffmpeg::Features::default(),"",None,kind);
         if fast {
             for (key,value) in [("-preset","veryfast"),("-x264-params","cabac=1:weightp=1")] {
                 let i=args.iter().position(|v|v==key).context("missing x264 option")?;
@@ -77,6 +78,11 @@ async fn compare(tools:&Tools,p:profile::Profile)->Result<()> {
         let bytes=units.iter().filter(|u|u.video).map(|u|u.as_ref().len()).sum::<usize>()*4
             +units.iter().rev().find(|u|!u.video).context("missing silence")?.as_ref().len()*75;
         let (psnr,bad,peak)=errors(&reference,&luminance(tools,p,Some(&data.stdout)).await?);
+        if name=="shipping" {
+            ensure!(sps==active.0 && pps==active.1,"standby changed the active decoder configuration");
+            ensure!(psnr>if p.bitrate>=1500{48.}else{40.},"standby degraded: {psnr}");
+            ensure!((bytes*8).div_ceil(1600)<=500,"unexpected idle payload size");
+        }
         println!("POSTER {}p{} limit={} {name} kbps={} setup_ms={setup} sps={} pps={} y_psnr={psnr:.2} err8={bad} peak={peak}",
             p.height,p.fps,p.bitrate,(bytes*8).div_ceil(1600),sps==active.0,pps==active.1);
     }

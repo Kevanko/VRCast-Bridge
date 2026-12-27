@@ -315,8 +315,12 @@ async fn per_process_audio(config: &Value, guards: &Guards) -> Result<Stdio> {
     let streams: Vec<Value> = serde_json::from_slice(&result.stdout)?;
     let stream = streams.iter().find(|s| number(&s["properties"]["application.process.id"], 0.) as u64 == pid)
         .and_then(|s| s["index"].as_u64()).context("В приложении пока нет звукового потока.")?;
+    // The server's default power-saving buffer can withhold PCM for much
+    // longer than a video GOP. Request about two AAC packets of headroom
+    // and feed the encoder in 20 ms blocks, without a second pacing clock.
     let helper = command("parec")
-        .args([&format!("--monitor-stream={stream}"), "--raw", "--format=s16le", "--rate=48000", "--channels=2"])
+        .args([&format!("--monitor-stream={stream}"), "--raw", "--format=s16le", "--rate=48000", "--channels=2",
+            "--latency-msec=40", "--process-time-msec=20"])
         .stderr(Stdio::null()).spawn()?;
     guards.pipe(helper)
 }
@@ -417,7 +421,7 @@ pub(super) async fn spawn(tools: &Tools, settings: &Value, p: Profile, features:
             trace_wgc_encoder(args,input.guards.cancel.clone()).await?;
         }
     }
-    ffmpeg::output(args, p, false, features);
+    ffmpeg::output(args, p, ffmpeg::Video::Motion, features);
     let mut cmd = tools.ffmpeg();
     if let Some(stdin) = input.stdin { cmd.stdin(stdin); }
     let child = cmd.args(args).spawn().context("Захват экрана не запустился.")?;

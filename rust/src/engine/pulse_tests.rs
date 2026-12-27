@@ -117,19 +117,29 @@ fn check_tones(mode: &str, samples: &[i16], expected: [bool; 3]) -> Result<()> {
     // from AAC priming and the final incomplete audio packet.
     ensure!(samples.len() >= block_size * 7, "{mode}: too few samples ({})", samples.len());
     let blocks = samples[block_size..samples.len() - block_size].chunks_exact(block_size);
+    let rms:Vec<_>=samples[block_size..samples.len()-block_size].chunks_exact(SAMPLE_RATE/100)
+        .map(|w|(w.iter().map(|&v|f64::from(v).powi(2)).sum::<f64>()/w.len() as f64).sqrt() as u32).collect();
+    let silent:Vec<_>=rms.iter().enumerate().filter(|(_,r)|**r<300).map(|(i,_)|i).collect();
+    println!("PULSE_PCM {mode} rms_min={:?} silent_10ms={silent:?}",rms.iter().min());
     let levels = TONES.map(|frequency| {
         let scale = TAU * f64::from(frequency) / SAMPLE_RATE as f64;
-        blocks.clone().map(|block| {
+        let mut envelope=Vec::new();
+        let limits=blocks.clone().map(|block| {
             let (mut i, mut q) = (0., 0.);
             for (position, &sample) in block.iter().enumerate() {
                 let (sine, cosine) = (position as f64 * scale).sin_cos();
                 i += f64::from(sample) * cosine;
                 q += f64::from(sample) * sine;
             }
-            2. * i.hypot(q) / (32768. * block_size as f64)
-        }).fold((f64::INFINITY, 0_f64), |(min, max), level| (min.min(level), max.max(level)))
+            let amplitude=2. * i.hypot(q) / (32768. * block_size as f64);
+            envelope.push((1000.*amplitude).round() as u16);
+            amplitude
+        }).fold((f64::INFINITY, 0_f64), |(min, max), level| (min.min(level), max.max(level)));
+        if limits.1>0.015 {println!("PULSE_LEVEL {mode} hz={frequency} per_mille_100ms={envelope:?}");}
+        limits
     });
     println!("PULSE_HLS mode={mode} samples={} tone_hz={TONES:?} amplitude_min_max={levels:?}", samples.len());
+    ensure!(silent.is_empty(),"{mode}: silent 10 ms blocks {silent:?}");
     for ((frequency, present), (min, max)) in TONES.into_iter().zip(expected).zip(levels) {
         ensure!(if present { min > 0.045 } else { max < 0.015 },
             "{mode}: {frequency} Hz expected present={present}, decoded amplitude {min:.4}..{max:.4}");
@@ -186,13 +196,18 @@ async fn x11_pulse_audio_pipeline() -> Result<()> {
             ("process", [false, true, false]),
         ] {
             let revision = engine.status()["playback"]["revision"].clone();
+            let start=Instant::now();
             config["audioMode"] = json!(mode);
             engine.configure(config.clone()).await?;
             engine.screen().await?;
             wait_for(&engine, mode, 20, |status| status["activeKind"] == "screen"
                 && status["playback"]["revision"] != revision && status["playback"]["busy"] == false
                 && status["audio"]["phase"] == "capturing").await?;
+            let setup=start.elapsed().as_millis();
             let samples = decode_audio(&engine, &client, &base, mode).await?;
+            let state=engine.status();
+            println!("PULSE_PATH {mode} setup_ms={setup} elapsed_ms={} delivery={}",start.elapsed().as_millis(),
+                state["performance"]["quality"]);
             check_tones(mode, &samples, expected)?;
         }
         Ok(())

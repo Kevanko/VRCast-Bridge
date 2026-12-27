@@ -280,15 +280,15 @@ impl Still {
     pub async fn build(tools: &Tools, p: Profile, features: Features, image: &[u8]) -> Result<Self> {
         let mut args = ffmpeg::base();
         ffmpeg::push(&mut args, &["-framerate", &p.fps.to_string(), "-f", "image2pipe", "-i", "pipe:0"]);
-        Self::encode(tools,p,features,args,("",None),Some(image),None).await
+        Self::encode(tools,p,features,args,("",None),Some(image),ffmpeg::Video::Standby,None).await
     }
 
     async fn encode(
         tools: &Tools, p: Profile, features: Features, args: Vec<String>, filter: (&str,Option<u64>), input: Option<&[u8]>,
-        mut early: Option<Box<dyn FnOnce(Frame)+Send>>,
+        kind:ffmpeg::Video, mut early: Option<Box<dyn FnOnce(Frame)+Send>>,
     ) -> Result<Self> {
         let mut cmd = tools.ffmpeg();
-        cmd.args(ffmpeg::still(args,p,features,filter.0,filter.1)).stderr(Stdio::null());
+        cmd.args(ffmpeg::still(args,p,features,filter.0,filter.1,kind)).stderr(Stdio::null());
         if input.is_some() { cmd.stdin(Stdio::piped()); }
         let mut child=cmd.spawn().context("Не удалось запустить FFmpeg.")?;
         let mut stdout=child.stdout.take().context("Нет видео для паузы.")?;
@@ -410,7 +410,7 @@ pub(super) async fn frozen(
         filter = format!("trim=start_frame={}:end_frame={frames},", frames - 1);
         Some(bytes)
     };
-    Still::encode(&setup.tools,setup.profile,setup.features,args,(&filter,bitmap),input.as_deref(),Some(Box::new(early))).await
+    Still::encode(&setup.tools,setup.profile,setup.features,args,(&filter,bitmap),input.as_deref(),ffmpeg::Video::Pause,Some(Box::new(early))).await
 }
 
 #[derive(Default)]

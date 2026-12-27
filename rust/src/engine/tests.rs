@@ -98,15 +98,16 @@ fn settings(port: u16) -> Value {
 async fn decoder_headers(tools:&Tools, p:profile::Profile, variant:&str) -> Result<(Vec<u8>,Vec<u8>)> {
     let mut args=ffmpeg::base();
     let image=match variant {
-        "standby"=>{
+        "standby"|"pause"=>{
             ffmpeg::push(&mut args,&["-framerate",&p.fps.to_string(),"-f","image2pipe","-i","pipe:0"]);
-            args=ffmpeg::still(args,p,ffmpeg::Features::default(),"",None);
+            let kind=if variant=="standby"{ffmpeg::Video::Standby}else{ffmpeg::Video::Pause};
+            args=ffmpeg::still(args,p,ffmpeg::Features::default(),"",None,kind);
             Some(ffmpeg::STANDBY)
         }
         _=>{
             ffmpeg::push(&mut args,&["-f","lavfi","-i",&format!("testsrc2=size=854x480:rate={}",p.fps),
                 "-f","lavfi","-i",ffmpeg::SILENCE,"-map","0:v:0","-map","1:a:0","-t","0.15","-vf",&p.scale()]);
-            ffmpeg::output(&mut args,p,false,ffmpeg::Features::default());
+            ffmpeg::output(&mut args,p,ffmpeg::Video::Motion,ffmpeg::Features::default());
             None
         }
     };
@@ -134,7 +135,7 @@ async fn decoder_contract_pipeline() -> Result<()> {
             encoder:profile::Encoder::Cpu,remote:true,light:false};
         let (s,pic)=decoder_headers(&tools,p,"active").await?;
         ensure!(s[1]==77, "expected H.264 Main profile for {height}p{fps}");
-        for variant in ["standby","light"] {
+        for variant in ["standby","pause","light"] {
             let (sps,pps)=decoder_headers(&tools,profile::Profile{light:variant=="light",..p},variant).await?;
             println!("CONTRACT {height}p{fps} {variant} same_sps={} same_pps={}",s==sps,pic==pps);
             ensure!(s==sps && pic==pps,"{variant} changed decoder parameters for {height}p{fps}");
@@ -406,7 +407,7 @@ async fn encoded_bitrate() -> Result<()> {
         ffmpeg::push(&mut args,&["-f","lavfi","-i","testsrc2=size=1280x720:rate=60:duration=5",
             "-f","lavfi","-i","sine=frequency=617:sample_rate=48000:duration=5",
             "-map","0:v","-map","1:a","-t","5"]);
-        ffmpeg::output(&mut args,profile,false,capabilities);
+        ffmpeg::output(&mut args,profile,ffmpeg::Video::Motion,capabilities);
         let mut command = tools.ffmpeg();
         command.args(args);
         let output = ffmpeg::collect(command,None,35).await?;

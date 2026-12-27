@@ -84,6 +84,18 @@ pub(super) struct Speed {
 
 impl Speed {
     pub fn mbps(self) -> f64 { (self.kbps as f64 / 10.0).round() / 100.0 }
+
+    fn sample(bytes:usize, initial:usize, ttfb:Duration, tail:Duration) -> Self {
+        // The transfer clock starts when the first body bytes are already
+        // here. Counting that burst a second time can double a 64 KiB probe.
+        // An entirely buffered answer has no measurable streaming interval.
+        let buffered=initial>=bytes || tail<Duration::from_millis(20);
+        let (count,elapsed)=if buffered{(bytes,ttfb+tail)}else{(bytes-initial,tail)};
+        Self {
+            kbps:(count as f64 * 8. / elapsed.as_secs_f64().max(0.001) / 1000.).round() as u32,
+            ttfb:ttfb.as_millis().max(1) as u32, buffered,
+        }
+    }
 }
 
 async fn block(options: &Options, base: &str, small: bool) -> Result<Speed> {
@@ -95,23 +107,21 @@ async fn block(options: &Options, base: &str, small: bool) -> Result<Speed> {
         && response.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok())
             .is_some_and(|s| s.starts_with("application/octet-stream")), "Сервис не отдал тестовый блок");
     let mut first = None;
+    let mut initial = 0;
     let mut bytes = 0usize;
     while let Some(chunk) = response.chunk().await? {
         if chunk.is_empty() { continue; }
-        first.get_or_insert_with(Instant::now);
+        let now=Instant::now();
+        let arrived=*first.get_or_insert(now);
+        // HTTP may split one socket read into multiple ready chunks.
+        if now.duration_since(arrived)<Duration::from_millis(1){initial+=chunk.len();}
         let end = bytes.saturating_add(chunk.len());
         ensure!(ticket.data.get(bytes..end) == Some(chunk.as_ref()), "Повреждён тестовый блок");
         bytes = end;
     }
     ensure!(bytes == ticket.data.len(), "Неполный тестовый блок");
     let first = first.ok_or_else(|| anyhow!("Пустой тестовый блок"))?;
-    let buffered = first.elapsed().as_millis() < 20;
-    let elapsed = if buffered { start.elapsed() } else { first.elapsed() }.as_secs_f64().max(0.001);
-    Ok(Speed {
-        kbps: (bytes as f64 * 8.0 / elapsed / 1000.0).round() as u32,
-        ttfb: first.duration_since(start).as_millis().max(1) as u32,
-        buffered,
-    })
+    Ok(Speed::sample(bytes,initial,first.duration_since(start),first.elapsed()))
 }
 
 pub(super) async fn measure(options: &Options, base: &str) -> Result<Speed> {
@@ -210,6 +220,19 @@ pub(super) async fn measure_server(opts: &Options, target: &Value, bind: Route) 
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn both_sample_sizes_exclude_bytes_already_received_at_first_payload() {
+        for bytes in [SMALL,BLOCK] {
+            let first=32*1024;
+            let speed=Speed::sample(bytes,first,Duration::from_millis(248),
+                Duration::from_secs_f64((bytes-first) as f64*8./2_048_000.));
+            assert_eq!(speed,Speed{kbps:2048,ttfb:248,buffered:false});
+        }
+        let cached=Speed::sample(SMALL,SMALL,Duration::from_millis(256),Duration::ZERO);
+        assert_eq!(cached,Speed{kbps:2048,ttfb:256,buffered:true});
+        assert!(Speed::sample(SMALL,32*1024,Duration::from_millis(128),Duration::from_millis(4)).buffered);
+    }
 
     #[tokio::test]
     async fn one_use_blocks_expire_on_cancellation_and_are_verifiable() {

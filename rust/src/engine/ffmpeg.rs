@@ -123,7 +123,7 @@ pub(super) async fn probe_encoder(tools: &Tools, encoder: Encoder) -> Result<()>
     let mut args = base();
     push(&mut args,&["-f","lavfi","-i","color=size=854x480:rate=30:duration=0.6",
         "-f","lavfi","-i",SILENCE,"-map","0:v:0","-map","1:a:0","-t","0.6"]);
-    output(&mut args,profile,false,Features::default());
+    output(&mut args,profile,Video::Motion,Features::default());
     let mut cmd = tools.ffmpeg();
     cmd.args(args);
     let result = collect(cmd,None,8).await?;
@@ -157,7 +157,12 @@ pub(super) fn base() -> Vec<String> {
         .map(String::from).into()
 }
 
-fn encode(args: &mut Vec<String>, p: Profile, still: bool) {
+#[derive(Clone,Copy,PartialEq,Eq)]
+pub(super) enum Video { Motion, Pause, Standby }
+
+fn encode(args: &mut Vec<String>, p: Profile, kind:Video) {
+    let still=kind!=Video::Motion;
+    let poster=kind==Video::Standby;
     // The cached still lasts 1.6 seconds: 75 complete AAC frames and either
     // 48 or 96 video frames. Four 0.4 second GOPs divide it exactly.
     let gop = if still { p.fps * 2 / 5 } else { p.fps / 2 }.to_string();
@@ -184,28 +189,32 @@ fn encode(args: &mut Vec<String>, p: Profile, still: bool) {
         Encoder::Qsv => push(args, &["-preset", "veryfast", "-async_depth", "1"]),
         Encoder::Cpu => {
             let threads = std::thread::available_parallelism().map_or(2, |v| v.get() / 2).clamp(2, 8);
-            push(args, &["-preset", if p.light || still { "ultrafast" } else { "veryfast" },
+            push(args, &["-preset", if !poster && (p.light || still) { "ultrafast" } else { "veryfast" },
                 "-tune", "zerolatency", "-threads", &if still { 2 } else { threads }.to_string(),
                 "-sc_threshold", "0"]);
             // -profile:v main only limits the features x264 may use. Ultrafast
             // otherwise emits Constrained Baseline, changing SPS and PPS on
             // the same viewer URL at every standby or load-shedding transition.
-            if still {
+            if kind==Video::Pause {
                 push(args, &["-x264-params", "subme=0:me=dia:analyse=none:cabac=1:weightp=1"]);
-            } else if p.light {
+            } else if p.light || poster {
                 push(args, &["-x264-params", "cabac=1:weightp=1"]);
             }
         }
     }
+    // The title image is encoded once and replayed every 400 ms. x264
+    // CRF 26 keeps the live ABR picture-init QP in the PPS while limiting
+    // the repeated cost of the same IDR. Paused content stays independent.
+    if poster {push(args,&["-crf","26"]);} else {push(args,&["-b:v",&rate]);}
     push(args, &["-profile:v", "main", "-level:v", if p.height > 720 && p.fps > 30 { "4.2" } else { "4.1" },
-        "-b:v", &rate, "-maxrate", &max, "-bufsize", &buffer, "-g", &gop, "-keyint_min", &gop, "-bf", "0",
+        "-maxrate", &max, "-bufsize", &buffer, "-g", &gop, "-keyint_min", &gop, "-bf", "0",
         "-pix_fmt", if encoder == Encoder::Qsv { "nv12" } else { "yuv420p" }]);
 }
 
-pub(super) fn output(args: &mut Vec<String>, p: Profile, still: bool, features: Features) {
+pub(super) fn output(args: &mut Vec<String>, p: Profile, kind: Video, features: Features) {
     push(args, &["-sn", "-dn", "-map_chapters", "-1", "-map_metadata", "-1",
         "-r", &p.fps.to_string(), "-fps_mode", "cfr"]);
-    encode(args, p, still);
+    encode(args, p, kind);
     push(args, &["-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2"]);
     if features.priming { push(args, &["-bsf:a", "noise=drop='eq(n,0)'"]); }
     push(args, &["-max_muxing_queue_size", "4096", "-max_interleave_delta", "150000",
@@ -223,7 +232,7 @@ pub(super) fn map_preview(args: &mut Vec<String>, filter: &str, bitmap: Option<u
     }
 }
 
-pub(super) fn still(mut args: Vec<String>, p: Profile, features: Features, filter: &str, bitmap: Option<u64>) -> Vec<String> {
+pub(super) fn still(mut args: Vec<String>, p: Profile, features: Features, filter: &str, bitmap: Option<u64>, kind:Video) -> Vec<String> {
     let fps = p.fps.to_string();
     // Encode exactly one complete, self-contained GOP. Decoder, scaler and
     // encoder share a graph, including when freezing a picture from MPEG-TS.
@@ -231,7 +240,7 @@ pub(super) fn still(mut args: Vec<String>, p: Profile, features: Features, filte
     push(&mut args, &["-f", "lavfi", "-i", SILENCE]);
     map_preview(&mut args,&vf,bitmap);
     push(&mut args, &["-map", "1:a:0", "-t", "0.400"]);
-    output(&mut args, p, true, features);
+    output(&mut args, p, kind, features);
     args
 }
 
@@ -459,7 +468,7 @@ pub(super) fn queue(
     if position==0. && media["fixturePictureLoss"]==true {
         push(&mut args,&["-bsf:v","noise=drop='gte(n,60)'"]);
     }
-    output(&mut args, p, false, features);
+    output(&mut args, p, Video::Motion, features);
     Ok(args)
 }
 
