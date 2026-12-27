@@ -344,8 +344,28 @@ impl Session {
     }
 
     fn elapsed(&self) -> f64 {
+        self.elapsed_at(self.playhead(Instant::now()))
+    }
+
+    fn playhead(&self, now:Instant) -> Instant {
+        // A running encoder can be well behind the session clock. Never
+        // bookmark pictures that have not yet left the publisher. Keep
+        // sub-frame motion while the next frame is still on schedule.
+        if let (Some(epoch),Some(last),Some(active),Some(source))=
+            (self.origin,self.mux.video,&self.playing,&self.wanted)
+            && active.published && self.still.is_none() && source.duration().is_some()
+            && active.source.id()==source.id()
+            && let Some(end)=epoch.checked_add(Duration::from_secs_f64(
+                last.saturating_add(active.profile.frame_ticks()).max(0) as f64/TICKS as f64))
+        {
+            return now.min(end);
+        }
+        now
+    }
+
+    fn elapsed_at(&self,at:Instant) -> f64 {
         let Some(source) = &self.wanted else { return 0.; };
-        let duration = self.started.map_or(0., |start| start.elapsed().as_secs_f64());
+        let duration = self.started.map_or(0., |start| at.saturating_duration_since(start).as_secs_f64());
         let tempo = self.playing.as_ref().map_or_else(|| speed(&self.settings), |active|active.tempo);
         (source.position() + duration * tempo).min(source.duration().unwrap_or(f64::MAX))
     }
@@ -397,7 +417,7 @@ impl Session {
         // Cover a stalled origin instead of starving the viewers for the
         // entire reconnect timeout. Fill the uncommitted timestamps and keep
         // listening for a fresh IDR from the original encoder.
-        let position = (self.elapsed() - silent * speed(&self.settings)).max(0.);
+        let position = self.elapsed_at(self.playhead(last));
         if let Some(source) = &mut self.wanted { source.seek(position); }
         self.started = None;
         self.frame = None;
@@ -1127,8 +1147,8 @@ impl Session {
                 }
             }
             Signal::Hot(revision, ok) if revision == self.revision => {
-                let mut elapsed = self.elapsed();
-                let mut anchor=Instant::now();
+                let mut anchor=self.playhead(Instant::now());
+                let mut elapsed=self.elapsed_at(anchor);
                 let tempo=speed(&self.settings);
                 if ok && let Some(active)=self.playing.as_mut() && active.tempo!=tempo {
                     if tempo==1. && let (Some(epoch),Some(last))=(self.origin,self.mux.video)
