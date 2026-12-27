@@ -64,8 +64,8 @@ jobs:
             contains(github.event.head_commit.message, '(resume)') &&
             contains(github.event.head_commit.message, '(soak)') &&
               (contains(github.event.head_commit.message, '(short)') &&
-                '["rtsp","relay","idle-12","watch"]' ||
-                '["rtsp","relay","idle-600-480","idle-1200-480","idle-1860-720","idle-3600-720","idle-1860-1080","idle-3600-1080","watch"]') ||
+                '["rtsp","relay","idle-12","watch","aac"]' ||
+                '["rtsp","relay","idle-600-480","idle-1200-480","idle-1860-720","idle-3600-720","idle-1860-1080","idle-3600-1080","watch","aac"]') ||
             contains(github.event.head_commit.message, '(resume)') &&
               (contains(github.event.head_commit.message, '(short)') &&
                 (contains(github.event.head_commit.message, '(aac)') && '["idle-12","aac"]' || '["idle-12"]') ||

@@ -53,9 +53,16 @@ async fn packet_boundaries()->Result<()> {
     let config=settings(4717);
     let profile=profile::Profile::from_settings(&config,profile::Encoder::Cpu,profile::Limits::default());
     let mut worst=0;
-    for (name,overlap,tempo) in [("control",false,false),("live_controls",true,true),("plain",true,false)] {
+    let mut phases=[false;32];
+    // At 60 fps a picture is 800 samples long. The 32 offsets cover
+    // every possible position on the 1024-sample AAC grid (gcd = 32).
+    let scenarios=[("control",false,false,0),("live_controls",true,true,0),("plain",true,false,0)]
+        .into_iter().chain((240..272).map(|start|("phase",true,true,start)));
+    for (name,overlap,tempo,start) in scenarios {
+        let profile=if start>0 {profile::Profile{fps:60,..profile}}else{profile};
         let options=ffmpeg::Features{adelay:overlap,..detected};
-        let plan=ffmpeg::queue_plan(&config,&media,profile,0.,options,None)?;
+        let position=f64::from(start)/60.;
+        let plan=ffmpeg::queue_plan(&config,&media,profile,position,options,None)?;
         ensure!(plan.audio_overlap==overlap);
         let mut args=plan.args;
         for arg in &mut args {
@@ -71,10 +78,17 @@ async fn packet_boundaries()->Result<()> {
         frames.extend(parser.end()?);
         let first=frames.iter().position(|f|f.key).context("first picture")?;
         let pts=frames[first].pts;
+        if start>0 {
+            let pictures=frames[first..].iter().filter(|f|f.video).count();
+            ensure!(pictures==360-start as usize,"seek at {start} left {pictures} frames");
+            phases[(pictures*800%1024)/32]=true;
+        }
         let sound=producer::EncoderPipe::collect_audio(frames,overlap);
         let count=sound.len();
-        ensure!(count>270,"missing audio, only {count} units");
-        println!("AUDIO_PACKETS {name} total={count} first_pts={} last_pts={} lookahead={}",
+        let want=(360-start as usize)*800;
+        ensure!(count>24 && (count*1024).abs_diff(want)<=1024,
+            "expected {want} samples after seek at {start}, received {} AAC units",count);
+        println!("AUDIO_PACKETS {name} start={start} total={count} first_pts={} last_pts={} lookahead={}",
             sound[0].0-pts,sound[count-1].0-pts,sound[0].0-sound[0].1.pts);
         ensure!(sound.iter().enumerate().all(|(i,(due,_))|*due==pts+i as i64*transport::AUDIO_TICKS));
         let sound=sound.iter().map(|(_,frame)|transport::elementary(frame.as_ref()).context("audio PES"))
@@ -87,10 +101,13 @@ async fn packet_boundaries()->Result<()> {
             for frame in &sound[..12] {data.extend_from_slice(frame.as_ref());}
             let samples=pcm(&tools,&data).await?;
             ensure!(samples.len()==boundary+12*1024,"unexpected AAC frame size");
-            let silence=describe(&format!("{name} last={last}"),&samples[boundary-960..boundary+960]);
+            let silence=describe(&format!("{name} start={start} last={last}"),&samples[boundary-960..boundary+960]);
             if overlap {worst=worst.max(silence);}
+            if start>0 {break;}
         }
     }
+    ensure!(phases.into_iter().all(|v|v),"not all AAC offsets were exercised");
+    println!("AUDIO_PHASES count=32 quiet_max_samples={worst}");
     ensure!(worst<96,"silent AAC window at join: {worst} samples");
     Ok(())
 }
