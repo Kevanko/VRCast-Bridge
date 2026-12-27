@@ -1127,6 +1127,9 @@ async fn synthetic_media_pipeline() {
     let media = app.resolve(id).await.unwrap();
     assert_eq!(media["combinedUrl"], json!(movie));
     assert_eq!(media["audioTrack"], 1);
+    assert_eq!(media["videoCodec"], "mpeg4");
+    assert_eq!((media["width"].as_u64(), media["height"].as_u64()), (Some(160), Some(90)));
+    assert_eq!(media["fps"].as_f64(), Some(10.));
     assert_eq!(media["subtitle"], json!({"kind":"embedded","index":0}));
     assert_eq!(media["subStyle"], "large");
     let img = media::thumbnail(&app.0.layout, item, &movie).await.unwrap();
@@ -1150,6 +1153,7 @@ async fn synthetic_media_pipeline() {
     let (active, media) = app.resolve_next(id).await.unwrap().unwrap();
     assert_eq!(queue[1]["id"], active);
     assert_eq!(media["combinedUrl"], json!(disconnected));
+    assert_eq!(media["fps"].as_f64(), Some(10.));
     assert_eq!(app.queue()[1]["unavailable"], false);
     assert_eq!(app.queue()[1]["missing"], false);
 }

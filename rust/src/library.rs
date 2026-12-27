@@ -869,13 +869,18 @@ impl Library {
             if external && !media::valid_subtitle(&item["subtitle"]).await {
                 item.as_object_mut().unwrap().remove("subtitle");
             }
-            if item["missing"] == true || item["unavailable"] == true || item["probed"] != true {
+            let inspected = if item["missing"] == true || item["unavailable"] == true || item["probed"] != true {
                 let (info, _) = media::inspect_cached(&self.0.layout, &self.0.cache, path, stamp, false).await?;
                 media::update_info(&mut item, &info);
                 ensure!(item["unavailable"] != true, "В файле нет звука и видео.");
                 self.commit_repairs(snap.active().to_owned(), vec![item.clone()]).await?;
-            }
-            return Ok(media::combined(&item, &source, false));
+                Some(info)
+            } else {
+                stamp.and_then(|s| self.0.cache.lock().unwrap().inspection(path, s).map(|(info, _)| info))
+            };
+            let mut media = media::combined(&item, &source, false);
+            if let Some(info) = inspected { media::video_info(&mut media, &info); }
+            return Ok(media);
         }
         if external && !media::valid_subtitle(&item["subtitle"]).await {
             item.as_object_mut().unwrap().remove("subtitle");
@@ -906,6 +911,7 @@ impl Library {
                 self.save_metadata(snap.active(), &item, &info);
                 media::update_info(&mut item, &info);
                 let mut media = media::combined(&item, file, true);
+                media::video_info(&mut media, &info);
                 media["startAt"] = json!(start);
                 return Ok(media);
             }

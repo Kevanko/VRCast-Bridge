@@ -15,12 +15,12 @@ if not (__debug__ and os.environ.get("GITHUB_ACTIONS")=="true"
 FF=["ffmpeg","-v","error","-nostdin","-filter_threads","1"]
 
 
-def fixture(size,fps):
+def fixture(size,fps,bframes=0):
     # Generate a closed local transport with exactly one PES per picture.
     frames=fps*4
     raw=sp.run([*FF,"-f","lavfi","-i",f"testsrc2=size={size}:rate={fps}",
         "-frames:v",str(frames),"-c:v","libx264","-preset","veryfast","-threads:v","2",
-        "-g",str(fps),"-bf","0","-pix_fmt","yuv420p","-mpegts_start_pid","256",
+        "-g",str(fps),"-bf",str(bframes),"-pix_fmt","yuv420p","-mpegts_start_pid","256",
         "-f","mpegts","pipe:1"],stdout=sp.PIPE,timeout=60,check=True).stdout
     assert len(raw)%188==0 and len(raw)<32<<20
     starts=[]
@@ -33,11 +33,12 @@ def fixture(size,fps):
     return [raw[a:b] for a,b in zip(starts,starts[1:]+[len(raw)])]
 
 
-def test(pictures,fps,threads):
+def test(pictures,fps,threads,filters=None):
     # Feed complete access units at their original cadence. Auto threading
     # sees identical bytes, timing and demux/probe limits to fixed counts.
     args=[*FF,"-fflags","+genpts","-probesize","2000000","-analyzeduration","1200000",
           "-threads:v",str(threads),"-f","mpegts","-i","pipe:0","-map","0:v:0","-an",
+          *(["-vf",filters] if filters else []),
           "-fps_mode","passthrough","-c:v","rawvideo","-threads:v","1","-pix_fmt","yuv420p",
           "-flush_packets","1","-f","framecrc","pipe:1"]
     sent=[]
@@ -58,7 +59,7 @@ def test(pictures,fps,threads):
         try:
             for n,picture in enumerate(pictures):
                 delay=start+n/fps-time.perf_counter()
-                if delay>0:
+                if filters is None and delay>0:
                     time.sleep(delay)
                 sent.append(time.perf_counter())
                 child.stdin.write(picture)
@@ -75,6 +76,13 @@ def test(pictures,fps,threads):
         finally:
             if child.poll() is None:
                 child.kill()
+    if filters:
+        # A finite source with B frames, fed as quickly as the decoder
+        # accepts it. Include the frame reorder queue and its final drain.
+        assert len(decoded)==len(sent)//2,(threads,len(decoded),len(sent))
+        return [line for _,line in decoded],[
+            len(sent)/(decoded[-1][0]-start),1000*(decoded[0][0]-start),
+            max(rss)/1048576,1000*cpu[-1][1]/(cpu[-1][0]+1),max(counts)]
     assert len(decoded)==len(sent),(threads,len(decoded),len(sent))
     # Exclude initial stream probing and the queue flush at EOF.
     points=range(fps*2,len(sent)-min(20,fps-1))
@@ -101,3 +109,24 @@ for size,fps in [("480x270",30),("1920x1080",60)]:
         median=[round(statistics.median(pair),2) for pair in zip(*values)]
         print("DECODE_PACING",size,"fps",fps,"threads",threads,"frames",len(reference),
               "identical True median_ms peak_ms first_ms rss_mib cpu_ms_frame workers send_late_ms",*median,flush=True)
+
+
+# Isolate the effect of resizing discarded frames from the decoder setting.
+# Reuse the same bitstream and compare every PTS, duration and frame checksum.
+scale=("scale=1280:720:force_original_aspect_ratio=decrease:force_divisible_by=2:"
+       "flags=fast_bilinear,pad=1280:720:(ow-iw)/2:(oh-ih)/2,setsar=1")
+rate="settb=expr=1/3600000,fps=fps=30:round=near"
+pictures=fixture("1920x1080",60,bframes=3)
+reference=None
+samples={(t,early):[] for t in (0,2) for early in (False,True)}
+for threads,early in [*samples,*reversed(samples)]:
+    filters=','.join((rate,scale) if early else (scale,rate))
+    rows,result=test(pictures,60,threads,filters)
+    if reference is None:
+        reference=rows
+    assert rows==reference,(threads,early,"finite frame content or timestamps changed")
+    samples[threads,early].append(result)
+for (threads,early),values in samples.items():
+    median=[round(statistics.median(pair),2) for pair in zip(*values)]
+    print("DECODE_FILE 1080p60-to-720p30 threads",threads,"early",early,"frames",len(reference),
+          "identical True input_fps first_ms rss_mib cpu_ms_frame workers",*median,flush=True)

@@ -474,7 +474,21 @@ jobs:
           EOF
           pulseaudio -nF "$tmp/pulse.pa" --daemonize=no --use-pid-file=no --exit-idle-time=-1 --log-target="file:$tmp/server.log" &
           daemon=$!
-          trap 'kill "$daemon" 2>/dev/null || true; wait "$daemon" 2>/dev/null || true' EXIT
+          finish_pulse() {
+            local result=$?
+            if (( result != 0 )); then
+              if kill -0 "$daemon" 2>/dev/null; then
+                echo "Isolated PulseAudio process still running"
+              else
+                echo "Isolated PulseAudio process stopped"
+              fi
+              # Only the two null sinks above are connected to this daemon.
+              grep -Ei 'connection|assertion|failed to load|too many|limit|terminating|killed|overload|underrun' "$tmp/server.log" | tail -n 16 || true
+            fi
+            kill "$daemon" 2>/dev/null || true
+            wait "$daemon" 2>/dev/null || true
+          }
+          trap finish_pulse EXIT
           for n in {1..100}; do
             test -S "$tmp/native" && pactl info >/dev/null 2>&1 && break
             sleep .05

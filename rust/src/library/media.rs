@@ -88,6 +88,7 @@ pub(super) fn parse_info(data: &Value) -> Value {
         "hasVideo": video.is_some(), "hasAudio": !audio.is_empty(), "hasPicture": picture,
         "videoCodec": video.and_then(|s| s["codec_name"].as_str()).unwrap_or_default(),
         "audioCodec": audio.first().and_then(|s| s["codec"].as_str()).unwrap_or_default(),
+        "width": video.and_then(|s| s["width"].as_u64()).unwrap_or(0),
         "height": video.and_then(|s| s["height"].as_u64()).unwrap_or(0),
         "fps": video.and_then(frame_rate),
         "fileTitle": data["format"]["tags"]["title"].as_str().unwrap_or_default(),
@@ -107,7 +108,7 @@ pub(super) async fn probe(layout: &Layout, source: &str, remote: bool) -> Result
     }
     cmd.args([
         "-show_entries",
-        "format=duration,format_name:format_tags=title:stream=index,codec_type,codec_name,height,avg_frame_rate,r_frame_rate:stream_tags=language,title:stream_disposition=attached_pic,default",
+        "format=duration,format_name:format_tags=title:stream=index,codec_type,codec_name,width,height,avg_frame_rate,r_frame_rate:stream_tags=language,title:stream_disposition=attached_pic,default",
         "-of", "json", "-i", source,
     ]);
     let bytes = output(&mut cmd, if remote { 40 } else { 20 }, 2 * 1024 * 1024, "FFprobe не смог прочитать файл.").await?;
@@ -395,6 +396,16 @@ pub(super) async fn thumbnail(layout: &Layout, item: &Value, source: &Path) -> R
     ensure!(tokio::fs::metadata(&file).await?.len() > 0, "Превью пустое.");
     file.persist(dir.join(format!("{id}.jpg"))).map_err(|e| e.error)?;
     Ok(format!("/thumbs/{id}.jpg?v={}", chrono::Utc::now().timestamp_millis()))
+}
+
+// A probe describes the file at one particular stamp. Pass its format to
+// the encoder plan without storing new fields in the user's queue.
+pub(super) fn video_info(media: &mut Value, info: &Value) {
+    if info["hasVideo"] == true {
+        for key in ["width", "height", "fps", "videoCodec"] {
+            if !info[key].is_null() { media[key] = info[key].clone(); }
+        }
+    }
 }
 
 pub(super) fn combined(item: &Value, source: &str, cached: bool) -> Value {
