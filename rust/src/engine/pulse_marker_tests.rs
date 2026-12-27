@@ -308,6 +308,7 @@ async fn x11_pulse_decoded_sync() -> Result<()> {
 
 const RECOVERY_TONE_CODE: usize = 2;
 const RECOVERY_SECS: u64 = 17;
+const PROFILE_SECS: u64 = 34;
 const GRID_WIDTH: usize = 64;
 const GRID_HEIGHT: usize = 36;
 const FIDUCIALS: [(usize, usize, usize, usize); 2] = [(8, 6, 16, 10), (46, 24, 10, 6)];
@@ -374,18 +375,19 @@ async fn recovery_pattern(window: MarkerWindow, phase: tokio::sync::watch::Recei
 
 struct RecoverySegment {
     index: u64,
+    epoch: u64,
     first_picture: i64,
     downloaded: Instant,
 }
 
-async fn recovery_monitor(mut record: tokio::process::ChildStdout) -> Result<()> {
+async fn recovery_monitor(mut record: tokio::process::ChildStdout, seconds: u64) -> Result<()> {
     let mut raw = [0; BLOCK * 2];
     let mut blocks = 0;
     let mut first = None;
     let mut missing = 0;
     let mut longest = 0;
     let mut count = 0;
-    while count < RECOVERY_SECS * 100 {
+    while count < seconds * 100 {
         timeout(Duration::from_secs(2), record.read_exact(&mut raw)).await
             .context("Pulse recovery reference stopped producing PCM")??;
         blocks += 1;
@@ -404,14 +406,14 @@ async fn recovery_monitor(mut record: tokio::process::ChildStdout) -> Result<()>
     Ok(())
 }
 
-async fn recovery_hls(client: reqwest::Client, url: String) -> Result<(Vec<u8>, Vec<RecoverySegment>)> {
+async fn recovery_hls(client: reqwest::Client, url: String, profile_changes: bool) -> Result<(Vec<u8>, Vec<RecoverySegment>)> {
     let base = url.strip_suffix("/live.m3u8").context("Expected the broadcast HLS URL")?;
     let start = Instant::now();
     let mut ts = Vec::new();
     let mut seen: Vec<RecoverySegment> = Vec::new();
-    let mut previous_epoch = None;
     let mut playlist_gap = None;
-    while start.elapsed() < Duration::from_secs(RECOVERY_SECS) {
+    let seconds = if profile_changes { PROFILE_SECS } else { RECOVERY_SECS };
+    while start.elapsed() < Duration::from_secs(seconds) {
         let body = client.get(&url).send().await?.error_for_status()?.text().await?;
         ensure!(body.starts_with("#EXTM3U\n") && !body.contains("#EXT-X-ENDLIST"));
         let mut epoch = 0_u64;
@@ -433,10 +435,10 @@ async fn recovery_hls(client: reqwest::Client, url: String) -> Result<(Vec<u8>, 
                 if index != previous.index + 1 {
                     playlist_gap = Some((previous.index, index));
                 }
+                ensure!(if profile_changes { (previous.epoch..=previous.epoch + 1).contains(&epoch) }
+                    else { previous.epoch == epoch },
+                    "Unexpected decoder epoch at segment {index}: {} -> {epoch}", previous.epoch);
             }
-            ensure!(previous_epoch.is_none_or(|last| last == epoch),
-                "Unexpected decoder discontinuity in a same-profile restart at segment {index}");
-            previous_epoch = Some(epoch);
             let data = client.get(format!("{base}/{path}")).send().await?.error_for_status()?.bytes().await?;
             let downloaded = Instant::now();
             let mut parser = transport::Parser::default();
@@ -445,7 +447,7 @@ async fn recovery_hls(client: reqwest::Client, url: String) -> Result<(Vec<u8>, 
             ensure!(picture.key, "Viewer segment {index} does not start with a keyframe");
             ensure!(ts.len() + data.len() < 32 * 1024 * 1024, "Pulse recovery capture exceeded 32 MiB");
             ts.extend_from_slice(&data);
-            seen.push(RecoverySegment { index, first_picture: picture.pts, downloaded });
+            seen.push(RecoverySegment { index, epoch, first_picture: picture.pts, downloaded });
         }
         sleep(Duration::from_millis(120)).await;
     }
@@ -534,12 +536,51 @@ fn tone_gaps(pcm: &[u8], log: &str) -> Result<(i64, i64, Vec<PulseGap>)> {
     Ok((first.context("No audio frames")?, end.context("No audio frames")?, gaps))
 }
 
+fn verify_profile_segments(log: &str, pts: &[i64], segments: &[RecoverySegment]) -> Result<()> {
+    let metadata = log.lines().filter(|line| line.contains("Parsed_showinfo_") && line.contains(" pts:"))
+        .map(|line| Ok((field(line, " s:")?, field(line, " fmt:")?)))
+        .collect::<Result<Vec<_>>>()?;
+    let mut runs = Vec::new();
+    let mut last_epoch = None;
+    for (i, segment) in segments.iter().enumerate() {
+        let start = pts.partition_point(|&at| at < segment.first_picture);
+        let end = segments.get(i + 1).map_or(pts.len(), |next| {
+            pts.partition_point(|&at| at < next.first_picture)
+        });
+        let frames = &metadata[start..end];
+        let &(size, _) = frames.first().context("No decoded picture in a viewer segment")?;
+        ensure!(frames.iter().all(|&(other, format)| other == size && format == "yuv420p"),
+            "Mixed geometry or pixel format inside segment {}", segment.index);
+        let intervals = pts[start..end].windows(2).map(|p| p[1] - p[0]);
+        let at_30 = intervals.clone().filter(|&step| step == 3000).count();
+        let at_60 = intervals.filter(|&step| step == 1500).count();
+        if frames.len() < 8 { continue; }
+        let (fps, steady_steps) = if at_30 > at_60 { (30, at_30) } else { (60, at_60) };
+        println!("PULSE_PROFILE segment={} epoch={} size={size} fps={fps} steady_steps={steady_steps}/{}",
+            segment.index, segment.epoch, frames.len() - 1);
+        ensure!(steady_steps * 10 >= (frames.len() - 1) * 9,
+            "Regressed capture cadence in segment {}", segment.index);
+        if runs.last() != Some(&(size, fps)) {
+            ensure!(last_epoch.is_none_or(|epoch| segment.epoch > epoch),
+                "Missing decoder boundary at the profile change in segment {}", segment.index);
+            runs.push((size, fps));
+        }
+        last_epoch = Some(segment.epoch);
+    }
+    ensure!(runs == [("854x480", 30), ("1280x720", 30), ("1280x720", 60), ("854x480", 30)],
+        "HLS decoder did not observe the selected profile sequence: {runs:?}");
+    Ok(())
+}
+
 async fn verify_recovery(
     tools: &Tools, ts: &[u8], segments: &[RecoverySegment], requested: Instant, handoff: Instant,
+    profile_changes: bool,
 ) -> Result<()> {
     let rgb_path = tools.data.join("recovery.rgb");
     let mut cmd = tools.ffmpeg();
-    let video_filter = format!("scale={GRID_WIDTH}:{GRID_HEIGHT}:flags=area,format=rgb24,settb=1/90000,showinfo");
+    let scale = format!("scale={GRID_WIDTH}:{GRID_HEIGHT}:flags=area,format=rgb24");
+    let video_filter = if profile_changes { format!("settb=1/90000,showinfo=checksum=0,{scale}") }
+        else { format!("{scale},settb=1/90000,showinfo") };
     cmd.args(["-nostdin", "-hide_banner", "-nostats", "-loglevel", "info", "-xerror", "-copyts",
         "-threads", "2", "-filter_threads", "1", "-f", "mpegts", "-i", "pipe:0",
         "-map", "0:v:0", "-vf", &video_filter, "-fps_mode", "passthrough", "-c:v", "rawvideo", "-threads:v", "1",
@@ -611,9 +652,47 @@ async fn verify_recovery(
     ensure!(pts.windows(2).all(|p| p[1] > p[0]) && worst_step <= 100. && longest_hold <= 67_500,
         "Recovered stream stalled or regressed on the decoded picture timeline");
     ensure!(viewer_delay <= Duration::from_secs(6), "Recovery was late at the HLS viewer");
+    if profile_changes { verify_profile_segments(&log, &pts, segments)?; }
     ensure!(edge_skew.iter().all(|skew| skew.abs() <= 150.) && sample_ms(longest_audio_gap) <= 60.
         && sample_ms(total_audio_gap) <= 100., "The HLS viewer lost the continuous PulseAudio tone");
     Ok(())
+}
+
+fn pulse_live(s: &Value) -> bool {
+    s["activeKind"] == "screen" && s["playback"]["busy"] == false
+        && s["audio"]["phase"] == "capturing" && s["stream"]["ready"] == true
+}
+
+async fn change_profiles(engine: &Engine, mut config: Value, before: &Value,
+    phase: &tokio::sync::watch::Sender<usize>,
+) -> Result<(Instant, Instant)> {
+    phase.send(2).context("X11 profile fixture ended")?;
+    let steps = [("videoBitrate2500", "480p", 30, 2500), ("quality720p", "720p", 30, 2500),
+        ("fps60", "720p", 60, 2500), ("eco", "480p", 30, 1500)];
+    let mut last = (Instant::now(), Instant::now());
+    for (action, height, fps, bitrate) in steps {
+        let patch = crate::model::Quality::patch(action).context("Missing UI quality action")?;
+        config.as_object_mut().context("Invalid test settings")?
+            .extend(patch.as_object().context("Invalid UI settings patch")?.clone());
+        let revision = engine.status()["playback"]["revision"].as_u64().context("Missing capture revision")?;
+        let requested = Instant::now();
+        engine.configure(config.clone()).await?;
+        let after = wait_for(engine, action, 6, |s| {
+            let p = &s["performance"]["outputProfile"];
+            pulse_live(s) && s["playback"]["revision"] != revision && s["captureDirty"] == false
+                && p["quality"] == height && p["fps"] == fps && p["bitrateKbps"] == bitrate
+        }).await?;
+        let applied = Instant::now();
+        ensure!(["localPlaybackUrl", "playbackUrl", "activeKind", "currentId"].iter()
+            .all(|&key| after[key] == before[key]) && after["rtsp"]["url"] == before["rtsp"]["url"],
+            "Profile change replaced the source or viewer route");
+        println!("PULSE_PROFILE action={action} height={height} fps={fps} target_kbps={bitrate} applied_ms={}",
+            applied.duration_since(requested).as_millis());
+        last = (requested, applied);
+        if action != "eco" { sleep(Duration::from_secs(3)).await; }
+    }
+    phase.send(4).context("X11 profile fixture ended")?;
+    Ok(last)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -621,6 +700,8 @@ async fn verify_recovery(
 async fn x11_pulse_hls_video_recovery() -> Result<()> {
     isolated_runner()?;
     ensure!(std::env::var("VRCAST_NO_GPU").as_deref() == Ok("0"));
+    let profile_changes = std::env::var("VRCAST_PULSE_PROFILE").as_deref() == Ok("1");
+    let seconds = if profile_changes { PROFILE_SECS } else { RECOVERY_SECS };
     let sinks = private_sinks().await?;
     let (tone_child, _feed) = play_tone(SECONDARY, FREQUENCIES[RECOVERY_TONE_CODE])?;
     let tone_pid = tone_child.id().context("Pulse recovery tone exited")?.to_string();
@@ -643,20 +724,18 @@ async fn x11_pulse_hls_video_recovery() -> Result<()> {
     config["captureVolume"] = json!(1.);
     config["audioMode"] = json!("output");
     config["audioOutputId"] = json!(SECONDARY);
-    let engine = Engine::new(dir.path().to_path_buf(), dir.path().join("tools"), config)?;
+    let engine = Engine::new(dir.path().to_path_buf(), dir.path().join("tools"), config.clone())?;
     let router = engine.routes();
     let _server = AbortOnDropHandle::new(tokio::spawn(async move { axum::serve(listener, router).await }));
     let (phase, phase_rx) = tokio::sync::watch::channel(0);
     let painter = AbortOnDropHandle::new(tokio::spawn(recovery_pattern(window, phase_rx)));
     let result = async {
         engine.screen().await?;
-        let live = |s: &Value| s["activeKind"] == "screen" && s["playback"]["busy"] == false
-            && s["audio"]["phase"] == "capturing" && s["stream"]["ready"] == true;
-        wait_for(&engine, "live X11 picture and PulseAudio", 15, live).await?;
+        wait_for(&engine, "live X11 picture and PulseAudio", 15, pulse_live).await?;
         // Let the viewer join a screen segment instead of the initial standby image.
         sleep(Duration::from_secs(3)).await;
         let before = engine.status();
-        ensure!(live(&before));
+        ensure!(pulse_live(&before));
         let url = before["localPlaybackUrl"].as_str().context("Missing HLS viewer URL")?;
         ensure!(url == format!("http://127.0.0.1:{port}/stream/live.m3u8"));
         let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(3)).build()?;
@@ -665,12 +744,21 @@ async fn x11_pulse_hls_video_recovery() -> Result<()> {
             .stderr(Stdio::null()).spawn().context("Open Pulse recovery reference monitor")?;
         let record = monitor.stdout.take().context("parec stdout")?;
         let reference = AbortOnDropHandle::new(tokio::spawn(async move {
-            timeout(Duration::from_secs(RECOVERY_SECS + 4), recovery_monitor(record)).await
+            timeout(Duration::from_secs(seconds + 4), recovery_monitor(record, seconds)).await
                 .context("Timeout measuring the private Pulse recovery reference")?
         }));
-        let collector = AbortOnDropHandle::new(tokio::spawn(recovery_hls(client, url.to_owned())));
+        let collector = AbortOnDropHandle::new(tokio::spawn(recovery_hls(client, url.to_owned(), profile_changes)));
         sleep(Duration::from_secs(5)).await;
         let before = engine.status();
+        if profile_changes {
+            let first_request = Instant::now();
+            let changed = change_profiles(&engine, config, &before, &phase).await;
+            let (ts, segments) = collector.await??;
+            let (requested, applied) = changed?;
+            ensure!(segments[0].downloaded < first_request, "The HLS viewer joined after the first profile change");
+            let decoded = verify_recovery(&engine.state.tools, &ts, &segments, requested, applied, true).await;
+            return decoded.and(reference.await?);
+        }
         let revision = before["playback"]["revision"].as_u64().context("Missing screen capture revision")?;
         let quality = &before["performance"]["quality"];
         let restarts = quality["manualRestarts"].as_u64().context("Missing restart count")?;
@@ -679,7 +767,7 @@ async fn x11_pulse_hls_video_recovery() -> Result<()> {
         engine.recover_video(revision).await?;
         // The live producer has no finite-source handoff counter. A changed
         // revision that has stopped buffering means its first IDR arrived.
-        let after = wait_for(&engine, "replacement screen encoder", 5, |s| live(s)
+        let after = wait_for(&engine, "replacement screen encoder", 5, |s| pulse_live(s)
             && s["playback"]["revision"] != revision
             && s["performance"]["quality"]["manualRestarts"] == restarts + 1).await?;
         let handoff = Instant::now();
@@ -691,7 +779,7 @@ async fn x11_pulse_hls_video_recovery() -> Result<()> {
             && after["performance"]["outputProfile"] == before["performance"]["outputProfile"],
             "Manual video recovery changed the source, route, or output profile");
         let (ts, segments) = collector.await??;
-        let decoded = verify_recovery(&engine.state.tools, &ts, &segments, requested, handoff).await;
+        let decoded = verify_recovery(&engine.state.tools, &ts, &segments, requested, handoff, false).await;
         decoded.and(reference.await?)
     }.await;
     let shutdown = engine.shutdown().await;

@@ -456,6 +456,7 @@ jobs:
         timeout-minutes: 5
         env:
           VRCAST_TRACE_PULSE: ${{ contains(github.event.head_commit.message, '(audio)') && '1' || '0' }}
+          CHECK_PULSE_EDITS: ${{ contains(github.event.head_commit.message, '(pulse-switch)') && '1' || '0' }}
           VRCAST_PULSE_MARKER_SECONDS: ${{ contains(github.event.head_commit.message, '(extended)') && '90' || '27' }}
         shell: bash
         run: |
@@ -480,6 +481,9 @@ jobs:
           done
           test "$(pactl get-default-sink)" = vrcast_ci_default
           VRCAST_PULSE_FIXTURE=1 VRCAST_NO_GPU=0 xvfb-run -a -s '-screen 0 1280x720x24' cargo test --locked --lib engine::tests::desktop::pulse::x11_pulse_audio_pipeline -- --ignored --exact --nocapture
+          if [[ "$CHECK_PULSE_EDITS" == 1 ]]; then
+            VRCAST_PULSE_PROFILE=1 VRCAST_PULSE_FIXTURE=1 VRCAST_NO_GPU=0 xvfb-run -a -s '-screen 0 1280x720x24' cargo test --locked --lib engine::tests::desktop::pulse::markers::x11_pulse_hls_video_recovery -- --ignored --exact --nocapture
+          fi
           if [[ "$VRCAST_TRACE_PULSE" == 1 ]]; then
             VRCAST_PULSE_FIXTURE=1 VRCAST_NO_GPU=0 xvfb-run -a -s '-screen 0 1280x720x24' cargo test --locked --lib engine::tests::desktop::pulse::markers::x11_pulse_hls_video_recovery -- --ignored --exact --nocapture
             VRCAST_PULSE_FIXTURE=1 VRCAST_NO_GPU=0 xvfb-run -a -s '-screen 0 1280x720x24' cargo test --locked --lib engine::tests::desktop::pulse::markers::x11_pulse_decoded_sync -- --ignored --exact --nocapture
