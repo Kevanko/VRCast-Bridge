@@ -131,8 +131,10 @@ class Session:
             self.endpoint = free_port()
             while self.endpoint == self.port:
                 self.endpoint = free_port()
-            settings["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = (
-                f"--remote-debugging-address=127.0.0.1 --remote-debugging-port={self.endpoint} --disable-background-networking")
+            # Playwright's WebView2 test fixture isolates both the port
+            # and the renderer profile. These settings are child-only.
+            settings["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = f"--remote-debugging-port={self.endpoint}"
+            settings["WEBVIEW2_USER_DATA_FOLDER"] = str(path / "WebView2-probe")
         self.installed = self.program / (MAIN + ".exe")
         self.processes = {}
         self.observed = []
@@ -457,17 +459,33 @@ def installed_renderer(app, shape, hwnd, endpoint):
     # An additional installation in a separate disposable profile, never
     # the unaided startup case or any existing browser on the machine.
     # Require the loopback listener to belong to this launcher's WebView.
+    last_observation = None
     def owned_listener():
+        nonlocal last_observation
         app.track()
+        stats = {"children":0,"test_port_flag":0,"test_profile":0,"unreadable":0,"listeners":0}
+        verified = False
         for child in list(app.processes.values()):
-            with suppress(psutil.Error):
+            try:
                 if child.name().lower() != "msedgewebview2.exe":
                     continue
+                stats["children"] += 1
+                args = child.cmdline()
+                stats["test_port_flag"] += int(f"--remote-debugging-port={endpoint}" in args)
+                stats["test_profile"] += int(any("WebView2-probe" in a for a in args))
                 for conn in child.net_connections(kind="tcp"):
-                    if conn.status == psutil.CONN_LISTEN and conn.laddr.port == endpoint:
+                    if conn.status != psutil.CONN_LISTEN:
+                        continue
+                    stats["listeners"] += 1
+                    if conn.laddr.port == endpoint:
                         assert conn.laddr.ip == "127.0.0.1"
-                        return True
-        return False
+                        verified = True
+            except psutil.Error:
+                stats["unreadable"] += 1
+        if stats != last_observation:
+            record("stable-owned-renderer",stats)
+            last_observation = stats
+        return verified
 
     wait("isolated installed WebView did not expose a loopback test endpoint", owned_listener)
     origin = f"http://127.0.0.1:{app.port}"

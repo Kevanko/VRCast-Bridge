@@ -497,7 +497,8 @@ struct Viewer {
     child: Child,
     pipe: ChildStdout,
     timestamps: mpsc::Receiver<f64>,
-    _logs: AbortOnDropHandle<()>,
+    _video_stats: AbortOnDropHandle<()>,
+    _audio_stats: AbortOnDropHandle<()>,
     pixels: [u8; WIDTH * HEIGHT * 3],
     decoded: usize,
     frame_errors: usize,
@@ -506,16 +507,24 @@ struct Viewer {
 }
 
 impl Viewer {
-    fn open(tools: &Tools, url: &str) -> Result<Self> {
+    async fn open(tools: &Tools, url: &str) -> Result<Self> {
         let mut cmd = tools.ffmpeg();
         let sound = tools.data.join("decoded-synthetic-tone.pcm");
+        // Never synchronize rawvideo reads on a mixed diagnostic log. A
+        // single missing line can leave both ends waiting on a full pipe.
+        // FFmpeg emits a dedicated, ordered record per decoded output frame.
+        let video = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let audio = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let video_url = format!("tcp://{}?tcp_nodelay=1",video.local_addr()?);
+        let audio_url = format!("tcp://{}?tcp_nodelay=1",audio.local_addr()?);
+        cmd.stderr(std::process::Stdio::inherit());
         cmd.env_remove("http_proxy");
         cmd.args([
             "-nostdin",
             "-hide_banner",
             "-nostats",
             "-loglevel",
-            "info",
+            "error",
             "-xerror",
             "-threads",
             "2",
@@ -533,7 +542,9 @@ impl Viewer {
             "0:v:0",
             "-an",
             "-vf",
-            "scale=160:40:flags=area,format=rgb24,showinfo=checksum=0",
+            "scale=160:40:flags=area,format=rgb24",
+            "-enc_time_base:v", "filter",
+            "-stats_enc_pre:v", &video_url, "-stats_enc_pre_fmt:v", "{n} {t}",
             "-threads:v",
             "1",
             "-fps_mode",
@@ -542,46 +553,50 @@ impl Viewer {
             "rawvideo",
             "pipe:1",
             "-map", "0:a:0", "-vn",
-            "-af", "aformat=sample_fmts=s16:sample_rates=48000:channel_layouts=mono,asettb=1/48000,ashowinfo",
+            "-af", "aformat=sample_fmts=s16:sample_rates=48000:channel_layouts=mono,asettb=1/48000",
+            "-stats_enc_pre:a", &audio_url, "-stats_enc_pre_fmt:a", "{n} {pts} {tb} {samp}",
             "-c:a", "pcm_s16le", "-flush_packets", "1", "-f", "s16le",
         ]).arg(&sound);
         let mut child = cmd.spawn()?;
         let pipe = child.stdout.take().context("missing decoded video pipe")?;
-        let stderr = child
-            .stderr
-            .take()
-            .context("missing decoder timestamp pipe")?;
         let (send, timestamps) = mpsc::channel(64);
         let audio_pts = Arc::new(std::sync::Mutex::new(Vec::new()));
         let times = audio_pts.clone();
-        let logs = tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
+        let video_stats = tokio::spawn(async move {
+            let Ok((socket,_)) = video.accept().await else { return };
+            let mut lines = BufReader::new(socket).lines();
+            let mut next = 0;
             while let Ok(Some(line)) = lines.next_line().await {
-                if line.contains("Parsed_showinfo") {
-                    if let Some(pts) = line
-                        .split_whitespace()
-                        .find_map(|field| field.strip_prefix("pts_time:")?.parse::<f64>().ok())
-                    {
-                        if send.send(pts).await.is_err() {
-                            break;
-                        }
-                    }
-                } else if line.contains("Parsed_ashowinfo") {
-                    let value = |key: &str| line.split_whitespace().find_map(|s| s.strip_prefix(key));
-                    if let (Some(pts), Some(size)) = (value("pts:").and_then(|v| v.parse::<i64>().ok()),
-                        value("nb_samples:").and_then(|v| v.parse::<usize>().ok())) {
-                        times.lock().unwrap().push((pts, size));
-                    }
-                } else if line.contains("Error") || line.contains("Invalid") {
-                    eprintln!("WGC_MOTION decoder {line}");
+                let mut fields = line.split_ascii_whitespace();
+                if fields.next().and_then(|s|s.parse::<usize>().ok()) != Some(next) { break; }
+                let Some(pts) = fields.next().and_then(|s|s.parse::<f64>().ok()).filter(|p|p.is_finite()) else { break };
+                if send.send(pts).await.is_err() { break; }
+                next+=1;
+            }
+        });
+        let audio_stats = tokio::spawn(async move {
+            let Ok((socket,_)) = audio.accept().await else { return };
+            let mut lines = BufReader::new(socket).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let mut fields = line.split_ascii_whitespace();
+                let n = fields.next().and_then(|v|v.parse::<usize>().ok());
+                let pts = fields.next().and_then(|v|v.parse::<i64>().ok());
+                let timebase = fields.next();
+                let count = fields.next().and_then(|v|v.parse::<usize>().ok());
+                let mut out = times.lock().unwrap();
+                if n != Some(out.len()) || timebase != Some("1/48000") || pts.is_none() || count.is_none() {
+                    eprintln!("WGC_AUDIO invalid timestamp row at index {}",out.len());
+                    break;
                 }
+                out.push((pts.unwrap(),count.unwrap()));
             }
         });
         Ok(Self {
             child,
             pipe,
             timestamps,
-            _logs: AbortOnDropHandle::new(logs),
+            _video_stats: AbortOnDropHandle::new(video_stats),
+            _audio_stats: AbortOnDropHandle::new(audio_stats),
             pixels: [0; WIDTH * HEIGHT * 3],
             decoded: 0,
             frame_errors: 0,
@@ -980,7 +995,7 @@ async fn windows_hls_motion_recovery() -> Result<()> {
             s["stream"]["ready"] == true
         })
         .await?;
-        let mut viewer = Viewer::open(&tools, &url)?;
+        let mut viewer = Viewer::open(&tools, &url).await?;
         let first = viewer.phase(epoch, None, &paints, &case).await?;
         let active = engine.status();
         ensure!(active["localPlaybackUrl"] == url && active["activeKind"] == "screen");
