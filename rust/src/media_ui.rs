@@ -205,14 +205,15 @@ impl Bridge{
         f.text(b.row(y,16.),"Громкость в эфире",13.,500.,p.soft);
         f.label(b.row(y,16.),&format!("{volume}%"),"JetBrains Mono",12.,500.,p.muted,TextAlign::Right);
         f.slider("captureVolume",b.row(y+26.,14.),volume as f32/600.,0.,audio!="none","Громкость в эфире");
-        y+=60.;
+        y+=56.;
         if audio=="process"{
-            f.text(b.row(y,16.),"У вас в наушниках",13.,500.,p.soft);
+            f.text(b.row(y,16.),"У вас в наушниках",13.,600.,p.soft);
             let current=cfg["localAppVolume"].as_f64().unwrap_or(1.);
-            f.segments(b.row(y+22.,38.),&[("localAppVolume:100","100%"),("localAppVolume:35","35%"),
+            f.segments(b.row(y+24.,38.),&[("localAppVolume:100","100%"),("localAppVolume:35","35%"),
                 ("localAppVolume:15","15%"),("localAppVolume:5","5%")],
                 &format!("localAppVolume:{}",(current*100.).round()),&[]);
-            y+=72.;
+            // Label, gap, segmented volume, field gap and mute-row margin.
+            y+=16.+8.+38.+8.+12.;
             f.fill(b.row(y,1.),0.,p.edge);
             y+=13.;
             let checked=cfg["muteLocalApp"]==true;

@@ -100,6 +100,7 @@ pub struct Frame {
     pub edit_line:Option<(Rect,ShapedLine)>,
     pub marks:std::collections::BTreeMap<String,Rect>,
     pub pictures:Vec<String>,
+    pixels_per_point:f32,
     system: Rc<WindowTextSystem>,
     commands:Vec<(Rect,Primitive)>,
 }
@@ -128,7 +129,7 @@ impl Frame {
             scale:scale.clamp(0.75,1.5)*boost, transform:Transition::rest(),
             clip:bounds, hits:Vec::with_capacity(48), scroll_scope:None, window:bounds,
             hover:String::new(),feedback:Default::default(),focus:String::new(),keyboard:false,english:false,
-            system:window.text_system().clone(),commands:Vec::with_capacity(200),
+            pixels_per_point:window.scale_factor(),system:window.text_system().clone(),commands:Vec::with_capacity(200),
             edit_line:None,marks:Default::default(),pictures:Vec::new(),
         }
     }
@@ -308,6 +309,28 @@ impl Frame {
     pub fn measure(&self,text:&str,size:f32,weight:f32)->f32{
         let text=crate::language::translate(text,self.english);
         self.measure_face(&text,self.font,size,weight,0.)
+    }
+    // The reference uses fractional advances for ordinary labels. On Linux
+    // its button and code fonts instead occupy integral device-pixel cells.
+    // Measure the shaped runs, including fallback glyphs, at the actual DPI.
+    pub fn control_width(&self,text:&str,size:f32,weight:f32)->f32{
+        let text=crate::language::translate(text,self.english);
+        self.control_face_width(&text,self.font,size,weight)
+    }
+    pub fn control_face_width(&self,text:&str,face:&'static str,size:f32,weight:f32)->f32{
+        let line=self.line(text,face,size,weight,self.palette.text);
+        let total=f32::from(line.width)/self.transform.zoom;
+        if !cfg!(target_os="linux") || total<=0. {return total;}
+        let dpi=self.pixels_per_point;
+        let mut last=0.;
+        let mut width=0.;
+        for glyph in line.runs.iter().flat_map(|run|run.glyphs.iter()) {
+            let x=f32::from(glyph.position.x)/self.transform.zoom;
+            if x<last {return total;}
+            width+=((x-last)*dpi).round();
+            last=x;
+        }
+        (width+((total-last)*dpi).round())/dpi
     }
     pub fn measure_face(&self,text:&str,face:&'static str,size:f32,weight:f32,spacing:f32)->f32{
         let width:f32=self.line(text,face,size,weight,self.palette.text).width.into();

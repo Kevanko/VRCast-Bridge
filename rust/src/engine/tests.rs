@@ -97,7 +97,7 @@ async fn decoder_headers(tools:&Tools, p:profile::Profile, variant:&str) -> Resu
     let image=match variant {
         "standby"|"matched"|"cabac"=>{
             ffmpeg::push(&mut args,&["-framerate",&p.fps.to_string(),"-f","image2pipe","-i","pipe:0"]);
-            args=ffmpeg::still(args,p,ffmpeg::Features::default(),("",None));
+            args=ffmpeg::still(args,p,ffmpeg::Features::default(),"",None);
             if variant=="matched" || variant=="cabac" {
                 if variant=="matched" {
                     let preset=args.iter().position(|v|v=="-preset").context("missing x264 preset")?;

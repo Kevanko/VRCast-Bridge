@@ -109,14 +109,14 @@ impl Bridge{
         }
         self.checks.result=Some(info);
     }
-    pub fn check_toggle(&self,f:&mut Frame,l:Layout,quality:Rect){
+    pub fn check_toggle(&self,f:&mut Frame,l:Layout,quality:Rect,tabs_end:f32){
         if !self.ui.running() || !self.checks.visible(){return;}
         let p=f.palette;
         let pending=self.checks.pending();
         let text=self.checks.label();
         // Reserve room for the independent video recovery action even if the
         // stream check returns a long diagnostic or the font is enlarged.
-        let room=quality.x-l.toolbar.x-210.-40.-24.;
+        let room=quality.x-tabs_end-40.-24.;
         let width=if l.narrow || room<100.{40.}else{(50.+f.measure(&text,13.,500.)).min(room)};
         let r=rect(quality.x-width-8.,l.toolbar.cy()-20.,width,40.);
         f.hit("checkChip",r,Role::Button,true,&text);

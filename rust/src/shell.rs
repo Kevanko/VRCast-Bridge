@@ -96,7 +96,7 @@ impl Bridge {
         self.sidebar(&mut f,l);
         if banner{crate::links::changed_banner(&self.ui,&mut f,l.window.row(l.top.bottom(),53.));}
         f.scale=user_scale.min(1.);
-        let logs_width=if f.english || f.scale!=1.{46.+f.measure("Журнал",12.,500.)}else{89.};
+        let logs_width=42.+f.control_width("Журнал",12.,500.);
         let logs=rect(l.footer.right()-logs_width-12.,l.footer.cy()-12.5,logs_width,26.);
         f.hit("showLogsBar",logs,Role::Button,true,"Журнал");
         if f.hover=="showLogsBar" && !f.midnight(){f.fill(logs,8.,p.raise);}
@@ -177,8 +177,7 @@ impl Bridge {
         if !running || other{
             let waiting_link=ui.config()["outputMode"]!="local" && state["delivery"]["ready"]!=true;
             let label=if other {if screen{"Показать экран"}else{"Показать видео"}}else if waiting_link{"Готовлю ссылку…"}else{"Показать в VRChat"};
-            let width=if f.theme=="stage"{70.}else{74.}+
-                if label=="Показать в VRChat" && !f.english && f.scale==1. {144.} else {f.measure(label,15.,700.)};
+            let width=if f.theme=="stage"{70.}else{74.}+f.control_width(label,15.,700.);
             let go=rect(end-width,row.cy()-22.,width,44.);
             let routing=["routeAuto","remoteBindAddress","tunnelProvider","outputMode","deliveryAuto"]
                 .iter().any(|key|ui.pending_config.get(*key).is_some());
@@ -192,9 +191,9 @@ impl Bridge {
             }
             let ink=if enabled{p.on_accent}else{p.faint};
             f.icon(b.col(21.,20.),"broadcast",20.,ink);
-            let text=b.skip(49.).trim(25.);
+            let text=b.skip(49.).trim(if f.theme=="stage"{21.}else{25.});
             f.mark("goLiveLabel",text.centered(text.w,15.*f.scale));
-            f.text(text.inset(-2.,0.),label,15.,700.,ink);
+            f.text(text.at(0.,0.,text.w+4.,text.h),label,15.,700.,ink);
             f.transform=outer;
             end=go.x;
         }
@@ -270,7 +269,7 @@ impl Bridge {
             else if ready{("Друзья видят",p.ok_text,p.ok,p.ok.opacity(0.11),90.)}
             else if waiting{("Готовлю ссылку…",p.soft,p.faint,rgba(0x9eacff0a),117.)}
             else{("Только вы — исправить",p.cue,p.cue,p.cue.opacity(0.12),147.)};
-        let width=if f.english || f.scale!=1. || f.font!="Golos Text"{f.measure(label,13.,600.)}else{width};
+        let width=if f.english || f.scale!=1. || f.font!="Golos Text" || cfg!(windows){f.control_width(label,13.,600.)}else{width};
         let pill=bar.inset(4.,4.).end((width+60.).min((bar.w-84.).max(32.)));
         f.hit("deliveryButton",pill,Role::Button,true,"Кто видит ссылку");
         f.plate(pill,8.,bg,1.,if f.midnight(){rgba(0)}else{p.edge});
@@ -294,11 +293,16 @@ impl Bridge {
 
     fn toolbar(&self,f:&mut Frame,l:Layout){
         let p=f.palette;
-        let tabs=l.toolbar.left(210.).centered(210.,40.);
+        let tab_width=|label,tab|56.+f.control_width(label,14.,if self.ui.tab==tab{600.}else{500.});
+        let video=tab_width("Видео",Tab::Queue);
+        let screen=tab_width("Экран",Tab::Screen);
+        let size=video+screen+10.;
+        let tabs=l.toolbar.left(size).centered(size,40.);
         f.mark("tabs",tabs);
         f.plate(tabs,11.,p.surface,1.,p.edge);
-        for (id,icon,label,tab,x) in [("queueTab","note","Видео",Tab::Queue,4.),("screenTab","display","Экран",Tab::Screen,106.)]{
-            let b=tabs.at(x,4.,100.,32.);
+        for (id,icon,label,tab,x,w) in [("queueTab","note","Видео",Tab::Queue,4.,video),
+            ("screenTab","display","Экран",Tab::Screen,video+6.,screen)]{
+            let b=tabs.at(x,4.,w,32.);
             f.hit(id,b,Role::Button,true,label);
             let outer=f.press(id,b,0.96);
             let active=self.ui.tab==tab;
@@ -312,8 +316,8 @@ impl Bridge {
         let q=self.ui.quality();
         let label=format!("{} · {}",string(&active["quality"],&format!("{}p",q.height)),active["fps"].as_u64().unwrap_or(q.fps));
         let small=l.narrow || (l.window.w<=1400. && self.ui.running() && self.checks.visible());
-        let extra=if small{0.}else if f.english || f.scale!=1.{f.measure("Качество",13.,500.)+8.}else{68.};
-        let width=(if label=="720p · 60" && f.scale==1.{57.}else{f.measure(&label,13.,600.)})+extra+52.;
+        let extra=if small{0.}else{f.control_width("Качество",13.,500.)+8.};
+        let width=f.control_width(&label,13.,600.)+extra+52.;
         let b=l.toolbar.end(width).centered(width,40.);
         f.hit("playerSettings",b,Role::Button,true,"Что уходит в эфир");
         let outer=f.press("playerSettings",b,0.96);
@@ -321,10 +325,10 @@ impl Bridge {
         if !small{f.text(b.col(15.,extra),"Качество",13.,500.,p.muted);}
         let text=b.skip(15.+extra).trim(37.);
         f.mark("qualityLabel",text.centered(text.w,13.*f.scale));
-        f.text(text.inset(-1.,0.),&label,13.,600.,p.text);
+        f.text(text.at(0.,0.,text.w+3.,text.h),&label,13.,600.,p.text);
         f.icon(b.col(width-29.,14.),"chevron",14.,p.muted);
         f.transform=outer;
-        self.check_toggle(f,l,b);
+        self.check_toggle(f,l,b,tabs.right());
         if self.ui.running(){
             let right=f.marks.get("checkChip").map_or(b.x,|r|r.x)-8.;
             let available=right-tabs.right()-8.;
@@ -575,7 +579,7 @@ impl Bridge {
         f.icon(b.col(b.w-25.,14.),"chevron",14.,p.muted);
         let label=b.skip(37.).trim(33.);
         f.mark("collectionName",label.centered(label.w,22.4*f.scale));
-        f.text(label.inset(-1.,0.),title,16.,600.,p.soft);
+        f.text(label.at(0.,0.,label.w+2.,label.h),title,16.,600.,p.soft);
         let mut list=panel.row(head.h,panel.h-head.h);
         if !self.ui.first(){
             let pick_width=if f.english || f.scale!=1.{46.+f.measure("Файлы",13.,500.)}else{90.};
