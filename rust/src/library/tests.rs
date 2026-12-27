@@ -1764,8 +1764,10 @@ async fn automatic_next_skips_missing_and_broken_files_in_all_repeat_modes() {
     assert!(lib.resolve_next("good").await.unwrap().is_none());
     lib.configure(json!({"loopMode":"all"})).await.unwrap();
     assert_eq!(lib.resolve_next("good").await.unwrap().unwrap().0, "id-1");
+    assert_eq!(lib.resolve_next_after_failure("good", "id-1").await.unwrap().unwrap().0, "good");
     lib.configure(json!({"loopMode":"one"})).await.unwrap();
     assert_eq!(lib.resolve_next("good").await.unwrap().unwrap().0, "good");
+    assert!(lib.resolve_next_after_failure("good", "good").await.unwrap().is_none());
     assert_eq!(lib.resolve_next("other-collection").await.unwrap().unwrap().0, "id-1");
     assert_eq!(lib.resolve_next("missing").await.unwrap().unwrap().0, "good");
     call(&lib, "POST", "/api/queue/import", json!({

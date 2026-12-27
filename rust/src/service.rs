@@ -34,13 +34,29 @@ struct Inner{
     transport:Mutex<()>,
     updating:AtomicBool,
     generation:AtomicU64,
-    prefetch:StdMutex<Option<JoinHandle<()>>>,
-    playlist:StdMutex<Option<(u64,String)>>,
+    prefetch:StdMutex<Option<CancellationToken>>,
+    playlist:StdMutex<Option<Playlist>>,
     logs:Journal,
     downloading:StdMutex<Value>,
     local_server:Mutex<Option<Listener>>,
     phone:crate::phone::Phone,
     configuration:Mutex<()>,
+}
+
+struct Playlist{
+    generation:u64,
+    current:String,
+    prepared:Option<String>,
+}
+
+impl Playlist{
+    fn new(generation:u64,current:String)->Self{
+        Self{generation,current,prepared:None}
+    }
+
+    fn matches(&self,generation:u64,current:&str)->bool{
+        self.generation==generation && self.current==current
+    }
 }
 
 /// Reserving installation and starting a stream share a single decision
@@ -299,17 +315,27 @@ impl Service{
                         app.library().set_broadcast_active(state["running"]==true);
                         app.library().set_playing(active.map(str::to_owned));
                         match msg{
-                            Ok(Event::Advanced(id)) if active==Some(id.as_str())=>{
-                                app.0.logs.info("источник","SRC_PLAY","Следующий ролик в эфире");
-                                let mut intent=app.0.playlist.lock().unwrap();
-                                if let Some((_,previous))=intent.as_mut(){previous.clone_from(&id);}
-                                drop(intent);
-                                app.schedule_next(&id);
+                            Ok(Event::Advanced(id))=>{
+                                let _lock=app.0.transport.lock().await;
+                                if app.engine().status()["currentId"]==id{
+                                    let generation=app.0.generation.load(Ordering::Acquire);
+                                    let mut playlist=app.0.playlist.lock().unwrap();
+                                    if let Some(intent)=playlist.as_mut().filter(|intent|intent.generation==generation
+                                        && intent.prepared.as_deref()==Some(id.as_str())){
+                                        *intent=Playlist::new(generation,id.clone());
+                                        drop(playlist);
+                                        app.0.logs.info("источник","SRC_PLAY","Следующий ролик в эфире");
+                                        app.schedule_next(&id);
+                                    }
+                                }
                             }
                             Ok(Event::Ended(id))=>{
-                                if active.is_none(){app.resolve_successor(&id,true);}
+                                if active.is_none(){app.resolve_successor(&id,true,None);}
                             }
-                            Ok(Event::Failed(_, _))=>app.0.logs.warn("источник","SRC_ERROR","Ошибка источника эфира",""),
+                            Ok(Event::Failed(id, _))=>{
+                                app.0.logs.warn("источник","SRC_ERROR","Ошибка источника эфира","");
+                                app.recover_failed_successor(id).await;
+                            }
                             Err(broadcast::error::RecvError::Closed)=>break,
                             _=>{}
                         }
@@ -338,7 +364,7 @@ impl Service{
     }
 
     fn cancel_preload(&self){
-        if let Some(h)=self.0.prefetch.lock().unwrap().take(){h.abort();}
+        if let Some(stop)=self.0.prefetch.lock().unwrap().take(){stop.cancel();}
     }
 
     fn adjacent(&self,id:&str,direction:i8,auto:bool)->Option<String>{
@@ -346,43 +372,99 @@ impl Service{
     }
 
     fn schedule_next(&self,current:&str){
-        self.resolve_successor(current,false);
+        self.resolve_successor(current,false,None);
     }
 
-    fn resolve_successor(&self,current:&str,ended:bool){
+    fn remember_successor(&self,token:u64,current:&str,id:Option<String>){
+        let mut playlist=self.0.playlist.lock().unwrap();
+        if let Some(intent)=playlist.as_mut().filter(|intent|intent.matches(token,current)){
+            intent.prepared=id;
+        }
+    }
+
+    async fn recover_failed_successor(&self,failed:String){
+        let _lock=self.0.transport.lock().await;
+        if self.engine().status()["running"]==true{return;}
+        let token=self.0.generation.load(Ordering::Acquire);
+        let previous={
+            let mut playlist=self.0.playlist.lock().unwrap();
+            let Some(intent)=playlist.as_mut().filter(|intent|intent.generation==token
+                && intent.prepared.as_deref()==Some(failed.as_str())) else {return;};
+            intent.prepared=None;
+            intent.current.clone()
+        };
+        self.0.logs.warn("источник","SRC_NEXT_FAILED","Подготовленный ролик не открылся. Ищу следующий доступный ролик","");
+        self.resolve_successor(&previous,true,Some(failed));
+    }
+
+    fn resolve_successor(&self,current:&str,ended:bool,failed:Option<String>){
         let mut job=self.0.prefetch.lock().unwrap();
         let token=self.0.generation.load(Ordering::Acquire);
-        if !self.0.playlist.lock().unwrap().as_ref().is_some_and(|(rev,id)|*rev==token && id==current){return;}
-        if let Some(old)=job.take(){old.abort();}
+        if !self.0.playlist.lock().unwrap().as_ref().is_some_and(|intent|intent.matches(token,current)){return;}
+        if let Some(old)=job.take(){old.cancel();}
+        let stop=self.0.shutdown.child_token();
+        *job=Some(stop.clone());
         let app=self.clone();
         let current=current.to_owned();
-        *job=Some(tokio::spawn(async move{
-            if token!=app.0.generation.load(Ordering::Acquire){return;}
-            if !ended{let _=app.engine().queue_next(String::new(),Value::Null).await;}
-            let (id,media)=match app.library().resolve_next(&current).await{
+        tokio::spawn(async move{
+            if !ended{
+                let _lock=app.0.transport.lock().await;
+                let before=app.engine().status();
+                if stop.is_cancelled() || token!=app.0.generation.load(Ordering::Acquire) || before["currentId"]!=current{return;}
+                // Once sent, the actor command and its confirmation must finish
+                // together even if a newer playlist update cancels this job.
+                if app.engine().queue_next(String::new(),Value::Null).await.is_err(){return;}
+                // A cut already taken by the actor still owns the prepared id.
+                if app.engine().status()["playback"]["revision"]!=before["playback"]["revision"]{return;}
+                app.remember_successor(token,&current,None);
+            }
+            let (candidate,_lock)=loop{
+                if stop.is_cancelled() || token!=app.0.generation.load(Ordering::Acquire){return;}
+                let revision=app.library().selection_revision();
+                let resolve=async{
+                    match failed.as_deref(){
+                        Some(id)=>app.library().resolve_next_after_failure(&current,id).await,
+                        None=>app.library().resolve_next(&current).await,
+                    }
+                };
+                let candidate=tokio::select!{
+                    _=stop.cancelled()=>return,
+                    result=resolve=>result,
+                };
+                let lock=app.0.transport.lock().await;
+                if stop.is_cancelled() || token!=app.0.generation.load(Ordering::Acquire) || app.may_start().is_err(){return;}
+                if revision==app.library().selection_revision(){break (candidate,lock);}
+                if !ended{return;}
+            };
+            let (id,media)=match candidate{
                 Ok(Some(next))=>next,
                 Ok(None)=>return,
                 Err(_)=>{app.0.logs.warn("источник","SRC_PREPARE","Не удалось подготовить следующий ролик","");return;}
             };
-            let _lock=app.0.transport.lock().await;
-            if token!=app.0.generation.load(Ordering::Acquire) || app.may_start().is_err(){return;}
             let state=app.engine().status();
             if ended && state["running"]!=true{
                 if app.engine().play(id.clone(),media,0.).await.is_err(){
                     app.0.logs.warn("источник","SRC_FAILED","Следующий ролик не запустился","");
                     return;
                 }
-                *app.0.playlist.lock().unwrap()=Some((token,id.clone()));
+                if !app.set_playlist(token,&id){return;}
                 app.library().set_playing(Some(id.clone()));
                 app.0.logs.info("источник","SRC_PLAY","Следующий ролик в эфире");
                 app.schedule_next(&id);
             }else if !ended && state["currentId"]==current{
                 let ready=media["cached"]==true;
-                if app.engine().queue_next(id.clone(),media).await.is_err() || ready{return;}
+                if app.engine().queue_next(id.clone(),media).await.is_err(){return;}
+                app.remember_successor(token,&current,Some(id.clone()));
+                if ready{return;}
                 drop(_lock);
-                while let Ok(Some(updated))=app.library().watch_next(&id).await{
+                loop{
+                    let result=tokio::select!{
+                        _=stop.cancelled()=>break,
+                        result=app.library().watch_next(&id)=>result,
+                    };
+                    let Ok(Some(updated))=result else{break;};
                     let _lock=app.0.transport.lock().await;
-                    if token!=app.0.generation.load(Ordering::Acquire) || app.may_start().is_err(){break;}
+                    if stop.is_cancelled() || token!=app.0.generation.load(Ordering::Acquire) || app.may_start().is_err(){break;}
                     let state=app.engine().status();
                     if state["currentId"]!=current{break;}
                     let progress=&state["progress"];
@@ -394,7 +476,7 @@ impl Service{
                     if app.engine().queue_next(id.clone(),updated).await.is_err() || cached{break;}
                 }
             }
-        }));
+        });
     }
 
     pub fn summary(&self)->Value{
@@ -522,12 +604,19 @@ impl Service{
         ensure!(generation==self.0.generation.load(Ordering::Acquire),"Выбран другой источник.");
         ensure!(self.library().queue().iter().any(|item|item["id"]==id),"Ролик удалён из очереди.");
         self.engine().play(id.into(),media,position).await?;
-        *self.0.playlist.lock().unwrap()=Some((generation,id.to_owned()));
+        if !self.set_playlist(generation,id){return Ok(());}
         self.library().set_playing(Some(id.to_owned()));
         self.schedule_next(id);
         self.0.logs.info("источник","SRC_PLAY","Запуск ролика");
         Ok(())
     }
+    fn set_playlist(&self,generation:u64,id:&str)->bool{
+        let mut playlist=self.0.playlist.lock().unwrap();
+        if self.0.generation.load(Ordering::Acquire)!=generation{return false;}
+        *playlist=Some(Playlist::new(generation,id.to_owned()));
+        true
+    }
+
     fn interrupt(&self)->u64{
         let n=self.0.generation.fetch_add(1,Ordering::AcqRel)+1;
         self.0.playlist.lock().unwrap().take();
@@ -546,6 +635,10 @@ impl Service{
     async fn stop(&self)->Result<()>{
         self.interrupt();
         let _guard=self.0.transport.lock().await;
+        self.stop_transport().await
+    }
+
+    async fn stop_transport(&self)->Result<()>{
         self.engine().stop().await?;
         self.library().set_playing(None);
         self.0.logs.info("эфир","AIR_STOP","Показ остановлен");
@@ -665,6 +758,12 @@ impl Service{
         if method=="GET" || path=="/api/queue/inspect" {
             return Ok(Some(self.library().request(method,path,body).await?));
         }
+        let route=path.split('?').next().unwrap_or_default().trim_end_matches('/');
+        let clear_queue=method=="DELETE" && route=="/api/queue";
+        let clear_collection=method=="POST" && route.starts_with("/api/collections/") && route.ends_with("/clear");
+        // A cleared collection must cancel queued work even between two clips,
+        // when the engine can temporarily report no active source.
+        let clearing=if clear_queue || clear_collection{Some(self.0.transport.lock().await)}else{None};
         let state=self.engine().status();
         let playing=state["activeKind"]=="queue";
         let current=string(&state["currentId"],"").to_owned();
@@ -681,13 +780,19 @@ impl Service{
             return Ok(Some(reply));
         }
         let queue=self.library().queue();
+        if clearing.is_some(){
+            let active_clear=clear_queue || route.split('/').nth(3)==reply["active"].as_str();
+            let has_playlist=self.0.playlist.lock().unwrap().is_some();
+            if active_clear && (playing || has_playlist) && !Arc::ptr_eq(&original,&queue){
+                self.interrupt();
+                self.stop_transport().await?;
+            }
+        }
+        drop(clearing);
         if playing && !Arc::ptr_eq(&original,&queue) && self.engine().status()["currentId"]==current{
             if !queue.iter().any(|row|row["id"]==current){
-                let clearing=method=="DELETE" && path=="/api/queue"
-                    || method=="POST" && path.ends_with("/clear") && path.starts_with("/api/collections/")
-                        && path.split('/').nth(3)==reply["active"].as_str();
                 let removed=method=="DELETE" && path.starts_with("/api/queue/") && before.is_some();
-                if clearing || removed && queue.is_empty(){
+                if removed && queue.is_empty(){
                     self.stop().await?;
                 }else if removed{
                     let index=before.unwrap_or(0).min(queue.len()-1);
@@ -845,6 +950,32 @@ mod tests{
         Ok(())
     }
 
+    #[tokio::test]
+    async fn manual_stop_invalidates_prepared_source_before_actor_ack()->Result<()>{
+        let dir=tempfile::tempdir()?;
+        let app=setup(dir.path()).await?;
+        let token=app.0.generation.load(Ordering::Acquire);
+        assert!(app.set_playlist(token,"current"));
+        app.remember_successor(token,"current",Some("prepared".into()));
+        let transport=app.0.transport.lock().await;
+        let stop=app.request("POST","/api/stop",Value::Null);
+        tokio::pin!(stop);
+        tokio::select!{
+            biased;
+            _=&mut stop=>bail!("stop returned while the transport was locked"),
+            _=std::future::ready(())=>{},
+        }
+        assert_ne!(app.0.generation.load(Ordering::Acquire),token);
+        assert!(app.0.playlist.lock().unwrap().is_none());
+        drop(transport);
+        let (stopped,())=tokio::join!(&mut stop,app.recover_failed_successor("prepared".into()));
+        stopped?;
+        assert!(app.0.prefetch.lock().unwrap().is_none());
+        assert_ne!(app.summary()["running"],true);
+        app.shutdown().await;
+        Ok(())
+    }
+
     #[tokio::test(flavor="multi_thread",worker_threads=2)]
     #[ignore="Synthetic clips and real MediaMTX on an isolated hosted runner"]
     async fn collection_playback_pipeline()->Result<()>{
@@ -868,13 +999,21 @@ mod tests{
                     if test(&app.summary()){return Ok::<(),anyhow::Error>(());}
                     tokio::time::sleep(Duration::from_millis(40)).await;
                 }
-                bail!("timeout waiting for {what}");
+                let state=app.summary();
+                let logs=app.log_view(Filter::All,false);
+                let source_stages=logs["entries"].as_array().into_iter().flatten().rev()
+                    .filter_map(|row|row["event"].as_str().filter(|stage|stage.starts_with("SRC_")))
+                    .take(8).collect::<Vec<_>>();
+                bail!("timeout waiting for {what}; running={} paused={} busy={} elapsed={} duration={} loop={} stream={} latest source stages={source_stages:?}",
+                    state["running"],state["playback"]["paused"],state["playback"]["busy"],
+                    state["progress"]["elapsed"],state["progress"]["duration"],state["playback"]["loopMode"],state["stream"]["state"]);
             }
         };
         let primary=app.summary()["collections"]["active"].as_str().context("collection")?.to_owned();
         app.request("POST","/api/queue/local",json!({"paths":[a]})).await?;
         let first=app.library().queue()[0]["id"].clone();
         wait("link",Box::new(|s|s["linkReady"]==true)).await?;
+        let link=app.summary()["playbackUrl"].clone();
         app.request("POST","/api/start/queue",json!({"id":first})).await?;
         wait("media",Box::new(|s|s["progress"]["elapsed"].as_f64().unwrap_or_default()>0.25)).await?;
         assert!(app.begin_update().await.is_err());
@@ -883,23 +1022,37 @@ mod tests{
         let second=app.request("POST","/api/collections",json!({"name":"Вторая"})).await?;
         let other=second["active"].as_str().context("active collection")?.to_owned();
         assert_ne!(other,primary);
-        app.request("POST","/api/queue/local",json!({"paths":[gone,b]})).await?;
-        fs::rename(&gone,dir.path().join("detached.mp4"))?;
         app.request("POST","/api/playback",json!({"action":"loop","mode":"once"})).await?;
+        app.request("POST","/api/queue/local",json!({"paths":[gone,b]})).await?;
+        let missing=app.library().queue()[0]["id"].as_str().context("next clip")?.to_owned();
         let last=app.library().queue()[1]["id"].clone();
+        let scheduler=app.clone();
+        let prepared=missing.clone();
+        // Lose the file only after the actor accepts it as the next source.
+        // Pausing prevents FFmpeg from opening the file ahead of the cut.
+        wait("confirmed preload of the file that will disappear",Box::new(move |_|{
+            scheduler.0.playlist.lock().unwrap().as_ref()
+                .is_some_and(|intent|intent.prepared.as_deref()==Some(prepared.as_str()))
+        })).await?;
+        fs::rename(&gone,dir.path().join("detached.mp4"))?;
         assert_eq!(app.summary()["currentId"],first);
         assert_eq!(app.summary()["playback"]["paused"],true);
         app.request("POST","/api/playback",json!({"action":"resume"})).await?;
         let expected=last.clone();
         wait("next playable entry from the new list",Box::new(move|s|s["currentId"]==expected && s["playback"]["busy"]!=true)).await?;
+        let logs=app.log_view(Filter::All,false);
+        assert!(logs["entries"].as_array().unwrap().iter().any(|e|e["event"]=="SRC_NEXT_FAILED" && e["count"]==1));
+        ensure!(app.summary()["playbackUrl"]==link,"playback link changed during collection recovery");
         app.request("POST",&format!("/api/collections/{primary}/clear"),json!({})).await?;
         assert_eq!(app.summary()["currentId"],last);
         app.request("POST",&format!("/api/collections/{other}/clear"),json!({})).await?;
         wait("active collection cleared",Box::new(|s|s["running"]!=true)).await?;
+        assert!(app.0.playlist.lock().unwrap().is_none());
+        app.recover_failed_successor(missing).await;
         tokio::time::sleep(Duration::from_millis(450)).await;
         assert_ne!(app.summary()["running"],true);
         app.shutdown().await;
-        println!("COLLECTION paused switch, missing source skip, next collection, inactive clear, active clear, no restart");
+        println!("COLLECTION paused switch, confirmed preload lost, next playable source with same link, inactive clear, active clear, no restart");
         Ok(())
     }
 }

@@ -331,6 +331,10 @@ impl Library {
         self.0.snapshot.read().unwrap().revisions.playlist
     }
 
+    pub(crate) fn selection_revision(&self) -> u64 {
+        self.0.snapshot.read().unwrap().revisions.selection
+    }
+
     /// Full collection summaries only. Reading this handle never waits for
     /// a disk probe, acquires the profile writer or walks the active queue.
     pub fn collections_view(&self) -> Arc<Value> {
@@ -771,10 +775,14 @@ impl Library {
     /// Automatic progression is cancellable by dropping this future. No probe
     /// is detached, and a manual selection can still retry a failed source.
     pub async fn resolve_next(&self, current: &str) -> Result<Option<(String, Value)>> {
-        self.while_open(self.next_inner(current)).await
+        self.while_open(self.next_inner(current, None)).await
     }
 
-    async fn next_inner(&self, current: &str) -> Result<Option<(String, Value)>> {
+    pub(crate) async fn resolve_next_after_failure(&self, current: &str, failed: &str) -> Result<Option<(String, Value)>> {
+        self.while_open(self.next_inner(current, Some(failed))).await
+    }
+
+    async fn next_inner(&self, current: &str, failed: Option<&str>) -> Result<Option<(String, Value)>> {
         let generation = {
             let mut slot = self.0.next_watch.lock().unwrap();
             slot.take();
@@ -782,12 +790,18 @@ impl Library {
         };
         let snap = self.snapshot();
         let mut attempted = std::collections::HashSet::new();
+        if let Some(source) = failed.and_then(|id| snap.queue.iter().find(|row| row["id"] == id))
+            .and_then(|row| row["sourceUrl"].as_str())
+        {
+            attempted.insert(source);
+        }
         let mut offline = std::collections::HashSet::new();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
         for (index, item) in queue::successors(&snap.queue, current, &snap.config["loopMode"]).enumerate() {
             if index % 32 == 31 { tokio::task::yield_now().await; }
             if generation != self.0.next_generation.load(Ordering::Acquire) { return Ok(None); }
             let Some(id) = item["id"].as_str() else { continue };
+            if Some(id) == failed { continue; }
             let Some(source) = item["sourceUrl"].as_str() else { continue };
             if item["unavailable"] == true && item["missing"] != true { continue; }
             if !attempted.insert(source) { continue; }
