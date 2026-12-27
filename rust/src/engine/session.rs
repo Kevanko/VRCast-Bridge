@@ -81,6 +81,7 @@ struct Quality {
     freeze: Option<Instant>,
     corrections: u64,
     handoff_retries: u64,
+    handoff_ready_ms: Option<u64>,
     local_lead: Option<(Instant,Duration)>,
     handoff_applied: u64,
     handoff_deferred: u64,
@@ -126,6 +127,20 @@ impl Quality {
         automatic && profile.encoder==Encoder::Cpu && !profile.light
             && profile.height>=1080 && profile.fps>=60
             && self.handoff_lead(local)>=Duration::from_millis(780)
+    }
+
+    fn transition_lead(&self,local:bool,active:Option<Profile>,requested:Profile)->Duration {
+        let lead=self.handoff_lead(local);
+        // A downshift still has to decode from the preceding keyframe
+        // while the heavy rendition is on air. Once CPU overload has
+        // already forced light mode, avoid two simultaneous cold seeks
+        // even if the last *missed* edit just aged out of the estimator.
+        if local && requested.encoder==Encoder::Cpu && requested.light
+            && (requested.height<=720 || requested.fps<=30)
+            && active.is_some_and(|p|p.encoder==Encoder::Cpu && p.light && p.height>=1080 && p.fps>=60)
+        {
+            lead.max(Duration::from_millis(1100))
+        }else{lead}
     }
 
     fn note(&mut self, kind: &str, detail: &str) {
@@ -532,7 +547,9 @@ impl Session {
             if self.quality.prepare_light(local,self.profile(),self.settings["autoQuality"]!=false) {
                 self.reduce_encoder_effort();
             }
-            let lead=self.quality.handoff_lead(local);
+            let lead=self.quality.transition_lead(local,self.playing.as_ref().map(|p|p.profile),self.profile());
+            #[cfg(test)]
+            let lead=if self.settings["fixtureLegacyDownshift"]==true {self.quality.handoff_lead(local)}else{lead};
             let lead=if source.duration().is_some_and(|end|
                 end-self.elapsed()<lead.as_secs_f64()*self.playing.as_ref().map_or(1.,|p|p.tempo)+0.25
             ){Duration::from_millis(300)}else{lead};
@@ -628,12 +645,14 @@ impl Session {
             }
             Err(mpsc::error::TryRecvError::Disconnected)=>Message::Error("Источник остановился.".into(),false),
         };
-        if !matches!(message,Message::First(..)) {
+        let Message::First(_,_,_,_,_,ready)=&message else {
             self.arrival(message);
             return false;
-        }
+        };
+        let prepared=ready.saturating_duration_since(pending.opened).as_millis() as u64;
+        self.quality.handoff_ready_ms=Some(prepared);
         #[cfg(test)]
-        println!("ENCODER_CUT fps={} height={} effort_light={} attempt={} waited_ms={} missed_ms={}",
+        println!("ENCODER_CUT fps={} height={} effort_light={} attempt={} waited_ms={} missed_ms={} ready_ms={prepared}",
             pending.profile.fps,pending.profile.height,pending.profile.light,plan.attempt,
             pending.opened.elapsed().as_millis(),(time-plan.target)/90);
         if time==plan.target {
@@ -646,7 +665,7 @@ impl Session {
         // A newly selected origin may already have returned a usable IDR.
         // Keep that resolution for the retry, but keep the original position
         // and clock. Otherwise every retry fetches the same URL again.
-        if let Message::First(_,_,_,_,Some(fresh))=message
+        if let Message::First(_,_,_,_,Some(fresh),_)=message
             && let Some(Source::Queue{id,media,..})=&mut self.wanted
             && id.as_str()==pending.source.id() {
             *media=*fresh;
@@ -925,7 +944,7 @@ impl Session {
                 incoming.window_clock=Some(clock);
                 self.pending=Some(incoming);
             }
-            Message::First(frame, control, visibility, encoder, replacement) => {
+            Message::First(frame, control, visibility, encoder, replacement, _) => {
                 if let Some(new)=replacement && let Source::Queue{media,..}=&mut incoming.source {
                     // Keep the new transport addresses for reopens, seeks and
                     // track edits. Never persist a temporary URL in the queue.
@@ -1655,6 +1674,7 @@ impl Session {
         let quality = json!({
             "freezes":q.freezes, "freezeSeconds":q.freeze_seconds, "driftCorrections":q.corrections,
             "handoffRetries":q.handoff_retries,"handoffApplied":q.handoff_applied,
+            "handoffReadyMs":q.handoff_ready_ms,
             "handoffDeferred":q.handoff_deferred,
             "manualRestarts":q.manual_restarts,
             "concurrentFallbacks":q.concurrent_fallbacks,
@@ -1751,6 +1771,15 @@ fn warmed_local_lead_excludes_slow_origins_and_expires() {
     assert!(!q.prepare_light(false,high,true));
     assert!(!q.prepare_light(true,Profile{fps:30,..high},true));
     assert!(!q.prepare_light(true,Profile{encoder:Encoder::Nvenc,..high},true));
+    let active=Profile{light:true,..high};
+    let low=Profile{height:480,fps:30,..active};
+    let fresh=Quality::default();
+    assert_eq!(fresh.transition_lead(true,Some(active),low).as_millis(),1100);
+    for (local,current,next) in [(false,active,low),(true,high,low),(true,active,active),
+        (true,active,Profile{light:false,..low}),(true,active,Profile{encoder:Encoder::Nvenc,..low}),
+        (true,Profile{fps:30,..active},low)] {
+        assert_eq!(fresh.transition_lead(local,Some(current),next).as_millis(),300);
+    }
 
     // The loaded browser run arrived late at the 1080p60 edit. Its prior
     // local sample was too short to qualify until the missed cut itself.

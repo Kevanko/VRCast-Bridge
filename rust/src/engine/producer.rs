@@ -104,7 +104,7 @@ pub(super) struct Setup {
 }
 
 pub(super) enum Message {
-    First(Frame, Option<Control>, Visibility, Encoder, Option<Box<Value>>),
+    First(Frame, Option<Control>, Visibility, Encoder, Option<Box<Value>>, Instant),
     Unit {frame:Frame, due:i64},
     #[cfg(windows)]
     ReplaceCapture,
@@ -462,7 +462,7 @@ impl EncoderPipe {
         if !frame.key { return None; }
         if self.startup_gate.as_ref().is_some_and(|gate|gate.swap(true,Ordering::AcqRel)) {return None;}
         self.first=Some(frame.pts);
-        Some(Message::First(frame,self.control,self.visibility,self.encoder,self.replacement.take()))
+        Some(Message::First(frame,self.control,self.visibility,self.encoder,self.replacement.take(),Instant::now()))
     }
 
     #[cfg(test)]

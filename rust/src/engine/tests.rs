@@ -251,7 +251,7 @@ async fn rejected_parallel_encoder(tools:&Tools) -> Result<()> {
         let first=tokio::time::timeout(Duration::from_secs(8),producer.receiver.recv()).await?;
         match first {
             Some(Message::Error(_,true)) if !concurrent_gpu=>{},
-            Some(Message::First(frame,_,_,Encoder::Cpu,_)) if concurrent_gpu=>{
+            Some(Message::First(frame,_,_,Encoder::Cpu,..)) if concurrent_gpu=>{
                 ensure!(frame.key && frame.config.is_some());
                 let mut count=[1,0];
                 loop {
