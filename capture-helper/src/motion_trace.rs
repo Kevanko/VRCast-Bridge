@@ -84,7 +84,9 @@ pub(super) fn synthetic_motion_trace(hwnd: HWND, expected_pid: Option<u32>) -> O
     if !marked || len <= 0 || !String::from_utf16_lossy(&class[..len as usize]).starts_with("VRCast.Test.") {
         return None;
     }
-    Some(MotionTrace::default())
+    let skip_discard_readback = std::env::var("VRCAST_SYNTHETIC_WGC_SKIP_DISCARD_READBACK").as_deref() == Ok("1");
+    eprintln!("capture_motion discard_readback={}", !skip_discard_readback);
+    Some(MotionTrace { skip_discard_readback, ..Default::default() })
 }
 
 // Only a trace-enabled synthetic owner can ask its own capture to lose
@@ -221,6 +223,7 @@ struct DropReasons {
 pub(super) struct MotionTrace {
     chosen: MotionMarkers,
     discarded: MotionMarkers,
+    skip_discard_readback: bool,
     pipe: MotionMarkers,
     wgc_timeline: MarkerTimeline,
     drop_reasons: DropReasons,
@@ -279,6 +282,8 @@ impl MotionTrace {
     }
 
     pub(super) fn discard(&mut self, frame: &Direct3D11CaptureFrame, stamp: TraceFrame, device: &ID3D11Device, context: &ID3D11DeviceContext) {
+        // Dequeue timing and drop reasons are recorded even without this copy.
+        if self.skip_discard_readback { return; }
         let rows = self.read_bgra(frame, device, context).ok().flatten();
         if let Some((phase, point)) = self.discarded.observe("discarded", rows, Some(stamp), stamp.dequeue_us) {
             self.wgc_timeline.record(phase, "wgc_dequeued", point);
