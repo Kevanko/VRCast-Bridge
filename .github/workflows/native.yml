@@ -110,7 +110,7 @@ jobs:
           VRCAST_WATCH_PROBE_DROP: ${{ contains(github.event.head_commit.message, '(watch-probe)') && '1' || '0' }}
           VRCAST_WATCH_PLAIN: ${{ contains(github.event.head_commit.message, '(watch-plain)') && '1' || '0' }}
           VRCAST_WATCH_SWITCH: ${{ contains(github.event.head_commit.message, '(watch-switch)') && '1' || '0' }}
-          VRCAST_WATCH_TIGHT: ${{ contains(github.event.head_commit.message, '(watch-tight)') && '1' || '0' }}
+          VRCAST_WATCH_TIGHT: ${{ contains(github.event.head_commit.message, '(watch-busy)') && '2' || contains(github.event.head_commit.message, '(watch-tight)') && '1' || '0' }}
           VRCAST_WATCH_TITLES: ${{ contains(github.event.head_commit.message, '(watch-hour)') && contains(github.event.head_commit.message, '(short)') && '302' || contains(github.event.head_commit.message, '(watch-long)') && (contains(github.event.head_commit.message, '(extended)') && '30' || '10') || '2' }}
         run: |
           python -m pip install -q playwright

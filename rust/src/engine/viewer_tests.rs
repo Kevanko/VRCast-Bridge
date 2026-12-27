@@ -69,7 +69,7 @@ fn plain_watch_routes(routes: axum::Router) -> axum::Router {
 
 // Constrain only this sandbox's file transcoders. The host, browser,
 // publisher, network emulator and application options are unchanged.
-fn limit_file_encoders(tools:&Tools)->Result<()> {
+fn limit_file_encoders(tools:&Tools)->Result<u32> {
     use std::os::unix::fs::{PermissionsExt,symlink};
     let status=std::fs::read_to_string("/proc/self/status")?;
     let core=status.lines().find_map(|line|line.strip_prefix("Cpus_allowed_list:"))
@@ -90,7 +90,7 @@ exec "$exe" "$@"
 "#))?;
     std::fs::set_permissions(&wrapper,std::fs::Permissions::from_mode(0o700))?;
     println!("WATCH restricted_file_encoders=1 logical_cpu={core}");
-    Ok(())
+    Ok(core)
 }
 
 #[tokio::test(flavor="multi_thread",worker_threads=2)]
@@ -110,10 +110,12 @@ async fn browser_playout() -> Result<()> {
     ensure!(matches!(titles,2|10|30|302));
     let edits=std::env::var("VRCAST_WATCH_SWITCH").as_deref()==Ok("1");
     ensure!(!edits || titles>=10);
-    if std::env::var("VRCAST_WATCH_TIGHT").as_deref()==Ok("1"){
+    let restricted=std::env::var("VRCAST_WATCH_TIGHT").unwrap_or_default();
+    let shared_core=if matches!(restricted.as_str(),"1"|"2") {
         ensure!(edits && titles==10 && idle<=12);
-        limit_file_encoders(&tools)?;
-    }
+        let core=limit_file_encoders(&tools)?;
+        (restricted=="2").then_some(core)
+    }else{None};
     let mut sandbox=Sandbox::start(&tools,720,30).await?;
     let result=async {
         let direct=std::env::var("VRCAST_WATCH_PATH").as_deref()==Ok("direct");
@@ -179,6 +181,17 @@ async fn browser_playout() -> Result<()> {
             }
         }
         let _pressure=Pressure::new();
+        if let Some(core)=shared_core {
+            // Only our just-created CPU pressure thread, in this test
+            // process. No changes to the CI host or to unrelated threads.
+            let tid=_pressure.tid.context("missing test pressure thread")?;
+            ensure!(_pressure.worker.as_ref().is_some_and(|thread|!thread.is_finished())
+                && std::path::Path::new(&format!("/proc/self/task/{tid}")).is_dir());
+            let pin=std::process::Command::new("/usr/bin/taskset")
+                .args(["--cpu-list","--pid",&core.to_string(),&tid.to_string()]).output()?;
+            ensure!(pin.status.success(),"failed to bind the test load");
+            println!("WATCH contention logical_cpu={core} pressure_ms=12 rest_ms=18");
+        }
         let play=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis();
         child.stdin.take().context("missing control pipe")?.write_all(format!("{play}\n").as_bytes()).await?;
         engine.play("first".into(),a.clone(),0.).await?;
