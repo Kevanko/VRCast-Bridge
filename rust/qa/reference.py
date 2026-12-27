@@ -216,6 +216,25 @@ MEASURE = """() => {
 }"""
 
 
+TYPE_METRICS = """() => {
+  const box=document.createElement('div'), label=document.createElement('span');
+  const marker=document.createElement('span');
+  box.style.cssText='position:fixed;left:0;top:0;height:40px;width:300px;display:flex;align-items:center;visibility:hidden';
+  marker.style.cssText='display:inline-block;width:0;height:0;vertical-align:baseline';
+  label.append('Ящик 146',marker); box.append(label); document.body.append(box);
+  try {
+    return Array.from({length:9},(_,i)=>{
+      const size=i+10;
+      label.style.cssText='font-size:'+size+'px;font-weight:400';
+      return [size,...[1,1.4,1.5].map(h=>{
+        label.style.lineHeight=h;
+        return marker.getBoundingClientRect().top-20;
+      })];
+    });
+  } finally { box.remove(); }
+}"""
+
+
 def frame_times(name):
     if name == 'exitSettings':
         return [0,17,33,50,67,83,100,117,133,139]
@@ -315,6 +334,8 @@ def capture(folder, full):
                         page.evaluate(FREEZE, ms)
                     stem = f'{w}-{h}-{name}-{ms}'
                     metrics = page.evaluate(MEASURE)
+                    if name == 'idle' and ms == 250:
+                        metrics["app"]["typeMetrics"] = page.evaluate(TYPE_METRICS)
                     (folder / f'{stem}.json').write_text(json.dumps(metrics, ensure_ascii=False), 'utf-8')
                     if full:
                         page.screenshot(path=folder / f'{stem}.png')

@@ -249,6 +249,9 @@ def run():
                                             if name.startswith('set') else REQUIRED['idle'])
                     results[key] = compare(original, native, metrics, frame['rects'], required, ms == 250)
                     result = results[key]
+                    if name == 'idle' and ms == 250:
+                        result['type_metrics'] = [metrics['app']['typeMetrics'], frame['state']['typeMetrics']]
+                        print('TYPE_METRICS CSS offsets and GPUI ascent/descent',result['type_metrics'],flush=True)
                     # Fixed public release as ground truth. These are regression
                     # ceilings, not a declaration of pixel-identical rendering.
                     # Preserve raw scores for the broken rows as well and verify

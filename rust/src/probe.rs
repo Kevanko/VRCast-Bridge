@@ -224,6 +224,14 @@ impl Bridge{
                 json!([h.id,r.x,r.y,r.w,r.h,h.enabled])
             }).collect());
         }
+        if self.desktop.is_none() && stem=="idle" {
+            // Same short, fixed sample as the browser reference. Do not
+            // collect text, inputs or glyph IDs from any user-facing row.
+            info["typeMetrics"]=json!((10..=18).map(|size|{
+                let line=frame.line("Ящик 146",frame.font,size as f32,400.,frame.palette.text);
+                [size as f32,f32::from(line.ascent),f32::from(line.descent)]
+            }).collect::<Vec<_>>());
+        }
         let data=json!({"name":stem,"rects":marks,"theme":self.ui.prefs.theme,"state":info,
             "focus":self.ui.focus,"section":self.ui.section,"panel":format!("{:?}",self.ui.panel),
             "tab":format!("{:?}",self.ui.tab),"dpi":w.scale_factor()});
