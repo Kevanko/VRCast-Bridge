@@ -173,7 +173,6 @@ struct Server {
     task: JoinHandle<()>,
     state: Arc<Mutex<ServerStatus>>,
     publisher: Publisher,
-    gate: watch::Receiver<bool>,
 }
 
 impl Drop for Server {
@@ -198,7 +197,7 @@ impl Server {
                 };
             }
         });
-        Self { config, task, state, publisher: Publisher::new(raw, None, tx, Some(gate.clone())), gate }
+        Self { config, task, state, publisher: Publisher::new(raw, None, tx, Some(gate)) }
     }
 }
 
@@ -235,12 +234,11 @@ pub(super) struct Outputs {
     local: Option<Server>,
     remote: Option<Publisher>,
     tx: broadcast::Sender<Bytes>,
-    height: u32,
 }
 
 impl Outputs {
     pub fn new(tx: broadcast::Sender<Bytes>) -> Self {
-        Self { tx, local: None, remote: None, height: 0 }
+        Self { tx, local: None, remote: None }
     }
 
     pub fn configure(&mut self, tools: &Tools, settings: &Value) {
@@ -257,19 +255,6 @@ impl Outputs {
         let bind = settings["remoteBindAddress"].as_str().and_then(|s| s.parse::<Ipv4Addr>().ok());
         if self.remote.as_ref().map(|p| (p.raw.as_str(), p.bind)) != target.map(|s| (s, bind)) {
             self.remote = target.map(|url| Publisher::new(url.to_owned(), bind, &self.tx, None));
-        }
-    }
-
-    pub fn key_frame(&mut self, height: u32) {
-        // A setting can change while the old encoder is still on air. Reopen
-        // RTSP only on the first IDR carrying the new sequence headers.
-        let previous = std::mem::replace(&mut self.height, height);
-        if previous == 0 || previous == height { return; }
-        if let Some(server) = self.local.as_mut() {
-            server.publisher = Publisher::new(server.publisher.raw.clone(), None, &self.tx, Some(server.gate.clone()));
-        }
-        if let Some(remote) = self.remote.take() {
-            self.remote = Some(Publisher::new(remote.raw.clone(), remote.bind, &self.tx, None));
         }
     }
 

@@ -851,7 +851,6 @@ impl Session {
                 let at=self.mux.next(p.frame_ticks());
                 if self.clock()-at > TICKS/2 { return; }
                 self.first_still_pts=Some(at);
-                self.outputs.key_frame(p.height);
                 self.state.monitor.broadcast(true,true);
                 self.write(at,frame);
                 if let Some(silence)=self.standby.as_ref().and_then(Still::silence) {
@@ -969,7 +968,9 @@ impl Session {
             if self.still.is_none() && let Some(p) = self.playing.as_mut() { p.published = true; }
             let profile = self.still.as_ref().map(Loop::profile)
                 .or_else(|| self.playing.as_ref().map(|p| p.profile)).unwrap_or_else(||self.profile());
-            self.outputs.key_frame(profile.height);
+            // In-band SPS/PPS precede the validated IDR, even after a
+            // resize. Replacing the RTSP publisher here disconnects all
+            // readers in MediaMTX and resets both RTP sequence spaces.
             ((profile.height,profile.fps),headers)
         });
         let bytes = self.mux.emit(frame, time);

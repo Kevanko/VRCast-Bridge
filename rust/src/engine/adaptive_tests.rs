@@ -16,8 +16,27 @@ fn elapsed(status: &Value) -> f64 {
     status["progress"]["elapsed"].as_f64().unwrap_or_default()
 }
 
-async fn switch_live(sandbox: &mut Sandbox, hls: &str) -> Result<()> {
+async fn late_viewer(tools:Tools, url:String, expected:&'static str) -> Result<()> {
+    let mut cmd=tools.ffmpeg();
+    cmd.args(["-nostdin","-hide_banner","-loglevel","info","-nostats","-threads","1",
+        "-filter_threads","1","-rtsp_transport","tcp","-analyzeduration","200000",
+        "-probesize","1500000","-i",&url,"-map","0:v:0","-an","-frames:v","1",
+        "-vf","showinfo=checksum=0,scale=72:40:flags=area,format=rgb24",
+        "-threads:v","1","-f","rawvideo","pipe:1"]);
+    let out=ffmpeg::collect(cmd,None,8).await?;
+    let log=String::from_utf8_lossy(&out.stderr);
+    let size=log.lines().filter(|l|l.contains("Parsed_showinfo_")).find_map(|s|field(s,"s:"));
+    ensure!(out.status.success() && out.stdout.len()==W*H*3 && size==Some(expected),
+        "late RTSP expected {expected}, decoded={size:?} bytes={}",out.stdout.len());
+    let mark=identify(&out.stdout).context("late RTSP picture invalid")?;
+    ensure!(!mark.second);
+    println!("LIVE_PROFILE late_rtsp={expected} frame={}",mark.number);
+    Ok(())
+}
+
+async fn switch_live(sandbox: &mut Sandbox, tools:&Tools, hls: &str) -> Result<()> {
     let engine = &sandbox.engine;
+    let mut late=Vec::new();
     let mut after = 2.7;
     for (i, (id, height, fps)) in [("auto", "720p", 30), ("max", "1080p", 60)].into_iter().enumerate() {
         wait_for(engine, "on-air quality change", 8, |s| s["currentId"] == "switch" && elapsed(s) > after).await?;
@@ -33,8 +52,11 @@ async fn switch_live(sandbox: &mut Sandbox, hls: &str) -> Result<()> {
         ensure!(applied["localPlaybackUrl"] == hls && applied["rtsp"]["url"] == sandbox.rtsp,
             "quality change replaced the playback URL");
         println!("LIVE_PROFILE applied={height}/{fps} source_s={:.3}", elapsed(&applied));
+        late.push(AbortOnDropHandle::new(tokio::spawn(late_viewer(
+            tools.clone(),sandbox.rtsp.clone(),STAGES[i+1].0))));
         after = elapsed(&applied) + 2.0;
     }
+    for join in late {join.await??;}
     Ok(())
 }
 
@@ -185,8 +207,8 @@ async fn live_profile_switch_pipeline() -> Result<()> {
     sandbox.engine.play("switch".into(), media, 0.).await?;
     wait_for(&sandbox.engine, "initial pictures", 8, |s| s["playback"]["busy"] == false && elapsed(s) > 0.8).await?;
     let hls = AbortOnDropHandle::new(tokio::spawn(viewer(tools.clone(), hls_url.clone(), "hls")));
-    let rtsp = AbortOnDropHandle::new(tokio::spawn(viewer(tools, sandbox.rtsp.clone(), "rtsp")));
-    let changed = switch_live(&mut sandbox, &hls_url).await;
+    let rtsp = AbortOnDropHandle::new(tokio::spawn(viewer(tools.clone(), sandbox.rtsp.clone(), "rtsp")));
+    let changed = switch_live(&mut sandbox, &tools, &hls_url).await;
     let (hls, rtsp) = tokio::join!(hls, rtsp);
     stop.store(true, Ordering::Release);
     let observed = observer.await?.and_then(inspect_hls);
