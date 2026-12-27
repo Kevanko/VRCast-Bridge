@@ -225,6 +225,7 @@ async fn browser_playout() -> Result<()> {
             let mut work=Cost{load_tid:pressure.tid,..Cost::default()};
             let mut other=Cost{load_tid:extra.as_ref().and_then(|p|p.tid),..Cost::default()};
             let mut pinned=0;
+            let mut last_file=None;
             loop {
                 tokio::select!{
                     line=out.next_line()=>if let Some(line)=line?{println!("{line}");}else{break;},
@@ -235,17 +236,35 @@ async fn browser_playout() -> Result<()> {
                         // until an IDR for the replacement has been segmented.
                         let health=engine.state.hls.health();
                         if let Some(core)=restricted_core && active==6 && health.shape==(1080,60) {
+                            let before=work.ticks.clone();
+                            let start=work.elapsed;
                             work.sample();
                             if extra.is_some(){other.sample();}
-                            for id in work.ticks.keys() {
+                            let mut cpu=[0.;2];
+                            let mut workers=[0;2];
+                            for (id,ticks) in &work.ticks {
                                 let status=std::fs::read_to_string(format!("/proc/{id}/status")).unwrap_or_default();
                                 if status.lines().any(|l|l.starts_with("Name:") && l.ends_with("original-ffmpeg")){
+                                    // Direct children of this test only. Identify the two
+                                    // synthetic inputs without writing paths to the log.
+                                    let args=std::fs::read(format!("/proc/{id}/cmdline")).unwrap_or_default();
+                                    let Some(index)=[b"/resume-617.mp4",b"/resume-883.mp4"].iter().position(|name|
+                                        args.split(|&v|v==0).any(|s|s.ends_with(*name))) else { continue; };
                                     let affinity=status.lines().find_map(|l|l.strip_prefix("Cpus_allowed_list:"))
                                         .unwrap_or_default().trim();
                                     ensure!(affinity==core.to_string(),"file encoder affinity lost");
                                     pinned+=1;
+                                    workers[index]+=1;
+                                    cpu[index]+=100.*ticks.saturating_sub(before.get(id).copied().unwrap_or_default()) as f64
+                                        /(hz*(work.elapsed-start).max(0.01));
                                 }
                             }
+                            let elapsed=state["progress"]["elapsed"].as_f64().unwrap_or_default();
+                            if work.elapsed>start && (elapsed>=8. || last_file!=Some(workers)) {
+                                println!("WATCH overlap elapsed_ms={:.0} current={:.1} next={:.1} workers={workers:?} lag_ms={:.0}",
+                                    elapsed*1000.,cpu[0],cpu[1],state["performance"]["edgeLagSec"].as_f64().unwrap_or_default()*1000.);
+                            }
+                            last_file=Some(workers);
                         }
                         if edits && active<10 && health.updated!=last_update {
                             let gap=if last_update==0{0}else{health.updated.saturating_sub(last_update)};
