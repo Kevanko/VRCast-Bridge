@@ -263,6 +263,24 @@ def run():
                         scores = (result['mae'],result['over24'],result['max_geometry_delta'])
                         if any(actual > limit for actual,limit in zip(scores,ceilings)):
                             regressions.append((key,scores))
+                    if ms == 250:
+                        # Do not let a small group of shifted buttons disappear
+                        # in the whole-window average. Assert their hit boxes
+                        # independently on both text rendering backends.
+                        controls = {
+                            'idle': ['showLogsBar'],
+                            'moreApp': ['encoderModeauto','encoderModecpu','encoderModegpu',
+                                        'closeActiontray','closeActionexit','checkUpdate','showLogs'],
+                            'setLook': ['uiLang'],
+                            'collections': ['exportQueue','importQueue'],
+                            'logs': ['openLogFolder','saveReport','logLevel'],
+                            'phoneReady': ['phonePinNew'],
+                            'screen': ['monitorPlaceholderAction'],
+                        }
+                        for control in controls.get(name,[]):
+                            delta = result['positions'].get(control)
+                            if delta is None or delta > .25:
+                                regressions.append((key,control,delta))
                     if 'stopLive' in frame['rects']:
                         r = frame['rects']
                         x,y,rw,rh = r['recoverVideo']

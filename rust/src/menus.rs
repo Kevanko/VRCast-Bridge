@@ -180,8 +180,8 @@ impl Bridge {
                 let levels=[("important","Важное"),("all","Всё"),("debug","Подробно")];
                 let mut widths=levels.map(|(id,label)|24.+f.control_width(label,13.,if id==filter{600.}else{500.}));
                 let mut group=widths.iter().sum::<f32>()+12.;
-                let folder=46.+f.control_width("Папка",13.,500.);
-                let report=46.+f.control_width("Скопировать отчёт",13.,500.);
+                let folder=f.button_width("Папка",13.,500.,46.,86.);
+                let report=f.button_width("Скопировать отчёт",13.,500.,46.,171.);
                 let room=(head.w-f.measure("Журнал",16.,700.)-68.).max(0.);
                 let full_folder=group+folder+report<=room;
                 let folder=if full_folder{folder}else{32.};
@@ -522,7 +522,7 @@ impl Bridge {
         f.text(link.skip(34.).trim(10.),"Открыть папку на диске",13.,400.,ink);
         f.transform=outer;
         let io=b.row(y+99.19,30.).inset(10.,0.);
-        let export=(22.+f.control_width("Экспорт",13.,500.)).min(io.w*0.4);
+        let export=f.button_width("Экспорт",13.,500.,22.,77.).min(io.w*0.4);
         let import=(22.+f.control_width("Импорт",13.,500.)).min(io.w*0.4);
         f.text(io.trim(import+export+16.),"Экспорт / Импорт",13.,400.,p.soft);
         f.button("exportQueue",io.trim(import+8.).end(export),"","Экспорт",Button::Normal,true,"Сохранить очередь в файл JSON");

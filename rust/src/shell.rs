@@ -97,7 +97,7 @@ impl Bridge {
         self.sidebar(&mut f,l);
         if banner{crate::links::changed_banner(&self.ui,&mut f,l.window.row(l.top.bottom(),53.));}
         f.scale=user_scale.min(1.);
-        let logs_width=42.+f.control_width("Журнал",12.,500.);
+        let logs_width=f.button_width("Журнал",12.,500.,42.,89.);
         let logs=rect(l.footer.right()-logs_width-12.,l.footer.cy()-12.5,logs_width,26.);
         f.hit("showLogsBar",logs,Role::Button,true,"Журнал");
         if f.hover=="showLogsBar" && !f.midnight(){f.fill(logs,8.,p.raise);}
@@ -165,7 +165,7 @@ impl Bridge {
         let other=running && state["activeKind"]!=if screen{"screen"}else{"queue"};
         if running{
             let inset=if f.theme=="stage"{21.}else{23.};
-            let width=if other {44.} else {2.*inset+17.+f.control_width("Остановить показ",15.,700.)};
+            let width=if other {44.} else {2.*inset+f.button_width("Остановить показ",15.,700.,17.,155.)};
             let stop=rect(end-width,row.cy()-22.,width,44.);
             f.hit("stopLive",stop,Role::Button,true,"Остановить показ");
             let outer=f.press("stopLive",stop,0.96);

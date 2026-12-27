@@ -351,6 +351,17 @@ impl Frame {
         let text=crate::language::translate(text,self.english);
         self.control_face_width(&text,self.font,size,weight)
     }
+    // At 1x the Linux reference hints the original variable font, whereas
+    // GPUI shapes individual static weights. Use the original intrinsic
+    // widths for fixed labels in that layout. At any other DPI or text
+    // setting the actual shaped run determines how much room is needed.
+    pub fn default_linux_metrics(&self)->bool {
+        cfg!(target_os="linux") && !self.english && self.font=="Golos Text"
+            && self.scale==1. && self.pixels_per_point==1.
+    }
+    pub fn button_width(&self,label:&str,size:f32,weight:f32,padding:f32,original:f32)->f32{
+        if self.default_linux_metrics(){original}else{padding+self.control_width(label,size,weight)}
+    }
     pub fn control_face_width(&self,text:&str,face:&'static str,size:f32,weight:f32)->f32{
         let line=self.line(text,face,size,weight,self.palette.text);
         let total=f32::from(line.width)/self.transform.zoom;

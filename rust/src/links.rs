@@ -117,7 +117,7 @@ impl Bridge{
         // Reserve room for the independent video recovery action even if the
         // stream check returns a long diagnostic or the font is enlarged.
         let room=quality.x-tabs_end-40.-24.;
-        let width=if l.narrow || room<100.{40.}else{(50.+f.measure(&text,13.,500.)).min(room)};
+        let width=if l.narrow || room<100.{40.}else{(50.+f.control_width(&text,13.,500.)).min(room)};
         let r=rect(quality.x-width-8.,l.toolbar.cy()-20.,width,40.);
         f.hit("checkChip",r,Role::Button,true,&text);
         f.border(r,10.,1.,if self.ui.panel==Panel::Check{p.accent_line}else if pending{p.edge}else{p.live.opacity(0.45)});
@@ -127,8 +127,9 @@ impl Bridge{
         else{
             f.icon(r.col(13.,16.),icon,16.,color);
             let area=r.skip(37.).trim(13.);
-            f.mark("checkChipText",area.centered(area.w,13.*f.scale));
-            f.text(area.inset(-1.,0.),&text,13.,500.,color);
+            let line=area.centered(area.w,18.19*f.scale);
+            f.mark("checkChipText",line);
+            f.text(line.inset(-1.,0.),&text,13.,500.,color);
         }
     }
 

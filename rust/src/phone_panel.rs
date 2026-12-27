@@ -216,7 +216,7 @@ impl Bridge{
         f.mark("phonePin",badge);
         f.fill(badge,8.,p.raise);
         f.tracked(badge,pin,mono,18.,600.,p.text,TextAlign::Center,0.12);
-        let new=col.row(content-32.,32.).left((22.+f.control_width("Новый код",13.,500.)).min(col.w));
+        let new=col.row(content-32.,32.).left(f.button_width("Новый код",13.,500.,22.,92.).min(col.w));
         f.button("phonePinNew",new,"","Новый код",Button::Normal,true,"");
         card.h
     }
