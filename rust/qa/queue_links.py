@@ -39,6 +39,7 @@ class Origin(BaseHTTPRequestHandler):
     refused_cache = 0
     require_auth = False
     auth_requests = 0
+    higher = 0
     denied = 0
     stalls = 0
     alternate = 0
@@ -49,6 +50,8 @@ class Origin(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self, head=False):
+        if self.path=='/higher.mp4':
+            Origin.higher+=1
         if self.path=='/one.mp4' and Origin.require_auth:
             Origin.auth_requests+=1
             self.send_error(401)
@@ -111,8 +114,9 @@ def fixtures(port):
     base=f'http://127.0.0.1:{port}/'
     for i,tag in enumerate(TAGS[2:],2):
         formats=[]
-        for kind in (['video','audio','av'] if tag=='two' else ['audio'] if tag=='audio' else ['av']):
-            name='renewed' if tag=='expired' else 'combined' if tag=='two' and kind=='av' else tag
+        kinds={'two':['video','audio','av'],'one':['av','higher'],'audio':['audio']}
+        for kind in kinds.get(tag,['av']):
+            name='renewed' if tag=='expired' else 'combined' if tag=='two' and kind=='av' else 'higher' if kind=='higher' else tag
             asset=name+('.m4a' if kind=='audio' else '.mp4')
             url=base+asset
             cmd=['ffmpeg','-v','error']
@@ -122,8 +126,11 @@ def fixtures(port):
                 # With equal dimensions yt-dlp's bv* may prefer the muxed
                 # file outright. Exercise a separate high rendition with an
                 # independently encoded lower resolution fallback.
-                width,height=(160,90) if name=='combined' else (320,180)
-                cmd+=['-f','lavfi','-i',f'color=c=0x{color}:size={width}x{height}:rate=30']
+                width,height={'combined':(160,90),'higher':(1280,720)}.get(name,(320,180))
+                signal=f'color=c=0x{color}:size={width}x{height}:rate=30'
+                if name=='higher':
+                    signal+=',drawbox=x=96:y=96:w=240:h=180:color=0x00ff00:t=fill'
+                cmd+=['-f','lavfi','-i',signal]
                 spec.update(vcodec='avc1.42001e',width=width,height=height,fps=30)
             if kind!='video':
                 cmd+=['-f','lavfi','-i',f'sine=frequency={TONES[i]}:sample_rate=48000']
@@ -187,6 +194,45 @@ def subscribe(port,output):
          '-pix_fmt','rgb24','-threads:v','1','-flush_packets','1','-f','rawvideo',str(output/'seen.rgb'),
          '-map','0:a:0','-ac','1','-ar','8000','-flush_packets','1','-f','s16le',str(output/'seen.pcm')]
     return sp.Popen(cmd)
+
+
+def verify_input_change(app,viewer):
+    # Independent marker within the 720p source. A resized SD image and a
+    # correctly changed encoder profile alone cannot pass this assertion.
+    assert Origin.higher==0
+    app.click('playerSettings')
+    app.wait('show online quality',lambda f,s:f['panel']=='Quality')
+    if 'quality720p' not in app.frame()['rects']:
+        app.click('qualityAdvancedSummary')
+    missing=False
+    for action,hd in [('quality720p',True),('eco',False)]:
+        before=app.frame()['state']
+        app.click(action)
+        now=app.wait('live input '+action,lambda f,s:s['running'] and s['current']==2
+            and not s['pending'] and not s['replacing'] and s['handoffs']==before['handoffs']+1
+            and s['profile']['quality']==('720p' if hd else '480p'))['state']
+        until=time.monotonic()+7
+        matched=0
+        prior=0
+        while time.monotonic()<until:
+            assert viewer.poll() is None
+            rgb=tail(ROOT/'seen.rgb',64*36*3*4)
+            size=(ROOT/'seen.rgb').stat().st_size
+            if rgb and size>prior:
+                pixels=np.frombuffer(rgb,np.uint8).reshape((4,36,64,3))[:,6:11,6:15].mean((0,1,2))
+                expected=(0,255,0) if hd else COLORS[2]
+                matched=matched+1 if np.max(np.abs(pixels-expected))<38 else 0
+                prior=size
+                if matched>=2:
+                    break
+            time.sleep(.15)
+        print('LINK_INPUT',action,'requests_hd',Origin.higher,'matched',matched,
+              'profile',now['profile']['quality'],'marker',pixels.round().astype(int).tolist(),flush=True)
+        missing|=matched<2
+    app.escape()
+    app.wait('online quality closed',lambda f,s:f['panel']=='None')
+    assert observe(viewer,2)
+    return not missing and Origin.higher>0
 
 
 def release_control(origin):
@@ -315,6 +361,9 @@ def exercise(app,port):
                 continue
             if not observe(viewer,index):
                 failed.append(TAGS[index])
+            if index==2 and os.environ.get('VRCAST_LINK_QUALITY')=='1':
+                if not verify_input_change(app,viewer):
+                    failed.append('quality-input')
             if index==3:
                 print('LINK_ROUTE second_attempt',retry,'stalls',Origin.stalls,
                       'alternate_requests',Origin.alternate,'viewer_ms',round((time.monotonic()-started)*1000),flush=True)
