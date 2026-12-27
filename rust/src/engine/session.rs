@@ -106,9 +106,19 @@ impl Quality {
         let base=Duration::from_millis(300);
         match self.local_lead {
             Some((at,lead)) if local && at.elapsed()<Duration::from_secs(45)=>
-                lead.clamp(base,Duration::from_millis(650)),
+                lead.clamp(base,Duration::from_millis(if self.handoff_retries>=2 {950}else{650})),
             _=>base,
         }
+    }
+
+    fn prepare_light(&self,local:bool,profile:Profile,automatic:bool) -> bool {
+        // On a saturated CPU a late 1080p60 cut followed immediately
+        // by a second, cheaper encoder can occupy the same core for
+        // several seconds. Require repeated misses and a recent local
+        // cold open of at least 650 ms (plus the 130 ms safety margin).
+        automatic && profile.encoder==Encoder::Cpu && !profile.light
+            && profile.height>=1080 && profile.fps>=60
+            && self.handoff_retries>=2 && self.handoff_lead(local)>=Duration::from_millis(780)
     }
 
     fn note(&mut self, kind: &str, detail: &str) {
@@ -476,7 +486,11 @@ impl Session {
             // A missed local cut used to cost two cold opens on every
             // subsequent edit. Reuse the measured preparation time for
             // this session only, and never lengthen a near-end cut.
-            let lead=self.quality.handoff_lead(source.local_clip());
+            let local=source.local_clip();
+            if self.quality.prepare_light(local,self.profile(),self.settings["autoQuality"]!=false) {
+                self.reduce_encoder_effort();
+            }
+            let lead=self.quality.handoff_lead(local);
             let lead=if source.duration().is_some_and(|end|
                 end-self.elapsed()<lead.as_secs_f64()*self.playing.as_ref().map_or(1.,|p|p.tempo)+0.25
             ){Duration::from_millis(300)}else{lead};
@@ -1378,12 +1392,16 @@ impl Session {
         if !self.quality.pressure.observe(lag,video,audio) || !active.source.local_clip() {return;}
         #[cfg(test)]
         println!("ENCODER_PRESSURE lag_ms={:.0} height={} fps={}",lag*1000.,active.profile.height,active.profile.fps);
-        self.limits.light=true;
-        self.quality.slow+=1;
-        self.quality.note("degrade","Кодирование отстаёт. Уменьшаю нагрузку без смены разрешения и частоты кадров.");
+        self.reduce_encoder_effort();
         // Never discard an already warmed successor for the trailing
         // fraction of a title. The new effort applies to subsequent opens.
         if self.preroll.is_none() { self.restart(); }
+    }
+
+    fn reduce_encoder_effort(&mut self) {
+        self.limits.light=true;
+        self.quality.slow+=1;
+        self.quality.note("degrade","Уменьшаю нагрузку на процессор без смены разрешения и частоты кадров.");
     }
 
     fn monitor(&mut self) {
@@ -1613,6 +1631,16 @@ fn warmed_local_lead_excludes_slow_origins_and_expires() {
     assert_eq!(q.handoff_lead(false).as_millis(),300);
     q.local_lead=Some((Instant::now(),Duration::from_secs(3)));
     assert_eq!(q.handoff_lead(true).as_millis(),650);
+    let high=Profile{height:1080,fps:60,encoder:Encoder::Cpu,remote:false,bitrate:4200,light:false};
+    assert!(!q.prepare_light(true,high,true));
+    q.handoff_retries=2;
+    assert!(q.prepare_light(true,high,true));
+    assert_eq!(q.handoff_lead(true).as_millis(),950);
+    assert!(!q.prepare_light(true,high,false));
+    assert!(!q.prepare_light(false,high,true));
+    assert!(!q.prepare_light(true,Profile{fps:30,..high},true));
+    assert!(!q.prepare_light(true,Profile{encoder:Encoder::Nvenc,..high},true));
     q.local_lead=Some((Instant::now()-Duration::from_secs(46),Duration::from_secs(3)));
     assert_eq!(q.handoff_lead(true).as_millis(),300);
+    assert!(!q.prepare_light(true,high,true));
 }
