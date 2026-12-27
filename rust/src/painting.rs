@@ -112,7 +112,7 @@ pub fn font_family(face:&str,theme:&str)->&'static str {
             "lora"=>"Lora","mono"=>"JetBrains Mono","pixel"=>"VT323",
             _=>match theme {
                 "matrix"=>"JetBrains Mono",
-                "terminal"|"minimal"|"minimal-light"=>"Geist",
+                "terminal"=>"Geist",
                 _=>"Golos Text",
             },
         }

@@ -344,8 +344,22 @@ def run():
         app.frame(import_test_clip=True)
         app.wait('two imported files', lambda f, s: s['queue'] == 2 and not s['running'])
         app.click('previewToggle')
-        app.click('item:')
-        app.wait('private file ready', lambda f, s: s['hasLocal'] and s['frame'] and s['paused'] and not s['running'])
+        # Probe marks are sorted by ID, whereas the playlist is sorted by
+        # on-screen position. Exercise both sources and the single paused
+        # picture after closing and reopening the private monitor.
+        rects = app.frame()['rects']
+        items = sorted((key for key in rects if key.startswith('item:')), key=lambda key:rects[key][1])
+        assert len(items) == 2
+        for i in [0,1,0]:
+            app.click(items[i])
+            app.wait(f'private file {i} ready', lambda f,s: s['hasLocal'] and s['localIndex']==i
+                     and s['localReady'] and s['localVideo'] and s['frame'] and s['paused']
+                     and not s['running'] and not s['previewError'])
+        app.click('previewToggle')
+        app.wait('clear paused picture', lambda f,s:not s['hasLocal'] and not s['frame'] and not s['preview'])
+        app.click('previewToggle')
+        app.wait('reopen paused file', lambda f,s:s['localIndex']==0 and s['localReady'] and s['frame']
+                 and s['paused'] and not s['running'] and not s['previewError'])
         assert not {'previousTrack','nextTrack','loopSelect','speedSelect'} & app.frame()['rects'].keys()
         # 0.62.6 automatically selects the best matching file on first import.
         app.wait('audio and automatic sidecar', lambda f,s: 'trackAudio' in f['rects']

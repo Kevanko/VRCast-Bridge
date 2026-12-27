@@ -133,7 +133,7 @@ impl Bridge {
         let (pad,gap)=if l.narrow{(14.,12.)}else{(20.,16.)};
         let row=l.top.inset(pad,0.).offset(0.,-0.5);
         let (face,weight,spacing)=match f.theme.as_str(){
-            "minimal"|"minimal-light" if f.font=="Geist"=>("Playfair Display",600.,-0.01),
+            "minimal"|"minimal-light"=>("Playfair Display",600.,-0.01),
             "terminal"=>(f.font,400.,-0.03),
             "stage"=>(f.font,500.,-0.03),
             _=>(f.font,700.,-0.01),
@@ -360,7 +360,7 @@ impl Bridge {
             let width=(r.w-50.).clamp(0.,620.);
             let font_size=24.;
             let (face,weight,spacing)=match f.theme.as_str(){
-                "minimal"|"minimal-light" if f.font=="Geist"=>("Playfair Display",600.,-0.01),
+                "minimal"|"minimal-light"=>("Playfair Display",600.,-0.01),
                 "terminal"=>(f.font,400.,-0.03),
                 _=>(f.font,700.,-0.01),
             };

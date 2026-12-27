@@ -14,6 +14,7 @@ import time
 from contextlib import closing, contextmanager, suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
 
@@ -240,13 +241,32 @@ def install(app):
     assert UI.PostMessageW(w.HWND(buttons["Установить"]), 0x00F5, 0, 0)  # BM_CLICK
 
 
-def web_target(debug_port, app_port, observed):
-    raw = request(debug_port, "/json/list")
+def web_target(debug_port, app, observed):
+    app_port = app.port
+    raw = b""
+    code = "starting"
+    for host in ("127.0.0.1", "localhost"):
+        try:
+            with NET.open(f"http://{host}:{debug_port}/json/list", timeout=1) as response:
+                raw = response.read()
+                code = response.status
+            break
+        except HTTPError as error:
+            code = error.code
+        except (URLError, OSError) as error:
+            reason = getattr(error, "reason", error)
+            code = getattr(reason, "winerror", None) or type(reason).__name__
     targets = json.loads(raw or "[]")
-    current = (bool(raw), len(targets), bool(request(app_port, "/api/status?logs=0")))
+    edge = []
+    for child in list(app.processes.values()):
+        with suppress(psutil.Error):
+            if child.name().lower() == "msedgewebview2.exe":
+                edge.append(f"--remote-debugging-port={debug_port}" in child.cmdline())
+    current = (code, len(targets), bool(request(app_port, "/api/status?logs=0")), bool(edge), any(edge))
     if current not in observed:
         observed.add(current)
-        record("stable-discovery", dict(replied=current[0], targets=current[1], origin=current[2]))
+        record("stable-discovery", dict(status=current[0], targets=current[1], origin=current[2],
+                                        webview=current[3], argument=current[4]))
     for target in targets:
         page = urlsplit(target.get("url", ""))
         if (page.scheme, page.netloc, page.path) != ("http", f"127.0.0.1:{app_port}", "/"):
@@ -254,7 +274,7 @@ def web_target(debug_port, app_port, observed):
         ws = urlsplit(target.get("webSocketDebuggerUrl", ""))
         if (ws.scheme == "ws" and ws.netloc in (f"127.0.0.1:{debug_port}", f"localhost:{debug_port}")
                 and ws.path.startswith("/devtools/page/")):
-            return f"ws://127.0.0.1:{debug_port}{ws.path}"
+            return f"ws://{host}:{debug_port}{ws.path}"
     return None
 
 
@@ -310,7 +330,7 @@ def stable(path, fixture):
         assert hashlib.file_digest(binary, "sha256").hexdigest() == STABLE_SHA
     debug_port = free_port()
     app = Session(path, source,
-                  WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=f"--remote-debugging-port={debug_port}",
+                  WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=f"--remote-debugging-port={debug_port} --remote-debugging-address=127.0.0.1",
                   VRCAST_UPDATE_API=f"http://127.0.0.1:{fixture.server_port}/release")
     try:
         install(app)
@@ -319,7 +339,7 @@ def stable(path, fixture):
         assert app.installed.is_file() and (app.program / "vrcast.installed").is_file()
         discoveries = set()
         endpoint = wait("stable WebView2 page", lambda: (
-            app.find(MAIN) and web_target(debug_port, app.port, discoveries)))
+            app.find(MAIN) and web_target(debug_port, app, discoveries)))
         with closing(create_connection(endpoint, timeout=4, suppress_origin=True)) as ws:
             browser = Renderer(ws)
             cold = wait("stable empty workspace and onboarding", lambda: (

@@ -226,14 +226,20 @@ impl Bridge{
             y+=height+8.;
             if missing{
                 let info="Некуда увести звук: нужен беззвучный выход.";
-                let line_h=18.*f.scale;
-                let info_h=f.wrapped(info,b.w,12.,400.).len() as f32*line_h;
-                f.mark("muteSetupNote",b.row(y,info_h+line_h));
+                let line_h=18.;
+                let lines=f.wrapped(info,b.w,12.,400.);
+                let info_h=lines.len() as f32*line_h;
+                let end=lines.last().map_or(0.,|s|f.measure(s,12.,400.))+f.measure(" ",12.,400.);
+                let width=f.control_width("Настроить",12.,400.);
+                let inline=end+width<=b.w;
+                let h=if inline{info_h}else{info_h+line_h};
+                f.mark("muteSetupNote",b.row(y,h));
                 f.paragraph(b.row(y,info_h),info,12.,400.,line_h,p.muted,false);
-                let area=b.row(y+info_h,line_h).left(f.measure("Настроить",12.,500.));
+                let area=b.row(y+h-line_h,line_h).skip(if inline{end}else{0.}).left(width);
                 f.hit("openMuteSettings",area,Role::Button,true,"Настроить");
-                f.text(area,"Настроить",12.,500.,p.accent_strong);
-                y+=line_h+info_h;
+                f.text(area.inset(-1.,0.),"Настроить",12.,400.,p.accent_strong);
+                f.fill(area.row(15.,1.),0.,p.accent_strong);
+                y+=h;
             }
         }
         let limit=(y-scroll_area.h+24.).max(0.);

@@ -9,17 +9,18 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, ExitStack, nullcontext
 import ctypes as c
 from ctypes import wintypes as wt
+from fractions import Fraction
 import hashlib
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import socket
 import statistics
 import struct
 import subprocess as sp
 import time
+import traceback
 from threading import Thread, Event
 from urllib.request import build_opener, ProxyHandler
 from urllib.parse import urljoin
@@ -404,19 +405,50 @@ def decoded_delivery(title, capture, colors, wall):
     assert len(received) >= 20, (title, len(received), arrival_errors)
     sequence, durations, arrivals = zip(*received)
     assert sequence[-1] - sequence[0] + 1 == len(received), (title, "missing HLS segments", sequence)
-    cmd = ["-v", "info", "-hide_banner", "-nostats", "-xerror", "-copyts", "-filter_threads", "1",
+    cmd = ["-v", "error", "-xerror", "-copyts", "-filter_threads", "1",
            "-threads", "2", "-f", "mpegts", "-i", "pipe:0",
-           "-map", "0:v:0", "-vf", "scale=32:18:flags=area,format=rgb24,settb=AVTB,showinfo",
+           "-map", "0:v:0", "-vf", "scale=32:18:flags=area", "-pix_fmt", "rgb24",
            "-fps_mode", "passthrough", "-threads:v", "1", "-f", "rawvideo", "pipe:1",
-           "-map", "0:a:0", "-af", "asettb=AVTB,ashowinfo", "-f", "null", "NUL"]
+           "-map", "0:a:0", "-c:a", "pcm_s16le", "-f", "null", "NUL"]
     decoded = sp.run([str(ROOT / "ffmpeg.exe"), *cmd], input=payload, capture_output=True, timeout=50)
-    assert decoded.returncode == 0, (title, decoded.stderr[-1200:].decode(errors="replace"))
-    video = [int(pts)/1e6 for pts in re.findall(
-        rb"\[Parsed_showinfo_[^\]]+\]\s+n:\s*\d+\s+pts:\s*(-?\d+)\b", decoded.stderr)]
-    audio = [(int(pts)/1e6, int(samples)/int(rate)) for pts, rate, samples in re.findall(
-        rb"\[Parsed_ashowinfo_[^\]]+\]\s+n:\s*\d+\s+pts:\s*(-?\d+)\b.*?\brate:(\d+)\b.*?\bnb_samples:(\d+)",
-        decoded.stderr)]
-    assert len(decoded.stdout) == len(video)*FRAME_BYTES and len(video) > 2 and len(audio) > 2
+    assert decoded.returncode == 0 and not decoded.stderr.strip(), (
+        title, "RGB/PCM decode", decoded.returncode, decoded.stderr[-1200:].decode(errors="replace"))
+
+    # Read decoded-frame metadata from FFprobe's JSON. The frame counts and
+    # original PTS are independent of filter console formatting and output muxing.
+    fields = "stream=index,codec_type,time_base,sample_rate:frame=stream_index,pts,nb_samples"
+    probe = sp.run([str(ROOT / "ffprobe.exe"), "-v", "error", "-threads", "2", "-f", "mpegts",
+                    "-show_streams", "-show_frames", "-show_entries", fields, "-of", "json", "-i", "pipe:0"],
+                   input=payload, capture_output=True, timeout=50)
+    assert probe.returncode == 0 and not probe.stderr.strip(), (
+        title, "decoded-frame probe", probe.returncode, probe.stderr[-1200:].decode(errors="replace"))
+    details = json.loads(probe.stdout)
+    tracks = {kind: [stream for stream in details.get("streams", []) if stream["codec_type"] == kind]
+              for kind in ("video", "audio")}
+    assert all(len(streams) == 1 for streams in tracks.values()), (title, "decoded tracks", tracks)
+    video_track, = tracks["video"]
+    audio_track, = tracks["audio"]
+    frames = details.get("frames", [])
+    video_frames = [frame for frame in frames if frame["stream_index"] == video_track["index"]]
+    audio_frames = [frame for frame in frames if frame["stream_index"] == audio_track["index"]]
+    raw_frames, raw_remainder = divmod(len(decoded.stdout), FRAME_BYTES)
+    diagnostics = dict(segments=len(received), stream_bytes=len(payload), rgb_bytes=len(decoded.stdout),
+                       rgb_frames=raw_frames, rgb_remainder_bytes=raw_remainder,
+                       probe_video_frames=len(video_frames), probe_audio_frames=len(audio_frames),
+                       video_pts_missing=sum("pts" not in frame for frame in video_frames),
+                       audio_pts_missing=sum("pts" not in frame for frame in audio_frames),
+                       audio_sample_counts_missing=sum("nb_samples" not in frame for frame in audio_frames),
+                       video_time_base=video_track.get("time_base"), audio_time_base=audio_track.get("time_base"),
+                       audio_sample_rate=audio_track.get("sample_rate"))
+    print("DECODE_INPUT", title, json.dumps(diagnostics, sort_keys=True))
+    assert raw_remainder == 0 and raw_frames == len(video_frames) > 2 and len(audio_frames) > 2, diagnostics
+    assert not any(diagnostics[field] for field in ("video_pts_missing", "audio_pts_missing",
+                                                    "audio_sample_counts_missing")), diagnostics
+    video_base = Fraction(video_track["time_base"])
+    audio_base = Fraction(audio_track["time_base"])
+    sample_rate = int(audio_track["sample_rate"])
+    video = [float(int(frame["pts"])*video_base) for frame in video_frames]
+    audio = [(float(int(frame["pts"])*audio_base), int(frame["nb_samples"])/sample_rate) for frame in audio_frames]
     video_gaps = [b-a for a, b in zip(video, video[1:])]
     audio_gaps = [b-a-duration for (a, duration), (b, _) in zip(audio, audio[1:])]
     if min(video_gaps) <= 0:
@@ -448,6 +480,7 @@ def decoded_delivery(title, capture, colors, wall):
     print("DECODE", title, json.dumps(result, sort_keys=True))
     assert abs(result["video_s"] - wall) < 3 and abs(result["video_s"] - sum(durations)) < .5, result
     assert 29.5 <= fps <= 30.5 and result["video_p95_gap_ms"] < 36 and max(video_gaps) < .12, result
+    assert all(b > a and duration > 0 for (a, duration), (b, _) in zip(audio, audio[1:])), result
     assert result["audio_max_gap_ms"] < 100 and abs(av_drift) < .15, result
     assert result["delivery_max_gap_ms"] < 2500 and longest < 8 and max(outside) < 24, result
     return result
@@ -497,7 +530,7 @@ def stream_profile(url, title, root):
     return pts[-1], sampled
 
 
-def session(executable, title, env, colors=None):
+def session(executable, title, env, collect_viewer=False):
     url = f'http://127.0.0.1:{env["VRCAST_PORT"]}/stream/'
     start = time.perf_counter()
     app = sp.Popen([str(executable), "--run"], env=env, cwd=env["VRCAST_PROGRAM_DIR"],
@@ -547,7 +580,7 @@ def session(executable, title, env, colors=None):
         time.sleep(6)
         assert button(hwnd) < 30, "Broadcast did not start"
         p0,t0 = stream_profile(url, title, proc)
-        viewer = capture_viewer(url) if colors is not None else nullcontext()
+        viewer = capture_viewer(url) if collect_viewer else nullcontext()
         with viewer as capture:
             samples["live"] = measure(proc, "live", 18, title)
             assert samples["live"]["processes"].get("ffmpeg.exe")
@@ -566,9 +599,7 @@ def session(executable, title, env, colors=None):
         time.sleep(6)
         assert button(hwnd) >= 30, "Broadcast did not stop"
         samples["returned"] = measure(proc, "returned", 8, title)
-        if capture is not None:
-            samples["decoded"] = decoded_delivery(title, capture, colors, t2-t0)
-        return samples
+        return samples, (capture, t2-t0) if capture is not None else None
     finally:
         stop_polling.set()
         probe.join(1)
@@ -659,12 +690,17 @@ def print_repeat_summary(pairs):
     for phase in ("idle", "live", "minimized", "returned", "decoded"):
         evidence = {}
         for build in ("published", "gpui"):
-            runs = [pair[build][phase] for pair in pairs]
+            runs = [pair[build][phase] for pair in pairs if phase in pair.get(build, {})]
+            if not runs:
+                evidence[build] = {"runs": 0}
+                continue
             if phase == "decoded":
-                evidence[build] = fields_for(runs, ("decoded_fps", "video_p95_gap_ms", "video_max_gap_ms",
-                                                     "audio_max_gap_ms", "av_drift_ms", "delivery_max_gap_ms"))
+                evidence[build] = dict(runs=len(runs), **fields_for(
+                    runs, ("decoded_fps", "video_p95_gap_ms", "video_max_gap_ms",
+                           "audio_max_gap_ms", "av_drift_ms", "delivery_max_gap_ms")))
                 continue
             rollup = fields_for(runs, PERF_FIELDS)
+            rollup["runs"] = len(runs)
             for field in ("by_name", "mcycles_s_by_name", "processes"):
                 names = set().union(*(run[field] for run in runs))
                 rollup[field] = {name: spread([run[field].get(name, 0) for run in runs]) for name in names}
@@ -692,23 +728,37 @@ def main():
     for order, tag in schedule:
         results = {}
         for key in order:
+            title = key+"-"+tag
             try:
-                results[key] = session(builds[key], key+"-"+tag, profiles[key], colors if tag != "cold" else None)
+                samples, delivery = session(builds[key], title, profiles[key], repeat and tag != "cold")
             except Exception as error:
-                import traceback
                 traceback.print_exc()
-                errors.append(f"{key} {tag}: {type(error).__name__}")
-        if len(results) != 2:
-            break
+                errors.append(f"{title} session: {type(error).__name__}")
+                continue
+            results[key] = samples
+            if delivery is not None:
+                capture, wall = delivery
+                try:
+                    samples["decoded"] = decoded_delivery(title, capture, colors, wall)
+                except Exception as error:
+                    traceback.print_exc()
+                    errors.append(f"{title} delivery: {type(error).__name__}")
         if tag != "cold":
             pairs.append(results)
-        for phase in ["idle", "live", "minimized", "returned"]:
-            print("CHANGE", tag, phase, {field: round(results["gpui"][phase][field]-results["published"][phase][field], 2)
-                  for field in PERF_FIELDS})
-    assert not errors, errors
+        if len(results) == 2:
+            for phase in ("idle", "live", "minimized", "returned"):
+                print("CHANGE", tag, phase, {
+                    field: round(results["gpui"][phase][field]-results["published"][phase][field], 2)
+                    for field in PERF_FIELDS})
     if repeat:
         print_repeat_summary(pairs)
-    isolated_encoder_trials()
+    if not errors or ENCODERS.keys() == builds.keys():
+        try:
+            isolated_encoder_trials()
+        except Exception as error:
+            traceback.print_exc()
+            errors.append(f"encoder trials: {type(error).__name__}")
+    assert not errors, errors
 
 
 if __name__ == "__main__":
