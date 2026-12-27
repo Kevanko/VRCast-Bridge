@@ -63,6 +63,10 @@ impl Bridge{
                         }
                         let edit_fixture=match cmd["edit_fixture"].as_str(){
                             Some("words")=>Some(EDIT_WORDS.to_owned()),
+                            Some("link-one")=>Some("https://www.youtube.com/watch?v=vrcTest001a".to_owned()),
+                            Some("link-two")=>Some("https://music.youtube.com/watch?v=vrcTest002b".to_owned()),
+                            Some("link-audio")=>Some("https://youtu.be/vrcTest003c".to_owned()),
+                            Some("link-expired")=>Some("https://www.youtube.com/watch?v=vrcTest004d".to_owned()),
                             Some("long")=>Some(format!("{EDIT_LONG_PREFIX}{EDIT_LONG_WORD}")),
                             Some("clear")=>Some(String::new()),
                             _=>None,
@@ -191,6 +195,9 @@ impl Bridge{
         info["closeToTray"]=self.ui.config()["closeToTray"].clone();
         info["encoderChoice"]=self.ui.config()["encoderMode"].clone();
         info["sourceKind"]=s["activeKind"].clone();
+        info["opening"]=s["playback"]["busy"].clone();
+        info["adding"]=json!(self.ui.data["adding"]==true);
+        info["failedSource"]=json!(s["stream"]["error"].as_str().is_some_and(|s|!s.is_empty()));
         info["captureAudio"]=self.ui.config()["audioMode"].clone();
         info["hwEncoder"]=s["performance"]["hardware"].clone();
         info["encoder"]=s["performance"]["encoder"].clone();

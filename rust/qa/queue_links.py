@@ -1,0 +1,218 @@
+"""Two new links during a real broadcast. Hosted runner, generated media only."""
+import contextlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import re
+import subprocess as sp
+import sys
+import threading
+import time
+
+import numpy as np
+
+import pipeline as ui
+
+ROOT = ui.TMP / 'vrcast-video-links'
+TOOLS = ROOT / 'tools'
+WHEEL = 'yt-dlp==2026.12.6 --hash=sha256:68889fa4cd4a5fc89487cd0c53bb7e33ec1ec8213df249604a6a6bb7adde1992'
+TAGS = ('old', 'second-local', 'one', 'two', 'audio', 'expired')
+TONES = (440, 712, 910, 1140, 1330, 1510)
+COLORS = ((255,0,0), (0,0,255), (255,255,0), (255,0,255), (8,6,17), (0,255,255))
+
+
+class Origin(BaseHTTPRequestHandler):
+    assets = {}
+    denied = 0
+
+    def log_message(self, *_):
+        pass
+
+    def do_GET(self, head=False):
+        if self.path == '/expired.mp4':
+            Origin.denied += 1
+            self.send_error(403)
+            return
+        asset = self.assets.get(self.path)
+        if asset is None:
+            self.send_error(404)
+            return
+        r = re.fullmatch(r'bytes=(\d+)-(\d*)', self.headers.get('Range',''))
+        lo,hi = (int(r[1]), min(int(r[2] or len(asset)-1),len(asset)-1)) if r else (0,len(asset)-1)
+        if lo > hi:
+            self.send_error(416)
+            return
+        self.send_response(206 if r else 200)
+        if r:
+            self.send_header('Content-Range',f'bytes {lo}-{hi}/{len(asset)}')
+        self.send_header('Accept-Ranges','bytes')
+        self.send_header('Content-Length',str(hi+1-lo))
+        self.send_header('Content-Type','audio/mp4' if self.path.endswith('.m4a') else 'video/mp4')
+        self.end_headers()
+        if not head:
+            with contextlib.suppress(BrokenPipeError,ConnectionResetError):
+                self.wfile.write(asset[lo:hi+1])
+
+    def do_HEAD(self):
+        self.do_GET(True)
+
+
+def fixtures(port):
+    ui.PROFILE = ROOT
+    app_port = ui.prepare()
+    cfg = json.loads((ROOT/'config.json').read_text('utf-8'))
+    cfg.update(quality='480p',mediaQuality='480p',fps=30,mediaFps=30,videoBitrate=1500,mediaVolume=1)
+    (ROOT/'config.json').write_text(json.dumps(cfg),'utf-8')
+    TOOLS.mkdir(exist_ok=True)
+    spec = ROOT / 'wheel.txt'
+    spec.write_text(WHEEL+'\n','ascii')
+    sp.run([sys.executable,'-m','pip','install','-q','--no-deps','--only-binary=:all:',
+            '--require-hashes','-r',str(spec)],check=True)
+    sp.run(['rustc','--edition=2021',str(Path(__file__).with_name('extractor_fixture.rs')),
+            '-o',str(TOOLS / ('yt-dlp.exe' if ui.WINDOWS else 'yt-dlp'))],check=True)
+    os.environ['VRCAST_QA_PYTHON'] = sys.executable
+    base=f'http://127.0.0.1:{port}/'
+    for i,tag in enumerate(TAGS[2:],2):
+        formats=[]
+        for kind in (['video','audio'] if tag=='two' else ['audio'] if tag=='audio' else ['av']):
+            asset=('renewed' if tag=='expired' else tag)+('.m4a' if kind=='audio' else '.mp4')
+            url=base+asset
+            cmd=['ffmpeg','-v','error']
+            spec={'format_id':kind,'url':url,'ext':asset.split('.')[-1],'vcodec':'none','acodec':'none'}
+            if kind!='audio':
+                color='%02x%02x%02x'%COLORS[i]
+                cmd+=['-f','lavfi','-i',f'color=c=0x{color}:size=320x180:rate=30']
+                spec.update(vcodec='avc1.42001e',width=320,height=180,fps=30)
+            if kind!='video':
+                cmd+=['-f','lavfi','-i',f'sine=frequency={TONES[i]}:sample_rate=48000']
+                spec.update(acodec='mp4a.40.2',abr=128)
+            sp.run(cmd+['-t','36','-c:v','libx264','-threads','2','-preset','ultrafast','-g','15',
+                        '-c:a','aac','-movflags','+faststart',str(ROOT/asset)],check=True)
+            Origin.assets['/'+asset]=(ROOT/asset).read_bytes()
+            formats.append(spec)
+        # Even the extractor's fallback page is loopback-only.
+        info={'title':'Synthetic '+tag,'id':tag,'duration':36,'webpage_url':base+'unavailable',
+              'extractor':'generic','extractor_key':'Generic','formats':formats}
+        if tag=='expired':
+            (TOOLS/'renewed.json').write_text(json.dumps(info),'utf-8')
+            formats[0]['url']=base+'expired.mp4'
+        (TOOLS/(tag+'.json')).write_text(json.dumps(info),'utf-8')
+    return app_port
+
+
+def tail(path, count):
+    if not path.exists() or path.stat().st_size<count:
+        return None
+    with path.open('rb') as f:
+        f.seek(-count,2)
+        return f.read(count)
+
+
+def observe(viewer, index, seconds=9):
+    until=time.monotonic()+seconds
+    observed=None
+    good=0
+    while time.monotonic()<until:
+        assert viewer.poll() is None, 'the persistent HLS decoder exited'
+        rgb=tail(ROOT/'seen.rgb',64*36*3*4)
+        pcm=tail(ROOT/'seen.pcm',8000)
+        if rgb and pcm:
+            pixels=np.frombuffer(rgb,np.uint8).reshape((4,36,64,3))[:,17:19,30:34].mean((0,1,2))
+            samples=np.frombuffer(pcm,'<i2').astype(float)
+            hz=int(np.argmax(np.abs(np.fft.rfft(samples*np.hanning(len(samples))))))*2
+            observed=(pixels.round().astype(int).tolist(),hz)
+            if abs(hz-TONES[index])<=3 and np.max(np.abs(pixels-COLORS[index]))<42 and samples.std()>120:
+                if good and (ROOT/'seen.rgb').stat().st_size>good+64*36*3*6:
+                    print('LINK_VIEW source',TAGS[index],'center_rgb_hz',observed,'same_decoder',True,flush=True)
+                    return True
+                if not good:
+                    good=(ROOT/'seen.rgb').stat().st_size
+            else:
+                good=0
+        time.sleep(.15)
+    print('LINK_VIEW missing',TAGS[index],'last_center_rgb_hz',observed,flush=True)
+    return False
+
+
+def exercise(app,port):
+    app.ready()
+    app.frame(import_test_clip=True)
+    seed=app.wait('old queue ready',lambda f,s:s['queue']==2 and not s['running'])
+    app.click('item:'+seed['state']['queueOrder'][0],fraction=.44)
+    app.click('goLive')
+    app.wait('original file live',lambda f,s:s['running'] and s['current']==0 and (s['elapsed'] or 0)>.4)
+    url=f'http://127.0.0.1:{port}/stream/live.m3u8'
+    cmd=['ffmpeg','-nostdin','-v','error','-xerror','-threads','2','-live_start_index','-2','-i',url,
+         '-map','0:v:0','-vf','scale=64:36:flags=area','-fps_mode','passthrough',
+         '-pix_fmt','rgb24','-threads:v','1','-flush_packets','1','-f','rawvideo',str(ROOT/'seen.rgb'),
+         '-map','0:a:0','-ac','1','-ar','8000','-flush_packets','1','-f','s16le',str(ROOT/'seen.pcm')]
+    viewer=sp.Popen(cmd)
+    failed=[]
+    try:
+        assert observe(viewer,0,12)
+        for index in (2,3,4,5):
+            app.click('mediaUrl')
+            app.frame(edit_fixture='link-'+TAGS[index])
+            app.key('ctrl+v')
+            if index%2:
+                app.click('addButton')
+            else:
+                app.key('Return')
+            app.wait('add '+TAGS[index],lambda f,s:s['queue']==index+1 and not s['adding'] and s['running'])
+        order=app.frame()['state']['queueOrder']
+        assert len(set(order))==6
+        for index in (2,3,0,4,5,1):
+            frame=app.frame()
+            assert frame['state']['queueOrder']==order and frame['state']['running']
+            app.click('item:'+order[index],fraction=.44)
+            until=time.monotonic()+8
+            while time.monotonic()<until:
+                s=app.frame()['state']
+                if s['current']==index and not s['opening'] and (s['elapsed'] or 0)>.35:
+                    break
+                time.sleep(.12)
+            else:
+                failed.append(TAGS[index])
+                print('LINK_SELECTION failed',TAGS[index],{k:s.get(k) for k in
+                    ('current','opening','selectedIndex','busy','running','failedSource')},flush=True)
+                continue
+            if not observe(viewer,index):
+                failed.append(TAGS[index])
+        attempts={name:int(p.read_text()) if (p:=TOOLS/(name+'.resolve')).exists() else 0 for name in TAGS[2:]}
+        print('LINK_SUMMARY attempts',attempts,'denied',Origin.denied,'missing',failed,flush=True)
+        assert Origin.denied>0 and attempts['expired']==2 and not failed
+    finally:
+        if viewer.poll() is None:
+            viewer.terminate()
+        viewer.wait(timeout=6)
+    app.click('stopLive')
+    app.wait('stop mixed queue',lambda f,s:not s['running'] and s['queue']==6)
+    return order
+
+
+def main():
+    ui.check_environment()
+    assert os.environ['VRCAST_QA_LINKS']=='1'
+    ROOT.mkdir(mode=0o700)
+    with ThreadingHTTPServer(('127.0.0.1',0), Origin) as server:
+        app_port=fixtures(server.server_port)
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        try:
+            app=ui.Live()
+            try:
+                order=exercise(app,app_port)
+            finally:
+                app.stop()
+            app=ui.Live()
+            try:
+                app.ready()
+                app.wait('same queue after restart',lambda f,s:s['queueOrder']==order and not s['running'])
+            finally:
+                app.stop()
+        finally:
+            server.shutdown()
+
+
+if __name__=='__main__':
+    main()
