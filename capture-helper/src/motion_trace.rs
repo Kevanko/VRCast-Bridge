@@ -6,13 +6,17 @@ use windows::Graphics::Capture::Direct3D11CaptureFrame;
 // Probe the optional Windows 11 24H2 property only on a verified synthetic
 // source. A write request alone does not establish the effective rate.
 pub(super) fn measure_interval(session: &windows::Graphics::Capture::GraphicsCaptureSession) {
-    let requested = std::env::var("VRCAST_SYNTHETIC_WGC_INTERVAL").as_deref() == Ok("1");
+    let ms = match std::env::var("VRCAST_SYNTHETIC_WGC_INTERVAL").as_deref() {
+        Ok("1") => 1,
+        Ok("12") => 12,
+        _ => 0,
+    };
     let read = || session.MinUpdateInterval().ok().map(|value| value.Duration);
     let before = read();
-    let applied = requested && before.is_some()
-        && session.SetMinUpdateInterval(windows::Foundation::TimeSpan { Duration: 10_000 }).is_ok();
+    let applied = ms > 0 && before.is_some()
+        && session.SetMinUpdateInterval(windows::Foundation::TimeSpan { Duration: ms * 10_000 }).is_ok();
     eprintln!(
-        "capture_motion interval_100ns before={before:?} requested_1ms={requested} applied={applied} after={:?}",
+        "capture_motion interval_100ns before={before:?} requested_ms={ms} applied={applied} after={:?}",
         read()
     );
 }

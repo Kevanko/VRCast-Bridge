@@ -275,7 +275,8 @@ mod dxgi {
                 Dxgi::{
                     Common::{DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC},
                     DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_PRESENT, DXGI_SCALING_NONE, DXGI_SWAP_CHAIN_DESC1,
-                    DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                    DXGI_SCALING_STRETCH, DXGI_SWAP_EFFECT_DISCARD, DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                    DXGI_USAGE_RENDER_TARGET_OUTPUT,
                     DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
                     IDXGIAdapter1, IDXGIDevice, IDXGIFactory2, IDXGISwapChain1, IDXGISwapChain2,
                 },
@@ -318,6 +319,9 @@ mod dxgi {
             // SAFETY: this is the synthetic window's client DC on its owning
             // thread. Device, factory and swap chain are used on this thread.
             let waitable = std::env::var("VRCAST_WGC_WAITABLE_SOURCE").as_deref()==Ok("1");
+            let blt = std::env::var("VRCAST_WGC_SWAP").as_deref()==Ok("blt");
+            let triple = std::env::var("VRCAST_WGC_SWAP").as_deref()==Ok("triple");
+            ensure!(!blt || !waitable, "a waitable swap chain requires flip presentation");
             let (chain, frame_ready, context) = unsafe {
                 let hwnd = HWND(WindowFromDC(dc));
                 ensure!(!hwnd.0.is_null(), "missing synthetic DXGI window");
@@ -339,15 +343,15 @@ mod dxgi {
                     Format: DXGI_FORMAT_B8G8R8A8_UNORM,
                     SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                     BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                    BufferCount: 2,
-                    Scaling: DXGI_SCALING_NONE,
-                    SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                    BufferCount: if blt {1} else if triple {3} else {2},
+                    Scaling: if blt {DXGI_SCALING_STRETCH} else {DXGI_SCALING_NONE},
+                    SwapEffect: if blt {DXGI_SWAP_EFFECT_DISCARD} else {DXGI_SWAP_EFFECT_FLIP_DISCARD},
                     AlphaMode: DXGI_ALPHA_MODE_IGNORE,
                     Flags: if waitable { DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32 } else { 0 },
                     ..Default::default()
                 };
                 let chain = factory.CreateSwapChainForHwnd(&device, hwnd, &desc, None, None)
-                    .context("create HWND flip-discard swap chain")?;
+                    .context("create synthetic HWND swap chain")?;
                 let actual = chain.GetDesc1()?;
                 ensure!(actual.SwapEffect == desc.SwapEffect && actual.Format == desc.Format
                     && actual.BufferCount == desc.BufferCount && actual.SampleDesc == desc.SampleDesc
@@ -361,8 +365,8 @@ mod dxgi {
                     // This is a new handle owned and closed by this presenter.
                     Some(OwnedHandle::from_raw_handle(wait.0))
                 } else { None };
-                println!("WGC_MOTION DXGI WARP adapter_flags={:#x} effect=flip_discard buffers={} client={}x{} sync_interval=1 waitable={waitable}",
-                    adapter_desc.Flags, actual.BufferCount, actual.Width, actual.Height);
+                println!("WGC_MOTION DXGI WARP adapter_flags={:#x} effect={} buffers={} client={}x{} sync_interval=1 waitable={waitable}",
+                    adapter_desc.Flags, if blt {"blt"}else{"flip_discard"}, actual.BufferCount, actual.Width, actual.Height);
                 (chain, frame_ready, context)
             };
             Ok(Self { chain, frame_ready, context, width, height, upload: vec![0; width * height] })
