@@ -57,7 +57,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        path: ${{ fromJSON(contains(github.event.head_commit.message, '(resume)') && (contains(github.event.head_commit.message, '(short)') && '["idle-12"]' || '["idle-600","idle-1200","idle-1860","idle-3600"]') || '["rtsp","relay"]') }}
+        # Passing both options runs the long playback and all six resume
+        # cases against the same immutable commit. Short runs rehearse both.
+        path: >-
+          ${{ fromJSON(
+            contains(github.event.head_commit.message, '(resume)') &&
+            contains(github.event.head_commit.message, '(soak)') &&
+              (contains(github.event.head_commit.message, '(short)') &&
+                '["rtsp","relay","idle-12"]' ||
+                '["rtsp","relay","idle-600-480","idle-1200-480","idle-1860-720","idle-3600-720","idle-1860-1080","idle-3600-1080"]') ||
+            contains(github.event.head_commit.message, '(resume)') &&
+              (contains(github.event.head_commit.message, '(short)') &&
+                '["idle-12"]' || '["idle-600","idle-1200","idle-1860","idle-3600"]') ||
+            '["rtsp","relay"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -90,7 +102,11 @@ jobs:
           VRCAST_ALTERNATE_HEADERS: ${{ matrix.path == 'idle-12' && contains(github.event.head_commit.message, '(headers)') && '1' || '0' }}
           VRCAST_SEGMENT_TRIAL: ${{ matrix.path == 'idle-12' && contains(github.event.head_commit.message, '(segments)') && '1' || '0' }}
           VRCAST_IDLE_HEIGHT: ${{ contains(github.event.head_commit.message, '(matrix)') && (contains(fromJSON('["idle-600","idle-1200"]'), matrix.path) && '480' || '1080') || '720' }}
-        run: VRCAST_IDLE_SECONDS="${IDLE_CASE#idle-}" cargo test --locked --lib engine::tests::resume_pipeline -- --ignored --exact --nocapture
+        run: |
+          IFS=- read -r _ seconds height <<< "$IDLE_CASE"
+          export VRCAST_IDLE_SECONDS="$seconds"
+          if [[ -n "$height" ]]; then export VRCAST_IDLE_HEIGHT="$height"; fi
+          cargo test --locked --lib engine::tests::resume_pipeline -- --ignored --exact --nocapture
       - name: Stall recovery
         if: matrix.path == 'rtsp'
         working-directory: rust
