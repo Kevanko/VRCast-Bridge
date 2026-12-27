@@ -284,7 +284,13 @@ def run():
                             'repeatOpen': ['loopSelect','loopMenu','loop:all'],
                             'tunnel': ['deliveryButton','deliveryLabel','copyUrl'],
                         }
-                        for control in controls.get(name,[]):
+                        required=controls.get(name,[])
+                        if name.startswith('font-') or name in ('english','larger','palette-terminal'):
+                            required+=['deliveryButton','deliveryLabel','copyUrl','goLive','goLiveLabel',
+                                       'queueTab','screenTab','showLogsBar','untrustedHelp','playerSettings']
+                        if name in ('current','paused','screenLive','screenDirty','tempoOpen','repeatOpen','linkError'):
+                            required+=['healthChip','healthChipText']
+                        for control in required:
                             delta = result['positions'].get(control)
                             if delta is None or delta > .25:
                                 regressions.append((key,control,delta))

@@ -928,6 +928,13 @@ impl Session {
                     self.quality.note("encoder","Второй кодировщик видеокарты недоступен. Для этого запуска выбран процессор.");
                 }
                 let handoff = incoming.handoff.take();
+                #[cfg(all(feature="qa",not(test)))]
+                if std::env::var("VRCAST_QA_LINKS").as_deref()==Ok("1") && incoming.source.duration().is_some() {
+                    let queued=self.frame.as_ref().map(|(t,f)|(*t,f.video));
+                    println!("LINK_CUT video={:?} audio={:?} next={queued:?} step={} planned={} auto={} active={}",
+                        self.mux.video,self.mux.audio,incoming.profile.frame_ticks(),handoff.is_some(),
+                        self.advanced,self.playing.is_some());
+                }
                 self.join_audio=(self.advanced || handoff.is_some()) && self.still.is_none()
                     && incoming.source.duration().is_some() && self.audio_tail.is_some();
                 if !self.join_audio {self.audio_tail=None;}
@@ -1281,6 +1288,11 @@ impl Session {
                 self.audio_tail.take().filter(|unit|unit.pts==last)
             } else {None};
             let fill=tail.or_else(||self.standby.as_ref().and_then(Still::silence));
+            #[cfg(all(feature="qa",not(test)))]
+            if std::env::var("VRCAST_QA_LINKS").as_deref()==Ok("1") {
+                println!("LINK_AUDIO_PAD last={last} slot={slot} video={:?} scheduled={join} padding={}",
+                    self.mux.video,(slot-last)/AUDIO_TICKS-1);
+            }
             #[cfg(test)]
             if self.playing.as_ref().is_some_and(|p|p.source.capture().is_some()) {
                 println!("CAPTURE_AUDIO_PAD previous={last} incoming={time} slot={slot} video={:?} padding={}",

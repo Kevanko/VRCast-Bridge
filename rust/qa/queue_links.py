@@ -234,22 +234,27 @@ def stream_continuity(tracks):
     longest=np.diff(sounding).argmax()
     quiet=round((sounding[longest+1]-sounding[longest]-1)/8,3)
 
-    def changes(values,period):
+    def changes(values,period,start=0):
         events=[]
-        for i,k in enumerate(values[:-2]):
+        for i,k in enumerate(values[start:-2],start):
             if k>=0 and (not events or events[-1][0]!=k) and values[i+1]==k==values[i+2]:
                 events.append((int(k),round(i*period,1)))
         return events
-    pictures=changes(video,1000/30)
+    # -live_start_index -2 also returns the tail of the startup poster.
+    # Its dark centre overlaps the audio-only background, but it contains
+    # no 1330 Hz tone. Keep the original timebase on both streams.
+    first=int(np.flatnonzero(video==0)[0])
+    assert first<=90 and np.all((video[:first]<0)|(video[:first]==4))
+    pictures=changes(video,1000/30,first)
     audio=changes(tones,10)
     offsets=[round(a-v,1) for (j,a),(k,v) in zip(audio,pictures) if j==k]
-    print('LINK_CONTINUITY frames',len(frames),'invalid',int(np.count_nonzero(video<0)),
+    print('LINK_CONTINUITY frames',len(frames),'poster',first,'invalid',int(np.count_nonzero(video[first:]<0)),
           'quiet_ms',quiet,'at_ms',round(sounding[longest]/8),'relative_audio_ms',offsets,flush=True)
     print('LINK_CUES video',pictures[:16],'audio',audio[:16],flush=True)
     expected=[0,2,3,0,3,4,5,1,2,1]
     assert [i for i,_ in pictures]==[i for i,_ in audio]==expected
     assert len(tracks[256])>500 and len(tracks[257])>800
-    assert np.all(video>=0) and quiet<=25 and max(map(abs,offsets))<=85
+    assert np.all(video[first:]>=0) and quiet<=25 and max(map(abs,offsets))<=85
     assert all(abs(u-t-step)<=9 for pid,step in ((256,3000),(257,1920))
                for t,u in zip(tracks[pid],tracks[pid][1:]))
 

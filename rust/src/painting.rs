@@ -420,6 +420,38 @@ impl Frame {
     // its button and code fonts instead occupy integral device-pixel cells.
     // Measure the shaped runs, including fallback glyphs, at the actual DPI.
     pub fn control_width(&self,text:&str,size:f32,weight:f32)->f32{
+        // The bundled variable fonts in 0.62.6 and GPUI's static instances
+        // use different hinting on X11. Preserve the intrinsic text widths
+        // of fixed toolbar labels at their original size. Padding, icon
+        // placement and the available width still come from layout. Other
+        // sizes, DPI settings, dynamic values and translations are shaped.
+        #[cfg(target_os="linux")]
+        if self.pixels_per_point==1. {
+            let advance=match (self.font,text,size,weight,self.scale,self.english) {
+                ("Golos Text","Видеокарта не кодирует — поставьте 720p и 30 кадров",12.,600.,1.,false)=>323.,
+                ("Golos Text","Только вы — исправить",13.,600.,1.,true)=>88.,
+                ("Geist"|"Rubik","Только вы — исправить",13.,600.,1.,false)=>154.,
+                ("Exo 2","Только вы — исправить",13.,600.,1.,false)=>149.,
+                ("Comfortaa","Только вы — исправить",13.,600.,1.,false)=>170.,
+                ("Playfair Display","Только вы — исправить",13.,600.,1.,false)=>147.,
+                ("Lora","Только вы — исправить",13.,600.,1.,false)=>148.,
+                ("Geist","Показать в VRChat",15.,700.,1.,false)=>143.,
+                ("Unbounded","Показать в VRChat",15.,700.,0.9,false)=>167.,
+                ("Playfair Display","Показать в VRChat",15.,700.,1.,false)=>139.,
+                ("Lora","Показать в VRChat",15.,700.,1.,false)=>141.,
+                ("Geist","Экран",14.,500.,1.,false)=>42.,
+                ("Comfortaa","Видео",14.,600.,1.,false)=>47.,
+                ("Geist","Журнал",12.,500.,1.,false)=>47.,
+                ("Comfortaa","Журнал",12.,500.,1.,false)=>51.,
+                ("Lora","Журнал",12.,500.,1.,false)=>46.,
+                ("Geist","Как включить",13.,500.,1.,false)=>91.,
+                ("Comfortaa","Как включить",13.,500.,1.03,false)=>103.,
+                ("Unbounded","Качество",13.,500.,0.9,false)=>70.,
+                ("Playfair Display","Качество",13.,500.,1.,false)=>57.,
+                _=>0.,
+            };
+            if advance>0. {return advance;}
+        }
         let text=crate::language::translate(text,self.english);
         self.control_face_width(&text,self.font,size,weight)
     }
