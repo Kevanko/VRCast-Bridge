@@ -375,8 +375,8 @@ pub(in super::super) async fn sync_check() -> Result<()> {
     Ok(())
 }
 
-async fn two_edges(tools:&Tools,media:&Value,height:u32,fps:u32,duration:u64) -> Result<()> {
-    let tag = format!("{height}p{fps}");
+async fn two_edges(tools:&Tools,media:&Value,height:u32,fps:u32,duration:u64,trial:Option<bool>) -> Result<()> {
+    let tag = format!("{height}p{fps}{}",match trial {None=>"",Some(true)=>"_single",Some(false)=>"_paired"});
     let mut sandbox = Sandbox::start(tools,height,fps).await?;
     let requested = profile::Profile::from_settings(&sandbox.config,profile::Encoder::Cpu,profile::Limits::default());
     let rate = requested.bitrate;
@@ -386,11 +386,14 @@ async fn two_edges(tools:&Tools,media:&Value,height:u32,fps:u32,duration:u64) ->
     sandbox.config["tunnelBudgetKbps"] = json!(rate.max(4500));
     sandbox.config["tunnelStartOffset"] = json!(START);
     let engine = &sandbox.engine;
+    if trial==Some(true) { engine.state.hls.trial_single_gop(); }
     engine.configure(sandbox.config.clone()).await?;
-    let slow = (rate+300)*8/5;
+    // Both sides of the comparison get the same constrained channel.
+    // Request round trips can dominate small chunks on a slow last mile.
+    let (slow,slow_ms) = if trial.is_some() { ((rate+300)*5/4,120) } else { ((rate+300)*8/5,65) };
     let fast = (rate+300)*13/5;
     let a = Edge::new(&sandbox.base,fast,25).await?;
-    let b = Edge::new(&sandbox.base,slow,65).await?;
+    let b = Edge::new(&sandbox.base,slow,slow_ms).await?;
     let mut events = engine.subscribe();
     let pressure = Pressure::new();
     let start = Instant::now();
@@ -468,14 +471,21 @@ pub(in super::super) async fn all() -> Result<()> {
     synthesize(&tools,&clip).await?;
     let media = json!({"combinedUrl":clip,"cached":true,"hasVideo":true,"hasAudio":true,"duration":6.});
     let mut failures = vec![];
-    println!("TUNNEL synthetic HTTP only, seconds={seconds}, response_delay_ms=25/65 + jitter 0..210, playout_offset_s={START}");
+    let compare=std::env::var("VRCAST_SEGMENT_TRIAL").as_deref()==Ok("1");
+    let delay=if compare{120}else{65};
+    println!("TUNNEL synthetic HTTP only, seconds={seconds}, response_delay_ms=25/{delay} + jitter 0..210, playout_offset_s={START}");
     for height in [480,720,1080] {
         for fps in [30,60] {
-            if let Err(error) = two_edges(&tools,&media,height,fps,seconds).await {
-                println!("TUNNEL {height}p{fps} error={error:#}");
-                failures.push(format!("{height}p{fps}: {error}"));
+            let first=fps==60;
+            let pair=[Some(first),Some(!first)];
+            let trials:&[Option<bool>]=if compare{&pair}else{&[None]};
+            for &trial in trials {
+                if let Err(error) = two_edges(&tools,&media,height,fps,seconds,trial).await {
+                    println!("TUNNEL {height}p{fps} single_gop={trial:?} error={error:#}");
+                    failures.push(format!("{height}p{fps} single_gop={trial:?}: {error}"));
+                }
+                sleep(Duration::from_millis(400)).await;
             }
-            sleep(Duration::from_millis(400)).await;
         }
     }
     ensure!(failures.is_empty(),"{}",failures.join(" | "));

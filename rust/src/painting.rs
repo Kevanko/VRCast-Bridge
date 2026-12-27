@@ -299,6 +299,14 @@ impl Frame {
         let text=if text.contains(['\n','\r']) {text.replace(['\n','\r']," ")} else {text.to_owned()};
         let mut f=font(face);
         f.weight=FontWeight(weight);
+        #[cfg(windows)]
+        {
+            // DirectWrite needs the OpenType kern tag explicitly. Both line
+            // breaking and painting must use the same pair positioning.
+            static KERN:std::sync::LazyLock<gpui::FontFeatures>=std::sync::LazyLock::new(||
+                gpui::FontFeatures(Arc::new(vec![("kern".into(),1)])));
+            f.features=KERN.clone();
+        }
         let run=TextRun{len:text.len(),font:f,color:color.opacity(self.transform.alpha).into(),..Default::default()};
         let px=px(size*self.scale*self.transform.zoom);
         // VT323 has no Cyrillic. Match the stylesheet's monospace fallback
