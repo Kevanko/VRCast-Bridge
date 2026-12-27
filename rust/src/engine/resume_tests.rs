@@ -163,6 +163,27 @@ async fn viewer(tools:Tools, url:String, label:&'static str, stop:Arc<AtomicBool
     Ok(seen.arrivals)
 }
 
+// One common origin for all three decoders. Use the actual frame counter
+// and the known 12-second source duration, not the arrival of the first
+// frame in each client. Count startup separately for the late joiner.
+fn playout(label:&str, frames:&Arrivals, play:Instant, joined:bool) -> Result<()> {
+    let mut startup=Vec::new();
+    let mut playing=Vec::new();
+    for (&(second,number),&at) in frames {
+        if at<play {continue;}
+        let media=f64::from(number)/60.+if second {12.}else{0.};
+        let seconds=(at-play).as_secs_f64()-media;
+        if joined && media<5. {startup.push(seconds);}else{playing.push(seconds);}
+    }
+    ensure!(!playing.is_empty(),"{label} no pictures after resume");
+    let missed=|budget:f64| playing.iter().filter(|&&s|s>budget).count();
+    println!("PLAYOUT {label} frames={} join_frames={} join_peak_ms={:.1} p50_ms={:.1} p99_ms={:.1} peak_ms={:.1} late_2500={} late_3000={} late_3500={}",
+        playing.len(),startup.len(),startup.into_iter().fold(0.,f64::max)*1000.,
+        percentile(&playing,0.5)*1000.,percentile(&playing,0.99)*1000.,
+        playing.iter().copied().fold(0.,f64::max)*1000.,missed(2.5),missed(3.),missed(3.5));
+    Ok(())
+}
+
 fn delivery_delta(label:&str, first:&Arrivals, other:&Arrivals, fps:u32) -> Result<()> {
     // Measure decode availability, not monitor presentation. HLS demuxers
     // read in bursts and the actual VRChat playback buffer is outside CI.
@@ -316,20 +337,19 @@ pub(in super::super) async fn picture_loss() -> Result<()> {
 }
 
 pub(in super::super) async fn run() -> Result<()> {
-    let align=std::env::var("VRCAST_ALIGN_TRIAL").as_deref()==Ok("1");
-    if !align && std::env::var("VRCAST_SEGMENT_TRIAL").as_deref()!=Ok("1") {
-        return scenario(false,false).await;
+    if std::env::var("VRCAST_SEGMENT_TRIAL").as_deref()!=Ok("1") {
+        return scenario(false).await;
     }
     let mut failures=Vec::new();
     for (index,trial) in [false,true,true,false].into_iter().enumerate(){
-        println!("SEGMENT_AB trial={index} single_gop={} aligned={}",trial&&!align,trial&&align);
-        if let Err(e)=scenario(trial&&!align,trial&&align).await{failures.push(format!("trial {index}: {e:#}"));}
+        println!("SEGMENT_AB trial={index} single_gop={trial}");
+        if let Err(e)=scenario(trial).await{failures.push(format!("trial {index}: {e:#}"));}
     }
     ensure!(failures.is_empty(),"{}",failures.join(" | "));
     Ok(())
 }
 
-async fn scenario(single:bool,align:bool) -> Result<()> {
+async fn scenario(single:bool) -> Result<()> {
     let idle = std::env::var("VRCAST_IDLE_SECONDS").ok()
         .and_then(|s|s.parse::<u64>().ok()).unwrap_or(12).clamp(10,4200);
     let height = match std::env::var("VRCAST_IDLE_HEIGHT").as_deref() {
@@ -350,7 +370,6 @@ async fn scenario(single:bool,align:bool) -> Result<()> {
     sandbox.config["tunnelStartOffset"]=json!(2.5);
     let engine = &sandbox.engine;
     if single { engine.state.hls.trial_single_gop(); }
-    if align { engine.state.hls.trial_align(); }
     engine.configure(sandbox.config.clone()).await?;
     let stop = Arc::new(AtomicBool::new(false));
     // Both FFmpeg processes keep the same public-facing address, including
@@ -388,6 +407,7 @@ async fn scenario(single:bool,align:bool) -> Result<()> {
     }
     let pressure=Pressure::new();
     let warm=sample();
+    let play=Instant::now();
     engine.play("resumed".into(),a,0.).await?;
     engine.queue_next("other".into(),b).await?;
     wait_for(engine,"resume",10,|s|s["progress"]["elapsed"].as_f64().unwrap_or(0.)>2.).await?;
@@ -434,6 +454,9 @@ async fn scenario(single:bool,align:bool) -> Result<()> {
         "expected {expected} SPS/PPS changes across standby, resume, recovery and next source");
     sandbox.close().await?;
     ensure!(failures.is_empty(),"{}",failures.join(" | "));
+    for (i,label) in ["HLS","RTSP","late_HLS"].into_iter().enumerate() {
+        playout(label,&clients[i],play,i==2)?;
+    }
     delivery_delta("HLS-late_HLS",&clients[0],&clients[2],fps)?;
     delivery_delta("RTSP-HLS",&clients[1],&clients[0],fps)?;
     Ok(())

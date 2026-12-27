@@ -93,6 +93,35 @@ pub(super) struct Layout {
     pub tools: PathBuf,
 }
 
+pub(super) struct ProfileLease(File);
+
+impl Drop for ProfileLease {
+    fn drop(&mut self) {
+        // flock follows the open file description, including an inherited
+        // descriptor between fork and exec. Closing only our own descriptor
+        // could leave a just-closed profile locked by an unrelated helper.
+        // The last Store owner (including in-flight writes) ends the lease.
+        let _=FileExt::unlock(&self.0);
+    }
+}
+
+#[cfg(all(test,unix))]
+#[test]
+fn inherited_descriptor_does_not_extend_a_finished_profile_lease() -> Result<()> {
+    let temp=tempfile::tempdir()?;
+    let layout=Layout::new(temp.path().to_owned(),temp.path().join("tools"))?;
+    let first=layout.prepare()?;
+    let inherited=first.0.try_clone()?;
+    assert!(layout.prepare().is_err());
+    drop(first);
+    let second=layout.prepare()?;
+    drop(inherited);
+    assert!(layout.prepare().is_err());
+    drop(second);
+    layout.prepare()?;
+    Ok(())
+}
+
 impl Layout {
     pub fn new(data: PathBuf, tools: PathBuf) -> Result<Self> {
         Ok(Self {
@@ -101,7 +130,7 @@ impl Layout {
         })
     }
 
-    pub fn prepare(&self) -> Result<File> {
+    pub fn prepare(&self) -> Result<ProfileLease> {
         fs::create_dir_all(&self.data).context("Не удалось создать папку профиля.")?;
         // Check the parent first. In particular, never create hls inside a
         // redirected run folder, or migrate lists through a directory link.
@@ -122,7 +151,7 @@ impl Layout {
             .open(lock)?;
         FileExt::try_lock_exclusive(&file)
             .context("Этот профиль уже открыт. Закройте второй экземпляр VRCast Bridge.")?;
-        Ok(file)
+        Ok(ProfileLease(file))
     }
 
     pub fn cache(&self, config: &Value) -> PathBuf {

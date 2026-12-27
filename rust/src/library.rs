@@ -28,7 +28,6 @@ use anyhow::{Context, Result, bail, ensure};
 use collections::Collections;
 use reqwest::Client;
 use serde_json::{Value, json};
-use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock, atomic::{AtomicBool, AtomicU64, Ordering}};
 use std::time::Duration;
@@ -41,7 +40,7 @@ struct Store {
     layout: Layout,
     config: Value,
     lists: Collections,
-    _profile: File,
+    _profile: storage::ProfileLease,
 }
 
 impl Store {
