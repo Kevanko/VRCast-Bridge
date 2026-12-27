@@ -195,6 +195,7 @@ struct Session {
     last_segment_ms: u64,
     standby_error: String,
     last_error: String,
+    queue_issue: Option<&'static str>,
 }
 
 async fn read(slot: &mut Option<Producer>) -> Message {
@@ -223,7 +224,7 @@ pub(super) async fn run(state: Arc<Shared>, settings: Value, mut commands: mpsc:
         executable: None, tool_revision: 0, probed: false,
         source_failures: Failures::default(), quality: Quality::default(),
         retry: None, last_check: Instant::now(), last_ready: (false, false, false, false), last_segment_ms: 0,
-        standby_error: String::new(), last_error: String::new(),
+        standby_error: String::new(), last_error: String::new(), queue_issue:None,
     };
     session.state.hls.configure(&session.settings);
     session.prepare();
@@ -439,6 +440,7 @@ impl Session {
     }
 
     fn invalidate(&mut self) {
+        self.queue_issue=None;
         self.join_audio=false;
         self.revision = self.revision.wrapping_add(1);
         self.controls = None;
@@ -1017,6 +1019,14 @@ impl Session {
             self.stop();
         }
         self.last_error = error.clone();
+        if !id.is_empty() {
+            self.queue_issue=Some(match error.as_str() {
+                producer::UNREACHABLE=>"timeout",
+                producer::REJECTED|producer::AUTH_REQUIRED=>"denied",
+                producer::RATE_LIMITED=>"limited",
+                _=>"open",
+            });
+        }
         self.publish_status(true);
         self.event(Event::Failed(id, error));
     }
@@ -1505,6 +1515,7 @@ impl Session {
                 let id = self.wanted.as_ref().map(|s| s.id().to_owned()).unwrap_or_default();
                 self.stop();
                 self.last_error = "Источник перестал выдавать кадры.".into();
+                if !id.is_empty() {self.queue_issue=Some("stopped");}
                 self.event(Event::Failed(id, self.last_error.clone()));
             }
             return;
@@ -1633,7 +1644,7 @@ impl Session {
             "state":if hls_ready { "ready" } else if serving { "switching" }
                 else if health.age.is_some_and(|age|age >= 4.) { "stalled" }
                 else if error.is_empty() { "starting" } else { "offline" },
-            "error":error,
+            "error":error, "queueIssue":self.queue_issue,
         });
         let current = self.playing.as_ref().map_or(desired, |p| p.profile);
         let requested = self.playing.as_ref().map_or(desired, |p|Profile{encoder:p.requested_encoder,..p.profile});

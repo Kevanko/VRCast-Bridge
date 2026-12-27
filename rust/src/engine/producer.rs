@@ -190,12 +190,19 @@ impl Absent {
     }
 }
 
+pub(super) const REJECTED:&str="Сервер отклонил ссылку на поток. Попробуйте открыть ролик заново.";
+pub(super) const UNREACHABLE:&str="Сервер видео не ответил при подключении. Проверьте соединение.";
+pub(super) const AUTH_REQUIRED:&str="Источник требует входа в аккаунт.";
+pub(super) const RATE_LIMITED:&str="Источник временно ограничил число запросов.";
+
 /// Drain all stderr but retain only diagnostic classes. File paths, auth
 /// headers, usernames and expiring media URLs must not escape this boundary.
 async fn classify(mut stderr: impl AsyncRead + Unpin) -> (String, bool, Option<Absent>,bool) {
     let mut gpu = false;
     let mut stale=false;
     let mut unreachable=false;
+    let mut auth=false;
+    let mut limited=false;
     let mut missing=None;
     let mut empty_map=false;
     let mut reason = "FFmpeg не смог открыть или обработать источник.";
@@ -211,6 +218,8 @@ async fn classify(mut stderr: impl AsyncRead + Unpin) -> (String, bool, Option<A
         buffer.copy_within(len-kept..len,0);
         stale|=["403 forbidden","http error 403","server returned 403",
             "410 gone","http error 410","server returned 410"].iter().any(|key|line.contains(key));
+        auth|=["401 unauthorized","http error 401","server returned 401"].iter().any(|key|line.contains(key));
+        limited|=["429 too many requests","http error 429","server returned 429"].iter().any(|key|line.contains(key));
         // FFmpeg with Windows Schannel reports a read timeout as -138
         // (MinGW ETIMEDOUT). This is separate from signed URL expiry.
         unreachable|=["timed out","failed to read handshake response","error number -138 occurred",
@@ -232,19 +241,17 @@ async fn classify(mut stderr: impl AsyncRead + Unpin) -> (String, bool, Option<A
             reason = "Видеокарта не запустила кодировщик.";
         } else if line.contains("no such file") {
             reason = "Не найден файл или компонент захвата.";
-        } else if line.contains("timed out") {
-            reason = "Источник слишком долго не отвечает.";
-        } else if line.contains("403 forbidden") || line.contains("401 unauthorized") {
-            reason = "Источник отклонил ссылку. Откройте её заново.";
         } else if line.contains("matches no streams") {
             reason = "Выбранная дорожка недоступна.";
         } else if line.contains("no such filter") {
             reason = "В этой сборке FFmpeg отсутствует нужный фильтр.";
         }
     }
-    if unreachable && !gpu {reason="Сервер видео не ответил при подключении. Проверьте соединение.";}
-    if stale && !gpu {reason="Сервер отклонил ссылку на поток. Попробуйте открыть ролик заново.";}
-    (reason.to_owned(),gpu,missing,stale || unreachable)
+    if unreachable && !gpu {reason=UNREACHABLE;}
+    if stale && !gpu {reason=REJECTED;}
+    if limited {reason=RATE_LIMITED;}
+    if auth {reason=AUTH_REQUIRED;}
+    (reason.to_owned(),gpu,missing,(stale || unreachable) && !limited && !auth)
 }
 
 enum Run { Done, ParallelRejected, Missing(Absent), InputUnavailable(String) }
@@ -344,7 +351,7 @@ async fn encode(setup:&Setup, source:&Source, sender:&mpsc::Sender<Message>,rene
             Err(_) if !gate.swap(true,Ordering::AcqRel)=>{
                 diagnostic.abort();
                 // The kill-on-drop child cannot publish any more packets.
-                return Ok(Run::InputUnavailable("Сервер видео не ответил вовремя.".into()));
+                return Ok(Run::InputUnavailable(UNREACHABLE.into()));
             }
             Err(_)=>pump.await,
         }
@@ -694,7 +701,8 @@ mod tests {
             let (reason,gpu,missing,retry)=classify(error.as_bytes()).await;
             assert!(retry && !gpu && missing.is_none() && reason.contains("не ответил"));
         }
-        for error in ["401 Unauthorized","HTTP error 429","503 Service Unavailable","no such file"] {
+        for error in ["401 Unauthorized","HTTP error 429","503 Service Unavailable","no such file",
+            "Server returned 401\nConnection timed out","HTTP error 403\nHTTP error 429"] {
             assert!(!classify(error.as_bytes()).await.3);
         }
     }

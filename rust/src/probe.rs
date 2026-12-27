@@ -198,6 +198,7 @@ impl Bridge{
         info["opening"]=s["playback"]["busy"].clone();
         info["adding"]=json!(self.ui.data["adding"]==true);
         info["failedSource"]=json!(s["stream"]["error"].as_str().is_some_and(|s|!s.is_empty()));
+        info["queueIssue"]=s["stream"]["queueIssue"].clone();
         info["captureAudio"]=self.ui.config()["audioMode"].clone();
         info["hwEncoder"]=s["performance"]["hardware"].clone();
         info["encoder"]=s["performance"]["encoder"].clone();

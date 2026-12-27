@@ -192,6 +192,19 @@ impl Ui {
     }
     pub fn on_snapshot(&mut self,status:Value,queue:Arc<Vec<Value>>){
         let changed=self.shared_queue.as_ref().is_none_or(|old|!Arc::ptr_eq(old,&queue));
+        // A successful POST acknowledges selection. The asynchronous open
+        // can still fail later. Report each failed attempt once, even if
+        // polling coalesced the intervening busy state. Do not echo stderr.
+        let last=queue_issue(&self.status);
+        let next=queue_issue(&status);
+        if next!=last || self.status["playback"]["revision"]!=status["playback"]["revision"] {
+            if let Some(message)=next {
+                self.notice(message,true);
+            } else if self.notification.as_ref().is_some_and(|(text,error,_)|
+                *error && Some(text.as_str())==last) {
+                self.notification=None;
+            }
+        }
         self.shared_queue=Some(queue);
         self.accept(status,changed);
     }
@@ -301,9 +314,42 @@ impl Ui {
     }
 }
 
+fn queue_issue(state:&Value)->Option<&'static str>{
+    let playing=state["activeKind"]=="queue" && state["running"]==true;
+    Some(match (state["stream"]["queueIssue"].as_str()?,playing) {
+        ("denied",true)=>"Нет доступа к ролику. Предыдущий ролик остался в эфире",
+        ("denied",false)=>"Нет доступа к ролику. Проверьте ссылку",
+        ("timeout",true)=>"Сервер не ответил. Предыдущий ролик остался в эфире",
+        ("timeout",false)=>"Сервер ролика не ответил. Проверьте соединение",
+        ("limited",_)=>"Сервис ограничил число запросов. Попробуйте позже",
+        ("open",true)=>"Ролик не открылся. Предыдущий ролик остался в эфире",
+        ("open",false)=>"Ролик не открылся. Проверьте ссылку или файл",
+        ("stopped",_)=>"Ролик перестал воспроизводиться. Выберите его заново",
+        _=>return None,
+    })
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn late_queue_failure_notifies_once_per_selection_without_revealing_the_address(){
+        let mut ui=Ui::default();
+        let items=Arc::new(vec![]);
+        let mut state=json!({"activeKind":"queue","running":true,"playback":{"revision":3},
+            "stream":{"queueIssue":"denied","error":"https://example.invalid/signed"}});
+        ui.on_snapshot(state.clone(),items.clone());
+        assert_eq!(ui.notification.as_ref().unwrap().0,"Нет доступа к ролику. Предыдущий ролик остался в эфире");
+        ui.notification=None;
+        ui.on_snapshot(state.clone(),items.clone());
+        assert!(ui.notification.is_none());
+        state["playback"]["revision"]=json!(4);
+        ui.on_snapshot(state.clone(),items.clone());
+        assert!(ui.notification.as_ref().unwrap().1);
+        state["stream"]["queueIssue"]=Value::Null;
+        ui.on_snapshot(state,items);
+        assert!(ui.notification.is_none());
+    }
     #[test]
     fn port_edit_is_independent_of_pending_settings_and_only_commits_on_success(){
         let mut ui=Ui::default();

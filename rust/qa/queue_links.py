@@ -37,6 +37,8 @@ class SilentEndpoint(BaseRequestHandler):
 class Origin(BaseHTTPRequestHandler):
     assets = {}
     refused_cache = 0
+    require_auth = False
+    auth_requests = 0
     denied = 0
     stalls = 0
     alternate = 0
@@ -47,6 +49,10 @@ class Origin(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self, head=False):
+        if self.path=='/one.mp4' and Origin.require_auth:
+            Origin.auth_requests+=1
+            self.send_error(401)
+            return
         if self.path=='/refused.mp4':
             Origin.refused_cache+=1
             self.send_error(403)
@@ -113,8 +119,12 @@ def fixtures(port):
             spec={'format_id':kind,'url':url,'ext':asset.split('.')[-1],'vcodec':'none','acodec':'none'}
             if kind!='audio':
                 color='%02x%02x%02x'%COLORS[i]
-                cmd+=['-f','lavfi','-i',f'color=c=0x{color}:size=320x180:rate=30']
-                spec.update(vcodec='avc1.42001e',width=320,height=180,fps=30)
+                # With equal dimensions yt-dlp's bv* may prefer the muxed
+                # file outright. Exercise a separate high rendition with an
+                # independently encoded lower resolution fallback.
+                width,height=(160,90) if name=='combined' else (320,180)
+                cmd+=['-f','lavfi','-i',f'color=c=0x{color}:size={width}x{height}:rate=30']
+                spec.update(vcodec='avc1.42001e',width=width,height=height,fps=30)
             if kind!='video':
                 cmd+=['-f','lavfi','-i',f'sine=frequency={TONES[i]}:sample_rate=48000']
                 spec.update(acodec='mp4a.40.2',abr=128)
@@ -319,6 +329,23 @@ def exercise(app,port):
         refreshed=attempts(TOOLS/'expired.refresh')
         print('LINK_SUMMARY attempts',opened,'denied',Origin.denied,'refreshed',refreshed,'missing',failed,flush=True)
         assert Origin.denied>0 and refreshed==1 and not failed
+        # A permanent refusal occurs after the desktop action succeeded.
+        # Confirm both the notice and what the still-connected viewer sees.
+        Origin.require_auth=True
+        try:
+            app.click('item:'+order[2],fraction=.44)
+            app.wait('failed selection rolls back with a notice',lambda f,s:s['queueIssue']=='denied'
+                and s['error'] and s['current']==1 and s['running'] and not s['opening'])
+            assert observe(viewer,1)
+            assert attempts(TOOLS/'one.resolve')==opened['one'] and Origin.auth_requests==1
+        finally:
+            Origin.require_auth=False
+        for button,index in [('nextTrack',2),('previousTrack',1)]:
+            app.click(button)
+            app.wait(button+' after rejection',lambda f,s:s['running'] and not s['opening']
+                     and s['queueOrder']==order and s['current']==index and not s['queueIssue'] and not s['error'])
+            assert observe(viewer,index)
+        print('LINK_RECOVERY refused_once=true notice=true previous_audio_video=true next_previous=true',flush=True)
     finally:
         if viewer.poll() is None:
             viewer.terminate()
