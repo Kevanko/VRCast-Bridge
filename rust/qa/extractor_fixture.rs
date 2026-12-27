@@ -14,21 +14,26 @@ fn main() {
         println!("2026.12.06");
         return;
     }
-    let id=match args.last().map(String::as_str) {
-        Some("https://www.youtube.com/watch?v=vrcTest001a")=>"one",
-        Some("https://music.youtube.com/watch?v=vrcTest002b")=>"two",
-        Some("https://youtu.be/vrcTest003c")=>"audio",
-        Some("https://www.youtube.com/watch?v=vrcTest004d")=>"expired",
-        Some("https://www.youtube.com/watch?v=vrcTest005e")=>"cached",
+    let legacy=env::var("VRCAST_QA_RELEASE_ORIGIN").ok();
+    let page=args.last().expect("synthetic page");
+    let id=match page.as_str() {
+        "https://www.youtube.com/watch?v=vrcTest001a"=>"one",
+        "https://music.youtube.com/watch?v=vrcTest002b"=>"two",
+        "https://youtu.be/vrcTest003c"=>"audio",
+        "https://www.youtube.com/watch?v=vrcTest004d"=>"expired",
+        "https://www.youtube.com/watch?v=vrcTest005e"=>"cached",
+        _ if legacy.as_ref().is_some_and(|s|page==&format!("{s}/watch?v=vrcTest001a"))=>"one",
+        _ if legacy.as_ref().is_some_and(|s|page==&format!("{s}/watch?v=vrcTest002b"))=>"two",
         _=>panic!("only synthetic fixture handles are accepted"),
     };
+    let download=args.iter().any(|a|a=="-o");
     if id=="cached" {
         assert!(args.iter().any(|a|a=="--max-filesize") && args.iter().any(|a|a=="--limit-rate"));
-    } else {
+    } else if legacy.is_none() {
         assert!(args.iter().any(|a|a=="--skip-download") && args.iter().any(|a|a=="--dump-single-json"));
     }
     let flat=args.iter().any(|a|a=="--flat-playlist");
-    let phase=if flat {"inspect"}else{"resolve"};
+    let phase=if legacy.is_some() {"legacy"}else if flat {"inspect"}else{"resolve"};
     let log=dir.join(format!("{id}.{phase}"));
     let mark=|path|fs::OpenOptions::new().create(true).append(true).open(path).unwrap().write_all(b"1\n").unwrap();
     mark(log);
@@ -41,14 +46,19 @@ fn main() {
     // A speculative resolution can be cancelled by an immediate click
     // before FFmpeg has opened anything. Count a renewal only after the
     // origin actually rejected the first input.
-    let media=if id=="expired" && dir.join("expired.denied").is_file() {
+    let media=if legacy.is_some() && download && id=="two" {
+        "cached"
+    } else if id=="expired" && dir.join("expired.denied").is_file() {
         mark(dir.join("expired.refresh"));
         "renewed"
     } else {id};
-    let end=args.iter().position(|a|a=="--").unwrap();
-    assert_eq!(end+2,args.len());
+    let end=if legacy.is_some(){args.len()-1}else{
+        let end=args.iter().position(|a|a=="--").unwrap();
+        assert_eq!(end+2,args.len());
+        end
+    };
     let result=Command::new(env::var_os("VRCAST_QA_PYTHON").unwrap())
-        .args(["-m","yt_dlp"]).args(&args[..end])
+        .args(["-m","yt_dlp","--ignore-config"]).args(&args[..end])
         .arg("--load-info-json").arg(dir.join(format!("{media}.json")))
         .status().unwrap();
     std::process::exit(result.code().unwrap_or(1));

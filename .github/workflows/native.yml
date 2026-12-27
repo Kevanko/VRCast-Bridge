@@ -599,7 +599,8 @@ jobs:
         if: always() && runner.os == 'Windows' && steps.windows-media.outcome == 'success' && steps.desktop.outcome == 'success' && contains(github.event.head_commit.message, '(links)')
         env:
           VRCAST_QA_LINKS: '1'
-        timeout-minutes: 4
+          VRCAST_LINK_REFERENCE: ${{ contains(github.event.head_commit.message, '(links-ref)') && '1' || '0' }}
+        timeout-minutes: 6
         shell: pwsh
         run: |
           $dest = Join-Path $env:RUNNER_TEMP 'native-media'
@@ -856,7 +857,8 @@ jobs:
         if: always() && steps.display.outcome == 'success' && steps.media.outcome == 'success' && contains(github.event.head_commit.message, '(links)')
         env:
           VRCAST_QA_LINKS: '1'
-        timeout-minutes: 4
+          VRCAST_LINK_REFERENCE: ${{ contains(github.event.head_commit.message, '(links-ref)') && '1' || '0' }}
+        timeout-minutes: 6
         run: VRCAST_NO_GPU=0 xvfb-run -a -s '-screen 0 1600x1000x24' python -u qa/queue_links.py
       - name: Exercise first use and controls on a small X11 desktop
         if: always() && steps.display.outcome == 'success' && contains(github.event.head_commit.message, '(small)')

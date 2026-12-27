@@ -1,6 +1,7 @@
 """Two new links during a real broadcast. Hosted runner, generated media only."""
 import contextlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.client import HTTPConnection
 import json
 import os
 from pathlib import Path
@@ -143,30 +144,108 @@ def tail(path, count):
         return f.read(count)
 
 
-def observe(viewer, index, seconds=9):
+def observe(viewer, index, seconds=9,output=ROOT):
     until=time.monotonic()+seconds
     observed=None
     good=0
     while time.monotonic()<until:
         assert viewer.poll() is None, 'the persistent HLS decoder exited'
-        rgb=tail(ROOT/'seen.rgb',64*36*3*4)
-        pcm=tail(ROOT/'seen.pcm',8000)
+        rgb=tail(output/'seen.rgb',64*36*3*4)
+        pcm=tail(output/'seen.pcm',8000)
         if rgb and pcm:
             pixels=np.frombuffer(rgb,np.uint8).reshape((4,36,64,3))[:,17:19,30:34].mean((0,1,2))
             samples=np.frombuffer(pcm,'<i2').astype(float)
             hz=int(np.argmax(np.abs(np.fft.rfft(samples*np.hanning(len(samples))))))*2
             observed=(pixels.round().astype(int).tolist(),hz)
             if abs(hz-TONES[index])<=3 and np.max(np.abs(pixels-COLORS[index]))<42 and samples.std()>120:
-                if good and (ROOT/'seen.rgb').stat().st_size>good+64*36*3*6:
+                if good and (output/'seen.rgb').stat().st_size>good+64*36*3*6:
                     print('LINK_VIEW source',TAGS[index],'center_rgb_hz',observed,'same_decoder',True,flush=True)
                     return True
                 if not good:
-                    good=(ROOT/'seen.rgb').stat().st_size
+                    good=(output/'seen.rgb').stat().st_size
             else:
                 good=0
         time.sleep(.15)
     print('LINK_VIEW missing',TAGS[index],'last_center_rgb_hz',observed,flush=True)
     return False
+
+
+def subscribe(port,output):
+    url=f'http://127.0.0.1:{port}/stream/live.m3u8'
+    cmd=['ffmpeg','-nostdin','-v','error','-xerror','-threads','2','-live_start_index','-2','-i',url,
+         '-map','0:v:0','-vf','scale=64:36:flags=area','-fps_mode','passthrough',
+         '-pix_fmt','rgb24','-threads:v','1','-flush_packets','1','-f','rawvideo',str(output/'seen.rgb'),
+         '-map','0:a:0','-ac','1','-ar','8000','-flush_packets','1','-f','s16le',str(output/'seen.pcm')]
+    return sp.Popen(cmd)
+
+
+def release_control(origin):
+    # Unmodified 0.62.6 backend, on the very same guest and FFmpeg. Use
+    # loopback watch pages so even a page fallback stays in the fixture.
+    blob=sp.check_output(['git','rev-parse','HEAD:src/server.js'],text=True).strip()
+    assert blob=='8830edcaeaac06ae8ff420926c493397d5bbd95f'
+    home=ROOT.parent/'release-control'
+    home.mkdir(mode=0o700)
+    port=ui.free_port()
+    cfg=json.loads((ROOT/'config.json').read_text('utf-8-sig'))
+    cfg.update(port=port,outputMode='local',lanAccess=False,deliveryAuto=False)
+    (home/'config.json').write_text(json.dumps(cfg),'utf-8')
+    env=dict(os.environ,VRCAST_PORT=str(port),VRCAST_RTSP_PORT=str(port+1),VRCAST_NO_UPDATE='1',
+             VRCAST_DATA_DIR=str(home),VRCAST_TOOLS_DIR=str(TOOLS),VRCAST_QA_RELEASE_ORIGIN=origin)
+    old=sp.Popen(['node','../src/server.js'],env=env,stdout=sp.DEVNULL,stderr=sp.DEVNULL)
+    def call(path,body=None):
+        conn=HTTPConnection('127.0.0.1',port,timeout=12)
+        try:
+            conn.request('POST' if body is not None else 'GET',path,
+                         json.dumps(body) if body is not None else None,{'Content-Type':'application/json'})
+            reply=conn.getresponse()
+            payload=reply.read()
+            assert reply.status in (200,201),(path,reply.status)
+            return json.loads(payload)
+        finally:
+            conn.close()
+    viewer=None
+    try:
+        for _ in range(120):
+            assert old.poll() is None
+            try:
+                assert call('/api/status?logs=0')['appVersion']=='0.62.6'
+                break
+            except OSError:
+                time.sleep(.15)
+        else:
+            raise AssertionError('reference startup')
+        call('/api/queue/local',{'paths':[str(ROOT/'clip.mp4'),str(ROOT/'next.mp4')]})
+        call('/api/start/queue',{})
+        for _ in range(120):
+            if (home/'run'/'hls'/'live.m3u8').is_file():
+                break
+            time.sleep(.12)
+        print('LINK_REFERENCE backend=0.62.6 api=true',flush=True)
+        viewer=subscribe(port,home)
+        assert observe(viewer,0,14,home)
+        ids=[call('/api/queue',{'url':origin+'/watch?v='+v})['added'][0]['id']
+             for v in ('vrcTest001a','vrcTest002b')]
+        call('/api/playback',{'action':'jump','id':ids[0]})
+        assert observe(viewer,2,14,home)
+        tls,combined=Origin.stalls,Origin.alternate
+        start=time.monotonic()
+        call('/api/playback',{'action':'jump','id':ids[1]})
+        ok=observe(viewer,3,18,home)
+        print('LINK_REFERENCE second_viewed',ok,'tls_stalls',Origin.stalls-tls,
+              'alternate_requests',Origin.alternate-combined,'elapsed_ms',round((time.monotonic()-start)*1000),flush=True)
+        assert Origin.stalls>tls or ok
+    finally:
+        if viewer is not None:
+            viewer.terminate()
+            viewer.wait(timeout=6)
+        with contextlib.suppress(Exception):
+            call('/api/shutdown',{})
+        try:
+            old.wait(timeout=10)
+        except sp.TimeoutExpired:
+            old.terminate()
+            old.wait(timeout=5)
 
 
 def exercise(app,port):
@@ -176,12 +255,7 @@ def exercise(app,port):
     app.click('item:'+seed['state']['queueOrder'][0],fraction=.44)
     app.click('goLive')
     app.wait('original file live',lambda f,s:s['running'] and s['current']==0 and (s['elapsed'] or 0)>.4)
-    url=f'http://127.0.0.1:{port}/stream/live.m3u8'
-    cmd=['ffmpeg','-nostdin','-v','error','-xerror','-threads','2','-live_start_index','-2','-i',url,
-         '-map','0:v:0','-vf','scale=64:36:flags=area','-fps_mode','passthrough',
-         '-pix_fmt','rgb24','-threads:v','1','-flush_packets','1','-f','rawvideo',str(ROOT/'seen.rgb'),
-         '-map','0:a:0','-ac','1','-ar','8000','-flush_packets','1','-f','s16le',str(ROOT/'seen.pcm')]
-    viewer=sp.Popen(cmd)
+    viewer=subscribe(port,ROOT)
     failed=[]
     try:
         assert observe(viewer,0,12)
@@ -269,6 +343,8 @@ def main():
                 order=exercise(app,app_port)
             finally:
                 app.stop()
+            if os.environ.get('VRCAST_LINK_REFERENCE')=='1':
+                release_control(f'http://127.0.0.1:{server.server_port}')
             prior=Origin.alternate
             try:
                 sp.run(['cargo','test','--offline','--locked','--lib',
