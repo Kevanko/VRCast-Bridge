@@ -1262,7 +1262,9 @@ def run():
         app.click('nextTrack' if previous == 0 else 'previousTrack')
         app.wait('change track', lambda f, s: s['running'] and s['current'] is not None and s['current'] != previous)
         if LIVE_SOURCES:
-            live_source_controls(app,port)
+            for attempt in range(4 if WINDOWS and os.environ.get('VRCAST_QA_REPEAT_SOURCES')=='1' else 1):
+                print('LIVE_SOURCE trial',attempt+1,flush=True)
+                live_source_controls(app,port)
         app.click('playerSettings')
         app.wait('open quality before stop',lambda f,s:f['panel']=='Quality')
         app.click('stopLive')

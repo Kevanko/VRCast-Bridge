@@ -44,13 +44,16 @@ type Worker = AbortOnDropHandle<()>;
 // delayed timer and a producer already catching up are not overload.
 #[derive(Default)]
 struct EncoderPressure {
-    previous: Option<f64>,
+    previous: Option<(f64,i64,i64)>,
     rising: u8,
 }
 
 impl EncoderPressure {
-    fn observe(&mut self, lag: f64) -> bool {
-        let growing=self.previous.replace(lag).is_some_and(|last|lag-last>0.025);
+    fn observe(&mut self, lag:f64, video:i64, audio:i64) -> bool {
+        // A missing picture track can temporarily stall the FFmpeg
+        // interleaver. Leave that fault to the dedicated IDR recovery.
+        let growing=self.previous.replace((lag,video,audio)).is_some_and(|(last,v,a)|
+            video>v && audio>a && (video-audio).abs()<TICKS/10 && lag-last>0.025);
         self.rising=if growing {self.rising.saturating_add(1)} else {0};
         self.rising>=2 && lag>=0.15
     }
@@ -59,12 +62,16 @@ impl EncoderPressure {
 #[test]
 fn encoder_pressure_distinguishes_drift_from_cold_open_and_recovery() {
     let mut samples=EncoderPressure::default();
-    for lag in [0.21,0.22,0.20,0.21,0.58,0.41,0.12,0.00,0.02,0.05,0.08,0.01] {
-        assert!(!samples.observe(lag));
+    for (i,lag) in [0.21,0.22,0.20,0.21,0.58,0.41,0.12,0.00,0.02,0.05,0.08,0.01].into_iter().enumerate() {
+        let t=i as i64*TICKS/4;
+        assert!(!samples.observe(lag,t,t));
     }
-    assert!(!samples.observe(0.10));
-    assert!(samples.observe(0.18));
-    assert!(!samples.observe(0.14));
+    assert!(!samples.observe(0.10,270000,271000));
+    assert!(samples.observe(0.18,285000,286000));
+    assert!(!samples.observe(0.14,309000,310000));
+    for elapsed in 1..=4 {
+        assert!(!samples.observe(0.14+elapsed as f64*0.08,309000,310000+elapsed*15000));
+    }
 }
 
 #[derive(Default)]
@@ -848,6 +855,11 @@ impl Session {
                     }
                     next
                 };
+                #[cfg(all(feature="qa",not(test)))]
+                if incoming.source.capture().is_some() && std::env::var("VRCAST_QA_LIVE_SOURCES").as_deref()==Ok("1") {
+                    println!("LIVE_SWITCH video={:?} audio={:?} target={target} incoming={} lag_ms={}",
+                        self.mux.video,self.mux.audio,frame.pts,(self.clock()-target)/90);
+                }
                 #[cfg(test)]
                 if incoming.source.capture().is_some() && self.playing.is_some() {
                     #[cfg(windows)]
@@ -1358,7 +1370,8 @@ impl Session {
             return;
         };
         let lag=self.edge_lag();
-        if !self.quality.pressure.observe(lag) || !active.source.local_clip() {return;}
+        let (Some(video),Some(audio))=(self.mux.video,self.mux.audio) else {return;};
+        if !self.quality.pressure.observe(lag,video,audio) || !active.source.local_clip() {return;}
         #[cfg(test)]
         println!("ENCODER_PRESSURE lag_ms={:.0} height={} fps={}",lag*1000.,active.profile.height,active.profile.fps);
         self.limits.light=true;

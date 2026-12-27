@@ -288,6 +288,9 @@ async fn encode(setup:&Setup, source:&Source, sender:&mpsc::Sender<Message>) -> 
     let stderr = child.stderr.take().context("FFmpeg не открыл диагностику.")?;
     let diagnostic = tokio::spawn(classify(stderr));
     let pipe=EncoderPipe { parser:Parser::default(),control,visibility,first:None,encoder:profile.encoder,
+        #[cfg(all(feature="qa",not(test)))]
+        startup:(source.capture().is_some() && std::env::var("VRCAST_QA_LIVE_SOURCES").as_deref()==Ok("1"))
+            .then_some((0,None,None)),
         audio_overlap,previous_audio:None };
     let started=match pipe.pump(stdout,sender).await {
         Err(e) if e.is::<MissingHeaders>()=>{
@@ -323,6 +326,8 @@ impl std::fmt::Display for MissingHeaders {
 impl std::error::Error for MissingHeaders {}
 
 pub(super) struct EncoderPipe {
+    #[cfg(all(feature="qa",not(test)))]
+    startup:Option<(usize,Option<i64>,Option<i64>)>,
     parser: Parser,
     control: Option<Control>,
     visibility: Visibility,
@@ -338,6 +343,20 @@ impl EncoderPipe {
         // Only retain one PES. Its original PTS is needed by Mux::emit to
         // rebase the in-band clock. Scheduling uses the *current* slot.
         let due=frame.pts;
+        // Only the disposable GPUI pipeline inspects raw input ordering.
+        // No frame data, source names or device identifiers are recorded.
+        #[cfg(all(feature="qa",not(test)))]
+        if let Some((count,start,last))=self.startup.as_mut() {
+            if self.first.is_none() && !frame.video {
+                *count+=1;
+                start.get_or_insert(due);
+                *last=Some(due);
+            } else if let Some(idr)=self.first && !frame.video && due>=idr {
+                println!("LIVE_ENCODER before_idr={} first={start:?} last={last:?} idr={idr} audio={due} gap_ms={:.1}",
+                    *count,(due-idr) as f64/90.);
+                self.startup=None;
+            }
+        }
         let frame=if self.audio_overlap && !frame.video {
             let previous=self.previous_audio.replace(frame)?;
             let step=due-previous.pts;
