@@ -22,6 +22,7 @@ static EN:LazyLock<Messages>=LazyLock::new(||{
         ("Папка данных программы","Application data folder"),
         ("Перезапустить видео","Restart video"),
         ("Меняю качество без смены ссылки.","Changing quality on the same link."),
+        ("Восстанавливаю захват окна без остановки звука.","Restoring window capture while keeping audio playing."),
         ("Канал до сервера перегружен — снизьте битрейт","The server connection is congested. Lower the bitrate."),
         ("Канал до сервера перегружен — снижаю битрейт","Lowering the bitrate to relieve server congestion."),
         ("Перезапустить","Restart"),

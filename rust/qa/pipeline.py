@@ -342,7 +342,11 @@ def rapid_quality_edit(app):
     tap_original(targets[1])
     interval=round((time.monotonic()-start)*1000)
     latest=app.frame()
-    positions=[[round(f['rects'][key][1],2) for key in targets] for f in (opening,middle,latest)]
+    # The press animation scales about the target's centre. The click itself
+    # uses integer screen pixels, independent of animated border positions.
+    def centres(frame):
+        return [round(y+h/2) for key in targets for _,y,_,h in [frame['rects'][key]]]
+    positions=[centres(f) for f in (opening,middle,latest)]
     print('LIVE_RAPID interval_ms',interval,'fps_bitrate_y',positions,
           'choice',latest['state']['fps'],latest['state']['kbps'],flush=True)
     assert positions[0]==positions[1]==positions[2], 'quality control moved between pointer clicks'
@@ -351,7 +355,7 @@ def rapid_quality_edit(app):
         and (s['height'],s['fps'],s['kbps'])==(480,60,2500)
         and s['profile']['fps']==60 and s['profile']['bitrateKbps']==2500)
     final=applied['state']
-    assert [round(applied['rects'][key][1],2) for key in targets]==positions[0]
+    assert centres(applied)==positions[0]
     assert initial['current']==final['current'] and initial['queue']==final['queue']
     assert initial['manualRestarts']==final['manualRestarts'] and final['elapsed']>initial['elapsed']
     cuts=final['handoffs']-initial['handoffs']

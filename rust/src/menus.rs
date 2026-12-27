@@ -296,22 +296,26 @@ impl Bridge {
             if running && actual>0. && actual!=bitrate{caption+=&format!(" · {} → {mb} Мбит/с",decimal(actual/1000.));}
             else{caption+=&format!(" · битрейт {mb} Мбит/с");}
         }
+        let editing=running && ["quality","mediaQuality","fps","mediaFps","videoBitrate","encoderMode"]
+            .iter().any(|key|ui.pending_config.get(*key).is_some());
         let mut notices=Vec::new();
-        if perf["pendingProfile"]==true {
-            notices.push(if ui.status["playback"]["busy"]==true {
+        if editing || perf["pendingProfile"]==true {
+            notices.push(if editing || ui.status["playback"]["busy"]==true {
                 "Меняю качество без смены ссылки."
             } else {
                 "Новый формат применится при следующем запуске эфира."
             });
         }
-        if perf["bitrateLimited"]==true {notices.push("Битрейт снижен из-за скорости канала.");}
-        else if notices.is_empty() && (h!=format!("{}p",q.height) || fps!=q.fps){
+        if perf["bitrateLimited"]==true && (!running || notices.is_empty()) {notices.push("Битрейт снижен из-за скорости канала.");}
+        else if notices.is_empty() && (h.trim_end_matches('p').parse::<u64>().is_ok_and(|v|v<q.height) || fps<q.fps){
             notices.push("Программа снизила качество для стабильного эфира.");
         }
         let notice=notices.join(" ");
         let width=340_f32.min((l.window.w-16.).max(0.));
-        let notice_h=if notice.is_empty(){0.}else{10.+18.*f.wrapped(&notice,(width-26.).max(1.),12.,400.).len() as f32};
-        let extra=if preset=="custom"{0.}else{18.};
+        // The user can change FPS, then bitrate before the first edit is
+        // acknowledged. Keep every live target fixed throughout the handoff.
+        let notice_h=if running || notice.is_empty(){0.}else{10.+18.*f.wrapped(&notice,(width-26.).max(1.),12.,400.).len() as f32};
+        let extra=if !running && preset=="custom"{0.}else{18.};
         let height=178.59+notice_h+extra+if advanced{240.19}else{0.};
         let natural=rect(l.toolbar.right()-width,l.toolbar.bottom()+6.,width,height);
         let view=popup_view(l.window,natural,l.window.h-144.);
@@ -331,7 +335,8 @@ impl Bridge {
         f.mark("qualityPresets",presets);
         f.segments(presets,&[("auto","Авто"),("eco","Экономно"),("max","Максимум")],preset,&[]);
         f.mark("presetHint",b.row(y+44.,22.+extra));
-        f.paragraph(b.row(y+46.,18.+extra).inset(4.,0.),hint,12.,400.,18.,p.muted,false);
+        let (hint,color)=if running && !notice.is_empty(){(notice.as_str(),p.cue)}else{(hint,p.muted)};
+        f.paragraph(b.row(y+46.,18.+extra).inset(4.,0.),hint,12.,400.,18.,color,false);
         let y=y+76.+extra;
         f.mark("qualityAdvanced",b.row(y,if advanced{277.19}else{37.}));
         f.summary("qualityAdvancedSummary",b.row(y,37.),"Дополнительно",advanced);
