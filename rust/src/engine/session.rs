@@ -595,7 +595,7 @@ impl Session {
         self.state.monitor.configure(&self.settings);
         self.prepare();
         if self.paused {
-            if self.profile() != old_profile { self.pause(old_position, true)?; }
+            if !self.profile().same_encoding(old_profile) { self.pause(old_position, true)?; }
             return Ok(());
         }
         if self.wanted.is_none() { return Ok(()); }
@@ -603,7 +603,7 @@ impl Session {
         let new_volume = level(&self.settings);
         let tempo = (new_speed != old_speed).then_some(new_speed);
         let volume = (new_volume != old_volume).then_some(new_volume);
-        if old_profile != self.profile() || gain_restart {
+        if !old_profile.same_encoding(self.profile()) || gain_restart {
             self.restart();
         } else if let Some(selected) = selected {
             if controls_changed {
@@ -1364,7 +1364,7 @@ impl Session {
         let perf = json!({
             "encoder":current.encoder.label(), "hardware":current.encoder != Encoder::Cpu, "continuousQueue":true,
             "outputProfile":current.describe(settings), "desiredProfile":desired.describe(settings),
-            "pendingProfile":requested != desired, "targetBitrateKbps":desired.bitrate,
+            "pendingProfile":!requested.same_encoding(desired), "targetBitrateKbps":desired.bitrate,
             "bitrateLimited":f64::from(desired.bitrate) < number(&settings["videoBitrate"],0.),
             "remoteRateLimited":settings["outputMode"]=="remote" && self.limits.uplink.is_some(),
             "remoteBacklogSec":self.outputs.remote_stats().backlog,

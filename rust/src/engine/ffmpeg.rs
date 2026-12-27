@@ -646,6 +646,24 @@ mod tests {
     }
 
     #[test]
+    fn route_only_edits_match_the_real_motion_encoder_arguments() {
+        for encoder in [Encoder::Cpu, Encoder::Nvenc, Encoder::Qsv, Encoder::Amf{idr:true}, Encoder::Amf{idr:false}] {
+            let local=Profile{height:720,fps:60,bitrate:4500,encoder,remote:false,light:false};
+            for other in [Profile{remote:true,..local},Profile{fps:30,..local},
+                Profile{height:1080,..local},Profile{bitrate:2500,..local}] {
+                for kind in [Video::Motion, Video::WindowNv12] {
+                    let mut a=Vec::new();
+                    let mut b=Vec::new();
+                    encode(&mut a,local,kind);
+                    encode(&mut b,other,kind);
+                    assert_eq!(local.same_encoding(other),a==b && local.height==other.height);
+                    assert_eq!(other.same_encoding(local),local.same_encoding(other));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn encoders_honor_real_output_profile_and_manual_bitrate() {
         let mut p = Profile::from_settings(&json!({"quality":"1080p","videoBitrate":2500}), Encoder::Cpu, Limits::default());
         for encoder in [Encoder::Nvenc, Encoder::Amf { idr: true }, Encoder::Qsv, Encoder::Cpu] {

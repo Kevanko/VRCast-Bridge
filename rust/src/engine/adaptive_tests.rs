@@ -36,6 +36,24 @@ async fn late_viewer(tools:Tools, url:String, expected:&'static str) -> Result<(
 
 async fn switch_live(sandbox: &mut Sandbox, tools:&Tools, hls: &str) -> Result<()> {
     let engine = &sandbox.engine;
+    // Change the delivery decision, with no external target and enough
+    // measured capacity to keep the very same x264 profile. Both clients
+    // stay on our local test endpoints throughout this and the real edits.
+    let before=engine.status();
+    sandbox.config["tunnelBudgetKbps"]=json!(8500);
+    sandbox.config["remoteBudgetKbps"]=json!(8500);
+    for mode in ["tunnel","remote","local"] {
+        sandbox.config["outputMode"]=json!(mode);
+        engine.configure(sandbox.config.clone()).await?;
+        let current=engine.status();
+        ensure!(current["playback"]["revision"]==before["playback"]["revision"]
+            && current["playback"]["busy"]==false && current["performance"]["pendingProfile"]==false
+            && current["currentId"]=="switch" && current["localPlaybackUrl"]==hls
+            && current["rtsp"]["url"]==sandbox.rtsp && elapsed(&current)>=elapsed(&before),
+            "route-only {mode} edit reopened or replaced the active source");
+        println!("LIVE_ROUTE mode={mode} same_producer=true time_s={:.3}",elapsed(&current));
+        sleep(Duration::from_millis(100)).await;
+    }
     let mut late=Vec::new();
     let mut after = 2.7;
     for (i, (id, height, fps)) in [("auto", "720p", 30), ("max", "1080p", 60)].into_iter().enumerate() {

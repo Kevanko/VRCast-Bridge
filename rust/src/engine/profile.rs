@@ -87,6 +87,14 @@ pub(super) struct Profile {
 }
 
 impl Profile {
+    /// Only NVENC uses different local and remote rate control. Replacing
+    /// an identical encoder for a routing-only edit needlessly resets the
+    /// input, audio capture and monitor even when the stream shape is stable.
+    pub fn same_encoding(self, other:Self) -> bool {
+        let remote=if self.encoder==Encoder::Nvenc {self.remote} else {other.remote};
+        Self {remote,..self}==other
+    }
+
     pub fn from_settings(settings: &Value, detected: Encoder, limit: Limits) -> Self {
         let height = |name: &str| match settings[name].as_str() {
             Some("1080p") => 1080,
