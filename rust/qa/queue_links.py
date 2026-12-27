@@ -1,5 +1,6 @@
 """Two new links during a real broadcast. Hosted runner, generated media only."""
 import contextlib
+import hashlib
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from http.client import HTTPConnection
@@ -41,6 +42,7 @@ class Origin(BaseHTTPRequestHandler):
     missed_cache = 0
     reject_next = False
     skipped = [0,0]
+    primary = 0
     refused_cache = 0
     require_auth = False
     auth_requests = 0
@@ -55,6 +57,8 @@ class Origin(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self, head=False):
+        if self.path=='/one.mp4':
+            Origin.primary+=1
         if Origin.reject_next and self.path in ('/one.mp4','/two.mp4'):
             Origin.skipped[int(self.path=='/two.mp4')]+=1
             self.send_error(401)
@@ -676,6 +680,59 @@ def cached_controls(port,order):
             app.stop()
 
 
+def damaged_cache_controls(port):
+    # This profile, key and source are created above inside RUNNER_TEMP.
+    # Retain the actual downloaded file and restore it between launches.
+    source=b'https://www.youtube.com/watch?v=vrcTest001a'
+    key='u'+hashlib.sha1(source,usedforsecurity=False).hexdigest()[:24]
+    path=ROOT/'media-cache'/key/'source.mp4'
+    assert ROOT.resolve().is_relative_to(ui.TMP.resolve()) and path.resolve().is_relative_to(ROOT.resolve())
+    assert path.is_file() and 1024<path.stat().st_size<4*1024*1024
+    clean=path.read_bytes()
+    full=(ROOT/'one.mp4').read_bytes()
+    # Metadata describes both streams and the original duration but the
+    # interleaved payload is gone, as after a partially restored old cache.
+    broken=full[:full.index(b'mdat')+4]
+    assert b'moov' in broken and 1024<len(broken)<len(full)
+    home=ROOT.parent/'damaged-cache-control'
+    home.mkdir(mode=0o700)
+    viewer=app=None
+    path.write_bytes(broken)
+    try:
+        info=json.loads(sp.check_output(['ffprobe','-v','quiet','-show_entries',
+            'stream=codec_type:format=duration','-of','json',str(path)],timeout=6))
+        assert {s['codec_type'] for s in info['streams']}=={'audio','video'}
+        assert float(info['format']['duration'])>=35
+        app=ui.Live()
+        app.ready()
+        order=app.wait('same desktop queue',lambda f,s:s['queue']==15)['state']['queueOrder']
+        app.click('item:'+order[0],fraction=.44)
+        app.click('goLive')
+        app.wait('original file before damaged cache',lambda f,s:s['running'] and s['current']==0 and (s['elapsed'] or 0)>.55)
+        viewer=subscribe(port,home)
+        assert observe(viewer,1,12,home)
+        prior=Origin.primary
+        app.click('item:'+order[1],fraction=.44)
+        seen=observe(viewer,2,12,home)
+        state=app.frame()['state']
+        print('LINK_DAMAGED streams=2 viewed',seen,'requests',Origin.primary-prior,
+              'current',state['current'],'notice',state['queueIssue'],'decoder_alive',viewer.poll() is None,flush=True)
+        assert seen and state['current']==1 and state['running'] and state['queueOrder']==order
+        assert Origin.primary>prior and not state['queueIssue']
+        assert path.read_bytes()==broken
+        app.click('item:'+order[2],fraction=.44)
+        assert observe(viewer,3,12,home)
+        app.click('stopLive')
+        app.wait('stopped after damaged file',lambda f,s:not s['running'])
+    finally:
+        if viewer is not None:
+            viewer.terminate()
+            viewer.wait(timeout=6)
+        if app is not None:
+            app.stop()
+        path.write_bytes(clean)
+
+
 def main():
     ui.check_environment()
     assert os.environ['VRCAST_QA_LINKS']=='1'
@@ -711,6 +768,8 @@ def main():
                 consecutive_failures(app_port,order)
             if os.environ.get('VRCAST_LINK_LIBRARY')=='1':
                 cached_controls(app_port,order)
+                if os.environ.get('VRCAST_LINK_DAMAGED')=='1':
+                    damaged_cache_controls(app_port)
             # Evaluate the unmodified baseline last. A failure during
             # reference startup must not skip the candidate's controls.
             if os.environ.get('VRCAST_LINK_REFERENCE')=='1':

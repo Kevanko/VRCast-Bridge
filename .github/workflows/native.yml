@@ -20,6 +20,7 @@ env:
   VRCAST_LINK_QUALITY: ${{ contains(github.event.head_commit.message, '(links-quality)') && '1' || '0' }}
   VRCAST_LINK_LIBRARY: ${{ contains(github.event.head_commit.message, '(links-library)') && '1' || '0' }}
   VRCAST_LINK_NEXT: ${{ contains(github.event.head_commit.message, '(links-next)') && '1' || '0' }}
+  VRCAST_LINK_DAMAGED: ${{ contains(github.event.head_commit.message, '(links-damaged)') && '1' || '0' }}
 jobs:
   device-helpers:
     strategy:
