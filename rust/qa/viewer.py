@@ -204,11 +204,40 @@ def metrics(page,label,play):
     return {(clip,n):at for clip,n,at in frames},broken
 
 
+def browser_pss():
+    # Playwright launches the browser through a child driver. Sum the
+    # proportional resident memory of this worker's descendants only.
+    waiting=[os.getpid()]
+    seen=set()
+    total=0
+    while waiting:
+        pid=waiting.pop()
+        if pid in seen:
+            continue
+        seen.add(pid)
+        proc=Path("/proc")/str(pid)
+        try:
+            for entry in (proc/"task").glob("*/children"):
+                try:
+                    waiting.extend(map(int,entry.read_text().split()))
+                except OSError:
+                    pass
+            if pid!=os.getpid():
+                for line in (proc/"smaps_rollup").read_text().splitlines():
+                    if line.startswith("Pss:"):
+                        total+=int(line.split()[1])
+                        break
+        except OSError:
+            pass
+    return round(total/1024,1)
+
+
 def standby(first):
     # Keep servicing intercepts throughout real-time standby and sample
     # retained media without saving frames or PCM from the idle interval.
     deadline=time.monotonic()+IDLE+20
     samples=[]
+    memory=[]
     next_check=time.monotonic()+10
     while not select.select([sys.stdin],[],[],0)[0]:
         assert time.monotonic()<deadline, "no start signal"
@@ -226,10 +255,15 @@ def standby(first):
                 assert check[2]>previous[3] and check[0]>previous[1], "standby display froze"
                 assert abs((wall-samples[0][0])-(check[0]-samples[0][1]))<2, "standby latency drift"
             samples.append([wall]+check)
+            memory.append(browser_pss())
             next_check=wall+30
     if samples:
         print(f"WATCH standby samples={len(samples)} behind_s={[round(a[2]) for a in samples[::4]]} "
               f"frames_drops_errors_waits={samples[-1][3:]}")
+        history=max(a[2] for a in samples)
+        print(f"WATCH retained_max_s={history:.1f} browser_driver_pss_mib={memory[::4]} "
+              f"pss_peak_mib={max(memory)} pss_end_mib={memory[-1]}")
+        assert history<36, "MSE retained old live segments"
     return int(sys.stdin.readline())
 
 

@@ -2,6 +2,9 @@
 // A live offset can land in the last fraction of a segment. Playing that
 // fraction before the next request can finish causes a stall on the first cut.
 const player = hls;
+// This page plays a live link. Retaining an entire unattended session in
+// MSE makes the tab grow long after all those segments left the server.
+player.config.backBufferLength = 30;
 video.autoplay = false;
 const pendingStart = new AbortController();
 const { signal } = pendingStart;

@@ -30,7 +30,7 @@ const SOURCE_CODES: usize = (PHASE_BIT * 2) as usize;
 const ERROR_SAMPLES: usize = 12;
 
 struct Paints {
-    // Zero means this marker never completed a GDI paint. This is completion
+    // Zero means this marker never completed a paint or buffer swap. This is completion
     // on the source thread, independent of compositor delivery or WGC.
     completed_us: [AtomicU32; SOURCE_CODES],
     failed: AtomicU32,
@@ -47,6 +47,13 @@ pub(super) struct Source {
     recovered: Arc<AtomicBool>,
     last: Option<u32>,
     paints: Arc<Paints>,
+    renderer: Renderer,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Renderer {
+    Wgl,
+    Gdi,
 }
 
 impl Source {
@@ -77,6 +84,27 @@ impl Source {
                 *pixel = if light { 0x00eeeeee } else { 0x00101010 };
             }
         }
+        let result = match self.renderer {
+            Renderer::Wgl => wgl::present(dc, rect, &pixels),
+            Renderer::Gdi => Self::paint_gdi(dc, rect, &pixels),
+        };
+        match result {
+            Ok(()) => {
+                self.last = Some(code);
+                self.paints.completed_us[code as usize].store(
+                    self.epoch.elapsed().as_micros() as u32 + 1,
+                    Ordering::Release,
+                );
+            }
+            Err(error) => {
+                if self.paints.failed.fetch_add(1, Ordering::Relaxed) == 0 {
+                    eprintln!("WGC_MOTION source renderer={:?} first_paint_error={error:#}", self.renderer);
+                }
+            }
+        }
+    }
+
+    fn paint_gdi(dc: HDC, rect: RECT, pixels: &[u32; COLS * ROWS]) -> Result<()> {
         let bitmap = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -108,15 +136,205 @@ impl Source {
                 SRCCOPY,
             )
         };
-        if rows != 0 && rows != -1 {
-            self.last = Some(code);
-            self.paints.completed_us[code as usize].store(
-                self.epoch.elapsed().as_micros() as u32 + 1,
-                Ordering::Release,
-            );
-        } else {
-            self.paints.failed.fetch_add(1, Ordering::Relaxed);
+        ensure!(rows != 0 && rows != -1, "StretchDIBits returned {rows}");
+        Ok(())
+    }
+}
+
+mod wgl {
+    use super::*;
+    use std::{
+        cell::OnceCell,
+        ffi::{CStr, c_void},
+        mem::size_of,
+        ptr,
+    };
+    use windows_sys::Win32::{
+        Graphics::Gdi::WindowFromDC,
+        UI::WindowsAndMessaging::{GWL_STYLE, GetWindowLongW, SetWindowLongW, WS_CLIPCHILDREN, WS_CLIPSIBLINGS},
+    };
+
+    const PFD_DOUBLEBUFFER: u32 = 0x0000_0001;
+    const PFD_DRAW_TO_WINDOW: u32 = 0x0000_0004;
+    const PFD_SUPPORT_OPENGL: u32 = 0x0000_0020;
+    const PFD_TYPE_RGBA: u8 = 0;
+    const GL_BACK: u32 = 0x0405;
+    const GL_RGBA: u32 = 0x1908;
+    const GL_UNSIGNED_BYTE: u32 = 0x1401;
+    const GL_RENDERER: u32 = 0x1f01;
+
+    // Test-only bindings for the Win32 pixel format and OpenGL 1.1 entry
+    // points. Keep the legacy renderer out of application dependencies.
+    #[repr(C)]
+    #[derive(Default)]
+    struct PixelFormat {
+        size: u16,
+        version: u16,
+        flags: u32,
+        pixel_type: u8,
+        color_bits: u8,
+        red_bits: u8,
+        red_shift: u8,
+        green_bits: u8,
+        green_shift: u8,
+        blue_bits: u8,
+        blue_shift: u8,
+        alpha_bits: u8,
+        alpha_shift: u8,
+        accum_bits: u8,
+        accum_red_bits: u8,
+        accum_green_bits: u8,
+        accum_blue_bits: u8,
+        accum_alpha_bits: u8,
+        depth_bits: u8,
+        stencil_bits: u8,
+        aux_buffers: u8,
+        layer_type: u8,
+        reserved: u8,
+        layer_mask: u32,
+        visible_mask: u32,
+        damage_mask: u32,
+    }
+
+    const _: () = assert!(size_of::<PixelFormat>() == 40);
+
+    #[link(name = "gdi32")]
+    unsafe extern "system" {
+        fn ChoosePixelFormat(dc: HDC, requested: *const PixelFormat) -> i32;
+        fn DescribePixelFormat(dc: HDC, format: i32, size: u32, actual: *mut PixelFormat) -> i32;
+        fn SetPixelFormat(dc: HDC, format: i32, requested: *const PixelFormat) -> i32;
+        fn SwapBuffers(dc: HDC) -> i32;
+    }
+
+    #[link(name = "opengl32")]
+    unsafe extern "system" {
+        fn wglCreateContext(dc: HDC) -> *mut c_void;
+        fn wglDeleteContext(context: *mut c_void) -> i32;
+        fn wglMakeCurrent(dc: HDC, context: *mut c_void) -> i32;
+        fn glDrawBuffer(buffer: u32);
+        fn glViewport(x: i32, y: i32, width: i32, height: i32);
+        fn glRasterPos2i(x: i32, y: i32);
+        fn glPixelZoom(x: f32, y: f32);
+        fn glDrawPixels(width: i32, height: i32, format: u32, kind: u32, pixels: *const c_void);
+        fn glGetError() -> u32;
+        fn glGetString(name: u32) -> *const u8;
+    }
+
+    struct Context(*mut c_void);
+
+    thread_local! {
+        // Pattern owns and services one HWND on this thread. Never transfer its
+        // rendering context or retry SetPixelFormat on the same window.
+        static CONTEXT: OnceCell<std::result::Result<Context, String>> = const { OnceCell::new() };
+    }
+
+    impl Drop for Context {
+        fn drop(&mut self) {
+            // SAFETY: this is our thread-local context, unbound after each draw.
+            unsafe { wglDeleteContext(self.0) };
         }
+    }
+
+    struct Current;
+
+    impl Current {
+        fn bind(dc: HDC, context: &Context) -> Result<Self> {
+            // SAFETY: the DC belongs to the same window and pixel format.
+            ensure!(unsafe { wglMakeCurrent(dc, context.0) } != 0,
+                "wglMakeCurrent: {}", std::io::Error::last_os_error());
+            Ok(Self)
+        }
+    }
+
+    impl Drop for Current {
+        fn drop(&mut self) {
+            // SAFETY: disassociate the current context before the window
+            // thread releases its client DC, including on an error path.
+            if unsafe { wglMakeCurrent(ptr::null_mut(), ptr::null_mut()) } == 0 {
+                eprintln!("WGC_MOTION wglMakeCurrent unbind: {}", std::io::Error::last_os_error());
+            }
+        }
+    }
+
+    impl Context {
+        fn create(dc: HDC) -> Result<Self> {
+            let size = size_of::<PixelFormat>();
+            let required = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
+            let requested = PixelFormat {
+                size: size as u16,
+                version: 1,
+                flags: required,
+                pixel_type: PFD_TYPE_RGBA,
+                color_bits: 24,
+                ..Default::default()
+            };
+            let mut actual = PixelFormat::default();
+            // SAFETY: called with the synthetic HWND's client DC exclusively
+            // on its owner thread. Win32 receives fixed-size ABI structures.
+            unsafe {
+                let hwnd = WindowFromDC(dc);
+                ensure!(!hwnd.is_null(), "missing synthetic WGL window");
+                let original = GetWindowLongW(hwnd, GWL_STYLE);
+                let clipped = original | (WS_CLIPCHILDREN | WS_CLIPSIBLINGS) as i32;
+                ensure!(original != 0 && SetWindowLongW(hwnd, GWL_STYLE, clipped) != 0,
+                    "set WGL window style: {}", std::io::Error::last_os_error());
+                let format = ChoosePixelFormat(dc, &requested);
+                ensure!(format != 0 && DescribePixelFormat(dc, format, size as u32, &mut actual) != 0,
+                    "choose WGL pixel format: {}", std::io::Error::last_os_error());
+                ensure!(actual.flags & required == required && actual.pixel_type == PFD_TYPE_RGBA
+                    && actual.color_bits >= 24,
+                    "WGL pixel format {format} is not double-buffered RGB (flags={:#x}, bits={})",
+                    actual.flags, actual.color_bits);
+                ensure!(SetPixelFormat(dc, format, &actual) != 0,
+                    "SetPixelFormat: {}", std::io::Error::last_os_error());
+                let handle = wglCreateContext(dc);
+                ensure!(!handle.is_null(), "wglCreateContext: {}", std::io::Error::last_os_error());
+                let context = Self(handle);
+                let _current = Current::bind(dc, &context)?;
+                let name = glGetString(GL_RENDERER);
+                if !name.is_null() {
+                    println!("WGC_MOTION wgl format={format} flags={:#x} color_bits={} renderer={}",
+                        actual.flags, actual.color_bits, CStr::from_ptr(name.cast()).to_string_lossy());
+                }
+                Ok(context)
+            }
+        }
+
+        fn present(&self, dc: HDC, rect: RECT, pixels: &[u32; COLS * ROWS]) -> Result<()> {
+            // Desktop OpenGL draw-pixel rows start at the bottom. Expand every
+            // code cell into its full rectangle, using an opaque RGBA bitmap.
+            let mut rgba = [[0u8; 4]; COLS * ROWS];
+            for (dst, src) in rgba.chunks_exact_mut(COLS).zip(pixels.rchunks_exact(COLS)) {
+                for (out, pixel) in dst.iter_mut().zip(src) {
+                    let [b, g, r, _] = pixel.to_le_bytes();
+                    *out = [r, g, b, 255];
+                }
+            }
+            let _current = Current::bind(dc, self)?;
+            // SAFETY: the WGL context is current, the array contains exactly
+            // COLS * ROWS contiguous RGBA pixels, and drawing uses the back
+            // buffer until the one SwapBuffers call for this complete marker.
+            unsafe {
+                glDrawBuffer(GL_BACK);
+                glViewport(0, 0, rect.right, rect.bottom);
+                glRasterPos2i(-1, -1);
+                glPixelZoom(rect.right as f32 / COLS as f32, rect.bottom as f32 / ROWS as f32);
+                glDrawPixels(COLS as i32, ROWS as i32, GL_RGBA, GL_UNSIGNED_BYTE, rgba.as_ptr().cast());
+                let error = glGetError();
+                ensure!(error == 0, "OpenGL back-buffer draw failed: {error:#x}");
+                ensure!(SwapBuffers(dc) != 0, "SwapBuffers: {}", std::io::Error::last_os_error());
+            }
+            Ok(())
+        }
+    }
+
+    pub(super) fn present(dc: HDC, rect: RECT, pixels: &[u32; COLS * ROWS]) -> Result<()> {
+        CONTEXT.with(|slot| {
+            match slot.get_or_init(|| Context::create(dc).map_err(|error| format!("{error:#}"))) {
+                Ok(context) => context.present(dc, rect, pixels),
+                Err(error) => anyhow::bail!("{error}"),
+            }
+        })
     }
 }
 
@@ -457,6 +675,12 @@ async fn windows_hls_motion_recovery() -> Result<()> {
         std::path::PathBuf::from(std::env::var_os("VRCAST_CAPTURE_HELPER").context("helper path")?);
     std::fs::create_dir(&tools.directory)?;
     std::fs::copy(&helper, tools.directory.join("VRCast.WindowCapture.exe"))?;
+    let renderer = match std::env::var("VRCAST_WGC_MOTION_SOURCE").as_deref() {
+        Ok("wgl") | Err(std::env::VarError::NotPresent) => Renderer::Wgl,
+        Ok("gdi") => Renderer::Gdi,
+        _ => anyhow::bail!("VRCAST_WGC_MOTION_SOURCE must be wgl or gdi"),
+    };
+    println!("WGC_MOTION source renderer={renderer:?}");
     let epoch = Instant::now();
     let recovered = Arc::new(AtomicBool::new(false));
     let paints = Arc::new(Paints {
@@ -468,6 +692,7 @@ async fn windows_hls_motion_recovery() -> Result<()> {
         recovered: recovered.clone(),
         last: None,
         paints: paints.clone(),
+        renderer,
     })?;
     let listener = output::fixture_http_listener()?;
     let port = listener.local_addr()?.port();
