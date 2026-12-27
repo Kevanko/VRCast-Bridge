@@ -82,10 +82,11 @@ pub(super) struct Setup {
     pub profile: Profile,
     pub features: Features,
     pub audio: Audio,
+    pub concurrent_gpu: bool,
 }
 
 pub(super) enum Message {
-    First(Frame, Option<Control>, Visibility),
+    First(Frame, Option<Control>, Visibility, Encoder),
     Unit(Frame),
     End,
     Error(String, bool),
@@ -102,6 +103,7 @@ pub(super) struct Handoff {
 pub(super) struct Producer {
     pub source: Source,
     pub profile: Profile,
+    pub requested_encoder: Encoder,
     pub receiver: mpsc::Receiver<Message>,
     pub opened: Instant,
     pub control: Option<Control>,
@@ -126,7 +128,7 @@ impl Producer {
                 let _ = sender.send(Message::Error(error.to_string(), false)).await;
             }
         });
-        Self { source, profile, receiver, opened: Instant::now(), control: None,
+        Self { source, profile, requested_encoder:profile.encoder, receiver, opened: Instant::now(), control: None,
             visibility: Visibility::Visible, published: false, handoff: None, tempo, delta: 0, task }
     }
 }
@@ -165,18 +167,36 @@ async fn classify(mut stderr: impl AsyncRead + Unpin) -> (String, bool) {
     (reason.to_owned(), gpu)
 }
 
-async fn process(setup: Setup, source: Source, sender: &mpsc::Sender<Message>) -> Result<()> {
-    let Setup { settings, tools, profile, features, audio } = setup;
+enum Run { Done, ParallelRejected }
+
+async fn process(mut setup: Setup, source: Source, sender: &mpsc::Sender<Message>) -> Result<()> {
+    if let Source::Screen(selected)=&source {
+        screen::apply_selection(&mut setup.settings,selected);
+    }
+    if let Run::ParallelRejected=encode(&setup,&source,sender).await? {
+        // A working GPU may only have room for one encoder. Prepare this
+        // replacement in software before the scheduled cut. Never rewind
+        // a running producer or blacklist the next non-overlapping open.
+        setup.profile.encoder=Encoder::Cpu;
+        setup.concurrent_gpu=false;
+        encode(&setup,&source,sender).await?;
+    }
+    Ok(())
+}
+
+async fn encode(setup:&Setup, source:&Source, sender:&mpsc::Sender<Message>) -> Result<Run> {
+    let profile=setup.profile;
+    let features=setup.features;
+    let tools=&setup.tools;
+    let settings=&setup.settings;
     let (mut child, control, _guards, visibility) = match source {
-        Source::Screen(selected) => {
-            let mut settings = settings;
-            screen::apply_selection(&mut settings,&selected);
-            let (child, guards, visibility) = screen::spawn(&tools, &settings, profile, features, &audio).await?;
+        Source::Screen(_) => {
+            let (child, guards, visibility) = screen::spawn(tools, settings, profile, features, &setup.audio).await?;
             (child, None, Some(guards), visibility)
         }
         Source::Queue { media, position, .. } => {
             let control = if features.zmq { Control::allocate().await.ok() } else { None };
-            let args = ffmpeg::queue(&settings, &media, profile, position, features, control)?;
+            let args = ffmpeg::queue(settings, media, profile, *position, features, control)?;
             let child = tools.ffmpeg().args(args).spawn().context("FFmpeg не запустился.")?;
             (child, control, None, Visibility::Visible)
         }
@@ -184,11 +204,11 @@ async fn process(setup: Setup, source: Source, sender: &mpsc::Sender<Message>) -
     let stdout = child.stdout.take().context("FFmpeg не открыл выход.")?;
     let stderr = child.stderr.take().context("FFmpeg не открыл диагностику.")?;
     let diagnostic = tokio::spawn(classify(stderr));
-    let pipe=EncoderPipe { parser:Parser::default(),control,visibility,first:None };
+    let pipe=EncoderPipe { parser:Parser::default(),control,visibility,first:None,encoder:profile.encoder };
     let started=match pipe.pump(stdout,sender).await {
         Err(e) if e.is::<MissingHeaders>()=>{
             let _=sender.send(Message::Error(e.to_string(),profile.encoder!=Encoder::Cpu)).await;
-            return Ok(());
+            return Ok(Run::Done);
         }
         other=>other?,
     };
@@ -197,9 +217,12 @@ async fn process(setup: Setup, source: Source, sender: &mpsc::Sender<Message>) -
         let _ = sender.send(Message::End).await;
     } else {
         let (reason, gpu) = diagnostic.await?;
+        if !started && gpu && profile.encoder!=Encoder::Cpu && setup.concurrent_gpu && !sender.is_closed() {
+            return Ok(Run::ParallelRejected);
+        }
         let _ = sender.send(Message::Error(reason, gpu && profile.encoder != Encoder::Cpu)).await;
     }
-    Ok(())
+    Ok(Run::Done)
 }
 
 #[derive(Debug)]
@@ -216,6 +239,7 @@ struct EncoderPipe {
     parser: Parser,
     control: Option<Control>,
     visibility: Visibility,
+    encoder: Encoder,
     first: Option<i64>,
 }
 
@@ -226,7 +250,7 @@ impl EncoderPipe {
         }
         if !frame.key { return None; }
         self.first=Some(frame.pts);
-        Some(Message::First(frame,self.control,self.visibility))
+        Some(Message::First(frame,self.control,self.visibility,self.encoder))
     }
 
     fn units(&mut self, data:&[u8]) -> Result<Vec<Frame>> {

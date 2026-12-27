@@ -141,6 +141,46 @@ async fn decoder_contract_pipeline() -> Result<()> {
             ensure!(s==sps && pic==pps,"{variant} changed decoder parameters for {height}p{fps}");
         }
     }
+    rejected_parallel_encoder(&tools).await?;
+    Ok(())
+}
+
+// Exercise the real child process and command diagnostics. An invalid
+// encoder name never accesses a device. Software is the only actual codec.
+async fn rejected_parallel_encoder(tools:&Tools) -> Result<()> {
+    use producer::{Message,Producer,Setup};
+    use profile::Encoder;
+    let path=tools.data.join("parallel.mp4");
+    synthesize(tools,&path).await?;
+    let config=settings(0);
+    let profile=profile::Profile{height:480,fps:30,bitrate:1500,encoder:Encoder::Nvenc,remote:false,light:false};
+    let media=json!({"combinedUrl":path,"cached":true,"fps":30,"hasVideo":true,"hasAudio":true,
+        "duration":6.,"fixtureNoSecondEncoder":true});
+    for concurrent_gpu in [false,true] {
+        let setup=Setup{tools:tools.clone(),settings:config.clone(),profile,concurrent_gpu,
+            features:ffmpeg::Features::default(),audio:screen::Audio::default()};
+        let source=Source::from_media("parallel".into(),media.clone(),2.)?;
+        let mut producer=Producer::open(setup,source);
+        let first=tokio::time::timeout(Duration::from_secs(8),producer.receiver.recv()).await?;
+        match first {
+            Some(Message::Error(_,true)) if !concurrent_gpu=>{},
+            Some(Message::First(frame,_,_,Encoder::Cpu)) if concurrent_gpu=>{
+                ensure!(frame.key && frame.config.is_some());
+                let mut count=[1,0];
+                loop {
+                    match producer.receiver.recv().await {
+                        Some(Message::Unit(frame))=>count[usize::from(!frame.video)]+=1,
+                        Some(Message::End)=>break,
+                        _=>anyhow::bail!("unexpected second IDR handoff or early EOF"),
+                    }
+                }
+                println!("ENCODER_OVERLAP rejected_secondary=true actual=libx264 video={} audio={}",count[0],count[1]);
+                ensure!((119..=121).contains(&count[0]) && (186..=191).contains(&count[1]),
+                    "fallback lost the requested seek or track");
+            }
+            _=>anyhow::bail!("unsafe GPU failure handling (overlap={concurrent_gpu})"),
+        }
+    }
     Ok(())
 }
 

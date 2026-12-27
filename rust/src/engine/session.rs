@@ -50,6 +50,7 @@ struct Quality {
     handoff_applied: u64,
     handoff_deferred: u64,
     manual_restarts: u64,
+    concurrent_fallbacks: u64,
     video_gaps: u64,
     video_repairs: u64,
     covered_frames: u64,
@@ -203,9 +204,12 @@ impl Session {
     }
 
     fn setup(&self) -> Setup {
+        let profile=self.profile();
         Setup {
             tools: self.state.tools.clone(),
-            profile: self.profile(),
+            profile,
+            concurrent_gpu:profile.encoder!=Encoder::Cpu && self.playing.as_ref()
+                .is_some_and(|p|p.published && p.profile.encoder==profile.encoder),
             features: self.features,
             settings: self.settings.clone(),
             audio: self.audio.clone(),
@@ -678,7 +682,12 @@ impl Session {
     fn arrival(&mut self, message: Message) {
         let Some(mut incoming) = self.pending.take() else { return; };
         match message {
-            Message::First(frame, control, visibility) => {
+            Message::First(frame, control, visibility, encoder) => {
+                if encoder!=incoming.requested_encoder {
+                    incoming.profile.encoder=encoder;
+                    self.quality.concurrent_fallbacks+=1;
+                    self.quality.note("encoder","Второй кодировщик видеокарты недоступен. Для этого запуска выбран процессор.");
+                }
                 let handoff = incoming.handoff.take();
                 let target=if let Some(plan)=handoff && self.playing.is_some() {
                     plan.target
@@ -1229,6 +1238,7 @@ impl Session {
             "handoffRetries":q.handoff_retries,"handoffApplied":q.handoff_applied,
             "handoffDeferred":q.handoff_deferred,
             "manualRestarts":q.manual_restarts,
+            "concurrentFallbacks":q.concurrent_fallbacks,
             "videoGaps":q.video_gaps, "videoRepairs":q.video_repairs,
             "coveredFrames":q.covered_frames, "waitingForVideo":self.picture_gap.is_some(),
             "slowSpells":q.slow, "worstRatio":q.worst_ratio.unwrap_or(1.0),
@@ -1248,11 +1258,12 @@ impl Session {
             "error":error,
         });
         let current = self.playing.as_ref().map_or(desired, |p| p.profile);
+        let requested = self.playing.as_ref().map_or(desired, |p|Profile{encoder:p.requested_encoder,..p.profile});
         let gpu = self.hardware;
         let perf = json!({
             "encoder":current.encoder.label(), "hardware":current.encoder != Encoder::Cpu, "continuousQueue":true,
             "outputProfile":current.describe(settings), "desiredProfile":desired.describe(settings),
-            "pendingProfile":current != desired, "targetBitrateKbps":desired.bitrate,
+            "pendingProfile":requested != desired, "targetBitrateKbps":desired.bitrate,
             "bitrateLimited":f64::from(desired.bitrate) < number(&settings["videoBitrate"],0.),
             "remoteBacklogSec":self.outputs.remote_stats().backlog,
             "remoteBudgetKbps":self.limits.uplink.unwrap_or_else(||number(&settings["remoteBudgetKbps"],0.) as u32),

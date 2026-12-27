@@ -474,7 +474,18 @@ pub(super) fn queue(
     if media["fixtureAlternateHeaders"]==true {
         push(&mut args,&["-x264-params","cabac=0:weightp=0"]);
     }
+    // Test a rejected second encoder without requiring a GPU or opening
+    // any real hardware device on hosted CI runners.
+    #[cfg(test)]
+    let reject=media["fixtureNoSecondEncoder"]==true && p.encoder!=Encoder::Cpu;
+    #[cfg(test)]
+    let p=if reject{Profile{encoder:Encoder::Cpu,..p}}else{p};
     output(&mut args, p, Video::Motion, features);
+    #[cfg(test)]
+    if reject {
+        let codec=args.iter_mut().find(|arg|arg.as_str()==p.encoder.codec()).expect("video encoder");
+        *codec="h264_nvenc_fixture_unavailable".into();
+    }
     Ok(args)
 }
 
