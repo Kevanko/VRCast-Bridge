@@ -61,6 +61,36 @@ fn args(config: &Value) -> Vec<String> {
 }
 
 impl Hub {
+    // Same 20 ms stereo blocks and named pipe as process capture. Only
+    // replace the WASAPI source, which hosted Windows may not expose.
+    #[cfg(test)]
+    fn test_clock(key:Vec<String>,settings:&Value) -> Result<Arc<Self>> {
+        anyhow::ensure!(std::env::var("RUNNER_ENVIRONMENT").as_deref()==Ok("github-hosted")
+            && std::env::var("GITHUB_ACTIONS").as_deref()==Ok("true"));
+        let (sender,receiver)=broadcast::channel::<Bytes>(16);
+        let (controls,_)=watch::channel(commands(settings));
+        let cancel=CancellationToken::new();
+        let hub=Arc::new(Self{key,controls,receiver,cancel:cancel.clone()});
+        let mut tone=Vec::with_capacity(3840);
+        for n in 0..960 {
+            let x=(4096.*(std::f64::consts::TAU*(n%48) as f64/48.).sin()) as i16;
+            tone.extend_from_slice(&x.to_le_bytes());
+            tone.extend_from_slice(&x.to_le_bytes());
+        }
+        tokio::spawn(async move {
+            let tone=Bytes::from(tone);
+            let mut beat=tokio::time::interval(std::time::Duration::from_millis(20));
+            loop {
+                tokio::select! {
+                    _=cancel.cancelled()=>break,
+                    _=beat.tick()=>if sender.send(tone.clone()).is_err(){break;},
+                }
+            }
+        });
+        println!("DISPLAY_PCM source=synthetic block_ms=20");
+        Ok(hub)
+    }
+
     pub fn acquire(tools: &Tools, settings: &Value, audio: &Audio) -> Result<Arc<Self>> {
         let key = ["audioMode", "audioOutputId", "audioProcessId", "muteDevice"]
             .map(|s| settings[s].to_string()).to_vec();
@@ -69,6 +99,12 @@ impl Hub {
             && hub.key == key && !hub.receiver.is_closed()
         {
             hub.adjust(settings);
+            return Ok(hub);
+        }
+        #[cfg(test)]
+        if settings["fixtureTimedPcm"]==true {
+            let hub=Self::test_clock(key,settings)?;
+            *current=Arc::downgrade(&hub);
             return Ok(hub);
         }
         let helper = tools.path("VRCast.AudioCapture");

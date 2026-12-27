@@ -557,6 +557,8 @@ jobs:
       - name: Inspect first display packets with both silence and synthetic audio on Windows
         if: always() && runner.os == 'Windows' && steps.windows-media.outcome == 'success' && contains(github.event.head_commit.message, '(display-audio)')
         timeout-minutes: 3
+        env:
+          VRCAST_NO_GPU: '0'
         run: cargo test --locked --lib engine::tests::desktop::windows_monitor_startup -- --ignored --exact --nocapture
       - name: Measure output bitrate and decoded quality at all manual settings on Windows
         if: always() && runner.os == 'Windows' && steps.windows-media.outcome == 'success'
@@ -697,6 +699,7 @@ jobs:
             $env:VRCAST_WGC_MOTION_SECONDS = '7'
             $trials = @('cadence-rate','cadence-fps','cadence-height','cadence-all')
           }
+          $env:VRCAST_WGC_TIMED_PCM=if ('${{ contains(github.event.head_commit.message, '(capture-pcm)') }}' -eq 'true') {'1'} else {'0'}
           if ($env:VRCAST_SYNTHETIC_WGC_TRACE -eq '1' -and '${{ contains(github.event.head_commit.message, '(capture-clock)') }}' -eq 'true') {
             $rates=@('60-30','60-60')
             $trials=@('cadence','cadence-fps','cadence-all','cadence-height','cadence-fps','cadence')

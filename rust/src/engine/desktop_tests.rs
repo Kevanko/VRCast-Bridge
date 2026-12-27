@@ -365,7 +365,10 @@ async fn windows_monitor_startup() -> Result<()> {
     config["captureMode"]=json!("monitor");
     let p=profile::Profile::from_settings(&config,profile::Encoder::Cpu,profile::Limits::default());
     let mut missed=0;
-    for trial in 0..12 {
+    for trial in 0..18 {
+        let pcm=trial>=12;
+        config["fixtureTimedPcm"]=json!(pcm);
+        config["audioMode"]=json!(if pcm{"system"}else{"none"});
         config["fixtureWgcTone"]=json!(trial%2==1);
         let (mut child,_guards,_)=screen::spawn(&tools,&config,p,features,&screen::Audio::default()).await?;
         let mut stdout=child.stdout.take().context("missing display capture pipe")?;
@@ -395,7 +398,7 @@ async fn windows_monitor_startup() -> Result<()> {
         let audio=producer::EncoderPipe::collect_audio(units,false);
         let gap=audio.first().context("no sound after IDR")?.0-idr;
         let step=audio.windows(2).map(|w|w[1].0-w[0].0).max().unwrap_or_default();
-        println!("DISPLAY_START trial={trial} tone={} idr={idr} before={pre} first={first:?} following={late:?} gap={gap} step={step}",
+        println!("DISPLAY_START trial={trial} pcm={pcm} tone={} idr={idr} before={pre} first={first:?} following={late:?} gap={gap} step={step}",
             config["fixtureWgcTone"]);
         if !(0..=transport::AUDIO_TICKS).contains(&gap) || step!=transport::AUDIO_TICKS {missed+=1;}
     }

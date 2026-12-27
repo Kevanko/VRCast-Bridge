@@ -1135,6 +1135,10 @@ async fn windows_hls_motion_recovery() -> Result<()> {
     config["autoQuality"] = json!(false);
     config["captureMode"] = json!("window");
     config["fixtureWgcTone"] = json!(true);
+    if std::env::var("VRCAST_WGC_TIMED_PCM").as_deref()==Ok("1") {
+        config["fixtureTimedPcm"]=json!(true);
+        config["audioMode"]=json!("system");
+    }
     config["captureWindowHandle"] = json!(&pattern.hwnd);
     config["audioProcessId"] = json!(std::process::id());
     let engine = Engine::new(tools.data.clone(), tools.directory.clone(), config.clone())?;
