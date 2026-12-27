@@ -197,6 +197,11 @@ MEASURE = """() => {
        px:parseFloat(style.fontSize), weight:parseInt(style.fontWeight), opacity: +style.opacity};
    if (element.children.length === 0 && element.textContent.length < 200)
      item.text = element.textContent.trim();
+   if (name==='H1') {
+     const range = document.createRange();
+     range.selectNodeContents(element);
+     item.lines = Array.from(range.getClientRects(), line => Math.round(line.width*100)/100);
+   }
    result[name] = item;
  }
  return result;

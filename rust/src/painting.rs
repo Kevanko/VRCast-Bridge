@@ -300,7 +300,30 @@ impl Frame {
         let mut f=font(face);
         f.weight=FontWeight(weight);
         let run=TextRun{len:text.len(),font:f,color:color.opacity(self.transform.alpha).into(),..Default::default()};
-        self.system.shape_line(text.into(),px(size*self.scale*self.transform.zoom),&[run],None)
+        let px=px(size*self.scale*self.transform.zoom);
+        // VT323 has no Cyrillic. Match the stylesheet's monospace fallback
+        // explicitly: the platform's generic fallback is often proportional.
+        // Keep Latin, digits and spaces in the actual pixel font.
+        if face=="VT323" && !text.is_ascii(){
+            let mut runs=Vec::<TextRun>::new();
+            let mut previous=None;
+            for ch in text.chars(){
+                let cyrillic=matches!(ch,'\u{0400}'..='\u{052f}');
+                if previous!=Some(cyrillic){
+                    let mut next=run.clone();
+                    next.len=0;
+                    if cyrillic{
+                        next.font=font(if cfg!(windows){"Courier New"}else{"DejaVu Sans Mono"});
+                        next.font.weight=FontWeight(weight);
+                    }
+                    runs.push(next);
+                    previous=Some(cyrillic);
+                }
+                runs.last_mut().unwrap().len+=ch.len_utf8();
+            }
+            return self.system.shape_line(text.into(),px,&runs,None);
+        }
+        self.system.shape_line(text.into(),px,&[run],None)
     }
     pub fn edit(&mut self, r:Rect, line:ShapedLine) {
         self.push(Primitive::Label(self.transform.map(r),line.clone(),TextAlign::Left));
@@ -320,7 +343,7 @@ impl Frame {
     pub fn control_face_width(&self,text:&str,face:&'static str,size:f32,weight:f32)->f32{
         let line=self.line(text,face,size,weight,self.palette.text);
         let total=f32::from(line.width)/self.transform.zoom;
-        if !cfg!(target_os="linux") || total<=0. {return total;}
+        if !cfg!(target_os="linux") || face=="VT323" || total<=0. {return total;}
         let dpi=self.pixels_per_point;
         let mut last=0.;
         let mut width=0.;

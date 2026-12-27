@@ -212,6 +212,7 @@ def compare(original, actual, reference_rects, rects, required, detail):
         'positions': positions, 'regions_over24': parts, 'colors': colors, 'shifts': shifts,
         'rects': rects,
         'reference_rects': {key: value['r'] for key,value in reference_rects.items()} if detail else {},
+        'heading_lines': reference_rects.get('H1',{}).get('lines',[]) if detail else [],
         'rgb_mean': [np.round(i.mean((0,1)),2).tolist() for i in [original,actual]],
     }
 

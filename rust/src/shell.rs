@@ -367,6 +367,12 @@ impl Bridge {
             };
             let line_height=font_size*1.25*f.scale;
             let title_text="Вставьте ссылку или перетащите файл";
+            #[cfg(feature="qa")]
+            {
+                let text=crate::language::translate(title_text,f.english);
+                let advance=f.measure_face(&text,face,font_size,weight,spacing);
+                f.mark("headingAdvance",rect(0.,0.,advance,line_height));
+            }
             let lines=f.wrap_face(title_text,width,face,font_size,weight,spacing);
             let title_height=line_height*lines.len().max(1) as f32;
             let tile_height=74.+37.8*f.scale;
@@ -379,7 +385,7 @@ impl Bridge {
             }
             let form=hero.row(title_height+18.,48.);
             f.mark("heroForm",form);
-            let submit=form.end(46.+if f.english || f.scale!=1.{f.measure("Добавить",15.,500.)}else{72.});
+            let submit=form.end(46.+f.control_width("Добавить",15.,500.));
             self.inputs.entry("heroUrl".into()).or_default().paint(f,"heroUrl",form.trim(submit.w+8.),"Ссылка на видео, плейлист или аниме",15.);
             f.hit("heroAdd",submit,Role::Button,true,"Добавить");
             let outer=f.press("heroAdd",submit,0.96);
@@ -570,17 +576,22 @@ impl Bridge {
         let collections=&self.ui.status["collections"];
         let active=collections["collections"].as_array().and_then(|list|list.iter().find(|c|c["id"]==collections["active"]).or(list.first()));
         let title=active.map(|c|string(&c["name"],"Очередь")).unwrap_or("Очередь");
-        let width=(70.+if title=="Очередь"{68.*f.scale}else{f.measure(title,16.,600.)}).min(head.w-145.);
+        // The name is user content (translate=no), even when it happens to
+        // match a translated command. Use the actual face and weight.
+        let multiple=collections["collections"].as_array().is_some_and(|c|c.len()>1);
+        let weight=if multiple{700.}else{600.};
+        let width=(70.+f.control_face_width(title,f.font,16.,weight)).min(head.w-145.);
         let b=head.at(14.,if l.short{10.}else{15.},width,40.);
         f.hit("collectionButton",b,Role::Button,true,"Коллекции");
-        if f.hover=="collectionButton"||self.ui.panel==Panel::Collections || collections["collections"].as_array().is_some_and(|c|c.len()>1){
+        if f.hover=="collectionButton"||self.ui.panel==Panel::Collections || multiple{
             f.plate(b,10.,p.surface,1.,p.edge);
         }
-        f.icon(b.col(13.,16.),"folder",16.,p.muted);
+        f.icon(b.col(13.,16.),"folder",16.,if multiple{p.accent_strong}else{p.muted});
         f.icon(b.col(b.w-25.,14.),"chevron",14.,p.muted);
         let label=b.skip(37.).trim(33.);
         f.mark("collectionName",label.centered(label.w,22.4*f.scale));
-        f.text(label.at(0.,0.,label.w+2.,label.h),title,16.,600.,p.soft);
+        f.verbatim(label.at(0.,0.,label.w+2.,label.h),title,f.font,16.,weight,
+            if multiple{p.text}else{p.soft},TextAlign::Left);
         let mut list=panel.row(head.h,panel.h-head.h);
         if !self.ui.first(){
             let pick_width=if f.english || f.scale!=1.{46.+f.measure("Файлы",13.,500.)}else{90.};
