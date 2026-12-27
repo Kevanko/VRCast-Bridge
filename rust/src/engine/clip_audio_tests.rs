@@ -64,7 +64,7 @@ async fn packet_boundaries()->Result<()> {
         let options=ffmpeg::Features{audio_overlap:overlap,..detected};
         let position=f64::from(start)/60.;
         let control=if tempo && options.zmq {Some(control::Control::allocate().await?)}else{None};
-        let plan=ffmpeg::queue_plan(&config,&media,profile,position,options,control)?;
+        let plan=ffmpeg::queue_plan(&config,&media,profile,position,options,control,false)?;
         ensure!(plan.audio_overlap==overlap);
         let mut args=plan.args;
         for arg in &mut args {

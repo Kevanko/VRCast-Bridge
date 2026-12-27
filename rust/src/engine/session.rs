@@ -241,6 +241,7 @@ impl Session {
     fn setup(&self) -> Setup {
         let profile=self.profile();
         Setup {
+            catch_up:false,
             tools: self.state.tools.clone(),
             profile,
             concurrent_gpu:profile.encoder!=Encoder::Cpu && self.playing.as_ref()
@@ -434,7 +435,11 @@ impl Session {
             && active.source.capture()==source.capture() {
             clock.observe.notify_one();
         }
-        let mut incoming = preroll.unwrap_or_else(|| Producer::open(self.setup(), source.clone()));
+        let mut incoming = preroll.unwrap_or_else(|| {
+            let mut setup=self.setup();
+            setup.catch_up=local_cut;
+            Producer::open(setup,source.clone())
+        });
         incoming.opened = Instant::now();
         if local_cut {
             // The desktop and its queued frame are already gone. Let a

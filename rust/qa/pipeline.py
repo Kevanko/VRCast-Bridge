@@ -487,6 +487,7 @@ def live_source_controls(app,port):
                             time.sleep(delay)
                             sample=app.wait('measure queue pacing',lambda f,s:s['sourceKind']=='queue' and s['running'])['state']
                             print('LIVE_SOURCE running_sec',round(sample['elapsed'],2),'lag_ms',round(sample['edgeLagSec']*1000),flush=True)
+                        final_lag=sample['edgeLagSec']
                 raw,log=read.result(timeout=30)
             finally:
                 stop.set()
@@ -538,6 +539,7 @@ def live_source_controls(app,port):
     for pid,step in [(256,3000),(257,1920)]:
         assert len(tracks[pid])>400 and all(b-a==step for a,b in zip(tracks[pid],tracks[pid][1:]))
     assert all(min(np.diff(t))>0 for t in (video,audio)) and gap[0]<50 and gap[1]<25
+    assert abs(final_lag)<.100,final_lag
 
 
 def first_link_replacement(app):

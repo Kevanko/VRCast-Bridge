@@ -385,12 +385,26 @@ pub(super) fn pts_expression(speed: f64, fps:u32) -> String {
 pub(super) fn queue(
     settings:&Value, media:&Value, p:Profile, position:f64, features:Features, control:Option<Control>,
 )->Result<Vec<String>> {
-    Ok(queue_plan(settings,media,p,position,features,control)?.args)
+    Ok(queue_plan(settings,media,p,position,features,control,false)?.args)
 }
 
 pub(super) struct QueuePlan {
     pub args:Vec<String>,
     pub audio_overlap:bool,
+}
+
+fn pace_finite(chain:&mut String, media:&str, catch_up:bool) {
+    // Nothing from the old desktop may be sent during a file open. Its
+    // replacement takes the very next PTS, so an independent realtime
+    // gate starting at the first decoded frame would keep that cold-open
+    // delay forever. Give only the sleep filter 20% headroom for 1.8 s.
+    // N is frames for video and samples for audio. Truncate in whole
+    // input ticks, restore the exact original PTS before the encoder.
+    // The Rust mux is always paced by the original presentation clock.
+    let advance="trunc(min(N/6,0.300/TB))";
+    if catch_up { chain.push_str(&format!(",{media}setpts='PTS-{advance}'")); }
+    chain.push_str(&format!(",{media}realtime=limit=8"));
+    if catch_up { chain.push_str(&format!(",{media}setpts='PTS+{advance}'")); }
 }
 
 pub(super) fn queue_plan(
@@ -400,6 +414,7 @@ pub(super) fn queue_plan(
     position: f64,
     features: Features,
     control: Option<Control>,
+    catch_up: bool,
 ) -> Result<QueuePlan> {
     let mut args = base();
     push(&mut args, &["-fflags", "+genpts"]);
@@ -474,8 +489,8 @@ pub(super) fn queue_plan(
         // Pace both tracks before encoding. A full OS pipe is still a
         // hard bound, but should not be the normal way to throttle workers.
         // The limit is the stall recovery window, not additional buffering.
-        tail.push_str(",realtime=limit=8");
-        af.push_str(",arealtime=limit=8");
+        pace_finite(&mut tail,"",catch_up);
+        pace_finite(&mut af,"a",catch_up);
     }
     if let Some(control) = control {
         tail.push_str(&control.video_filter());
@@ -595,6 +610,22 @@ mod tests {
         assert!(option(&build(0.5,None),"-af").contains("atempo@media_tempo=0.5"));
         let hot=build(1.,Some(Control::allocate().await.unwrap()));
         assert!(option(&hot,"-af").contains("atempo@media_tempo=1,"));
+    }
+
+    #[test]
+    fn only_a_finite_cold_cut_has_a_bounded_pacing_adjustment() {
+        let p=Profile::from_settings(&Value::Null,Encoder::Cpu,Limits::default());
+        for (live,catch_up) in [(true,true),(false,true),(false,false)] {
+            let media=json!({"combinedUrl":"https://example.test/clip.mp4","live":live});
+            let args=queue_plan(&Value::Null,&media,p,0.,Features::default(),None,catch_up).unwrap().args;
+            for (option_name,kind) in [("-vf",""),("-af","a")] {
+                let filter=option(&args,option_name);
+                assert_eq!(filter.contains("realtime=limit=8"),!live);
+                let advance="trunc(min(N/6,0.300/TB))";
+                let gate=format!("{kind}setpts='PTS-{advance}',{kind}realtime=limit=8,{kind}setpts='PTS+{advance}'");
+                assert_eq!(filter.contains(&gate),catch_up && !live);
+            }
+        }
     }
 
     #[test]
