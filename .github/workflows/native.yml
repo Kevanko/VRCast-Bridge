@@ -76,7 +76,7 @@ jobs:
             contains(github.event.head_commit.message, '(soak)') &&
               (contains(github.event.head_commit.message, '(decode)') && '["rtsp","relay","aac"]' || '["rtsp","relay"]') || '["watch"]') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: ${{ matrix.path == 'watch' && contains(github.event.head_commit.message, '(watch-deep)') && 112 || 90 }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -103,7 +103,7 @@ jobs:
         if: matrix.path == 'watch'
         working-directory: rust
         env:
-          VRCAST_WATCH_IDLE: ${{ contains(github.event.head_commit.message, '(short)') && '12' || contains(github.event.head_commit.message, '(extended)') && '3600' || '1860' }}
+          VRCAST_WATCH_IDLE: ${{ contains(github.event.head_commit.message, '(short)') && '12' || contains(github.event.head_commit.message, '(watch-deep)') && '5400' || contains(github.event.head_commit.message, '(extended)') && '3600' || '1860' }}
           WATCH_TRIAL: ${{ contains(github.event.head_commit.message, '(watch-ab)') && '1' || '0' }}
           WATCH_JOIN: ${{ contains(github.event.head_commit.message, '(watch-join)') && '1' || '0' }}
           VRCAST_WATCH_PROBE_DROP: ${{ contains(github.event.head_commit.message, '(watch-probe)') && '1' || '0' }}
@@ -315,7 +315,7 @@ jobs:
       matrix:
         os: [ubuntu-24.04, windows-2025]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: ${{ matrix.os == 'ubuntu-24.04' && contains(github.event.head_commit.message, '(linger)') && 85 || 60 }}
     defaults:
       run:
         working-directory: rust
@@ -529,6 +529,10 @@ jobs:
             if ($LASTEXITCODE) { $failed += $case }
           }
           if ($failed.Count) { throw "Windows capture regressions in $($failed -join ', ')" }
+      - name: Measure output bitrate and decoded quality at all manual settings on Windows
+        if: always() && runner.os == 'Windows' && steps.windows-media.outcome == 'success'
+        timeout-minutes: 5
+        run: cargo test --locked --lib engine::tests::encoded_bitrate -- --ignored --exact --nocapture
       - name: Measure NV12 repacking and verify every decoded pixel on Windows
         if: always() && runner.os == 'Windows' && steps.windows-media.outcome == 'success' && contains(github.event.head_commit.message, '(pixels)')
         timeout-minutes: 5

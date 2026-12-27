@@ -79,7 +79,7 @@ async fn browser_playout() -> Result<()> {
     let a=fixture(&tools,false).await?;
     let b=fixture(&tools,true).await?;
     let idle=std::env::var("VRCAST_WATCH_IDLE").unwrap_or_else(|_|"0".into()).parse::<u64>()?;
-    ensure!(matches!(idle,0|12|600|1200|1860|3600));
+    ensure!(matches!(idle,0|12|600|1200|1860|3600|5400));
     let titles=std::env::var("VRCAST_WATCH_TITLES").unwrap_or_else(|_|"2".into()).parse::<u64>()?;
     ensure!(matches!(titles,2|10|30|302));
     let edits=std::env::var("VRCAST_WATCH_SWITCH").as_deref()==Ok("1");

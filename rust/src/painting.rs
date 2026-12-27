@@ -86,12 +86,14 @@ fn paint_bounds(r:Rect,scale:f32)->Rect{
 // with any odd pixel going below the baseline. GPUI centers fractional
 // metrics. Keep the line box, edit targets and hit areas exactly as laid
 // out, shifting only the painted origin of small Golos labels.
-fn inline_baseline(height:f32,ascent:f32,descent:f32)->f32{
+fn inline_baseline(height:f32,ascent:f32,descent:f32,padded:bool)->f32{
     let up=ascent.round();
     let down=descent.round();
     // The Linux reference reserves the full lower pixel for descenders
     // without changing the line's height. Measured on 11, 14 and 15 px.
-    let below=if cfg!(target_os="linux"){descent.ceil()-down}else{0.};
+    // Padded controls have their own centered content rectangle. Applying
+    // paragraph descent here lifts Linux tabs and the on-air button by 1px.
+    let below=if cfg!(target_os="linux") && !padded {descent.ceil()-down}else{0.};
     up+((height-up-down)*0.5).floor()-height*0.5-below
 }
 
@@ -104,9 +106,10 @@ fn golos_inline_baselines_match_the_reference_at_fractional_line_heights(){
     ] {
         let expected=if cfg!(target_os="linux"){linux}else{win};
         for (height,offset) in [1.,1.4,1.5].into_iter().zip(expected){
-            let actual=inline_baseline(size*height,size*0.98,size*0.22);
+            let actual=inline_baseline(size*height,size*0.98,size*0.22,false);
             assert!((actual-offset).abs()<0.01,"{size}px at {height} expected {offset}, got {actual}");
         }
+        assert!((inline_baseline(size,size*0.98,size*0.22,true)-win[0]).abs()<0.01);
     }
 }
 
@@ -503,8 +506,9 @@ impl Frame {
             let em=size*self.scale;
             // A tall control centers a single line of text in its padding.
             // A paragraph already supplies its actual line height per row.
-            let height=if r.h>=2.*em { em } else { r.h };
-            let baseline=target.cy()+inline_baseline(height,up/zoom,down/zoom)*zoom;
+            let padded=r.h>=2.*em;
+            let height=if padded { em } else { r.h };
+            let baseline=target.cy()+inline_baseline(height,up/zoom,down/zoom,padded)*zoom;
             let rounded=(baseline*self.pixels_per_point).round()/self.pixels_per_point;
             target.y+=rounded-(target.cy()+(up-down)*0.5);
         }

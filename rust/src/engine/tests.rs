@@ -439,7 +439,7 @@ async fn encoded_bitrate() -> Result<()> {
         ensure!(packets==75 && keys==4 && wire<=bitrate+128);
         ensure!(cached.compatible(limited)==(bitrate<=600 || wire<=600));
     }
-    let mut previous = 0.;
+    let (mut previous,mut previous_score) = (0.,0.);
     for rate in [1500,2500,4500,8000] {
         let config = json!({"outputMode":"local","quality":"720p","fps":60,"encoderMode":"cpu","videoBitrate":rate});
         let profile = profile::Profile::from_settings(&config,profile::Encoder::Cpu,profile::Limits::default());
@@ -458,9 +458,11 @@ async fn encoded_bitrate() -> Result<()> {
         let mut bytes = 0;
         let mut pictures = 0;
         let mut idr = 0;
+        let mut costs = Vec::new();
         for frame in frames.iter().filter(|f| f.video) {
             let raw = transport::elementary(frame.as_ref()).context("incomplete H.264 frame")?;
             bytes += raw.as_ref().len();
+            costs.push(raw.as_ref().len());
             pictures += 1;
             idr += usize::from(raw.key);
         }
@@ -469,6 +471,28 @@ async fn encoded_bitrate() -> Result<()> {
         ensure!(pictures == 300 && idr == 10,"unexpected cadence");
         ensure!((kbps - f64::from(rate)).abs() < f64::from(rate)*0.20,"rate outside encoder tolerance");
         ensure!(kbps > previous * 1.20,"real bitrate did not change");
+        // Use the very same five-second motion source and timestamp grid
+        // for every rate. Check all decoded pictures, not just file size.
+        let mut decode=tools.ffmpeg();
+        decode.current_dir(dir.path()).args(ffmpeg::base()).args([
+            "-threads","2","-xerror","-f","mpegts","-i","pipe:0","-f","lavfi","-i",
+            "testsrc2=size=1280x720:rate=60:duration=5","-filter_complex",
+            "[0:v]settb=1/60,setpts=N[decoded];[1:v]settb=1/60,setpts=N[reference];[decoded][reference]psnr=stats_file=rate.txt:shortest=1[out]",
+            "-map","[out]","-an","-f","null","-",
+        ]);
+        let scored=ffmpeg::collect(decode,Some(&output.stdout),25).await?;
+        ensure!(scored.status.success(),"{}",String::from_utf8_lossy(&scored.stderr));
+        let scores=std::fs::read_to_string(dir.path().join("rate.txt"))?;
+        let values=scores.lines().filter_map(|line|line.split_ascii_whitespace()
+            .find_map(|field|field.strip_prefix("psnr_avg:")?.parse::<f64>().ok())).collect::<Vec<_>>();
+        ensure!(values.len()==pictures && values.iter().all(|v|v.is_finite()),"incomplete H.264 quality scores");
+        let mean=values.iter().sum::<f64>()/pictures as f64;
+        let peak=costs.windows(60).map(|w|w.iter().sum::<usize>()).max().unwrap()*8/1000;
+        let tail=costs[60..].iter().sum::<usize>()*8/4000;
+        println!("RATE_QUALITY target={rate} mean_psnr_db={mean:.2} peak_1s_kbps={peak} last_4s_kbps={tail} ts_kbps={}",
+            output.stdout.len()*8/5000);
+        ensure!(mean>previous_score,"more bitrate did not improve the decoded reference");
+        previous_score=mean;
         previous = kbps;
     }
     Ok(())

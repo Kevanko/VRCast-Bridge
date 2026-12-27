@@ -362,6 +362,15 @@ def browser_pss(groups=None, *, plain_pid=None, exclude=None):
     return round(total/1024,1)
 
 def memory_sample(page,phase,elapsed,plain=None):
+    # Rust test process also hosts the simulated edge. Exclude this
+    # observer (including both browser trees) from the publisher PSS.
+    # utime and stime below refer to the Rust parent alone, not FFmpeg.
+    parent=os.getppid()
+    if parent>1:
+        pss=browser_pss(plain_pid=parent,exclude=os.getpid())
+        raw=(Path("/proc")/str(parent)/"stat").read_text().rsplit(")",1)[1].split()
+        cpu=(int(raw[11])+int(raw[12]))/os.sysconf("SC_CLK_TCK")
+        print(f"WATCH_PUBLISHER {phase} elapsed_s={elapsed:.0f} tree_pss_mib={pss} rust_test_cpu_s={cpu:.3f}",flush=True)
     groups={}
     total=browser_pss(groups,exclude=plain.worker.pid if plain else None)
     stats=page.evaluate("""() => ({
