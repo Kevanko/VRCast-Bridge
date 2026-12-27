@@ -288,11 +288,12 @@ impl Mux {
         (slots > 0).then_some(last + slots * AUDIO_TICKS)
     }
 
-    /// There is exactly one not-yet-sent AAC unit before the new video
-    /// encoder's origin. The old capture may already have it in its pipe.
-    pub fn capture_cut_slot(&self, target:i64) -> Option<i64> {
+    /// Strictly pre-cut slots only. A 30 fps picture can span two 1024
+    /// sample AAC frames. Long gaps are outages, never a request to drain.
+    pub fn outgoing_audio_slots(&self, target:i64, limit:u8) -> Option<std::ops::Range<i64>> {
         let next = self.audio? + AUDIO_TICKS;
-        (self.audio_slot(target)? == next + AUDIO_TICKS).then_some(next)
+        let end = self.audio_slot(target)?;
+        (end > next && end-next <= i64::from(limit)*AUDIO_TICKS).then_some(next..end)
     }
 
     pub fn emit(&mut self, frame: Frame, time: i64) -> Bytes {
@@ -372,19 +373,29 @@ mod tests {
     #[test]
     fn a_capture_cut_only_takes_one_new_unit_on_the_old_aac_grid() {
         let mut mux = Mux::default();
-        assert_eq!(mux.capture_cut_slot(789000),None);
+        assert_eq!(mux.outgoing_audio_slots(789000,1),None);
         for (last, target, queued) in [(739200,742500,740520),(785280,789000,788100),(737280,741000,738600)] {
             mux.audio=Some(last);
-            let slot=mux.capture_cut_slot(target).unwrap();
+            let slot=mux.outgoing_audio_slots(target,1).unwrap().start;
             assert_eq!(slot,last+AUDIO_TICKS);
             assert_eq!(mux.audio_slot(queued),Some(slot));
-            assert_eq!(mux.capture_cut_slot(target-AUDIO_TICKS),None);
-            assert_eq!(mux.capture_cut_slot(target+AUDIO_TICKS),None);
+            assert_eq!(mux.outgoing_audio_slots(target-AUDIO_TICKS,1),None);
+            assert_eq!(mux.outgoing_audio_slots(target+AUDIO_TICKS,1),None);
             mux.audio=Some(slot);
-            assert_eq!(mux.capture_cut_slot(target),None);
+            assert_eq!(mux.outgoing_audio_slots(target,1),None);
             assert_eq!(mux.audio_slot(queued),None);
             assert_eq!(mux.audio_slot(target),Some(slot+AUDIO_TICKS));
         }
+    }
+
+    #[test]
+    fn two_packets_before_a_manual_cut_are_neither_a_capture_cut_nor_an_outage() {
+        let mux=Mux{audio:Some(3886080),video:Some(3888000),..Mux::default()};
+        let cut=mux.next_source(3888100,3000,false);
+        assert_eq!(cut,3891000);
+        assert_eq!(mux.outgoing_audio_slots(cut,1),None);
+        assert_eq!(mux.outgoing_audio_slots(cut,2),Some(3888000..3891840));
+        assert_eq!(mux.outgoing_audio_slots(cut+AUDIO_TICKS,2),None);
     }
 
     #[test]

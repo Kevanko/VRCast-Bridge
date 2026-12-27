@@ -806,6 +806,7 @@ impl Viewer {
         let mut offset = 0;
         let mut previous_end: Option<i64> = None;
         let mut selected = Vec::new();
+        let mut start = None;
         let mut peak_gap = 0;
         let from = ((before - 1.) * 48000.).round() as i64;
         let to = ((after - 0.6) * 48000.).round() as i64;
@@ -814,6 +815,7 @@ impl Viewer {
             offset += count * 2;
             if pts >= to { break; }
             if pts < from { continue; }
+            start.get_or_insert((pts,offset/2-count,count));
             let expected = previous_end.unwrap_or(from);
             if previous_end.is_some() {
                 peak_gap = peak_gap.max((pts - expected).abs());
@@ -827,6 +829,8 @@ impl Viewer {
         let mut longest = 0;
         let mut quiet = 0;
         let mut silent = 0;
+        let mut peak_at = 0;
+        let mut index = 0;
         for block in selected.chunks_exact(480) {
             // 10 ms contains exactly ten cycles of the input. Reject
             // non-silent garbage as well as a lost or muted audio track.
@@ -836,13 +840,16 @@ impl Viewer {
                 x += sample as f64 * phase.cos();
                 y += sample as f64 * phase.sin();
                 quiet = if sample.unsigned_abs() < 90 { quiet+1 } else { 0 };
-                silent = silent.max(quiet);
+                index+=1;
+                if quiet>silent {silent=quiet;peak_at=index-quiet;}
             }
             missing = if x.hypot(y) < 480.*350. { missing+1 } else { 0 };
             longest = longest.max(missing);
         }
         println!("WGC_AUDIO losses={losses} checked_ms={} peak_pts_error_samples={peak_gap} max_missing_tone_ms={} max_quiet_ms={:.3}",
             selected.len()/48, longest*10, silent as f64 / 48.);
+        println!("WGC_TONE requested_pts={from} first_pts_offset_count={start:?} quiet_at={peak_at} first_signal={:?}",
+            selected.iter().position(|v|v.unsigned_abs()>=90));
         ensure!(peak_gap <= 2, "audio timestamp discontinuity of {peak_gap} samples");
         let (blocks,samples) = if hard_stop() && losses==3 {(100,48000)} else {(0,240)};
         ensure!(longest<=blocks && silent<=samples, "lost decoded recovery tone for {} ms ({} quiet samples)", longest*10,silent);

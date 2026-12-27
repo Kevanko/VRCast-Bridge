@@ -874,28 +874,29 @@ impl Session {
     }
 
     // At a cut the exact AAC unit *before* the incoming IDR can still be in
-    // the outgoing pipe. Give it one packet period, once. Only use real
+    // the outgoing pipe. Allow one packet period per missing slot. Only use real
     // samples from the same capture or from the still-playing finite clip
     // being replaced by a manual choice. No replay, seek or mute bridging.
     async fn finish_outgoing_audio(&mut self) {
         let Some(incoming)=self.pending.as_ref() else {return;};
         let Some(old)=self.playing.as_ref() else {return;};
         if !old.audio_unchanged || !incoming.audio_unchanged {return;}
-        let profile=if let Some(profile)=self.same_capture(incoming) {
-            profile
+        let (profile,limit)=if let Some(profile)=self.same_capture(incoming) {
+            (profile,1)
         } else if old.published && !self.advanced && incoming.handoff.is_none()
             && old.source.duration().is_some() && incoming.source.duration().is_some()
             && old.source.id()!=incoming.source.id() && !self.paused && self.still.is_none()
             && self.picture_gap.is_none() && self.quality.freeze.is_none()
             && self.last_emit.is_some_and(|t|t.elapsed()<Duration::from_millis(300)) {
-            incoming.profile
+            (incoming.profile,2)
         } else {return;};
         let target=self.mux.next_source(self.clock(),profile.frame_ticks(),false);
-        let Some(slot)=self.mux.capture_cut_slot(target) else {return;};
-        let Some(old)=self.playing.as_mut() else {return;};
+        let Some(slots)=self.mux.outgoing_audio_slots(target,limit) else {return;};
         let start=tokio::time::Instant::now();
-        let deadline=start+Duration::from_secs_f64(AUDIO_TICKS as f64/TICKS as f64);
-        for _ in 0..4 {
+        let deadline=start+Duration::from_secs_f64((slots.end-slots.start) as f64/TICKS as f64);
+        let mut slot=slots.start;
+        for _ in 0..6 {
+            let Some(old)=self.playing.as_mut() else {break;};
             let (time,unit) = if let Some(frame)=self.frame.take() {frame}
                 else if let Ok(Some(Message::Unit{frame,due}))=tokio::time::timeout_at(deadline,old.receiver.recv()).await {
                     (old.delta+due,frame)
@@ -907,6 +908,8 @@ impl Session {
                 #[cfg(test)]
                 println!("CAPTURE_AUDIO_CUT queued={time} slot={slot} target={target} waited_us={}",start.elapsed().as_micros());
                 self.commit(slot,unit);
+                slot+=AUDIO_TICKS;
+                if slot<slots.end {continue;}
             }
             break;
         }

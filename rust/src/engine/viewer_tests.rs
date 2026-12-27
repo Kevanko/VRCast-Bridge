@@ -238,7 +238,7 @@ async fn browser_playout() -> Result<()> {
                         // the ring must keep serving the previous complete rendition
                         // until an IDR for the replacement has been segmented.
                         let health=engine.state.hls.health();
-                        if let Some(core)=restricted_core && active==6 && health.shape==(1080,60) {
+                        if let Some(core)=restricted_core && (active==6 || active==7) && health.shape==(1080,60) {
                             let before=work.ticks.clone();
                             let start=work.elapsed;
                             work.sample();
@@ -253,6 +253,11 @@ async fn browser_playout() -> Result<()> {
                                     let args=std::fs::read(format!("/proc/{id}/cmdline")).unwrap_or_default();
                                     let Some(index)=[b"/resume-617.mp4",b"/resume-883.mp4"].iter().position(|name|
                                         args.split(|&v|v==0).any(|s|s.ends_with(*name))) else { continue; };
+                                    // Title 7 changes resolution on the same input. The
+                                    // replacement seeks, the on-air encoder started at 0.
+                                    let index=if active==7 {
+                                        usize::from(args.split(|&v|v==0).any(|s|s==b"-ss"))
+                                    } else {index};
                                     let affinity=status.lines().find_map(|l|l.strip_prefix("Cpus_allowed_list:"))
                                         .unwrap_or_default().trim();
                                     ensure!(affinity==core.to_string(),"file encoder affinity lost");
@@ -263,7 +268,10 @@ async fn browser_playout() -> Result<()> {
                                 }
                             }
                             let elapsed=state["progress"]["elapsed"].as_f64().unwrap_or_default();
-                            if work.elapsed>start && (elapsed>=8. || last_file!=Some(workers)) {
+                            if work.elapsed>start && active==7 {
+                                println!("WATCH downshift elapsed_ms={:.0} current={:.1} replacement={:.1} workers={workers:?} lag_ms={:.0}",
+                                    elapsed*1000.,cpu[0],cpu[1],state["performance"]["edgeLagSec"].as_f64().unwrap_or_default()*1000.);
+                            }else if work.elapsed>start && (elapsed>=8. || last_file!=Some(workers)) {
                                 println!("WATCH overlap elapsed_ms={:.0} current={:.1} next={:.1} workers={workers:?} lag_ms={:.0}",
                                     elapsed*1000.,cpu[0],cpu[1],state["performance"]["edgeLagSec"].as_f64().unwrap_or_default()*1000.);
                             }
