@@ -661,11 +661,19 @@ jobs:
             $env:VRCAST_WGC_MOTION_SECONDS = '7'
             $trials = @('cadence-rate','cadence-fps','cadence-height','cadence-all')
           }
+          if ($env:VRCAST_SYNTHETIC_WGC_TRACE -eq '1' -and '${{ contains(github.event.head_commit.message, '(capture-held)') }}' -eq 'true') {
+            $rates = @('60-60')
+            $env:VRCAST_WGC_MOTION_PRESSURE = '1'
+            $env:VRCAST_WGC_MOTION_SECONDS = '18'
+            $env:VRCAST_SYNTHETIC_WGC_HELD = '1'
+            $trials = @('cadence','cadence-triple','cadence-blt','cadence-gdi','cadence-gdi','cadence-blt','cadence-triple','cadence')
+          }
           $failed = @()
           foreach ($ratesPair in $rates) {
             $env:VRCAST_WGC_MOTION_SOURCE_FPS, $env:VRCAST_WGC_MOTION_FPS = $ratesPair -split '-'
             foreach ($trial in $trials) {
               Write-Host "WGC_TRIAL selection=$trial rates=$ratesPair"
+              $env:VRCAST_WGC_MOTION_SOURCE = if ($trial -eq 'cadence-gdi') { 'gdi' } else { 'dxgi' }
               $env:VRCAST_SYNTHETIC_WGC_PROTECT = if ($trial -eq 'cadence-protected') { '1' } else { '0' }
               $env:VRCAST_SYNTHETIC_WGC_SKIP_DISCARD_READBACK = if ($trial -eq 'cadence-skip') { '1' } else { '0' }
               $env:VRCAST_WGC_MOTION_HEIGHT = if ($trial -eq 'cadence-fullhd') { '1080' } elseif ($trial -eq 'cadence-hd') { '720' } else { '480' }

@@ -597,6 +597,7 @@ fn run() -> Result<()> {
                     if let (Some(stamp), true) = (trace_frame, gpu.is_some()) {
                         trace.chosen_gpu(&frame, stamp, &device, &context);
                     }
+                    trace.verify_checkout(&frame, &device, &context);
                     trace.set_output_frame(trace_frame);
                 }
                 cadence.last_output = timestamp;

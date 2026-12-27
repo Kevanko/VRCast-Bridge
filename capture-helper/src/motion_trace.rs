@@ -86,7 +86,8 @@ pub(super) fn synthetic_motion_trace(hwnd: HWND, expected_pid: Option<u32>) -> O
     }
     let skip_discard_readback = std::env::var("VRCAST_SYNTHETIC_WGC_SKIP_DISCARD_READBACK").as_deref() == Ok("1");
     eprintln!("capture_motion discard_readback={}", !skip_discard_readback);
-    Some(MotionTrace { skip_discard_readback, ..Default::default() })
+    let check_held = std::env::var("VRCAST_SYNTHETIC_WGC_HELD").as_deref()==Ok("1");
+    Some(MotionTrace { skip_discard_readback, check_held, ..Default::default() })
 }
 
 // Only a trace-enabled synthetic owner can ask its own capture to lose
@@ -224,6 +225,9 @@ pub(super) struct MotionTrace {
     chosen: MotionMarkers,
     discarded: MotionMarkers,
     skip_discard_readback: bool,
+    check_held: bool,
+    checks: u8,
+    recheck: Option<(TraceFrame,Option<[u16;4]>,bool)>,
     pipe: MotionMarkers,
     wgc_timeline: MarkerTimeline,
     drop_reasons: DropReasons,
@@ -263,9 +267,31 @@ impl MotionTrace {
     }
 
     pub(super) fn chosen(&mut self, rows: Option<[u16; 4]>, frame: TraceFrame) {
+        let earlier = self.chosen.timeline.reversals;
         if let Some((phase, point)) = self.chosen.observe("wgc_cpu", rows, Some(frame), frame.dequeue_us) {
             self.wgc_timeline.record(phase, "wgc_dequeued", point);
         }
+        let mixed = rows.is_none_or(|r| r.iter().any(|&v|v!=r[0]));
+        let reversed = earlier!=self.chosen.timeline.reversals;
+        if self.check_held && self.checks<8 && (mixed || reversed || frame.number==150) {
+            self.recheck=Some((frame,rows,mixed || reversed));
+        }
+    }
+
+    // At most eight diagnostic samples on the private marker window.
+    // Keep the frame checked out while the source advances two presents.
+    // The second staging texture is independent of the production readback.
+    pub(super) fn verify_checkout(&mut self, frame:&Direct3D11CaptureFrame, device:&ID3D11Device, context:&ID3D11DeviceContext) {
+        let Some((stamp,first,anomaly))=self.recheck.take() else {return;};
+        self.checks+=1;
+        let start=Instant::now();
+        let mode=frame.DirtyRegionMode().ok().map(|m|m.0);
+        let next=self.read_bgra(frame,device,context).ok().flatten();
+        std::thread::sleep(Duration::from_millis(40));
+        let later=self.read_bgra(frame,device,context).ok().flatten();
+        let stable=first.is_some() && next==first && later==first;
+        eprintln!("capture_motion held frame={} anomaly={anomaly} mode={mode:?} stable={stable} first={first:?} next={next:?} later={later:?} us={}",
+            stamp.number,start.elapsed().as_micros());
     }
 
     pub(super) fn set_output_frame(&mut self, frame: Option<TraceFrame>) {

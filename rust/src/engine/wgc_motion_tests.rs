@@ -172,7 +172,7 @@ impl Source {
             }
         }
         let result = match &mut self.renderer {
-            Renderer::Dxgi(presenter) => presenter.present(dc, rect, &pixels).map(Some),
+            Renderer::Dxgi(presenter) => presenter.present(dc, rect, &pixels, tick).map(Some),
             Renderer::Gdi => Self::paint_gdi(dc, rect, &pixels).map(|()| None),
         };
         match result {
@@ -291,6 +291,7 @@ mod dxgi {
 
     struct SwapChain {
         chain: IDXGISwapChain1,
+        audit: Option<PresentAudit>,
         frame_ready: Option<OwnedHandle>,
         context: ID3D11DeviceContext,
         width: usize,
@@ -298,14 +299,58 @@ mod dxgi {
         upload: Vec<u32>,
     }
 
+    // Present(1) acknowledges submission, not display. Associate the
+    // compositor's most recent presentation ID with our original marker.
+    // Unavailable/invalid statistics are counted separately from movement.
+    #[derive(Default)]
+    struct PresentAudit {
+        submitted: std::collections::VecDeque<(u32,u32)>,
+        last: Option<(u32,u32)>,
+        errors: u32,
+        unmapped: u32,
+        samples: u32,
+        backwards: u32,
+        jumps: u32,
+    }
+
+    impl PresentAudit {
+        fn record(&mut self, chain:&IDXGISwapChain1, tick:u32) {
+            let mut stats=windows::Win32::Graphics::Dxgi::DXGI_FRAME_STATISTICS::default();
+            // SAFETY: this is the same swap chain owned by the paint thread.
+            unsafe {
+                let Ok(id)=chain.GetLastPresentCount() else {self.errors+=1;return;};
+                if self.submitted.len()>=32 {self.submitted.pop_front();}
+                self.submitted.push_back((id,tick));
+                if chain.GetFrameStatistics(&mut stats).is_err(){self.errors+=1;return;}
+            }
+            if self.last.is_some_and(|(id,_)|id==stats.PresentCount){return;}
+            let Some(&(id,shown))=self.submitted.iter().rev().find(|row| row.0==stats.PresentCount) else {
+                self.unmapped+=1;return;
+            };
+            if let Some((prior,prior_tick))=self.last {
+                self.backwards+=u32::from(shown<prior_tick || id<prior);
+                self.jumps+=id.saturating_sub(prior).saturating_sub(1);
+            }
+            self.last=Some((id,shown));
+            self.samples+=1;
+        }
+    }
+
+    impl Drop for PresentAudit {
+        fn drop(&mut self) {
+            println!("WGC_PRESENT distinct={} backwards={} unsampled_ids={} unmapped={} unavailable={}",
+                self.samples,self.backwards,self.jumps,self.unmapped,self.errors);
+        }
+    }
+
     impl Presenter {
-        pub(super) fn present(&mut self, dc: HDC, rect: RECT, pixels: &[u32; COLS * ROWS]) -> Result<Duration> {
+        pub(super) fn present(&mut self, dc: HDC, rect: RECT, pixels: &[u32; COLS * ROWS], tick:u32) -> Result<Duration> {
             let width = (rect.right - rect.left) as usize;
             let height = (rect.bottom - rect.top) as usize;
             let swap = self.0.get_or_insert_with(|| SwapChain::create(dc, width, height)
                 .map_err(|error| format!("{error:#}")));
             match swap {
-                Ok(swap) => swap.present(width, height, pixels),
+                Ok(swap) => swap.present(width, height, pixels, tick),
                 Err(error) => anyhow::bail!("{error}"),
             }
         }
@@ -369,10 +414,11 @@ mod dxgi {
                     adapter_desc.Flags, if blt {"blt"}else{"flip_discard"}, actual.BufferCount, actual.Width, actual.Height);
                 (chain, frame_ready, context)
             };
-            Ok(Self { chain, frame_ready, context, width, height, upload: vec![0; width * height] })
+            let audit=(std::env::var("VRCAST_SYNTHETIC_WGC_HELD").as_deref()==Ok("1")).then(PresentAudit::default);
+            Ok(Self { chain, audit, frame_ready, context, width, height, upload: vec![0; width * height] })
         }
 
-        fn present(&mut self, width: usize, height: usize, pixels: &[u32; COLS * ROWS]) -> Result<Duration> {
+        fn present(&mut self, width: usize, height: usize, pixels: &[u32; COLS * ROWS], tick:u32) -> Result<Duration> {
             ensure!((width, height) == (self.width, self.height),
                 "synthetic DXGI client size changed to {width}x{height}");
             // Bound queued source work independently of WGC. Include the
@@ -410,6 +456,7 @@ mod dxgi {
                 ensure!(status == S_OK, "DXGI Present(1) did not queue the frame: {status:?}");
                 elapsed
             };
+            if let Some(audit)=&mut self.audit {audit.record(&self.chain,tick);}
             Ok(present_elapsed)
         }
     }
