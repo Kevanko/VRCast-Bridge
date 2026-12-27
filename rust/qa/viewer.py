@@ -27,6 +27,7 @@ assert 1800<=JOIN_MS<=3000
 CLOCK = os.environ.get("VRCAST_WATCH_CLOCK")!="0"
 PROBE_DROP = os.environ.get("VRCAST_WATCH_PROBE_DROP")=="1"
 PLAIN = os.environ.get("VRCAST_WATCH_PLAIN")=="1"
+SWITCH = os.environ.get("VRCAST_WATCH_SWITCH")=="1"
 TITLES = int(os.environ.get("VRCAST_WATCH_TITLES","2"))
 assert TITLES in (2,10,30,302)
 assert re.fullmatch(r"http://127\.0\.0\.1:\d{1,5}", ORIGIN)
@@ -58,7 +59,10 @@ COLLECT = """async () => {
   const v = document.querySelector('#v'), c = document.createElement('canvas');
   c.width=72; c.height=40;
   const g=c.getContext('2d',{willReadFrequently:true});
-  const m=window.sample={frames:[], sound:[], waits:0, errors:0, sizes:[], overflow:false, title:0};
+  const m=window.sample={frames:[], sound:[], waits:0, errors:0, sizes:[], overflow:false, title:0,
+                         resets:0, sameSource:true};
+  const source=v.currentSrc;
+  v.addEventListener('emptied',()=>m.resets++);
   const limit=Math.min(%TITLES%*12+20,75);
   // Keep the actual HTMLMediaElement in the pipeline. Inspect the decoded
   // PCM in blocks of 10 ms without copying it out of the browser. The
@@ -82,6 +86,7 @@ COLLECT = """async () => {
   v.addEventListener('error',()=>m.errors++);
   function frame(now,f) {
     v.requestVideoFrameCallback(frame);
+    if(v.currentSrc!==source) m.sameSource=false;
     g.drawImage(v,0,0,72,40);
     const p=g.getImageData(0,0,72,40).data;
     const red=(i)=>p[i]>160 && p[i+1]<90 && p[i+2]<90;
@@ -94,7 +99,7 @@ COLLECT = """async () => {
     for(let i=0;i<10;i++) if(p[(2*i+5)*4+1]>128) n|=(1<<i);
     if(!m.sizes.includes(v.videoHeight)) m.sizes.push(v.videoHeight);
     if(second !== (m.title%2===1)) ++m.title;
-    if(m.frames.length<limit*32) m.frames.push([m.title,n,Math.round(performance.timeOrigin+f.expectedDisplayTime)]);
+    if(m.frames.length<limit*62) m.frames.push([m.title,n,Math.round(performance.timeOrigin+f.expectedDisplayTime)]);
     else m.overflow=true;
   }
   v.requestVideoFrameCallback(frame);
@@ -252,7 +257,19 @@ def metrics(page,label,play,samples):
           f"max={max(lag):.0f} first_s={statistics.median(lag[:30]):.0f} last_s={statistics.median(lag[-30:]):.0f}")
     # Validate that the tone, not merely the audio clock, survived. Check
     # the center of each title away from AAC priming at entry and cut.
-    broken=max(gaps,default=0)>=200
+    broken=max(gaps,default=0)>=200 or result["resets"]!=0 or not result["sameSource"]
+    if SWITCH:
+        assert 1080 in result["sizes"], "1080p never reached the viewer"
+        broken |= bool(result["waits"])
+        for i,rate in enumerate((60,60,60,60,30,60,30,30),1):
+            around=[r for r in groups[i] if 120<=r[1]<360]
+            body=[r for r in groups[i] if 360<=r[1]<660]
+            delivered=len({row[1] for row in body})/5
+            worst=max((b[2]-a[2] for a,b in zip(around,around[1:])),default=9999)
+            source_gap=max((b[1]-a[1] for a,b in zip(around,around[1:])),default=9999)
+            print(f"WATCH_SWITCH client={label} edit={i} target_fps={rate} "
+                  f"shown_fps={delivered:.1f} peak_ms={worst} source_step_60hz={source_gap}")
+            broken |= delivered<rate*.78 or delivered>rate+1 or worst>=200 or source_gap>=12
     if TITLES>2:
         drift=statistics.median(lag[-300:])-statistics.median(lag[:300])
         audio_gap=max(((a[0]-b[0])/48-10 for b,a in zip(sound,sound[1:])),default=0)

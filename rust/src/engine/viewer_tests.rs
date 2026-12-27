@@ -82,6 +82,8 @@ async fn browser_playout() -> Result<()> {
     ensure!(matches!(idle,0|12|600|1200|1860|3600));
     let titles=std::env::var("VRCAST_WATCH_TITLES").unwrap_or_else(|_|"2".into()).parse::<u64>()?;
     ensure!(matches!(titles,2|10|30|302));
+    let edits=std::env::var("VRCAST_WATCH_SWITCH").as_deref()==Ok("1");
+    ensure!(!edits || titles>=10);
     let mut sandbox=Sandbox::start(&tools,720,30).await?;
     let result=async {
         let direct=std::env::var("VRCAST_WATCH_PATH").as_deref()==Ok("direct");
@@ -162,6 +164,16 @@ async fn browser_playout() -> Result<()> {
             let mut active=0;
             let mut poll=tokio::time::interval(Duration::from_millis(250));
             let mut profile=(480,30);
+            // Edits land inside the clip rather than coinciding with the
+            // queue boundary. Cover FPS-only, size-only, manual rate, back
+            // to automatic and changing multiple values in one request.
+            let changes=[
+                (480,60,2200,2200),(720,60,3000,3000),(720,60,1800,1800),
+                (720,60,0,4500),(1080,30,3600,3600),(1080,60,4200,4200),
+                (480,30,1500,1500),(720,30,0,3200),
+            ];
+            let mut applied=0;
+            let mut target_rate=None;
             let mut switching=Some(Instant::now());
             loop {
                 tokio::select!{
@@ -176,8 +188,13 @@ async fn browser_playout() -> Result<()> {
                             && health.ready(),"origin failed during title {active}, age={:?}, live={}",
                             health.age,state["rtsp"]["live"]);
                         if let Some(start)=switching {
-                            if state["stream"]["ready"]==true && health.shape==profile {
-                                println!("WATCH resized={profile:?} after_ms={}",start.elapsed().as_millis());
+                            let perf=&state["performance"];
+                            if state["stream"]["ready"]==true && health.shape==profile
+                                && target_rate.is_none_or(|rate:i32| perf["outputProfile"]["bitrateKbps"]==rate
+                                    && perf["pendingProfile"]==false) {
+                                println!("WATCH resized={profile:?} after_ms={} kbps={} title={active} handoffs={}",
+                                    start.elapsed().as_millis(),perf["outputProfile"]["bitrateKbps"],
+                                    perf["quality"]["handoffApplied"]);
                                 switching=None;
                             } else {
                                 ensure!(start.elapsed()<Duration::from_secs(5),
@@ -193,7 +210,7 @@ async fn browser_playout() -> Result<()> {
                             if next+1<titles {
                                 engine.queue_next(format!("title-{}",next+1),if next%2==1{a.clone()}else{b.clone()}).await?;
                             }
-                            if next==1 {
+                            if next==1 && !edits {
                                 ensure!(switching.is_none(),"480p output was never ready");
                                 profile=(720,30);
                                 switching=Some(Instant::now());
@@ -201,11 +218,26 @@ async fn browser_playout() -> Result<()> {
                                 engine.configure(sandbox.config.clone()).await?;
                             }
                         }
+                        if edits && applied<changes.len() && active==applied as u64+1
+                            && state["progress"]["elapsed"].as_f64().unwrap_or_default()>3. {
+                            ensure!(switching.is_none(),"unsettled previous change on title {active}");
+                            let (height,fps,requested,effective)=changes[applied];
+                            profile=(height,fps);
+                            target_rate=Some(effective);
+                            switching=Some(Instant::now());
+                            for key in ["quality","mediaQuality"]{sandbox.config[key]=json!(format!("{height}p"));}
+                            for key in ["fps","mediaFps"]{sandbox.config[key]=json!(fps);}
+                            sandbox.config["videoBitrate"]=json!(requested);
+                            println!("WATCH edit={active} height={height} fps={fps} requested={requested}");
+                            engine.configure(sandbox.config.clone()).await?;
+                            applied+=1;
+                        }
                     }
                 }
             }
             ensure!(child.wait().await?.success(),"browser playback or recovery failed");
             if titles>2 {ensure!(active+1==titles && switching.is_none(),"short queue after {active} transitions");}
+            ensure!(!edits || applied==changes.len(),"missed live quality changes");
             Ok::<_,anyhow::Error>(())
         }).await??;
         ensure!(engine.status()["performance"]["quality"]["manualRestarts"]==1);
