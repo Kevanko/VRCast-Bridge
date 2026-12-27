@@ -59,9 +59,12 @@ struct Bridge {
     inputs:BTreeMap<String,edit::Edit>,
     edit_line:Option<(geometry::Rect,ShapedLine)>,
     scroll_limits:BTreeMap<String,f32>,
+    queue_drag:Option<events::QueueDrag>,
+    queue_scroll_task:Option<gpui::Task<()>>,
     preview:Option<Arc<RenderImage>>,
     pictures:BTreeMap<String,Arc<RenderImage>>,
     track_labels:BTreeMap<String,String>,
+    subtitle_scan:tracks::BadgeScan,
     window_icons:BTreeMap<String,Arc<RenderImage>>,
     source_revision:u64,
     windows_revision:u64,
@@ -88,6 +91,8 @@ impl Bridge {
             phone:Default::default(),
             ui:Ui::default(),handle,hits:vec![],inputs:BTreeMap::new(),edit_line:None,
             scroll_limits:BTreeMap::new(),preview:None,pictures:BTreeMap::new(),track_labels:BTreeMap::new(),started:Instant::now(),
+            queue_drag:None,queue_scroll_task:None,
+            subtitle_scan:Default::default(),
             window_icons:BTreeMap::new(),source_revision:0,windows_revision:0,
             desktop,tray,setup:install.as_ref().map(setup::Setup::new),notice_timer:None,tooltip:None,
             #[cfg(feature="qa")]
@@ -113,6 +118,9 @@ impl Bridge {
 
 impl Render for Bridge {
     fn render(&mut self, window:&mut Window, cx:&mut Context<Self>) -> impl IntoElement {
+        if self.queue_drag.as_ref().is_some_and(|drag|!window.is_window_active() || !self.queue_drag_valid(drag)){
+            self.cancel_queue_drag();
+        }
         let ms=self.ui.panel_elapsed();
         if self.ui.closing && (ms>=140. || cx.reduce_motion()){self.ui.finish_close();}
         let animate=self.ui.panel!=Panel::None && ms<if self.ui.closing{140.}else if self.ui.panel.dialog(){180.}else{140.};
@@ -136,6 +144,9 @@ impl Render for Bridge {
             else if waiting{self.startup_frame(window,cx.reduce_motion())}
             else{self.compose(window,cx)};
         self.visible_pictures(std::mem::take(&mut frame.pictures),cx);
+        if window.is_visible() && self.queue_drag.is_none(){
+            self.scan_subtitles(&frame.subtitle_rows);
+        }
         self.hits=std::mem::take(&mut frame.hits);
         // A collapsed group or a larger window can remove the content that
         // used to occupy the current scroll position. Repaint once at the
@@ -155,6 +166,7 @@ impl Render for Bridge {
                 _=>gpui::CursorStyle::Arrow,
             });
         let input=self.edit_line.as_ref().map(|(r,_)|(r.bounds(),self.handle.clone(),cx.entity()));
+        let pointer_owner=cx.weak_entity();
         #[cfg(feature="qa")]
         self.probe_frame(&frame,window,cx);
         div().size_full().track_focus(&self.handle).cursor(cursor)
@@ -166,6 +178,13 @@ impl Render for Bridge {
             .on_key_down(cx.listener(Self::key_down))
             .on_drop(cx.listener(Self::files_dropped))
             .child(canvas(|_,_,_|(),move |_,_,window,cx|{
+                window.on_mouse_event(move |_:&gpui::MouseExitEvent,phase,_,cx|{
+                    if phase.bubble(){
+                        let _=pointer_owner.update(cx,|view,cx|{
+                            if view.cancel_queue_drag(){cx.notify();}
+                        });
+                    }
+                });
                 if let Some((r,focus,entity))=input{
                     window.handle_input(&focus,ElementInputHandler::new(r,entity),cx);
                 }

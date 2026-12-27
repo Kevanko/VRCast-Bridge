@@ -1,5 +1,5 @@
 use crate::{
-    Bridge,edit::Edit,model::{Panel,Quality,Tab,string},painting::{Hit,Role},settings::SECTIONS
+    Bridge,edit::Edit,geometry::Rect,model::{Panel,Quality,Tab,string},painting::{Hit,Role},settings::SECTIONS
 };
 use gpui::{
     ClipboardItem,Context,ExternalPaths,KeyDownEvent,MouseButton,MouseDownEvent,MouseMoveEvent,
@@ -7,6 +7,29 @@ use gpui::{
 };
 use serde_json::{Value,json};
 use std::time::{Duration,Instant};
+
+fn pasted_link(text:&str)->Option<&str>{
+    let url=text.trim();
+    let (scheme,rest)=url.split_once("://")?;
+    ((scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
+        && !rest.is_empty() && !rest.chars().any(|c|c.is_whitespace() || c.is_control())).then_some(url)
+}
+
+#[test]
+fn global_paste_accepts_only_one_complete_web_link(){
+    assert_eq!(pasted_link(" \r\nHtTpS://example.invalid/a\t"),Some("HtTpS://example.invalid/a"));
+    for bad in ["http://","http:thing","https://a https://b","https://a\nhttps://b","file://a","plain"]{
+        assert!(pasted_link(bad).is_none());
+    }
+}
+
+pub struct QueueDrag {
+    id:String,
+    collection:Value,
+    start_y:Pixels,
+    pointer:Point<Pixels>,
+    started:bool,
+}
 
 impl Bridge{
     fn hit(&self,p:Point<Pixels>)->Option<&Hit>{
@@ -25,6 +48,7 @@ impl Bridge{
     }
 
     pub fn mouse_down(&mut self,ev:&MouseDownEvent,w:&mut Window,cx:&mut Context<Self>){
+        self.cancel_queue_drag();
         w.focus(&self.handle,cx);
         self.ui.keyboard=false;
         let hit=self.hit(ev.position).cloned().filter(|h|h.enabled);
@@ -33,6 +57,13 @@ impl Bridge{
         if !same{ self.commit_field(cx); }
         self.ui.pressed=id.clone();
         self.ui.focus=id.clone();
+        if self.ui.panel==Panel::None && self.ui.tab==Tab::Queue && self.ui.queue().len()>1
+            && let Some(item)=id.strip_prefix("item:").or_else(||id.strip_prefix("grip:")){
+            self.queue_drag=Some(QueueDrag{
+                id:item.to_owned(),collection:self.ui.status["collections"]["active"].clone(),
+                start_y:ev.position.y,pointer:ev.position,started:false,
+            });
+        }
         if let Some(hit)=hit{
             if hit.role==Role::Slider{self.slider(&hit,ev.position,false,cx);}
             if hit.role==Role::Input{
@@ -52,6 +83,20 @@ impl Bridge{
             self.ui.hover_since=Some(Instant::now());
             cx.notify();
         }
+        if let Some(drag)=self.queue_drag.as_mut(){
+            if ev.pressed_button!=Some(MouseButton::Left){
+                self.cancel_queue_drag();
+                cx.notify();
+            }else{
+                drag.pointer=ev.position;
+                drag.started|=f32::from(ev.position.y-drag.start_y).abs()>=6.;
+                if drag.started{
+                    self.schedule_queue_scroll(cx);
+                    cx.notify();
+                }
+            }
+            return;
+        }
         if ev.pressed_button==Some(MouseButton::Left) && !self.ui.pressed.is_empty(){
             if let Some(h)=self.hits.iter().find(|h|h.id==self.ui.pressed && h.role==Role::Slider).cloned(){
                 self.slider(&h,ev.position,false,cx);
@@ -62,6 +107,17 @@ impl Bridge{
     }
     pub fn mouse_up(&mut self,ev:&MouseUpEvent,w:&mut Window,cx:&mut Context<Self>){
         let down=std::mem::take(&mut self.ui.pressed);
+        self.queue_scroll_task=None;
+        if let Some(drag)=self.queue_drag.take() && drag.started{
+            if w.is_window_active() && self.queue_drag_valid(&drag)
+                && let Some(bounds)=self.queue_bounds()
+                && let Some(to)=self.queue_drop_index(bounds,ev.position)
+                && self.ui.queue()[to]["id"]!=drag.id{
+                self.post("/api/queue/move",json!({"id":drag.id,"to":to}));
+            }
+            cx.notify();
+            return;
+        }
         if down.is_empty(){return;}
         let hit=self.hits.iter().rposition(|h|h.area.contains(ev.position))
             .filter(|&i|self.hits[i].enabled)
@@ -69,10 +125,7 @@ impl Bridge{
         if let Some(h)=self.hits.iter().find(|h|h.id==down && h.role==Role::Slider).cloned(){
             self.slider(&h,ev.position,true,cx);
         }else if let Some((h,background))=hit{
-            if let Some(from)=down.strip_prefix("grip:") && let Some(to)=h.id.split_once(':').map(|r|r.1)
-                && let Some(i)=self.ui.queue().iter().position(|v|v["id"]==to){
-                if from!=to{self.post("/api/queue/move",json!({"id":from,"to":i}));}
-            }else if h.id==down && matches!(h.role,Role::Button|Role::Row|Role::Dismiss){
+            if h.id==down && matches!(h.role,Role::Button|Role::Row|Role::Dismiss){
                 if background && h.role==Role::Button{
                     let opener=self.ui.panel.popup_anchor();
                     self.ui.close();
@@ -84,6 +137,60 @@ impl Bridge{
         }
         cx.notify();
     }
+
+    fn queue_bounds(&self)->Option<Rect>{
+        self.hits.iter().find(|hit|hit.id=="queueScroll").map(|hit|hit.area)
+    }
+
+    pub fn queue_drag_valid(&self,drag:&QueueDrag)->bool{
+        self.ui.panel==Panel::None && self.ui.tab==Tab::Queue
+            && self.ui.status["collections"]["active"]==drag.collection
+            && self.ui.queue().iter().any(|item|item["id"]==drag.id)
+    }
+
+    pub fn cancel_queue_drag(&mut self)->bool{
+        self.queue_scroll_task=None;
+        if self.queue_drag.take().is_none(){return false;}
+        self.ui.pressed.clear();
+        true
+    }
+
+    pub fn dragging_queue_row(&self)->Option<(&str,Point<Pixels>)>{
+        self.queue_drag.as_ref().filter(|drag|drag.started)
+            .map(|drag|(drag.id.as_str(),drag.pointer))
+    }
+
+    fn queue_edge_scroll(&self)->Option<f32>{
+        let (_,point)=self.dragging_queue_row()?;
+        let bounds=self.queue_bounds()?;
+        if !bounds.contains(point){return None;}
+        let y=f32::from(point.y);
+        let edge=40f32.min(bounds.h/2.);
+        let step=if y<bounds.y+edge{-10.}else if y>=bounds.bottom()-edge{10.}else{return None;};
+        let limit=self.scroll_limits.get("queueScroll").copied().unwrap_or_default();
+        let at=self.ui.scroll.get("queueScroll").copied().unwrap_or_default().min(limit);
+        let next=(at+step).clamp(0.,limit);
+        (at!=next).then_some(next)
+    }
+
+    fn schedule_queue_scroll(&mut self,cx:&mut Context<Self>){
+        if self.queue_edge_scroll().is_none(){
+            self.queue_scroll_task=None;
+        }else if self.queue_scroll_task.is_none(){
+            self.queue_scroll_task=Some(cx.spawn(async move|weak,cx|{
+                cx.background_executor().timer(Duration::from_millis(16)).await;
+                let _=weak.update(cx,|view,cx|{
+                    if let Some(task)=view.queue_scroll_task.take(){task.detach();}
+                    if let Some(next)=view.queue_edge_scroll(){
+                        view.ui.scroll.insert("queueScroll".into(),next);
+                        cx.notify();
+                        view.schedule_queue_scroll(cx);
+                    }
+                });
+            }));
+        }
+    }
+
     fn slider(&mut self,h:&Hit,pos:Point<Pixels>,commit:bool,cx:&mut Context<Self>){
         let fraction=((f32::from(pos.x)-h.area.x-7.)/(h.area.w-14.).max(1.)).clamp(0.,1.) as f64;
         match h.id.as_str(){
@@ -127,6 +234,11 @@ impl Bridge{
                 cx.stop_propagation();
                 return;
             }
+        }
+        if key=="escape" && self.cancel_queue_drag(){
+            cx.stop_propagation();
+            cx.notify();
+            return;
         }
         if key=="escape" && self.ui.panel==Panel::Settings && self.ui.section=="setPhone" && self.ui.data["phoneEdit"].is_string(){
             if self.ui.data["phoneSaving"]!=true{self.finish_phone_edit();}
@@ -203,10 +315,12 @@ impl Bridge{
         }else if matches!(key,"left"|"right"|"up"|"down"|"home"|"end"){
             self.radio_key(key,w,cx);
         }else if ctrl && matches!(key,"v"|"м") && self.ui.panel==Panel::None{
-            if let Some(s)=cx.read_from_clipboard().and_then(|v|v.text()) && matches!(s.split_once(':').map(|v|v.0),Some("http"|"https")){
+            if self.desktop.is_some() && self.ui.data["adding"]!=true
+                && let Some(s)=cx.read_from_clipboard().and_then(|v|v.text())
+                && let Some(url)=pasted_link(&s){
                 let id=if self.ui.first(){"heroUrl"}else{"mediaUrl"};
-                self.inputs.insert(id.into(),Edit::from(s));
-                self.ui.focus=id.into();
+                self.inputs.insert(id.into(),Edit::from(url.to_owned()));
+                self.add_url(id);
             }
         }else{return;}
         cx.stop_propagation();

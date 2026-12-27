@@ -285,6 +285,11 @@ impl Bridge{
         let focus=card.as_ref().map_or(usize::MAX,|c|c.index);
         let limit=(length as f32*64.+extra+20.-r.h).max(0.);
         self.scroll_limits.insert("queueScroll".into(),limit);
+        let drag=self.dragging_queue_row().and_then(|(id,pointer)|{
+            let from=queue.iter().position(|item|item["id"]==id)?;
+            let to=self.queue_drop_index(r,pointer)?;
+            Some((from,to))
+        });
         let scroll=self.ui.scroll.get("queueScroll").copied().unwrap_or(0.).min(limit);
         let first=((scroll-extra).max(0.)/64.) as usize;
         let count=((r.h+extra)/64.).ceil() as usize+2;
@@ -297,6 +302,10 @@ impl Bridge{
             let row=block.row(0.,60.);
             let playing=self.ui.running() && self.ui.status["currentId"]==id;
             let selected=!self.ui.running() && self.ui.selected==id;
+            if item["local"]==true && item["unavailable"]!=true && !playing && !selected
+                && !self.subtitle_scan.seen.contains(id) && !self.track_labels.contains_key(id){
+                f.subtitle_rows.push(i);
+            }
             let key=format!("item:{id}");
             let hot=f.hover.ends_with(&format!(":{id}"));
             f.hit(&key,row,Role::Row,true,name);
@@ -367,8 +376,25 @@ impl Bridge{
             if let Some(card)=&card && card.index==i{
                 card.paint(f,block.row(59.,extra),self.ui.data["trackSaving"]!=true);
             }
+            if let Some((from,to))=drag && from!=to && to==i{
+                let edge=if to<from{block.y}else{block.bottom()-1.};
+                f.fill(block.at(1.,edge-block.y,block.w-2.,2.),1.,p.accent);
+            }
         }
         f.clip=old;
+    }
+
+    pub fn queue_drop_index(&self,bounds:Rect,pointer:gpui::Point<gpui::Pixels>)->Option<usize>{
+        let last=self.ui.queue().len().checked_sub(1)?;
+        if !bounds.contains(pointer){return None;}
+        let limit=self.scroll_limits.get("queueScroll").copied().unwrap_or_default();
+        let scroll=self.ui.scroll.get("queueScroll").copied().unwrap_or_default().min(limit);
+        let mut y=f32::from(pointer.y)-bounds.y+scroll-12.;
+        if let Some(card)=crate::tracks::Card::from(&self.ui){
+            let card_start=card.index as f32*64.+60.;
+            y-=(y-card_start).clamp(0.,card.height);
+        }
+        Some(((y/64.) as usize).min(last))
     }
 
     pub fn transport(&self,f:&mut Frame,r:Rect,l:Layout){

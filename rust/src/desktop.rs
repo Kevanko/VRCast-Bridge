@@ -236,7 +236,7 @@ impl Worker {
                         |"/api/queue/inspect"|"/api/queue"|"/api/queue/local"|"/api/link/check"|"/api/tunnels/test"
                         |"/api/servers/speedtest"|"/api/servers"|"/api/servers/attach"|"/api/parsers/check"
                         |"/api/update/check"|"/native/export"|"/native/import"|"/api/report"|"/api/stop"
-                        |"/native/highlightSource"|"/native/selectRegion")
+                        |"/native/highlightSource"|"/native/selectRegion"|"/native/subtitle-badges")
                         || path.ends_with("/tracks") || path.starts_with("/api/servers/");
                     if free && (pending.len()<8 || path=="/api/stop"){
                         let (ctrl,replies,picture)=(service.clone(),self.replies.clone(),self.images.clone());
@@ -548,6 +548,10 @@ async fn run_command(service:&Service,images:&Sender<Option<Arc<RenderImage>>>,m
         "/native/control-local"=>{
             service.engine().local_control(string(&body["action"],""),body["position"].as_f64().unwrap_or_default()).await?;
             Ok(Value::Null)
+        }
+        "/native/subtitle-badges"=>{
+            let ids=body["ids"].as_array().context("Нет списка файлов.")?;
+            Ok(service.library().subtitle_badges(ids).await)
         }
         "/native/tracks"=>{
             let id=body["id"].as_str().filter(|s|!s.is_empty() && !s.contains(['/', '?', '#'])).context("Выберите ролик.")?;

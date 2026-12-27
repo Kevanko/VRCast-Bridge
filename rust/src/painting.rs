@@ -100,6 +100,7 @@ pub struct Frame {
     pub edit_line:Option<(Rect,ShapedLine)>,
     pub marks:std::collections::BTreeMap<String,Rect>,
     pub pictures:Vec<String>,
+    pub subtitle_rows:Vec<usize>,
     pixels_per_point:f32,
     system: Rc<WindowTextSystem>,
     commands:Vec<(Rect,Primitive)>,
@@ -130,7 +131,7 @@ impl Frame {
             clip:bounds, hits:Vec::with_capacity(48), scroll_scope:None, window:bounds,
             hover:String::new(),feedback:Default::default(),focus:String::new(),keyboard:false,english:false,
             pixels_per_point:window.scale_factor(),system:window.text_system().clone(),commands:Vec::with_capacity(200),
-            edit_line:None,marks:Default::default(),pictures:Vec::new(),
+            edit_line:None,marks:Default::default(),pictures:Vec::new(),subtitle_rows:Vec::new(),
         }
     }
 

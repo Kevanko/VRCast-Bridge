@@ -215,9 +215,16 @@ impl Bridge{
         if first{self.ui.data["startupError"]=Value::Null;}
         let same=old.is_some_and(|q|Arc::ptr_eq(q,&update.queue));
         if same && update.state==self.ui.status{return;}
-        if !same && !self.track_labels.is_empty(){
+        if update.state["collections"]["active"]!=self.ui.status["collections"]["active"]{
+            self.subtitle_scan.generation=self.subtitle_scan.generation.wrapping_add(1);
+            self.subtitle_scan.seen.clear();
+            self.track_labels.clear();
+            self.ui.data["trackFocus"]=Value::Null;
+            self.ui.data["tracks"]=Value::Null;
+        }else if !same && (!self.track_labels.is_empty() || !self.subtitle_scan.seen.is_empty()){
             let ids=update.queue.iter().filter_map(|row|row["id"].as_str()).collect::<std::collections::BTreeSet<_>>();
             self.track_labels.retain(|id,_|ids.contains(id.as_str()));
+            self.subtitle_scan.seen.retain(|id|ids.contains(id.as_str()));
         }
         #[cfg(feature="qa")]
         if let Some(probe)=self.probe.as_mut(){probe.updates+=1;}
@@ -269,6 +276,19 @@ impl Bridge{
 
     fn reply(&mut self,reply:Reply,cx:&mut Context<Self>){
         let path=reply.path.as_str();
+        if path=="/native/subtitle-badges"{
+            self.subtitle_scan.busy=false;
+            if reply.revision==Some(self.subtitle_scan.generation) && let Ok(Value::Array(rows))=reply.result{
+                for row in rows{
+                    if let Some(id)=row["id"].as_str() && self.subtitle_scan.seen.contains(id)
+                        && id!=crate::tracks::focus(&self.ui)
+                        && let Some(label)=crate::tracks::subtitle_badge(&row){
+                        self.track_labels.insert(id.to_owned(),label);
+                    }
+                }
+            }
+            return;
+        }
         if path.strip_prefix("/api/servers/").is_some_and(|s|s.contains('/')){
             self.finish_server(path,reply.result,cx);
             return;

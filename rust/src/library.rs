@@ -635,6 +635,16 @@ impl Library {
         media::inspect_cached(&self.0.layout, &self.0.cache, path, stamp, seek).await
     }
 
+    /// Visible desktop rows only. A subtitle hint never needs to start
+    /// ffprobe, modify track selections or expose paths to another client.
+    pub async fn subtitle_badges(&self, ids:&[Value])->Value{
+        let snapshot=self.snapshot();
+        let items:Vec<_>=ids.iter().take(24).filter_map(|id|snapshot.item(id.as_str()?).ok())
+            .filter(|item|item["local"]==true && item["unavailable"]!=true).collect();
+        drop(snapshot);
+        Value::Array(media::sidecar_badges(&items).await)
+    }
+
     async fn tracks(&self, id: &str, update: Option<Value>) -> Result<Value> {
         let snap = self.snapshot();
         let mut item = snap.item(id)?;

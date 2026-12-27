@@ -948,6 +948,13 @@ async fn bulk_sidecars_scan_each_folder_once_and_keep_only_matching_winners() {
     items.push(json!({"sourceUrl":first.join("Серия.1.mp4")}));
     items.push(json!({"sourceUrl":first.join("Серия.1.mp4"),"unavailable":true}));
     items.push(json!({"sourceUrl":dir.path().join("unknown.mp4"),"unavailable":true}));
+    let visible=[1,3,1000,1002].map(|i|json!({
+        "id":i.to_string(), "sourceUrl":items[i]["sourceUrl"], "unavailable":items[i]["unavailable"]
+    }));
+    assert_eq!(json!(media::sidecar_badges(&visible).await),json!([
+        {"id":"1","external":[{"lang":"ru"}]}, {"id":"1000","external":[{"lang":"en"}]}
+    ]));
+    assert!(visible.iter().all(|item|item.get("subtitle").is_none()));
     assert_eq!(media::attach_sidecars(&mut items).await, 2);
     assert_eq!(items[1]["subtitle"]["path"], json!(first.join("СЕРИЯ.1.ru.forced.ASS")));
     assert_eq!(items[2]["subtitle"]["path"], json!(first.join("Серия.2.rus.SSA")));

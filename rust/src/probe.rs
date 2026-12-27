@@ -50,6 +50,10 @@ impl Bridge{
                     let desired=size(px(width as f32),px(height as f32));
                     if v.setup.is_none() && w.viewport_size()!=desired {w.resize(desired);}
                     if v.desktop.is_some(){
+                        if let Some(i)=cmd["paste_example"].as_u64().filter(|n|*n<=24){
+                            let text=format!("  HtTp://127.0.0.1:9/track-{i}.m3u8\r\n");
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                        }
                         if cmd["import_test_clip"]==true{
                             let dir=vrcast_bridge::library::default_data_dir();
                             v.request("POST","/api/queue/local",json!({"paths":[dir.join("clip.mp4"),dir.join("next.mp4")]}));
@@ -93,6 +97,7 @@ impl Bridge{
     }
 
     pub fn probe_frame(&mut self,frame:&Frame,w:&mut Window,cx:&mut Context<Self>){
+        let queue_dragging=self.dragging_queue_row().is_some();
         let Some(probe)=self.probe.as_mut()else{return};
         probe.renders+=1;
         let Some((stem,width,height,attempt))=probe.pending.take()else{return};
@@ -135,6 +140,11 @@ impl Bridge{
             "track":self.ui.data["tracks"]["audioTrack"],"subtitles":self.ui.data["tracks"]["subtitle"]["kind"],
             "subStyle":self.ui.data["tracks"]["subStyle"],"art":self.pictures.len(),
             "tracksPending":self.ui.data["trackSaving"]==true,
+            "subtitleBadges":self.track_labels.len(),
+            "queueOrder":self.ui.queue().iter().take(32).map(|row|&row["id"]).collect::<Vec<_>>(),
+            "queueScroll":self.ui.scroll.get("queueScroll").copied().unwrap_or_default(),
+            "queueEnd":self.scroll_limits.get("queueScroll").copied().unwrap_or_default(),
+            "queueDragging":queue_dragging,
             "elapsed":s["progress"]["elapsed"],"height":self.ui.quality().height,
             "kbps":self.ui.quality().kbps,"fps":self.ui.quality().fps,"profile":s["performance"]["outputProfile"],
             "current":self.ui.queue().iter().position(|q|q["id"]==s["currentId"]),

@@ -327,6 +327,77 @@ def setup_navigation():
         app.stop()
 
 
+def long_queue(app):
+    # A disposable collection. Live playlist URLs are entered as text only.
+    # Nothing here should start playback or contact a remote media server.
+    def paste(i):
+        app.frame(paste_example=i)
+        if WINDOWS:
+            app.window()
+            UI.keybd_event(0x11, 0, 0, 0)
+            try:
+                UI.keybd_event(0x56, 0, 0, 0)
+                UI.keybd_event(0x56, 0, 2, 0)
+            finally:
+                UI.keybd_event(0x11, 0, 2, 0)
+        else:
+            xdo('key', 'ctrl+v')
+        time.sleep(.09)
+
+    app.click('screenTab')
+    paste(0)
+    app.wait('paste in screen tab adds URL without a second click',
+             lambda f,s: f['tab']=='Queue' and s['queue']==1 and not s['running'])
+    app.click('mediaUrl')
+    paste(24)
+    app.click('queueTab')
+    assert app.frame()['state']['queue']==1, 'paste inside an input added an unwanted item'
+    for i in range(1,18):
+        paste(i)
+        app.wait('add via clipboard '+str(i),lambda f,s:s['queue']==i+1 and not s['running'])
+    before=app.frame()['state']['queueOrder']
+    assert len(set(before))==18
+
+    def drag(item, towards_end, cancel):
+        frame=app.frame()
+        x,y,w,h=frame['rects']['item:'+item]
+        qx,qy,qw,qh=frame['rects']['queueScroll']
+        left,top,_,_=app.bounds()
+        def move(x,y):
+            x,y=left+round(x),top+round(y)
+            if WINDOWS:
+                hwnd=app.window()
+                assert UI.GetAncestor(wt.HWND(UI.WindowFromPoint(wt.POINT(x,y))),2)==hwnd.value
+                assert UI.SetCursorPos(x,y)
+            else:
+                xdo('mousemove',x,y)
+            time.sleep(.08)
+        def hold(down):
+            if WINDOWS:
+                UI.mouse_event(2 if down else 4,0,0,0,0)
+            else:
+                xdo('mousedown' if down else 'mouseup',1)
+            time.sleep(.08)
+        move(x+w*.6,y+h/2)
+        hold(True)
+        try:
+            move(qx+qw*.6,qy+(qh-9 if towards_end else 9))
+            app.wait('drag auto-scroll to edge',lambda f,s:s['queueDragging'] and s['queueEnd']>0
+                     and s['queueScroll']==(s['queueEnd'] if towards_end else 0))
+            if cancel:
+                app.escape()
+                app.wait('escape cancels active drag',lambda f,s:not s['queueDragging'])
+        finally:
+            hold(False)
+    drag(before[0],True,False)
+    moved=before[1:]+before[:1]
+    app.wait('move first row to last in one gesture',lambda f,s:s['queueOrder']==moved)
+    drag(moved[-1],False,True)
+    time.sleep(.3)
+    assert app.frame()['state']['queueOrder']==moved
+    print('QUEUE global_paste=18 focused_paste_preserved=true edge_scroll=both escape=preserved',flush=True)
+
+
 def collections(app):
     app.click('collectionButton')
     app.wait('original collection', lambda f,s: f['panel']=='Collections' and s['collectionCount']==1)
@@ -334,6 +405,7 @@ def collections(app):
     for key in ('1','2','3','Return'):
         app.key(key)
     app.wait('new collection by keyboard',lambda f,s: s['testName'] and s['queue']==0 and f['panel']=='None')
+    long_queue(app)
     app.click('collectionButton')
     app.click('rename:')
     app.wait('rename opened', lambda f,s:s['editingCollection'])
@@ -483,6 +555,7 @@ def run():
         app.wait('quality dismissed', lambda f, s: f['panel'] == 'None')
         app.frame(import_test_clip=True)
         app.wait('two imported files', lambda f, s: s['queue'] == 2 and not s['running'])
+        app.wait('subtitle badges before selecting any file',lambda f,s:s['subtitleBadges']==2)
         app.click('previewToggle')
         # Probe marks are sorted by ID, whereas the playlist is sorted by
         # on-screen position. Exercise both sources and the single paused

@@ -242,7 +242,7 @@ fn subtitle_target(item: &Value) -> Option<(&Path, String)> {
     Some((file.parent()?, file.file_stem()?.to_str()?.to_lowercase()))
 }
 
-pub(super) async fn attach_sidecars(items: &mut [Value]) -> usize {
+async fn best_sidecars(items: &[Value]) -> HashMap<PathBuf, SidecarList> {
     let mut folders = HashMap::<PathBuf, SidecarList>::new();
     for (folder, base) in items.iter().filter_map(subtitle_target) {
         folders.entry(folder.to_owned()).or_default().entry(base).or_default();
@@ -253,11 +253,27 @@ pub(super) async fn attach_sidecars(items: &mut [Value]) -> usize {
             list.clear();
         }
     }
+    folders
+}
+
+fn best_match<'a>(folders:&'a HashMap<PathBuf,SidecarList>, item:&Value)->Option<&'a Value>{
+    let (parent,base)=subtitle_target(item)?;
+    Some(&folders.get(parent)?.get(&base)?.first()?.2)
+}
+
+pub(super) async fn sidecar_badges(items:&[Value])->Vec<Value>{
+    let folders=best_sidecars(items).await;
+    items.iter().filter_map(|item|{
+        let best=best_match(&folders,item)?;
+        Some(json!({"id":item["id"],"external":[{"lang":best["lang"]}]}))
+    }).collect()
+}
+
+pub(super) async fn attach_sidecars(items: &mut [Value]) -> usize {
+    let folders=best_sidecars(items).await;
     for item in items {
-        if let Some((folder, base)) = subtitle_target(item)
-            && let Some(best) = folders[folder].get(&base).and_then(|v| v.first())
-        {
-            item["subtitle"] = json!({"kind":"external", "path":best.2["path"]});
+        if let Some(best)=best_match(&folders,item) {
+            item["subtitle"] = json!({"kind":"external", "path":best["path"]});
         }
     }
     folders.len()

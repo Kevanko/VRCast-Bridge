@@ -1,5 +1,5 @@
-//! Track controls stay inside the active queue row. One lookup is issued when
-//! focus changes. No off-screen probing is performed by the rendering thread.
+//! Track controls stay inside the active queue row. Only the focused item
+//! needs a full probe. Visible sidecar hints share a directory scan.
 use crate::{
     Bridge, geometry::Rect, model::{Tab, Ui, string}, painting::{Button, Frame, Role},
 };
@@ -200,7 +200,26 @@ impl<'a> Card<'a>{
     }
 }
 
+#[derive(Default)]
+pub struct BadgeScan{
+    pub seen:std::collections::BTreeSet<String>,
+    pub busy:bool,
+    pub generation:u64,
+}
+
 impl Bridge{
+    pub fn scan_subtitles(&mut self,rows:&[usize]){
+        if self.subtitle_scan.busy || rows.is_empty(){return;}
+        let Some(desktop)=self.desktop.as_ref() else{return};
+        let ids:Vec<_>=rows.iter().take(24).filter_map(|&i|self.ui.queue().get(i)?["id"].as_str())
+            .map(str::to_owned).collect();
+        let body=json!({"ids":ids,"_revision":self.subtitle_scan.generation});
+        if desktop.commands.try_send(("GET".into(),"/native/subtitle-badges".into(),body)).is_ok(){
+            self.subtitle_scan.busy=true;
+            self.subtitle_scan.seen.extend(ids);
+        }
+    }
+
     pub fn watch_tracks(&mut self){
         if self.desktop.is_none() || self.ui.tab!=Tab::Queue{return;}
         let id=focus(&self.ui);
