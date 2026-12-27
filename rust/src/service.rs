@@ -1312,6 +1312,7 @@ mod tests{
         let dir=tempfile::tempdir()?;
         let a=dir.path().join("first clip.mp4");
         let gone=dir.path().join("missing clip.mp4");
+        let unreadable=dir.path().join("second failed input.mp4");
         let b=dir.path().join("последний ролик.mp4");
         let code=tokio::process::Command::new("ffmpeg").args(["-v","error","-nostdin",
             "-f","lavfi","-i","testsrc2=size=480x270:rate=30","-f","lavfi","-i","sine=frequency=340:sample_rate=48000",
@@ -1320,6 +1321,7 @@ mod tests{
         ensure!(code.success(),"synthetic clip");
         fs::copy(&a,&b)?;
         fs::copy(&a,&gone)?;
+        fs::copy(&a,&unreadable)?;
         let app=setup(dir.path()).await?;
         let mut servers=app.library().config()["servers"].clone();
         servers.as_array_mut().context("server fixtures")?.push(json!({"id":"spare","name":"Spare","host":"spare.invalid"}));
@@ -1374,9 +1376,9 @@ mod tests{
         let other=second["active"].as_str().context("active collection")?.to_owned();
         assert_ne!(other,primary);
         app.request("POST","/api/playback",json!({"action":"loop","mode":"once"})).await?;
-        app.request("POST","/api/queue/local",json!({"paths":[gone,b]})).await?;
+        app.request("POST","/api/queue/local",json!({"paths":[gone,unreadable,b]})).await?;
         let missing=app.library().queue()[0]["id"].as_str().context("next clip")?.to_owned();
-        let last=app.library().queue()[1]["id"].clone();
+        let last=app.library().queue()[2]["id"].clone();
         let scheduler=app.clone();
         let prepared=missing.clone();
         // Lose the file only after the actor accepts it as the next source.
@@ -1386,13 +1388,19 @@ mod tests{
                 .is_some_and(|intent|intent.prepared.as_deref()==Some(prepared.as_str()))
         })).await?;
         fs::rename(&gone,dir.path().join("detached.mp4"))?;
+        // The second row still exists and was already inspected. Its real
+        // decoder will fail only after an asynchronous play was accepted.
+        fs::write(&unreadable,b"broken media after successful import")?;
         assert_eq!(app.summary()["currentId"],first);
         assert_eq!(app.summary()["playback"]["paused"],true);
         app.request("POST","/api/playback",json!({"action":"resume"})).await?;
         let expected=last.clone();
         wait("next playable entry from the new list",Box::new(move|s|s["currentId"]==expected && s["playback"]["busy"]!=true)).await?;
         let logs=app.log_view(Filter::All,false);
-        assert!(logs["entries"].as_array().unwrap().iter().any(|e|e["event"]=="SRC_NEXT_FAILED" && e["count"]==1));
+        let rejected=logs["entries"].as_array().unwrap().iter().filter(|e|e["event"]=="SRC_NEXT_FAILED")
+            .filter_map(|e|e["count"].as_u64()).sum::<u64>();
+        assert_eq!(rejected,2);
+        println!("COLLECTION_ADVANCE decoder_failures={rejected} recovered=true");
         ensure!(app.summary()["playbackUrl"]==link,"playback link changed during collection recovery");
         app.request("POST",&format!("/api/collections/{primary}/clear"),json!({})).await?;
         assert_eq!(app.summary()["currentId"],last);
