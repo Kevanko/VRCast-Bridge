@@ -242,6 +242,13 @@ impl Mux {
         self.video.map_or(sound, |v| (v + frame_ticks).max(sound - TICKS / 10))
     }
 
+    /// Keep a paused AAC decoder fed while the first frozen IDR is being
+    /// extracted. Never advance the sound enough to move the next picture.
+    pub fn pause_silence(&self) -> Option<i64> {
+        let next=self.audio?+AUDIO_TICKS;
+        (next + AUDIO_TICKS <= self.video? + TICKS/10).then_some(next)
+    }
+
     /// Return the slot on the continuous 1024-sample grid nearest to a new
     /// encoder's timestamp. A previous frame can already own this slot when
     /// a source changes, in which case writing it twice would delay the audio.
@@ -309,6 +316,30 @@ impl AsRef<[u8]> for Frame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_pause_silence_never_pushes_video_or_duplicates_audio() {
+        for period in [1500_i64,3000] {
+            for offset in (-3*AUDIO_TICKS..=3*AUDIO_TICKS).step_by(30) {
+                let mut mux=Mux::default();
+                mux.video=Some(TICKS);
+                mux.audio=Some(TICKS+offset);
+                let target=mux.next(period);
+                let mut sent=0;
+                while let Some(time)=mux.pause_silence() {
+                    assert_eq!(mux.audio.unwrap()+AUDIO_TICKS,time);
+                    mux.audio=Some(time);
+                    assert_eq!(mux.next(period),target);
+                    sent+=1;
+                    assert!(sent<=8);
+                }
+                assert_eq!(sent>0,offset+2*AUDIO_TICKS<=TICKS/10);
+                let last=mux.audio.unwrap();
+                let next=(0..12).find_map(|i|mux.audio_slot(target+i*AUDIO_TICKS)).unwrap();
+                assert_eq!(next,last+AUDIO_TICKS);
+            }
+        }
+    }
 
     #[test]
     fn fractional_aac_tails_never_shift_the_next_video_frame() {

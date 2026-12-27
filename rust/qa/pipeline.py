@@ -412,7 +412,7 @@ def run():
         assert len(items) == 2
         def verify_private(i):
             def picture(frame, s):
-                if not (s['hasLocal'] and s['localIndex']==i and s['localReady'] and s['localVideo']
+                if not (s['selectedIndex']==i and s['hasLocal'] and s['localIndex']==i and s['localReady'] and s['localVideo']
                         and s['frame'] and s['paused'] and not s['running'] and not s['previewError']):
                     return False
                 # The UI and decoder are asynchronous. A stale texture can

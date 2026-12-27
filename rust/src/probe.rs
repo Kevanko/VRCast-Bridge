@@ -101,7 +101,15 @@ impl Bridge{
             w.request_animation_frame();
             return;
         }
-        let marks:std::collections::BTreeMap<_,_>=frame.marks.iter().map(|(k,r)|(k,[r.x,r.y,r.w,r.h])).collect();
+        let marks:std::collections::BTreeMap<_,_>=frame.marks.iter().map(|(k,r)|{
+            // In a visual comparison the row includes its expanded tracks.
+            // In the interactive probe only the row itself selects a file.
+            // The center of an expanded outline can be a subtitle selector.
+            let r=if self.desktop.is_some() && k.starts_with("item:"){
+                self.hits.iter().find(|h|h.id==*k).map_or(r,|h|&h.area)
+            }else{r};
+            (k,[r.x,r.y,r.w,r.h])
+        }).collect();
         let s=&self.ui.status;
         let groups=s["collections"]["collections"].as_array().map(Vec::as_slice).unwrap_or_default();
         let active=groups.iter().find(|row|row["id"]==s["collections"]["active"]);
@@ -144,6 +152,7 @@ impl Bridge{
         info["localReady"]=s["localPreview"]["ready"].clone();
         info["localVideo"]=s["localPreview"]["hasVideo"].clone();
         info["localIndex"]=json!(self.ui.queue().iter().position(|q|q["id"]==self.ui.local_preview));
+        info["selectedIndex"]=json!(self.ui.queue().iter().position(|q|q["id"]==self.ui.selected));
         info["previewError"]=json!(s["previewError"].is_string());
         info["trayIcon"]=json!(icon);
         info["closeToTray"]=self.ui.config()["closeToTray"].clone();

@@ -914,10 +914,18 @@ impl Session {
         self.publish_status(true);
     }
 
+    fn pending_pause_audio(&self) -> Option<i64> {
+        if self.paused && self.freeze.is_some() && self.still.is_none() && self.standby.is_some() {
+            self.mux.pause_silence()
+        }else{None}
+    }
+
     fn due(&self) -> Option<Instant> {
         let origin = self.origin?;
         let time = if let Some((pts, _)) = self.frame {
             pts
+        } else if let Some(time)=self.pending_pause_audio() {
+            time
         } else if self.playing.is_none() || self.quality.freeze.is_some() {
             self.still.as_ref()?.time()
         } else { return None; };
@@ -1020,6 +1028,15 @@ impl Session {
             return;
         }
         if self.playing.is_some() && self.quality.freeze.is_none() { return; }
+        // A pause followed immediately by a seek can otherwise delay the
+        // next AAC packet by the entire cold FFmpeg startup. Use the existing
+        // 48 kHz clock and let audio_slot discard overlap when the IDR arrives.
+        if let Some(time)=self.pending_pause_audio()
+            && let Some(silence)=self.standby.as_ref().and_then(Still::silence)
+        {
+            self.write(time,silence);
+            return;
+        }
         // Idle standby and pause need no frame timer per audio sample block.
         // One wake-up delivers up to 40 ms of the same pre-encoded image.
         let limit = self.clock() + 3600;
