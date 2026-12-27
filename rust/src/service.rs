@@ -412,8 +412,14 @@ impl Service{
 
     async fn recover_failed_successor(&self,failed:String){
         let _lock=self.0.transport.lock().await;
-        if self.engine().status()["running"]==true{return;}
+        let state=self.engine().status();
         let token=self.0.generation.load(Ordering::Acquire);
+        if state["running"]==true{
+            let failed_selection=self.0.playlist.lock().unwrap().as_ref()
+                .is_some_and(|intent|intent.matches(token,&failed));
+            if failed_selection{self.resume_interrupted_playlist(token,&failed,&state);}
+            return;
+        }
         let previous={
             let mut playlist=self.0.playlist.lock().unwrap();
             let Some(intent)=playlist.as_mut().filter(|intent|intent.generation==token
@@ -423,6 +429,17 @@ impl Service{
         };
         self.0.logs.warn("источник","SRC_NEXT_FAILED","Подготовленный ролик не открылся. Ищу следующий доступный ролик","");
         self.resolve_successor(&previous,true,Some(failed));
+    }
+
+    fn resume_interrupted_playlist(&self,generation:u64,failed:&str,state:&Value){
+        if state["activeKind"]=="queue" && state["playback"]["busy"]==false
+            && let Some(active)=state["currentId"].as_str().filter(|id|!id.is_empty() && *id!=failed)
+            && self.set_playlist(generation,active)
+        {
+            // The outgoing encoder stayed on air. Rebuild its queue plan,
+            // excluding the source that just failed to open.
+            self.resolve_successor(active,false,Some(failed.to_owned()));
+        }
     }
 
     fn resolve_successor(&self,current:&str,ended:bool,failed:Option<String>){
@@ -626,13 +643,23 @@ impl Service{
     }
     async fn start_item(&self,id:&str,generation:u64,position:f64)->Result<()>{
         self.may_start()?;
-        let media=self.library().resolve(id).await?;
+        let media=self.library().resolve(id).await;
         let _guard=self.0.transport.lock().await;
         self.may_start()?;
         ensure!(generation==self.0.generation.load(Ordering::Acquire),"Выбран другой источник.");
-        ensure!(self.library().queue().iter().any(|item|item["id"]==id),"Ролик удалён из очереди.");
-        if self.engine().status()["activeKind"]!="queue"{self.require_link_ready()?;}
-        self.engine().play(id.into(),media,position).await?;
+        let started=async{
+            let media=media?;
+            ensure!(self.library().queue().iter().any(|item|item["id"]==id),"Ролик удалён из очереди.");
+            if self.engine().status()["activeKind"]!="queue"{self.require_link_ready()?;}
+            self.engine().play(id.into(),media,position).await
+        }.await;
+        if let Err(error)=started{
+            let state=self.engine().status();
+            let prepared=self.0.playlist.lock().unwrap().as_ref()
+                .is_some_and(|intent|intent.generation==generation && intent.prepared.is_some());
+            if !prepared{self.resume_interrupted_playlist(generation,id,&state);}
+            return Err(error);
+        }
         if !self.set_playlist(generation,id){return Ok(());}
         self.library().set_playing(Some(id.to_owned()));
         self.schedule_next(id);
@@ -652,11 +679,31 @@ impl Service{
         self.cancel_preload();
         n
     }
+
+    fn begin_queue_selection(&self)->u64{
+        // The resolver may wait on an origin. Keep the already prepared cut
+        // eligible to advance until the replacement reaches the media actor.
+        let mut preload=self.0.prefetch.lock().unwrap();
+        let mut playlist=self.0.playlist.lock().unwrap();
+        let state=self.engine().status();
+        let generation=self.0.generation.fetch_add(1,Ordering::AcqRel)+1;
+        if let Some(intent)=playlist.as_mut().filter(|intent|{
+            state["playback"]["busy"]==false && state["currentId"].as_str().is_some_and(|id|{
+                id==intent.current || intent.prepared.as_deref()==Some(id)
+            })
+        }){
+            intent.generation=generation;
+        }else{
+            playlist.take();
+        }
+        if let Some(old)=preload.take(){old.cancel();}
+        generation
+    }
     async fn play(&self,id:&str,position:f64)->Result<()>{
         self.may_start()?;
         ensure!(self.library().queue().iter().any(|entry|entry["id"]==id),"Трек больше не найден в очереди.");
         if self.engine().status()["activeKind"]!="queue"{self.require_link_ready()?;}
-        let generation=self.interrupt();
+        let generation=self.begin_queue_selection();
         self.start_item(id,generation,position).await
     }
     async fn stop(&self)->Result<()>{
@@ -749,7 +796,7 @@ impl Service{
                     let selected=if wanted.is_empty(){list.first().context("Очередь пуста.")?}
                         else{list.iter().find(|r|r["id"]==wanted).context("Трек больше не найден в очереди.")?};
                     let id=selected["id"].as_str().context("Выберите ролик.")?;
-                    let generation=self.interrupt();
+                    let generation=self.begin_queue_selection();
                     drop(guard);
                     self.start_item(id,generation,0.).await?;
                 }
@@ -1199,8 +1246,56 @@ mod tests{
         app.recover_failed_successor(missing).await;
         tokio::time::sleep(Duration::from_millis(450)).await;
         assert_ne!(app.summary()["running"],true);
+
+        // Re-selecting a broken source must not lose the old clip's prepared
+        // successor. Exercise a missing file and one that reaches FFmpeg.
+        let broken=dir.path().join("broken selection.mp4");
+        fs::copy(&a,&broken)?;
+        fs::copy(&a,&gone)?;
+        app.request("POST","/api/queue/local",json!({"paths":[a,b,broken,gone]})).await?;
+        let queue=app.library().queue();
+        ensure!(queue.len()==4,"Missing manual selection fixture clips");
+        let playing=queue[0]["id"].as_str().context("first selection")?.to_owned();
+        let successor=queue[1]["id"].as_str().context("prepared selection")?.to_owned();
+        let invalid=queue[2]["id"].as_str().context("broken selection")?.to_owned();
+        let absent=queue[3]["id"].as_str().context("missing selection")?.to_owned();
+        app.request("POST","/api/start/queue",json!({"id":playing})).await?;
+        let scheduler=app.clone();
+        let active=playing.clone();
+        let prepared=successor.clone();
+        wait("confirmed preload before manual jump",Box::new(move|s|{
+            s["currentId"]==active && s["playback"]["busy"]==false
+                && scheduler.0.playlist.lock().unwrap().as_ref()
+                    .is_some_and(|intent|intent.prepared.as_deref()==Some(prepared.as_str()))
+        })).await?;
+        fs::rename(&gone,dir.path().join("absent selection.mp4"))?;
+        let jump=|id:&str|app.request("POST","/api/playback",json!({"action":"jump","id":id}));
+        assert!(jump(&absent).await.is_err());
+        let scheduler=app.clone();
+        let prepared=successor.clone();
+        wait("preload restored after rejected selection",Box::new(move|_|{
+            scheduler.0.playlist.lock().unwrap().as_ref()
+                .is_some_and(|intent|intent.prepared.as_deref()==Some(prepared.as_str()))
+        })).await?;
+        fs::write(&broken,b"invalid media after probing")?;
+        let mut events=app.engine().subscribe();
+        jump(&invalid).await?;
+        tokio::time::timeout(Duration::from_secs(5),async{
+            loop{
+                if matches!(events.recv().await?,Event::Failed(id,_) if id==invalid){break;}
+            }
+            Ok::<_,anyhow::Error>(())
+        }).await.context("Broken manual selection did not fail in the media actor")??;
+        let active=playing.clone();
+        wait("previous clip stays on air after rejected IDR",Box::new(move|s|{
+            s["currentId"]==active && s["playback"]["busy"]==false
+        })).await?;
+        wait("original successor takes over",Box::new(move|s|{
+            s["currentId"]==successor && s["playback"]["busy"]==false
+        })).await?;
+        ensure!(app.summary()["playbackUrl"]==link,"playback link changed after failure to open a manual selection");
         app.shutdown().await;
-        println!("COLLECTION paused switch, confirmed preload lost, next playable source with same link, inactive clear, active clear, no restart");
+        println!("COLLECTION paused switch, lost preload, rejected manual jumps, next playable source with same link, inactive clear, active clear, no restart");
         Ok(())
     }
 }

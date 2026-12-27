@@ -780,6 +780,13 @@ pub(super) async fn stall() -> Result<()> {
             tokio::spawn(async move {
                 let mut request = [0; 4096];
                 let _ = peer.read(&mut request).await;
+                if request.starts_with(b"GET /reject-") {
+                    if request.starts_with(b"GET /reject-slow.ts ") {
+                        sleep(Duration::from_millis(5100)).await;
+                    }
+                    let _ = peer.write_all(b"HTTP/1.1 410 Gone\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                    return;
+                }
                 if request.starts_with(b"GET /partial.ts ") {
                     let head = format!("HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",video.len()*3);
                     let _ = peer.write_all(head.as_bytes()).await;
@@ -812,8 +819,38 @@ pub(super) async fn stall() -> Result<()> {
     observed.detail("controlled_stall");
     ensure!(percentile(&observed.ages,0.99)<1.5,"HLS fell behind during stalled input");
     println!("STALL controlled origin stall recovered, cancelled source stayed detached");
+    // Keep an already playing source through both a fast refusal and a
+    // resolver that outlives the old four-second replacement timeout.
+    engine.stop().await?;
+    let active=resume::timed_clip(&tools,false,18).await?;
+    engine.play("continue".into(),active,0.).await?;
+    let ready=|s:&Value|s["currentId"]=="continue" && s["playback"]["busy"]==false;
+    wait_for(engine,"start outgoing source",6,|s|ready(s) && s["progress"]["elapsed"].as_f64().unwrap_or_default()>1.4).await?;
+    let mut config=sandbox.config.clone();
+    config["playbackSpeed"]=json!(1.25);
+    engine.configure(config).await?;
+    sleep(Duration::from_millis(1100)).await;
+    let mut errors=Vec::new();
+    for path in ["reject-fast","reject-slow"] {
+        let before=wait_for(engine,"prepared source",5,ready).await?;
+        engine.play(path.into(),blocked(path),0.).await?;
+        let after=wait_for(engine,"failed replacement resolved",10,|s|s["playback"]["busy"]==false).await?;
+        let elapsed=|s:&Value|s["progress"]["elapsed"].as_f64().unwrap_or(-100.);
+        let clock=|s:&Value|s["performance"]["streamClock"].as_f64().unwrap();
+        let change=clock(&after)-clock(&before);
+        let error=elapsed(&after)-elapsed(&before)-1.25*change;
+        println!("STALE_REPLACEMENT input={path} kept={} wait_ms={:.1} position_error_ms={:.1} same_url={}",
+            ready(&after),change*1000.,error*1000.,after["localPlaybackUrl"]==before["localPlaybackUrl"]);
+        if !ready(&after) || after["stream"]["ready"]!=true || after["rtsp"]["url"]!=sandbox.rtsp
+            || after["localPlaybackUrl"]!=before["localPlaybackUrl"] || error.abs()>0.05
+            || (path=="reject-slow" && change<5.) {
+            errors.push(path);
+        }
+        if !ready(&after){break;}
+    }
     sandbox.close().await?;
     server.abort();
+    ensure!(errors.is_empty(),"lost previous source or playback position after {errors:?}");
     Ok(())
 }
 
