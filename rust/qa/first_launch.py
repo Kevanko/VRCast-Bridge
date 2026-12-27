@@ -14,6 +14,7 @@ import time
 from contextlib import closing, contextmanager, suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
+from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
 
 if not (os.name == "nt" and __debug__ and os.environ.get("GITHUB_ACTIONS") == "true"
@@ -77,7 +78,9 @@ def free_port():
 
 def request(port, path, *, post=False):
     base = f"http://127.0.0.1:{port}"
-    req = Request(base + path, data=b"" if post else None, headers={"Origin": base})
+    # DevTools discovery is a local HTTP client request, not a document fetch.
+    # Chromium can reject discovery requests that carry a browser Origin.
+    req = Request(base + path, data=b"" if post else None, headers={"Origin": base} if post else {})
     try:
         with NET.open(req, timeout=1) as response:
             return response.read()
@@ -237,13 +240,21 @@ def install(app):
     assert UI.PostMessageW(w.HWND(buttons["Установить"]), 0x00F5, 0, 0)  # BM_CLICK
 
 
-def web_target(debug_port, app_port):
+def web_target(debug_port, app_port, observed):
     raw = request(debug_port, "/json/list")
-    for target in json.loads(raw or "[]"):
-        if target.get("url") == f"http://127.0.0.1:{app_port}/":
-            address = target.get("webSocketDebuggerUrl", "")
-            if address.startswith(f"ws://127.0.0.1:{debug_port}/devtools/page/"):
-                return address
+    targets = json.loads(raw or "[]")
+    current = (bool(raw), len(targets), bool(request(app_port, "/api/status?logs=0")))
+    if current not in observed:
+        observed.add(current)
+        record("stable-discovery", dict(replied=current[0], targets=current[1], origin=current[2]))
+    for target in targets:
+        page = urlsplit(target.get("url", ""))
+        if (page.scheme, page.netloc, page.path) != ("http", f"127.0.0.1:{app_port}", "/"):
+            continue
+        ws = urlsplit(target.get("webSocketDebuggerUrl", ""))
+        if (ws.scheme == "ws" and ws.netloc in (f"127.0.0.1:{debug_port}", f"localhost:{debug_port}")
+                and ws.path.startswith("/devtools/page/")):
+            return f"ws://127.0.0.1:{debug_port}{ws.path}"
     return None
 
 
@@ -306,8 +317,9 @@ def stable(path, fixture):
         hwnd = wait("installed main window", lambda: app.find(MAIN), seconds=75)
         assert not geometry(hwnd)["maximized"], "stable cold main window maximized"
         assert app.installed.is_file() and (app.program / "vrcast.installed").is_file()
+        discoveries = set()
         endpoint = wait("stable WebView2 page", lambda: (
-            app.find(MAIN) and web_target(debug_port, app.port)))
+            app.find(MAIN) and web_target(debug_port, app.port, discoveries)))
         with closing(create_connection(endpoint, timeout=4, suppress_origin=True)) as ws:
             browser = Renderer(ws)
             cold = wait("stable empty workspace and onboarding", lambda: (
@@ -372,13 +384,16 @@ def native(path):
         shape = geometry(hwnd)
         record("native-cold", shape)
         assert not shape["maximized"]
+        left, top, ow, oh = shape["outer"]
+        wx, wy, ww, wh = shape["work"]
+        assert left >= wx and top >= wy and left+ow <= wx+ww and top+oh <= wy+wh, shape
         x, y, width, height = shape["client"]
         scale = shape["dpi"] / 96
         pad = 14 if width / scale <= 1140 else 20
         target = w.POINT(x + width - round((pad + 18) * scale),
                          y + round((26 if height / scale <= 760 else 30) * scale))
         center = (x + width // 2, y + height // 2)
-        crop = (center[0] - 100, center[1] - 60, center[0] + 100, center[1] + 60)
+        crop = (center[0] - 340, center[1] - 228, center[0] + 340, center[1] + 228)
 
         def pixels():
             return ImageGrab.grab(crop, all_screens=True).convert("RGB")
@@ -387,14 +402,24 @@ def native(path):
             counts = ImageChops.difference(before, pixels()).convert("L").histogram()
             return round(100 * sum(counts[18:]) / sum(counts))
 
+        def gear_visible():
+            r = round(12 * scale)
+            icon = ImageGrab.grab((target.x-r, target.y-r, target.x+r, target.y+r), all_screens=True)
+            return sum(icon.convert("L").histogram()[100:]) > 12
+
+        # A listening origin can precede the first non-splash GPUI frame.
+        wait("settings icon was never painted", gear_visible)
         assert UI.GetAncestor(UI.WindowFromPoint(target), 2) == hwnd.value, "native settings target is obscured"
         assert UI.SetCursorPos(target.x, target.y)
         time.sleep(0.25)
         cold = pixels()
         UI.mouse_event(2, 0, 0, 0, 0)
+        time.sleep(.06)
         UI.mouse_event(4, 0, 0, 0, 0)
-        opened = wait("native settings did not open on first launch", lambda: (
-            percent if (percent := changed(cold)) >= 8 else None), seconds=4)
+        time.sleep(.4)
+        opened = changed(cold)
+        record("native-open", {"changed_percent": opened})
+        assert opened >= 6, "native settings did not open on first launch"
         UI.keybd_event(0x1B, 0, 0, 0)  # Escape
         UI.keybd_event(0x1B, 0, 2, 0)
         wait("native settings did not close", lambda: changed(cold) <= 3, seconds=4)

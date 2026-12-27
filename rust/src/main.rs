@@ -204,7 +204,11 @@ fn main() -> anyhow::Result<()> {
             let (bounds,title,min)=if let Some(installer)=install.as_ref(){
                 (gpui::WindowBounds::centered(None,size(px(520.),px(270.)),cx),
                     if installer.installed{"Обновление VRCast Bridge"}else{"Установка VRCast Bridge"},size(px(520.),px(270.)))
-            }else{(bridge_io::initial_bounds(desktop.as_ref(),cx),"VRCast Bridge",size(px(980.),px(640.)))};
+            }else{
+                let bounds=bridge_io::initial_bounds(desktop.as_ref(),cx);
+                let min=size(px(980.),px(640.)).min(&bounds.get_bounds().size);
+                (bounds,"VRCast Bridge",min)
+            };
             let center=bounds.get_bounds().center();
             let display_id=cx.displays().into_iter()
                 .find(|d|d.bounds().contains(&center)).map(|d|d.id());

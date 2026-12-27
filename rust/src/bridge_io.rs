@@ -2,30 +2,87 @@
 use crate::{
     Bridge,desktop::{Desktop,Reply,Snapshot,View}, model::{Panel,Tab,string},
 };
-use gpui::{App,Bounds,ClipboardItem,Context,RenderImage,Window,WindowBounds,point,px,size};
+use gpui::{App,Bounds,ClipboardItem,Context,Pixels,RenderImage,Window,WindowBounds,point,px,size};
 use serde_json::{Value,json};
 use std::{sync::Arc,time::{Duration,Instant}};
 
+// GPUI sizes the *client* to the requested bounds, then expands around
+// their centre to add the OS caption and frame. On a 1024x720 work area
+// centring a 1024x720 client placed the outer top at -19 on Windows.
+#[cfg(windows)]
+fn frame_size()->(f32,f32){
+    use windows_sys::Win32::{Foundation::RECT,UI::{HiDpi::AdjustWindowRectExForDpi,
+        WindowsAndMessaging::{WS_EX_APPWINDOW,WS_OVERLAPPEDWINDOW}}};
+    let mut r=RECT::default();
+    // Display bounds are already in logical pixels (96 logical DPI).
+    if unsafe{AdjustWindowRectExForDpi(&mut r,WS_OVERLAPPEDWINDOW,0,WS_EX_APPWINDOW,96)}!=0{
+        ((r.right-r.left) as f32,(r.bottom-r.top) as f32)
+    }else{(16.,40.)}
+}
+
+#[cfg(not(windows))]
+fn frame_size()->(f32,f32){(0.,0.)}
+
+fn fit_window(work:Bounds<Pixels>,frame:(f32,f32),saved:Option<[f32;4]>)->Bounds<Pixels>{
+    let axis=|origin:Pixels,extent:Pixels,border:f32,desired:f32,position:Option<f32>|{
+        let margin=if border>0.{(border*0.5).ceil()+1.}else{0.};
+        let start=f32::from(origin)+margin;
+        let room=(f32::from(extent)-2.*margin).max(1.);
+        let length=desired.min(room);
+        let offset=(room-length).max(0.);
+        let at=position.unwrap_or(start+offset*0.5).clamp(start,start+offset);
+        (px(at),px(length))
+    };
+    let (x,w)=axis(work.origin.x,work.size.width,frame.0,saved.map_or(1180.,|r|r[2]),saved.map(|r|r[0]));
+    let (y,h)=axis(work.origin.y,work.size.height,frame.1,saved.map_or(760.,|r|r[3]),saved.map(|r|r[1]));
+    Bounds::new(point(x,y),size(w,h))
+}
+
 pub fn initial_bounds(desktop:Option<&Desktop>,cx:&App)->WindowBounds{
-    let default=Bounds::centered(None,size(px(1180.),px(760.)),cx);
+    let frame=frame_size();
+    let area=|display:&dyn gpui::PlatformDisplay|{
+        let work=display.visible_bounds();
+        // GPUI 0.3 uses WINDOWPLACEMENT for regular windows. Its origin
+        // excludes a taskbar at the left/top of the monitor.
+        if cfg!(windows){Bounds::new(display.bounds().origin,work.size)}else{work}
+    };
+    let default=cx.primary_display().map(|d|fit_window(area(d.as_ref()),frame,None))
+        .unwrap_or_else(||Bounds::centered(None,size(px(1180.),px(760.)),cx));
     let Some(desktop)=desktop else{return WindowBounds::Windowed(default)};
     let prefs=desktop.preferences.borrow();
     let mut bounds=default;
     if let Some([x,y,w,h])=prefs.bounds{
         // If a monitor has disappeared don't restore an invisible title bar.
         for display in cx.displays(){
-            let display=display.bounds();
+            let display=area(display.as_ref());
             let top=f32::from(display.origin.y);
             let left=f32::from(display.origin.x);
             let right=left+f32::from(display.size.width);
             let bottom=top+f32::from(display.size.height);
             if y>=top && y+44.<=bottom && x+w>=left+120. && x<=right-120.{
-                bounds=Bounds::new(point(px(x),px(y)),size(px(w),px(h)));
+                bounds=fit_window(display,frame,Some([x,y,w,h]));
                 break;
             }
         }
     }
     if prefs.maximized{WindowBounds::Maximized(bounds)}else{WindowBounds::Windowed(bounds)}
+}
+
+#[cfg(test)]
+#[test]
+fn cold_and_saved_windows_leave_room_for_the_caption(){
+    let work=Bounds::new(point(px(0.),px(0.)),size(px(1024.),px(720.)));
+    let cold=fit_window(work,(16.,39.),None);
+    assert_eq!(cold,fit_window(work,(16.,39.),Some([0.,0.,1024.,720.])));
+    assert!(cold.top()>=px(20.) && cold.bottom()+px(20.)<=work.bottom());
+    assert!(cold.left()>=px(8.) && cold.right()+px(8.)<=work.right());
+    assert!(cold.size.width>=px(980.) && cold.size.height>=px(640.));
+    let secondary=Bounds::new(point(px(-1920.),px(-64.)),size(px(1920.),px(1040.)));
+    let saved=fit_window(secondary,(16.,39.),Some([-1500.,60.,1180.,760.]));
+    assert_eq!(saved.origin,point(px(-1500.),px(60.)));
+    assert_eq!(saved.size,size(px(1180.),px(760.)));
+    let smaller=fit_window(secondary,(16.,39.),Some([-1200.,500.,2400.,1600.]));
+    assert!(smaller.right()+px(8.)<=secondary.right() && smaller.bottom()+px(20.)<=secondary.bottom());
 }
 
 impl Bridge{
