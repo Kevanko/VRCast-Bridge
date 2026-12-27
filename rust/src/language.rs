@@ -23,6 +23,8 @@ static EN:LazyLock<Messages>=LazyLock::new(||{
         ("Перезапустить","Restart"),
         ("Перезапустить видео без смены ссылки и очереди","Restart video and keep the link and queue"),
         ("Восстанавливаю видео без смены ссылки","Recovering video on the same link"),
+        ("Восстанавливаю видео без смены ссылки.","Recovering video on the same link."),
+        ("Звук идёт, но нет новых кадров видео.","Audio is playing, but no new video frames have arrived."),
         ("Запрошен перезапуск видео без смены ссылки.","Requested video recovery on the same link."),
         ("Видео уже запускается.","Video is already starting."),
         ("Источник уже изменился.","The source has already changed."),

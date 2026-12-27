@@ -129,6 +129,11 @@ impl Decoded {
 
 async fn viewer(tools:Tools, url:String, label:&'static str, stop:Arc<AtomicBool>,
     fps:usize, idle:u64, late:bool) -> Result<()> {
+    let pcm=tools.data.join(format!("{label}.pcm"));
+    decode(tools,url,label,stop).await?.inspect(label,&pcm,fps,idle,late)
+}
+
+async fn decode(tools:Tools, url:String, label:&'static str, stop:Arc<AtomicBool>) -> Result<Decoded> {
     let pcm = tools.data.join(format!("{label}.pcm"));
     let mut cmd = tools.ffmpeg();
     cmd.args(["-nostdin","-hide_banner","-loglevel","error","-xerror","-threads","2","-filter_threads","1"]);
@@ -163,7 +168,72 @@ async fn viewer(tools:Tools, url:String, label:&'static str, stop:Arc<AtomicBool
     let output = child.wait_with_output().await?;
     ensure!(output.stderr.is_empty(),"{label} decode errors: {}",
         String::from_utf8_lossy(&output.stderr[..output.stderr.len().min(900)]));
-    seen.inspect(label,&pcm,fps,idle,late)
+    Ok(seen)
+}
+
+pub(in super::super) async fn picture_loss() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let tools = Tools { data:dir.path().to_path_buf(),directory:dir.path().join("tools") };
+    let mut media = fixture(&tools,false).await?;
+    media["fixturePictureLoss"]=json!(true);
+    // Verify the fault independently, using exactly the same encoder graph.
+    let config=settings(4717);
+    let p=profile::Profile::from_settings(&config,profile::Encoder::Cpu,profile::Limits::default());
+    let args=ffmpeg::queue(&config,&media,p,0.,ffmpeg::Features::default(),None)?;
+    let mut cmd=tools.ffmpeg();
+    cmd.args(args);
+    let output=ffmpeg::collect(cmd,None,25).await?;
+    ensure!(output.status.success(),"fixture encoder failed: {}",String::from_utf8_lossy(&output.stderr));
+    let mut parser=transport::Parser::default();
+    let packets=parser.read(&output.stdout)?.into_iter().chain(parser.end()?);
+    let (mut video,mut last_pic,mut last_audio)=(0,0,0);
+    for frame in packets {
+        if frame.video { video+=1; last_pic=frame.pts; } else { last_audio=frame.pts; }
+    }
+    println!("PICTURE_LOSS input_frames={video} audio_only_ms={}",(last_audio-last_pic)/90);
+    ensure!(video==60 && last_audio-last_pic>8*transport::TICKS);
+
+    let sandbox=Sandbox::start(&tools,480,30).await?;
+    let engine=&sandbox.engine;
+    let stop=Arc::new(AtomicBool::new(false));
+    let viewer=AbortOnDropHandle::new(tokio::spawn(decode(tools.clone(),
+        format!("{}/live.m3u8",sandbox.base),"fault",stop.clone())));
+    let segments=AbortOnDropHandle::new(tokio::spawn(Observer::watch_until(sandbox.base.clone(),25,Some(stop.clone()))));
+    sleep(Duration::from_secs(2)).await;
+    engine.play("fault".into(),media,0.).await?;
+    let state=wait_for(engine,"automatic picture recovery",12,|s|
+        s["progress"]["elapsed"].as_f64().unwrap_or(0.)>9.).await?;
+    stop.store(true,Ordering::Release);
+    let q=&state["performance"]["quality"];
+    println!("PICTURE_LOSS recovery={q}");
+    ensure!(q["videoGaps"]==1 && q["videoRepairs"]==1 && q["handoffApplied"]==1
+        && q["waitingForVideo"]==false && q["manualRestarts"]==0);
+    ensure!(state["currentId"]=="fault" && state["rtsp"]["url"]==sandbox.rtsp);
+    let received=viewer.await??;
+    let seen=segments.await??;
+    seen.detail("picture-loss");
+    seen.cadence("picture-loss",30)?;
+    let initial=received.frames.iter().position(Option::is_some).context("no decoded source")?;
+    let run=&received.frames[initial..];
+    let gap=run.iter().position(Option::is_none).context("no cover")?;
+    let back=gap+run[gap..].iter().position(Option::is_some).context("no picture after cover")?;
+    let first=run[0].unwrap().number;
+    let resumed=run[back].unwrap().number;
+    ensure!(run.len()>=back+60 && run[back..].iter().all(Option::is_some),"failed to sustain recovered frames");
+    ensure!(gap==60 && (back-gap)<75 && (resumed-first-back as i32*2).abs()<=3,
+        "picture replay or skip: start={first} gap={gap} back={back} frame={resumed}");
+    let audio=fs::read(tools.data.join("fault.pcm"))?;
+    let lo=(initial+gap-10)*RATE/30*2;
+    let hi=(initial+back+12)*RATE/30*2;
+    let mut bad=0;
+    for block in audio.get(lo..hi).context("missing sound across the cut")?.chunks_exact(RATE/10) {
+        let tone=block.chunks_exact(2).map(|p|i16::from_le_bytes([p[0],p[1]])).collect::<Vec<_>>();
+        let rises=tone.windows(2).filter(|s|s[0]<0 && s[1]>=0).count();
+        if !(28..=34).contains(&rises) || !tone.iter().any(|&v|v>100) { bad+=1; }
+    }
+    println!("PICTURE_LOSS restored_at={resumed} cover_ms={} bad_audio_50ms={bad}",(back-gap)*1000/30);
+    ensure!(bad==0,"interrupted tone");
+    sandbox.close().await
 }
 
 pub(in super::super) async fn run() -> Result<()> {

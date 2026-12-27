@@ -446,6 +446,12 @@ pub(super) fn queue(
     }
     let track = if !split && real_audio { number(&media["audioTrack"], 0.0) as u32 } else { 0 };
     push(&mut args, &["-map", &format!("{a}:a:{track}"), "-shortest", "-af", &af]);
+    // Drop encoded pictures while leaving the AAC remuxer live. A reopen
+    // at a later playhead gets an intact stream from the same file.
+    #[cfg(test)]
+    if position==0. && media["fixturePictureLoss"]==true {
+        push(&mut args,&["-bsf:v","noise=drop='gte(n,60)'"]);
+    }
     output(&mut args, p, false, features);
     Ok(args)
 }

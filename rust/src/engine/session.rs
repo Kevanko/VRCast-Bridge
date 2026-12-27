@@ -50,6 +50,9 @@ struct Quality {
     handoff_applied: u64,
     handoff_deferred: u64,
     manual_restarts: u64,
+    video_gaps: u64,
+    video_repairs: u64,
+    covered_frames: u64,
     slow: u64,
     worst_ratio: Option<f64>,
     max_lag: f64,
@@ -67,6 +70,14 @@ impl Quality {
     }
 }
 
+/// The encoder can keep delivering AAC after its picture track has stopped.
+/// A separate loop supplies only H.264. The original AAC clock keeps running.
+struct PictureGap {
+    last: i64,
+    cover: Loop,
+    attempted: bool,
+}
+
 struct Session {
     state: Arc<Shared>,
     signals: mpsc::UnboundedSender<Signal>,
@@ -81,6 +92,7 @@ struct Session {
     mux: Mux,
     origin: Option<Instant>,
     last_emit: Option<Instant>,
+    picture_gap: Option<PictureGap>,
     wanted: Option<Source>,
     next: Option<Source>,
     playing: Option<Producer>,
@@ -133,7 +145,7 @@ pub(super) async fn run(state: Arc<Shared>, settings: Value, mut commands: mpsc:
         state, settings, signals,
         hardware: Encoder::Cpu, gpu_failed: false, features: Features::default(),
         limits: Limits::default(), audio: Audio::default(), mux: Mux::default(),
-        origin: None, last_emit: None, wanted: None, next: None, playing: None, pending: None,
+        origin: None, last_emit: None, picture_gap: None, wanted: None, next: None, playing: None, pending: None,
         preroll: None, frame: None, advanced: false, started: None, paused: false, frozen_source: None,
         first_still_pts: None, revision: 0,
         standby: None, still: None, still_generation: 0, build: None, freeze: None, pause_started: None,
@@ -283,6 +295,7 @@ impl Session {
     }
 
     fn clear_playing(&mut self) {
+        self.picture_gap = None;
         self.finish_freeze();
         self.playing = None;
         self.frame = None;
@@ -311,6 +324,7 @@ impl Session {
         if let Some(source) = &mut self.wanted { source.seek(position); }
         self.started = None;
         self.frame = None;
+        self.picture_gap = None;
         self.quality.freeze = Some(last);
         self.still = Some(cache.start(self.mux.next(cache.profile.frame_ticks())));
         self.publish_status(true);
@@ -756,6 +770,7 @@ impl Session {
             return;
         }
         let Some(previous) = self.playing.take() else { return; };
+        self.picture_gap = None;
         self.frame = None;
         if self.pending.as_ref().is_some_and(|p|p.handoff.is_some()) && matches!(message,Message::End) {
             // Metadata can overestimate a clip's duration. Never resurrect
@@ -945,8 +960,58 @@ impl Session {
         self.last_emit = Some(Instant::now());
     }
 
+    // Detect a missing track, never a static image. Normal mux interleaving
+    // is bounded to 150 ms. Use media ticks rather than a wall-clock timeout
+    // so a busy scheduler or a slow viewer cannot trigger an encoder restart.
+    fn cover_picture_gap(&mut self,time:i64,frame:&Frame) -> bool {
+        if self.picture_gap.is_none() {
+            if frame.video { return false; }
+            let Some(last) = self.mux.video else { return false; };
+            if time-last < TICKS*2/5 { return false; }
+            let Some(active) = self.playing.as_ref().filter(|p|p.published) else { return false; };
+            let Some(cache) = self.standby.as_ref().filter(|s|s.compatible(active.profile)) else { return false; };
+            self.picture_gap = Some(PictureGap {
+                last, cover:cache.start(last+active.profile.frame_ticks()), attempted:false,
+            });
+            self.quality.video_gaps+=1;
+            self.quality.note("video-gap","Звук идёт, но нет новых кадров видео.");
+        }
+        // Never mix old P-frames with the reference frames of the standby
+        // encoder. Resume on an independent picture or a scheduled cut.
+        // Bound the loop even if a damaged input jumps far into the future.
+        for _ in 0..96 {
+            let Some(gap)=self.picture_gap.as_mut() else { return false; };
+            let at=gap.cover.time();
+            if at>time || (frame.key && at==time) { break; }
+            let picture=gap.cover.take();
+            if !picture.video { continue; }
+            if self.replace_due(at) {
+                if let Some((at,key))=self.frame.take() { self.write(at,key); }
+                return true;
+            }
+            self.quality.covered_frames+=1;
+            self.write(at,picture);
+        }
+        if frame.key {
+            self.picture_gap=None;
+            return false;
+        }
+        if let Some(gap)=self.picture_gap.as_mut()
+            && !gap.attempted && time-gap.last>=TICKS && self.pending.is_none()
+        {
+            gap.attempted=true;
+            if self.source_failures.retry() {
+                self.quality.video_repairs+=1;
+                self.quality.note("video-repair","Восстанавливаю видео без смены ссылки.");
+                self.restart();
+            }
+        }
+        frame.video
+    }
+
     fn emit(&mut self) {
         if let Some((time, frame)) = self.frame.take() {
+            if self.cover_picture_gap(time,&frame) { return; }
             if frame.video && self.replace_due(time) {
                 if let Some((at,key))=self.frame.take() { self.write(at,key); }
             } else {
@@ -1146,6 +1211,8 @@ impl Session {
             "handoffRetries":q.handoff_retries,"handoffApplied":q.handoff_applied,
             "handoffDeferred":q.handoff_deferred,
             "manualRestarts":q.manual_restarts,
+            "videoGaps":q.video_gaps, "videoRepairs":q.video_repairs,
+            "coveredFrames":q.covered_frames, "waitingForVideo":self.picture_gap.is_some(),
             "slowSpells":q.slow, "worstRatio":q.worst_ratio.unwrap_or(1.0),
             "currentFreezeSec":q.freeze.map_or(0.,|t|t.elapsed().as_secs_f64()),
         });

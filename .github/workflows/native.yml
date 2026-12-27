@@ -327,6 +327,9 @@ jobs:
       - name: HLS and RTSP broadcast with synthetic video
         if: always() && steps.media.outcome == 'success'
         run: cargo test --locked --lib engine::tests::live_pipeline -- --ignored --nocapture
+      - name: Recover actual encoded video loss while the audio keeps playing
+        if: always() && steps.media.outcome == 'success'
+        run: cargo test --locked --lib engine::tests::picture_loss_pipeline -- --ignored --exact --nocapture
       - name: Collection switch and missing source while broadcasting
         if: always() && steps.media.outcome == 'success'
         run: cargo test --locked --lib service::tests::collection_playback_pipeline -- --ignored --exact --nocapture

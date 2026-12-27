@@ -31,6 +31,13 @@ async fn resume_pipeline() -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "Linux VM with real FFmpeg, fixture loss after the first 60 pictures"]
+async fn picture_loss_pipeline() -> Result<()> {
+    soak::resume::picture_loss().await
+}
+
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "Loopback origin and MediaMTX on Linux CI only"]
 async fn stalled_pipeline() -> Result<()> {
