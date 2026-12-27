@@ -559,6 +559,10 @@ impl std::fmt::Display for Invalid {
 }
 
 fn identify(frame: &[u8]) -> std::result::Result<u32, Invalid> {
+    identify_cells(|row,col| sample(frame,row,col))
+}
+
+fn identify_cells(sample: impl Fn(usize,usize)->[u8;3]) -> std::result::Result<u32, Invalid> {
     let mut payload = None;
     for row in 0..ROWS {
         let (red, blue) = if row < 2 {
@@ -566,17 +570,17 @@ fn identify(frame: &[u8]) -> std::result::Result<u32, Invalid> {
         } else {
             (COLS - 1, 0)
         };
-        let rgb @ [r, g, b] = sample(frame, row, red);
+        let rgb @ [r, g, b] = sample(row, red);
         if r < 150 || g > 100 || b > 100 {
             return Err(Invalid::RedGuard { row, col: red, rgb });
         }
-        let rgb @ [r, g, b] = sample(frame, row, blue);
+        let rgb @ [r, g, b] = sample(row, blue);
         if b < 150 || g > 120 || r > 100 {
             return Err(Invalid::BlueGuard { row, col: blue, rgb });
         }
         let mut bits = 0u32;
         for col in 1..COLS - 1 {
-            let rgb @ [r, g, b] = sample(frame, row, col);
+            let rgb @ [r, g, b] = sample(row, col);
             let low = r.min(g).min(b);
             let high = r.max(g).max(b);
             if high - low > 24 || (low < 175 && high > 75) {
@@ -621,6 +625,79 @@ struct Viewer {
 }
 
 impl Viewer {
+    /// Validate the geometry at the subscriber, independent of the helper's
+    /// texture stride and padding implementation. The four corners have
+    /// opposite red/blue guards. All four binary rows must agree as well.
+    fn resized_code(&self,(w,h):(i32,i32))->std::result::Result<u32,Invalid>{
+        let aspect=(w as f64/h as f64)/(16./9.);
+        let inside=(WIDTH as f64*aspect.min(1.),HEIGHT as f64*(1./aspect).min(1.));
+        identify_cells(|row,col|{
+            let mid=|k:usize,n:usize,len:usize,visible:f64|{
+                ((len as f64-visible)*0.5+(k as f64+0.5)/n as f64*visible).floor() as usize
+            };
+            let offset=3*(mid(row,ROWS,HEIGHT,inside.1)*WIDTH+mid(col,COLS,WIDTH,inside.0));
+            self.pixels[offset..offset+3].try_into().unwrap()
+        })
+    }
+
+    async fn resize_sequence(&mut self,pattern:&win::Pattern,case:&MotionCase)->Result<()> {
+        let mut size=(640,360);
+        let mut first=None;
+        let mut prior=None;
+        let mut last_change=0.;
+        let mut peak_hold=0_f64;
+        let (mut invalid,mut green,mut backwards,mut out_of_order)=(0,0,0,0);
+        let mut last=0.;
+        for target in [size,(531,469),(407,545),(795,343),(517,581),(749,419),(493,603),(640,360)] {
+            if target!=size {pattern.resize(target.0,target.1)?;}
+            let mut in_view=0;
+            let mut unique=0;
+            let before=self.decoded;
+            while in_view<case.stream_fps/2 || unique<5 {
+                let pts=self.timestamps.recv().await.context("missing resize PTS")?;
+                self.pipe.read_exact(&mut self.pixels).await?;
+                if first.is_some(){
+                    ensure!((pts-last-1./f64::from(case.stream_fps)).abs()<0.0001,"resize PTS {last}->{pts}");
+                }
+                last=pts;
+                let expected=self.resized_code(target);
+                let (code,new)=match expected {
+                    Ok(code)=>(code,true),
+                    Err(_) if first.is_none()=>continue,
+                    Err(error)=>match self.resized_code(size){
+                        Ok(code) if size!=target=>(code,false),
+                        _=>{
+                            invalid+=1;
+                            let pixels=self.pixels.chunks_exact(3)
+                                .filter(|p|p[1]>p[0].saturating_add(55) && p[1]>p[2].saturating_add(55)).count();
+                            if pixels>0 {green+=1;}
+                            if invalid<=6 {println!("WGC_RESIZE invalid={error} old={size:?} new={target:?} pts={pts:.4} green_pixels={pixels}");}
+                            continue;
+                        }
+                    }
+                };
+                first.get_or_insert(pts);
+                if new {in_view+=1;} else if in_view>0 {out_of_order+=1;}
+                if prior.is_some_and(|p|code<p) {backwards+=1;}
+                if prior.is_some(){peak_hold=peak_hold.max(pts-last_change);}
+                if prior!=Some(code){
+                    last_change=pts;
+                    if new{unique+=1;}
+                }
+                prior=Some(code);
+                self.decoded+=1;
+            }
+            println!("WGC_RESIZE target={target:?} observed={} new_frames={in_view} unique={unique}",self.decoded-before);
+            size=target;
+        }
+        self.child.kill().await?;
+        println!("WGC_RESIZE frames={} invalid={invalid} green={green} backwards={backwards} stale_size={out_of_order} hold_ms={:.2}",
+            self.decoded,peak_hold*1000.);
+        self.check_sound(first.context("no resize frame")?+1.,last,0)?;
+        ensure!(invalid+green+backwards+out_of_order==0 && peak_hold<0.35,"corrupt or stalled picture during resize");
+        Ok(())
+    }
+
     async fn open(tools: &Tools, url: &str) -> Result<Self> {
         let mut cmd = tools.ffmpeg();
         let sound = tools.data.join("decoded-synthetic-tone.pcm");
@@ -1166,6 +1243,12 @@ async fn windows_hls_motion_recovery() -> Result<()> {
         })
         .await?;
         let mut viewer = Viewer::open(&tools, &url).await?;
+        if std::env::var("VRCAST_WGC_RESIZE").as_deref()==Ok("1") {
+            let active=engine.status()["playback"]["revision"].clone();
+            timeout(Duration::from_secs(55),viewer.resize_sequence(&pattern,&case)).await??;
+            ensure!(engine.status()["playback"]["revision"]==active && engine.status()["localPlaybackUrl"]==url);
+            return Ok(());
+        }
         let first = viewer.phase(epoch, None, &paints, &case).await?;
         let active = engine.status();
         ensure!(active["localPlaybackUrl"] == url && active["activeKind"] == "screen");

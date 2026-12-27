@@ -329,8 +329,9 @@ def release_control(origin):
                 time.sleep(.15)
         else:
             raise AssertionError('reference startup')
-        call('/api/queue/local',{'paths':[str(ROOT/'clip.mp4'),str(ROOT/'next.mp4')]})
-        call('/api/start/queue',{})
+        local=call('/api/queue/local',{'paths':[str(ROOT/'clip.mp4'),str(ROOT/'next.mp4')]})['added']
+        assert len(local)==2 and all(not row.get('unavailable') for row in local)
+        call('/api/start/queue',{'id':local[0]['id']})
         for _ in range(120):
             if (home/'run'/'hls'/'live.m3u8').is_file():
                 break
@@ -564,8 +565,6 @@ def main():
                 order=exercise(app,app_port)
             finally:
                 app.stop()
-            if os.environ.get('VRCAST_LINK_REFERENCE')=='1':
-                release_control(f'http://127.0.0.1:{server.server_port}')
             prior,refused=Origin.alternate,Origin.refused_cache
             try:
                 sp.run(['cargo','test','--offline','--locked','--lib',
@@ -582,6 +581,10 @@ def main():
             finally:
                 app.stop()
             missing_local_controls(app_port,order)
+            # Evaluate the unmodified baseline last. A failure during
+            # reference startup must not skip the candidate's controls.
+            if os.environ.get('VRCAST_LINK_REFERENCE')=='1':
+                release_control(f'http://127.0.0.1:{server.server_port}')
         finally:
             Origin.released.set()
             server.shutdown()
