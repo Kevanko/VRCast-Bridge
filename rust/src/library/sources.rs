@@ -3,7 +3,7 @@
 
 use super::anime;
 use super::config::{number, truncate};
-use super::media::{self, output};
+use super::media::{self, ExtractorIssue, extractor_output};
 use super::queue::{MAX_ITEMS, anime_host, media_file, normalize, web_url};
 use super::storage::{Layout, id};
 use anyhow::{Context, Result, bail, ensure};
@@ -200,11 +200,12 @@ pub(super) async fn spotify_cover(client: &Client, source: &str) -> Option<Strin
 async fn extractor(layout: &Layout, args: &[&str], url: &str) -> Result<Value> {
     ensure!(web_url(url).is_some(), "Вставьте полную ссылку с http:// или https://");
     let mut cmd = layout.command("yt-dlp")?;
-    cmd.args(["--ignore-config", "--no-warnings", "--no-progress", "--skip-download", "--dump-single-json",
+    cmd.args(["--ignore-config", "--no-progress", "--skip-download", "--dump-single-json",
         "--socket-timeout", "10", "--extractor-retries", "1", "--retries", "1",
         "--playlist-end", "2001"]).args(args).arg("--").arg(url);
     let seconds = if args.contains(&"--flat-playlist") { 45 } else { 23 };
-    let data = output(&mut cmd, seconds, 32 * 1024 * 1024, "Не удалось получить сведения о видео. Попробуйте прямую ссылку на файл.").await?;
+    let data = extractor_output(&mut cmd, seconds, 32 * 1024 * 1024,
+        "Не удалось получить сведения о видео. Попробуйте прямую ссылку на файл.").await?;
     // Playlist JSON may be tens of MiB. Never parse that on a runtime worker
     // shared with the live transport and its time-sensitive audio producer.
     tokio::task::spawn_blocking(move ||
@@ -291,6 +292,9 @@ pub(super) async fn add(layout: &Layout, client: &Client, body: &Value, pending:
         }
         let flat = match extractor(layout, &args, raw).await {
             Ok(flat) => flat,
+            Err(error) if error.downcast_ref::<ExtractorIssue>().is_some_and(|issue| {
+                *issue != ExtractorIssue::UnsupportedLink
+            }) => return Err(error),
             Err(_) => {
                 args.push("--force-generic-extractor");
                 extractor(layout, &args, raw).await?
@@ -462,15 +466,52 @@ pub(super) async fn resolve(layout: &Layout, client: &Client, item: &Value, conf
     }
     let h = height(config);
     let fps = if config["mediaFps"] == 30 { 30 } else { 60 };
-    let filter = format!("[height<={h}][fps<={fps}]");
-    let pref = format!("bestvideo[vcodec^=avc1]{filter}+bestaudio[acodec^=mp4a]/bestvideo[vcodec^=avc1]{filter}+bestaudio/bestvideo{filter}+bestaudio/bestvideo[vcodec^=avc1][height<={h}]+bestaudio/bestvideo[height<={h}]+bestaudio/best[height<={h}]/best");
+    let pref = playback_formats(h, fps);
     let data = extractor(layout, &["--no-playlist", "-f", &pref], &source).await?;
     format_media(&data, item)
+}
+
+fn playback_formats(h: u16, fps: u16) -> String {
+    let filter = format!("[height<={h}][fps<={fps}]");
+    let height = format!("[height<={h}]");
+    // When no combined or split A/V rendition exists, retain a usable
+    // single track. `best` by itself requires both tracks.
+    [
+        format!("bestvideo[vcodec^=avc1]{filter}+bestaudio[acodec^=mp4a]"),
+        format!("bestvideo[vcodec^=avc1]{filter}+bestaudio"),
+        format!("bestvideo{filter}+bestaudio"),
+        format!("bestvideo[vcodec^=avc1]{height}+bestaudio"),
+        format!("bestvideo{height}+bestaudio"),
+        format!("best{height}"),
+        "best".into(),
+        format!("bestvideo[height<=?{h}]+bestaudio"),
+        "worstvideo+bestaudio".into(),
+        format!("bestvideo[height<=?{h}]"),
+        "bestaudio".into(),
+        "bestvideo".into(),
+    ].join("/")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn playback_format_order_preserves_av_and_keeps_standalone_tracks_playable() {
+        let preference = playback_formats(720, 30);
+        let choices = preference.split('/').collect::<Vec<_>>();
+        assert_eq!(choices[0], "bestvideo[vcodec^=avc1][height<=720][fps<=30]+bestaudio[acodec^=mp4a]");
+        assert_eq!(&choices[5..], ["best[height<=720]", "best", "bestvideo[height<=?720]+bestaudio",
+            "worstvideo+bestaudio", "bestvideo[height<=?720]", "bestaudio", "bestvideo"]);
+        let audio = format_media(&json!({"url":"https://example.invalid/synthetic.ogg",
+            "vcodec":"none", "acodec":"opus"}), &json!({})).unwrap();
+        assert_eq!(audio["hasVideo"], false);
+        assert_eq!(audio["hasAudio"], true);
+        let video = format_media(&json!({"url":"https://example.invalid/synthetic.mp4",
+            "vcodec":"avc1.64001f", "acodec":"none"}), &json!({})).unwrap();
+        assert_eq!(video["hasVideo"], true);
+        assert_eq!(video["hasAudio"], false);
+    }
 
     #[tokio::test]
     async fn independent_confirmations_reuse_the_right_selection_without_a_network_request() {

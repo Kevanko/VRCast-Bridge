@@ -565,7 +565,7 @@ impl Library {
             Ok(store.lists.queue[first..].to_vec())
         }).await?;
         self.schedule_repair();
-        self.warm_queue();
+        self.warm_queue_after_add(&items);
         Ok(self.added(Value::Array(items), reply))
     }
 
@@ -849,6 +849,35 @@ impl Library {
                 .filter(|item| item["id"] == id).cloned().ok_or(error)
         })?;
         self.resolve_item(&snap, item).await
+    }
+
+    /// Discard just the network inputs that failed to start. Another caller
+    /// may have refreshed them since the engine received its copy.
+    pub(crate) fn invalidate_failed_resolution(&self, id: &str, failed: &Value) -> bool {
+        const INPUTS: [&str; 4] = ["combinedUrl", "videoUrl", "audioUrl", "headers"];
+        if failed["cached"] == true || failed["live"] == true
+            || !INPUTS[..3].iter().any(|field| failed[*field].as_str().and_then(queue::web_url).is_some())
+        {
+            return false;
+        }
+        let snap = self.snapshot();
+        let mut state = self.0.cache.lock().unwrap();
+        let Some(item) = snap.queue.iter().find(|row| row["id"] == id)
+            .or_else(|| state.playing_item.as_ref().filter(|row| row["id"] == id)) else { return false; };
+        if item["local"] == true || item["direct"] == true || item["live"] == true { return false; }
+        let Some(source) = item["sourceUrl"].as_str() else { return false; };
+        let key = cache::key(source);
+        if !state.resolved.get(&key).is_some_and(|(_, current)| {
+            INPUTS.iter().all(|field| current[*field] == failed[*field])
+        }) {
+            return false;
+        }
+        state.resolved.remove(&key);
+        if failed["higherQuality"] == true {
+            // The original file is still usable. Give it priority on retry.
+            state.defer_upgrade(key, std::time::Duration::from_secs(45));
+        }
+        true
     }
 
     async fn resolve_item(&self, snap: &Snapshot, item: Value) -> Result<Value> {

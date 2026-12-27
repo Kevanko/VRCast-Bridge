@@ -188,7 +188,7 @@ async fn direct_manifest(tools:&Tools,video:bool,audio:bool)->Result<()> {
     ensure!(media["live"]==true && hits.load(Ordering::Relaxed)==0,"unexpected manifest probe before playback");
     let config=settings(0);
     let profile=profile::Profile::from_settings(&config,profile::Encoder::Cpu,profile::Limits::default());
-    let setup=Setup{tools:tools.clone(),settings:config,profile,concurrent_gpu:false,pacing:ffmpeg::Pacing::Normal,
+    let setup=Setup{tools:tools.clone(),settings:config,profile,concurrent_gpu:false,pacing:ffmpeg::Pacing::Normal,library:None,
         features:ffmpeg::Features::default(),audio:screen::Audio::default()};
     let mut producer=Producer::open(setup,Source::from_media(id,media,0.)?);
     let mut mux=transport::Mux::default();
@@ -244,14 +244,14 @@ async fn rejected_parallel_encoder(tools:&Tools) -> Result<()> {
     let media=json!({"combinedUrl":path,"cached":true,"fps":30,"hasVideo":true,"hasAudio":true,
         "duration":6.,"fixtureNoSecondEncoder":true});
     for concurrent_gpu in [false,true] {
-        let setup=Setup{tools:tools.clone(),settings:config.clone(),profile,concurrent_gpu,pacing:ffmpeg::Pacing::Normal,
+        let setup=Setup{tools:tools.clone(),settings:config.clone(),profile,concurrent_gpu,pacing:ffmpeg::Pacing::Normal,library:None,
             features:ffmpeg::Features::default(),audio:screen::Audio::default()};
         let source=Source::from_media("parallel".into(),media.clone(),2.)?;
         let mut producer=Producer::open(setup,source);
         let first=tokio::time::timeout(Duration::from_secs(8),producer.receiver.recv()).await?;
         match first {
             Some(Message::Error(_,true)) if !concurrent_gpu=>{},
-            Some(Message::First(frame,_,_,Encoder::Cpu)) if concurrent_gpu=>{
+            Some(Message::First(frame,_,_,Encoder::Cpu,_)) if concurrent_gpu=>{
                 ensure!(frame.key && frame.config.is_some());
                 let mut count=[1,0];
                 loop {

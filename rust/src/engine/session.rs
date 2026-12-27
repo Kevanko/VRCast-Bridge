@@ -276,6 +276,7 @@ impl Session {
         let profile=self.profile();
         Setup {
             pacing:ffmpeg::Pacing::Normal,
+            library:self.state.library.clone(),
             tools: self.state.tools.clone(),
             profile,
             concurrent_gpu:profile.encoder!=Encoder::Cpu && self.playing.as_ref()
@@ -848,7 +849,14 @@ impl Session {
                 incoming.window_clock=Some(clock);
                 self.pending=Some(incoming);
             }
-            Message::First(frame, control, visibility, encoder) => {
+            Message::First(frame, control, visibility, encoder, replacement) => {
+                if let Some(new)=replacement && let Source::Queue{media,..}=&mut incoming.source {
+                    // Keep the new transport addresses for reopens, seeks and
+                    // track edits. Never persist a temporary URL in the queue.
+                    *media=*new;
+                    self.wanted=Some(incoming.source.clone());
+                    self.quality.note("source-refresh","Получена новая ссылка на поток ролика.");
+                }
                 #[cfg(windows)]
                 {incoming.first_input_pts=frame.pts;}
                 if encoder!=incoming.requested_encoder {

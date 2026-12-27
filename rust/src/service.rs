@@ -197,7 +197,7 @@ impl Service{
         let public_port=public.local_addr()?.port();
         let delivery=Delivery::new(data.clone(),tools.clone(),public_port,saved.clone())?;
         let settings=effective(&saved,delivery.engine_overrides(),port);
-        let engine=Engine::new(data.clone(),tools.clone(),settings.clone())?;
+        let engine=Engine::with_library(data.clone(),tools.clone(),settings.clone(),Some(library.clone()))?;
         let phone=crate::phone::Phone::new(library.clone(),port);
         let logs=Journal::new(data.clone());
         let app=Self(Arc::new(Inner{

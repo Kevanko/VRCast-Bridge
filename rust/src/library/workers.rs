@@ -64,11 +64,7 @@ impl Library {
             stream
         };
         if !cache::improves(file, &candidate, &snap.config) {
-            let mut state = self.0.cache.lock().unwrap();
-            if state.upgrade_retry.len() >= 512 { state.upgrade_retry.retain(|_, at| *at > now); }
-            if state.upgrade_retry.len() < 512 {
-                state.upgrade_retry.insert(key.to_owned(), now + Duration::from_secs(1800));
-            }
+            self.0.cache.lock().unwrap().defer_upgrade(key.to_owned(), Duration::from_secs(1800));
             return None;
         }
         media::controls(item, &mut candidate);
@@ -200,8 +196,8 @@ impl Library {
     }
 
     pub(super) fn stop_prefetch(&self) {
-        self.0.warm_generation.fetch_add(1, Ordering::Relaxed);
         let mut stop = self.0.warm_stop.lock().unwrap();
+        self.0.warm_generation.fetch_add(1, Ordering::Relaxed);
         stop.cancel();
         *stop = self.0.cancel.child_token();
     }
@@ -254,29 +250,48 @@ impl Library {
     }
 
     pub(super) fn warm_queue(&self) {
-        let generation = self.0.warm_generation.clone();
-        let user_action = generation.fetch_add(1, Ordering::Relaxed) + 1;
+        self.warm_queue_after_add(&[]);
+    }
+
+    pub(super) fn warm_queue_after_add(&self, added: &[Value]) {
         if std::env::var_os("VRCAST_NO_PREFETCH").is_some()
             || std::env::var("VRCAST_OFFLINE").as_deref() == Ok("1")
             || tokio::runtime::Handle::try_current().is_err()
         {
             return;
         }
-        let snap = self.snapshot();
+        let generation = self.0.warm_generation.clone();
         let state = self.0.cache.clone();
-        let playing = state.lock().unwrap().playing.as_ref().map(|p| p.0.clone());
-        let broadcasting = self.0.broadcasting.load(Ordering::Acquire);
-        let candidates = prefetch(&snap.queue, playing.as_deref(), broadcasting, &snap.config["loopMode"]);
-        let stale = state.lock().unwrap().downloading.keys().any(|key| !candidates.iter().any(|row| {
-            cache::key(row["sourceUrl"].as_str().unwrap_or_default()) == *key
-        }));
-        let stop = {
+        let (snap, candidates, user_action, stop) = {
             let mut stop = self.0.warm_stop.lock().unwrap();
+            let user_action = generation.fetch_add(1, Ordering::Relaxed) + 1;
+            let snap = self.snapshot();
+            let cache = state.lock().unwrap();
+            let idle = cache.playing.is_none() && !self.0.broadcasting.load(Ordering::Acquire);
+            // A concurrent edit can remove an item after it was appended.
+            let candidates = if let Some((id, _)) = &cache.playing {
+                prefetch(&snap.queue, id, &snap.config["loopMode"])
+            } else if idle {
+                let new_ids: HashSet<_> = added.iter().filter_map(|row| row["id"].as_str()).collect();
+                let preferred = if new_ids.is_empty() { &[][..] } else { snap.queue.as_slice() };
+                let preferred = preferred.iter().filter(|row| row["id"].as_str().is_some_and(|id| new_ids.contains(id)));
+                idle_prefetch(preferred.chain(snap.queue.iter()), &cache)
+            } else {
+                Vec::new()
+            };
+            let stale = cache.downloading.keys().any(|key| {
+                if idle {
+                    // Finish an earlier download if its URL is still in this queue.
+                    !snap.keys.iter().any(|(_, in_queue)| in_queue.as_ref() == Some(key))
+                } else {
+                    !candidates.iter().any(|row| cache::key(row["sourceUrl"].as_str().unwrap_or_default()) == *key)
+                }
+            });
             if stale {
                 stop.cancel();
                 *stop = self.0.cancel.child_token();
             }
-            stop.clone()
+            (snap, candidates, user_action, stop.clone())
         };
         if candidates.is_empty() { return; }
         let weak = Arc::downgrade(&self.0);
@@ -299,8 +314,7 @@ impl Library {
                 if generation.load(Ordering::Relaxed) != user_action || stop.is_cancelled() { break; }
                 let playing = {
                     let mut cache = state.lock().unwrap();
-                    if cache.disk.ready.contains(&key) || cache.downloading.contains_key(&key)
-                        || cache.backoff.get(&key).is_some_and(|(_, until)| *until > Instant::now())
+                    if !download_due(&cache, &key, Instant::now())
                         || cache.disk.free.is_some_and(|free| free < 3 * cache::GIB)
                         || cache.disk.size >= cache::limit(&snap.config, cache.disk.size, cache.disk.free)
                     {
@@ -311,9 +325,17 @@ impl Library {
                 };
                 let job = cache::Job { key: key.clone(), state: state.clone(), events: events.clone() };
                 let _ = events.send(());
-                let result = tokio::select! {
+                let prepared = tokio::select! {
+                    biased;
                     _ = stop.cancelled() => return,
-                    result = cache::download(&layout, &client, &item, &snap.config, playing) => result
+                    result = cache::prepare_download(&layout, &client, &item, &snap.config, playing) => result
+                };
+                if stop.is_cancelled() { return; }
+                // Cache clear waits on this same slot. A pending atomic rename
+                // must finish before the slot can be released by cancellation.
+                let result = match prepared {
+                    Ok(prepared) => prepared.commit().await,
+                    Err(error) => Err(error),
                 };
                 drop(job);
                 match result {
@@ -537,11 +559,21 @@ fn possible_picture(item: &Value) -> bool {
     item["hasVideo"] != false || item["hasPicture"] != false
 }
 
-fn prefetch(queue: &[Value], playing: Option<&str>, broadcasting: bool, mode: &Value) -> Vec<Value> {
-    if broadcasting && playing.is_none() { return vec![]; }
-    let Some(id) = playing else {
-        return queue.iter().take(4).filter(|item| cache::eligible(item)).cloned().collect();
-    };
+fn download_due(cache: &cache::State, key: &str, now: Instant) -> bool {
+    !cache.disk.ready.contains(key) && !cache.downloading.contains_key(key)
+        && cache.backoff.get(key).is_none_or(|(_, until)| *until <= now)
+}
+
+fn idle_prefetch<'a>(items: impl Iterator<Item = &'a Value>, cache: &cache::State) -> Vec<Value> {
+    let now = Instant::now();
+    let mut keys = HashSet::new();
+    items.filter(|item| cache::eligible(item)).filter(|item| {
+        let key = cache::key(item["sourceUrl"].as_str().unwrap_or_default());
+        download_due(cache, &key, now) && keys.insert(key)
+    }).take(4).cloned().collect()
+}
+
+fn prefetch(queue: &[Value], id: &str, mode: &Value) -> Vec<Value> {
     let next = queue::successors(queue, id, mode).find(|item| item["unavailable"] != true);
     let current = queue::position(queue, id).ok().map(|i| &queue[i]["sourceUrl"]);
     next.filter(|item| cache::eligible(item) && Some(&item["sourceUrl"]) != current)
@@ -703,19 +735,32 @@ mod tests {
     }
 
     #[test]
+    fn idle_prefetch_prioritizes_new_uncached_urls_and_fills_available_slots() {
+        let queue = (0..10).map(|id| json!({"id": id.to_string(),
+            "sourceUrl": format!("https://example.invalid/{id}"), "duration": 30,
+            "direct": id == 0})).collect::<Vec<_>>();
+        let mut state = cache::State::default();
+        let key = |id: usize| cache::key(queue[id]["sourceUrl"].as_str().unwrap());
+        state.disk.ready.extend([key(1), key(2)]);
+        state.failed(&key(3));
+        state.begin(&key(9), "9".into());
+        let added = [queue[8].clone(), queue[9].clone(), queue[8].clone()];
+        let candidates = idle_prefetch(added.iter().chain(&queue), &state);
+        assert_eq!(candidates, [queue[8].clone(), queue[4].clone(), queue[5].clone(), queue[6].clone()]);
+    }
+
+    #[test]
     fn prefetch_never_duplicates_the_active_stream_and_wraps_only_in_repeat_all() {
         let queue = (0..5).map(|id| json!({"id":id.to_string(),
             "sourceUrl":format!("https://example.invalid/{id}"),"duration":30}))
             .collect::<Vec<_>>();
         let once = json!("once");
-        assert_eq!(prefetch(&queue,None,false,&once), queue[..4]);
-        assert!(prefetch(&queue,None,true,&once).is_empty());
-        assert_eq!(prefetch(&queue,Some("1"),true,&once), queue[2..3]);
-        assert!(prefetch(&queue,Some("1"),true,&json!("one")).is_empty());
-        assert!(prefetch(&queue,Some("4"),true,&once).is_empty());
-        assert_eq!(prefetch(&queue,Some("4"),true,&json!("all")), queue[..1]);
-        assert!(prefetch(&queue[..1],Some("0"),true,&json!("all")).is_empty());
-        assert_eq!(prefetch(&queue,Some("old"),true,&once), queue[..1]);
+        assert_eq!(prefetch(&queue,"1",&once), queue[2..3]);
+        assert!(prefetch(&queue,"1",&json!("one")).is_empty());
+        assert!(prefetch(&queue,"4",&once).is_empty());
+        assert_eq!(prefetch(&queue,"4",&json!("all")), queue[..1]);
+        assert!(prefetch(&queue[..1],"0",&json!("all")).is_empty());
+        assert_eq!(prefetch(&queue,"old",&once), queue[..1]);
     }
 
     #[test]

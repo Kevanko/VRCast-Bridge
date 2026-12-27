@@ -23,15 +23,102 @@ pub(super) async fn output(
     max_bytes: u64,
     failure: &'static str,
 ) -> Result<Vec<u8>> {
-    let mut child = command.stdout(Stdio::piped()).stderr(Stdio::null()).spawn().context(failure)?;
+    bounded_output(command, seconds, max_bytes, failure, false).await
+}
+
+pub(super) async fn extractor_output(
+    command: &mut Command, seconds: u64, max_bytes: u64, failure: &'static str,
+) -> Result<Vec<u8>> {
+    bounded_output(command, seconds, max_bytes, failure, true).await
+}
+
+async fn bounded_output(
+    command: &mut Command, seconds: u64, max_bytes: u64, failure: &'static str, extractor: bool,
+) -> Result<Vec<u8>> {
+    let stderr = if extractor { Stdio::piped() } else { Stdio::null() };
+    let mut child = command.stdout(Stdio::piped()).stderr(stderr).spawn().context(failure)?;
     timeout(Duration::from_secs(seconds), async move {
-        let mut bytes = Vec::new();
-        let stdout = child.stdout.take().context(failure)?;
-        stdout.take(max_bytes + 1).read_to_end(&mut bytes).await?;
-        ensure!(bytes.len() as u64 <= max_bytes, "Ответ компонента слишком велик.");
-        ensure!(child.wait().await?.success(), "{failure}");
+        let mut stdout = child.stdout.take().context(failure)?.take(max_bytes + 1);
+        let read = async move {
+            let mut bytes = Vec::new();
+            stdout.read_to_end(&mut bytes).await?;
+            ensure!(bytes.len() as u64 <= max_bytes, "Ответ компонента слишком велик.");
+            Ok(bytes)
+        };
+        let (bytes, issue) = if let Some(stderr) = child.stderr.take() {
+            tokio::try_join!(read, extractor_issue(stderr))?
+        } else {
+            (read.await?, None)
+        };
+        if !child.wait().await?.success() {
+            if let Some(issue) = issue { return Err(issue.into()); }
+            bail!("{failure}");
+        }
         Ok(bytes)
     }).await.context("Истекло время ожидания компонента.")?
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum ExtractorIssue {
+    FormatUnavailable,
+    JavaScriptChallenge,
+    UnsupportedLink,
+    Unavailable,
+    AccessDenied,
+    RateLimited,
+    VerificationRequired,
+}
+
+impl std::fmt::Display for ExtractorIssue {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str(match self {
+            Self::FormatUnavailable => "Источник не предоставил доступный формат видео или звука.",
+            Self::JavaScriptChallenge => "Загрузчик не смог выполнить проверку JavaScript у источника.",
+            Self::UnsupportedLink => "Загрузчик не поддерживает эту ссылку.",
+            Self::Unavailable => "Источник сообщил, что ролик недоступен.",
+            Self::AccessDenied => "Источник отказал в доступе к потоку (HTTP 403).",
+            Self::RateLimited => "Источник временно ограничил число запросов (HTTP 429).",
+            Self::VerificationRequired => "Источник требует войти в аккаунт или подтвердить доступ.",
+        })
+    }
+}
+
+impl std::error::Error for ExtractorIssue {}
+
+async fn extractor_issue(mut stderr: impl tokio::io::AsyncRead + Unpin) -> Result<Option<ExtractorIssue>> {
+    use ExtractorIssue::*;
+    const PATTERNS: &[(ExtractorIssue, &str)] = &[
+        (VerificationRequired, "sign in to confirm"),
+        (VerificationRequired, "requires authentication"),
+        (RateLimited, "http error 429"),
+        (AccessDenied, "http error 403"),
+        (Unavailable, "video unavailable"),
+        (Unavailable, "private video"),
+        (Unavailable, "this video is private"),
+        (Unavailable, "this video has been removed"),
+        (UnsupportedLink, "unsupported url"),
+        (JavaScriptChallenge, "no supported javascript runtime"),
+        (JavaScriptChallenge, "challenge solving failed"),
+        (FormatUnavailable, "requested format is not available"),
+        (FormatUnavailable, "no video formats found"),
+    ];
+    // Consume stderr without keeping or exposing provider messages, which
+    // can include signed addresses. Overlap reads so split phrases match.
+    let mut buffer = [0; 4096];
+    let mut overlap = 0;
+    let mut issue = None;
+    loop {
+        let read = stderr.read(&mut buffer[overlap..]).await?;
+        if read == 0 { return Ok(issue); }
+        let end = overlap + read;
+        buffer[..end].make_ascii_lowercase();
+        let text = String::from_utf8_lossy(&buffer[..end]);
+        for &(candidate, pattern) in PATTERNS {
+            if Some(candidate) > issue && text.contains(pattern) { issue = Some(candidate); }
+        }
+        overlap = end.min(64);
+        buffer.copy_within(end - overlap..end, 0);
+    }
 }
 
 fn truth(value: &Value) -> bool {
@@ -422,5 +509,27 @@ pub(super) fn combined(item: &Value, source: &str, cached: bool) -> Value {
 pub(super) fn controls(item: &Value, target: &mut Value) {
     for key in ["audioTrack", "subtitle", "subStyle"] {
         target[key] = item[key].clone();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn extractor_errors_are_classified_across_reads_without_exposing_provider_text() {
+        let (reader, mut writer) = tokio::io::duplex(16);
+        let write = async move {
+            writer.write_all(b"WARNING: No supported JavaScript runtime could be found.\n").await.unwrap();
+            writer.write_all(b"ERROR: HTTP Error 403 https://example.invalid/a?token=synthetic-secret\n").await.unwrap();
+        };
+        let (issue, ()) = tokio::join!(extractor_issue(reader), write);
+        let issue = issue.unwrap().unwrap();
+        assert_eq!(issue, ExtractorIssue::AccessDenied);
+        assert_eq!(issue.to_string(), "Источник отказал в доступе к потоку (HTTP 403).");
+        assert_eq!(extractor_issue(&b"ERROR: Sign in to confirm your access"[..]).await.unwrap(),
+            Some(ExtractorIssue::VerificationRequired));
+        assert_eq!(extractor_issue(&b"unclassified provider message"[..]).await.unwrap(), None);
     }
 }

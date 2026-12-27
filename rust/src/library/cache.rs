@@ -196,6 +196,19 @@ impl State {
         self.backoff.insert(key.to_owned(), (tries, Instant::now() + Duration::from_secs(60 * minutes)));
     }
 
+    pub fn defer_upgrade(&mut self, key: String, delay: Duration) {
+        let now = Instant::now();
+        if self.upgrade_retry.len() >= 512 {
+            self.upgrade_retry.retain(|_, at| *at > now);
+            if self.upgrade_retry.len() >= 512
+                && let Some(oldest) = self.upgrade_retry.iter().min_by_key(|(_, at)| *at).map(|(key, _)| key.clone())
+            {
+                self.upgrade_retry.remove(&oldest);
+            }
+        }
+        self.upgrade_retry.insert(key, now + delay);
+    }
+
     pub fn preview_failed(&mut self, id: &str) {
         let now = Instant::now();
         if self.preview_retry.len() >= 4096 { self.preview_retry.retain(|_, until| *until > now); }
@@ -444,9 +457,33 @@ fn publish(file: PathBuf, out: PathBuf, stage: tempfile::TempDir) -> Result<Path
     Ok(out)
 }
 
-pub(super) async fn download(
+pub(super) enum PreparedDownload {
+    Existing(PathBuf),
+    Staged {
+        file: PathBuf,
+        out: PathBuf,
+        stage: tempfile::TempDir,
+        stamp: Option<FileStamp>,
+        info: Value,
+        start: f64,
+    },
+}
+
+impl PreparedDownload {
+    pub async fn commit(self) -> Result<(PathBuf, Option<FileStamp>, Value, f64)> {
+        match self {
+            Self::Existing(path) => Ok((path, None, Value::Null, 0.)),
+            Self::Staged { file, out, stage, stamp, info, start } => {
+                let out = tokio::task::spawn_blocking(move || publish(file, out, stage)).await??;
+                Ok((out, stamp, info, start))
+            }
+        }
+    }
+}
+
+pub(super) async fn prepare_download(
     layout: &Layout, client: &Client, item: &Value, config: &Value, playing: bool,
-) -> Result<(PathBuf, Option<FileStamp>, Value, f64)> {
+) -> Result<PreparedDownload> {
     ensure!(eligible(item), "Этот источник не кешируется.");
     let root = layout.cache(config);
     let key = key(item["sourceUrl"].as_str().context("Источник не найден.")?);
@@ -455,7 +492,7 @@ pub(super) async fn download(
     let prepared = tokio::time::timeout(Duration::from_secs(4), preparing)
         .await.context("Диск кеша не ответил вовремя.")?;
     let (out, stage, allowed) = match prepared?? {
-        Destination::Existing(path) => return Ok((path, None, Value::Null, 0.)),
+        Destination::Existing(path) => return Ok(PreparedDownload::Existing(path)),
         Destination::New(out, stage, allowed) => (out, stage, allowed),
     };
     let source = tokio::time::timeout(Duration::from_secs(23), sources::address(client, item))
@@ -465,7 +502,7 @@ pub(super) async fn download(
     let height = sources::height(config);
     let fps = if config["mediaFps"] == 30 { 30 } else { 60 };
     let cap = format!("[height<=?{height}][fps<=?{fps}]");
-    let format = format!("bv*[vcodec^=avc1]{cap}+ba[ext=m4a]/b[ext=mp4]{cap}/bv*{cap}+ba/best{cap}/best[height<=?{height}]");
+    let format = format!("bv*[vcodec^=avc1]{cap}+ba[ext=m4a]/b[ext=mp4]{cap}/bv*{cap}+ba/best{cap}/best[height<=?{height}]/worstvideo[height<=?1080]+bestaudio/bestvideo{cap}/bestaudio");
     let mut cmd = layout.command("yt-dlp")?;
     cmd.args(["--ignore-config", "--no-warnings", "--no-playlist", "--no-progress",
         "--retries", "3", "--fragment-retries", "3", "--socket-timeout", "20",
@@ -474,7 +511,7 @@ pub(super) async fn download(
     if playing { cmd.arg("--limit-rate").arg(format!("{}K", prefetch_kib(config))); }
     cmd.args(["-f", &format, "--merge-output-format", "mp4", "--remux-video", "mp4", "-o"])
         .arg(stage.path().join("source.%(ext)s")).arg("--").arg(source);
-    media::output(&mut cmd, 900, 512 * 1024, "Не удалось сохранить видео в кеше.").await?;
+    media::extractor_output(&mut cmd, 900, 512 * 1024, "Не удалось сохранить видео в кеше.").await?;
     let file = stage.path().join("source.mp4");
     let meta = tokio::fs::symlink_metadata(&file).await?;
     ensure!(meta.is_file() && (1025..=allowed).contains(&meta.len()), "Некорректный размер видео.");
@@ -482,8 +519,7 @@ pub(super) async fn download(
     let (info, start) = tokio::join!(media::probe(layout, raw, false), media::start_at(layout, &file));
     let info = info?;
     ensure!(info["hasAudio"] == true || info["hasVideo"] == true, "Нет звука и видео.");
-    let out = tokio::task::spawn_blocking(move || publish(file, out, stage)).await??;
-    Ok((out, FileStamp::from(&meta), info, start))
+    Ok(PreparedDownload::Staged { file, out, stage, stamp: FileStamp::from(&meta), info, start })
 }
 
 pub(super) struct Job {
@@ -525,16 +561,25 @@ mod tests {
         assert_eq!(fs::read(path).unwrap(), [8u8; 2048]);
     }
 
-    #[test]
-    fn successful_publication_moves_only_the_verified_file_out_of_its_stage() {
+    #[tokio::test]
+    async fn staged_download_is_private_until_committed_and_cleans_up_if_abandoned() {
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path().join(key("https://example.invalid/synthetic"));
         fs::create_dir(&folder).unwrap();
-        let stage = tempfile::tempdir_in(&folder).unwrap();
-        let staged = stage.path().join("source.mp4");
-        fs::write(&staged, [7u8; 2048]).unwrap();
         let out = folder.join("source.mp4");
-        assert_eq!(publish(staged, out.clone(), stage).unwrap(), out);
+        let prepare = || {
+            let stage = tempfile::tempdir_in(&folder).unwrap();
+            let file = stage.path().join("source.mp4");
+            fs::write(&file, [7u8; 2048]).unwrap();
+            PreparedDownload::Staged { file, out: out.clone(), stage, stamp: None, info: Value::Null, start: 0. }
+        };
+        let abandoned = prepare();
+        assert!(!out.exists());
+        drop(abandoned);
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 0);
+        let committed = prepare();
+        assert!(!out.exists());
+        assert_eq!(committed.commit().await.unwrap().0, out);
         assert_eq!(fs::read(&out).unwrap(), [7u8; 2048]);
         assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
     }

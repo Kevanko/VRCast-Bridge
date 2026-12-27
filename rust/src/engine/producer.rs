@@ -92,6 +92,7 @@ impl Source {
 #[derive(Clone)]
 pub(super) struct Setup {
     pub pacing: ffmpeg::Pacing,
+    pub library:Option<crate::library::Library>,
     pub tools: Tools,
     pub settings: Value,
     pub profile: Profile,
@@ -101,7 +102,7 @@ pub(super) struct Setup {
 }
 
 pub(super) enum Message {
-    First(Frame, Option<Control>, Visibility, Encoder),
+    First(Frame, Option<Control>, Visibility, Encoder, Option<Box<Value>>),
     Unit {frame:Frame, due:i64},
     #[cfg(windows)]
     ReplaceCapture,
@@ -190,8 +191,9 @@ impl Absent {
 
 /// Drain all stderr but retain only diagnostic classes. File paths, auth
 /// headers, usernames and expiring media URLs must not escape this boundary.
-async fn classify(mut stderr: impl AsyncRead + Unpin) -> (String, bool, Option<Absent>) {
+async fn classify(mut stderr: impl AsyncRead + Unpin) -> (String, bool, Option<Absent>,bool) {
     let mut gpu = false;
+    let mut stale=false;
     let mut missing=None;
     let mut empty_map=false;
     let mut reason = "FFmpeg не смог открыть или обработать источник.";
@@ -205,6 +207,8 @@ async fn classify(mut stderr: impl AsyncRead + Unpin) -> (String, bool, Option<A
         // suffix for the next match, even for an unterminated log line.
         kept=len.min(96);
         buffer.copy_within(len-kept..len,0);
+        stale|=["403 forbidden","http error 403","server returned 403",
+            "410 gone","http error 410","server returned 410"].iter().any(|key|line.contains(key));
         if line.contains("stream map '0:v:0' matches no streams.") {missing=Some(Absent::Video);}
         if line.contains("stream map '0:a:0' matches no streams.") {missing=Some(Absent::Audio);}
         // Recent FFmpeg prints the unconsumed suffix of the map (empty)
@@ -232,17 +236,19 @@ async fn classify(mut stderr: impl AsyncRead + Unpin) -> (String, bool, Option<A
             reason = "В этой сборке FFmpeg отсутствует нужный фильтр.";
         }
     }
-    (reason.to_owned(), gpu,missing)
+    if stale && !gpu {reason="Ссылка на поток больше не действует. Попробуйте открыть ролик заново.";}
+    (reason.to_owned(),gpu,missing,stale)
 }
 
-enum Run { Done, ParallelRejected, Missing(Absent) }
+enum Run { Done, ParallelRejected, Missing(Absent), Expired(String) }
 
 async fn process(mut setup: Setup, mut source: Source, sender: &mpsc::Sender<Message>) -> Result<()> {
     if let Source::Screen(selected)=&source {
         screen::apply_selection(&mut setup.settings,selected);
     }
+    let mut renewed=false;
     while !sender.is_closed() {
-        match encode(&setup,&source,sender).await? {
+        match encode(&setup,&source,sender,renewed).await? {
             Run::Done=>break,
             Run::ParallelRejected=>{
                 // A working GPU may only have room for one encoder. Prepare
@@ -256,12 +262,29 @@ async fn process(mut setup: Setup, mut source: Source, sender: &mpsc::Sender<Mes
                 let Source::Queue{media,..}=&mut source else{unreachable!()};
                 media[track.field()]=Value::Bool(false);
             }
+            Run::Expired(reason)=>{
+                // Refresh a temporary rendition once, inside this producer.
+                // The old publisher stays on air. Replacing/stopping this
+                // producer also cancels the lookup and any resulting FFmpeg.
+                let Source::Queue{id,media,..}=&mut source else{anyhow::bail!(reason)};
+                let Some(library)=&setup.library else{anyhow::bail!(reason)};
+                let invalidated=library.invalidate_failed_resolution(id,media);
+                ensure!(invalidated && !renewed && !sender.is_closed(),"{reason}");
+                let next=timeout(Duration::from_secs(12),library.resolve(id)).await
+                    .context("Не удалось вовремя обновить ссылку на ролик.")??;
+                if ["combinedUrl","videoUrl","audioUrl","headers"].iter().all(|key|next[*key]==media[*key]) {
+                    library.invalidate_failed_resolution(id,&next);
+                    anyhow::bail!(reason);
+                }
+                *media=next;
+                renewed=true;
+            }
         }
     }
     Ok(())
 }
 
-async fn encode(setup:&Setup, source:&Source, sender:&mpsc::Sender<Message>) -> Result<Run> {
+async fn encode(setup:&Setup, source:&Source, sender:&mpsc::Sender<Message>,renewed:bool) -> Result<Run> {
     let profile=setup.profile;
     let features=setup.features;
     let tools=&setup.tools;
@@ -288,6 +311,10 @@ async fn encode(setup:&Setup, source:&Source, sender:&mpsc::Sender<Message>) -> 
     let stderr = child.stderr.take().context("FFmpeg не открыл диагностику.")?;
     let diagnostic = tokio::spawn(classify(stderr));
     let pipe=EncoderPipe { parser:Parser::default(),control,visibility,first:None,encoder:profile.encoder,
+        replacement:match source {
+            Source::Queue{media,..} if renewed=>Some(Box::new(media.clone())),
+            _=>None,
+        },
         #[cfg(all(feature="qa",not(test)))]
         startup:(source.capture().is_some() && std::env::var("VRCAST_QA_LIVE_SOURCES").as_deref()==Ok("1"))
             .then_some((0,None,None)),
@@ -303,7 +330,10 @@ async fn encode(setup:&Setup, source:&Source, sender:&mpsc::Sender<Message>) -> 
     if status.success() && started {
         let _ = sender.send(Message::End).await;
     } else {
-        let (reason, gpu, missing) = diagnostic.await?;
+        let (reason, gpu, missing, stale) = diagnostic.await?;
+        if !started && !gpu && stale && setup.library.is_some() && matches!(source,Source::Queue{..}) {
+            return Ok(Run::Expired(reason));
+        }
         if !started && !gpu && let Some(track)=missing && Absent::retry_source(source) {
             return Ok(Run::Missing(track));
         }
@@ -332,6 +362,7 @@ pub(super) struct EncoderPipe {
     control: Option<Control>,
     visibility: Visibility,
     encoder: Encoder,
+    replacement:Option<Box<Value>>,
     first: Option<i64>,
     audio_overlap: bool,
     previous_audio: Option<Frame>,
@@ -375,13 +406,13 @@ impl EncoderPipe {
         }
         if !frame.key { return None; }
         self.first=Some(frame.pts);
-        Some(Message::First(frame,self.control,self.visibility,self.encoder))
+        Some(Message::First(frame,self.control,self.visibility,self.encoder,self.replacement.take()))
     }
 
     #[cfg(test)]
     pub(super) fn collect_audio(frames:Vec<Frame>,audio_overlap:bool)->Vec<(i64,Frame)> {
         let mut pipe=Self{parser:Parser::default(),control:None,visibility:Visibility::Visible,
-            encoder:Encoder::Cpu,first:None,audio_overlap,previous_audio:None};
+            encoder:Encoder::Cpu,first:None,audio_overlap,previous_audio:None,replacement:None};
         frames.into_iter().filter_map(|unit|match pipe.message(unit)?{
             Message::Unit{frame,due} if !frame.video=>Some((due,frame)),_=>None,
         }).collect()
@@ -620,6 +651,18 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn stale_rendition_errors_are_bounded_and_do_not_echo_the_signed_url() {
+        let mut bytes=vec![b' ';4081];
+        bytes.extend_from_slice(b"Server returned 403 Forbidden for https://example.invalid/?test=value");
+        let (reason,gpu,missing,expired)=classify(bytes.as_slice()).await;
+        assert!(expired && !gpu && missing.is_none() && !reason.contains("example.invalid"));
+        assert!(classify(&b"HTTP error 410 Gone"[..]).await.3);
+        for error in ["401 Unauthorized","HTTP error 429","503 Service Unavailable","no such file"] {
+            assert!(!classify(error.as_bytes()).await.3);
+        }
+    }
+
+    #[tokio::test]
     async fn absent_track_retry_requires_an_exact_unpublished_live_map() {
         let mut bytes=vec![b' ';4080];
         bytes.extend_from_slice(b"Stream map '0:V:0' matches no streams.\n");
@@ -649,7 +692,7 @@ mod tests {
     #[test]
     fn adjacent_aac_keeps_its_payload_across_timestamp_rounding_but_not_real_gaps(){
         let mut pipe=EncoderPipe{parser:Parser::default(),control:None,visibility:Visibility::Visible,
-            encoder:Encoder::Cpu,first:Some(AUDIO_TICKS),audio_overlap:true,previous_audio:None};
+            encoder:Encoder::Cpu,first:Some(AUDIO_TICKS),audio_overlap:true,previous_audio:None,replacement:None};
         let audio=|pts|Frame::emitted_audio(pts,Bytes::new());
         assert!(pipe.message(audio(0)).is_none());
         for (prev,now) in [(0,AUDIO_TICKS),(AUDIO_TICKS,AUDIO_TICKS*2+2),

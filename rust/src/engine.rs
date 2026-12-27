@@ -58,6 +58,7 @@ pub struct Engine {
 
 struct Shared {
     tools: Tools,
+    library: Option<crate::library::Library>,
     settings: RwLock<Value>,
     status: RwLock<Value>,
     events: broadcast::Sender<Event>,
@@ -90,6 +91,11 @@ impl Engine {
     /// Construct inside the application's Tokio runtime. Heavy probe work runs
     /// after construction and cannot delay the initial GPUI window.
     pub fn new(data_dir: PathBuf, tools_dir: PathBuf, config: Value) -> Result<Self> {
+        Self::with_library(data_dir,tools_dir,config,None)
+    }
+
+    pub(crate) fn with_library(data_dir:PathBuf,tools_dir:PathBuf,config:Value,
+                               library:Option<crate::library::Library>) -> Result<Self> {
         let handle = tokio::runtime::Handle::try_current().context("Нет рабочего потока эфира.")?;
         let (commands, rx) = mpsc::channel(32);
         let tools = Tools { data: data_dir, directory: tools_dir };
@@ -97,7 +103,7 @@ impl Engine {
         let transport = broadcast::channel(128).0;
         let state = Arc::new(Shared {
             monitor: monitor::Monitor::new(handle.clone(), tools.clone(), transport.clone(), events.clone()),
-            tools, events, transport,
+            tools, events, transport, library,
             settings: RwLock::new(config.clone()),
             status: RwLock::new(json!({
                 "activeKind":null,"running":false,"currentId":null,"progress":null,

@@ -1100,6 +1100,46 @@ async fn cached_track_picker_does_not_wait_for_an_unrelated_folder_import() {
     assert!(app.0.cache.lock().unwrap().inspection(&movie, updated).is_none());
 }
 
+#[test]
+fn failed_resolution_invalidates_only_the_matching_remote_inputs() {
+    let dir = fixture();
+    let source = "https://example.invalid/watch?id=synthetic";
+    let other = "https://example.invalid/watch?id=other";
+    profile(&dir, "queue.json", json!([
+        {"id":"first","sourceUrl":source}, {"id":"other","sourceUrl":other}, row(99)
+    ]));
+    let app = open(&dir);
+    let key = cache::key(source);
+    let other_key = cache::key(other);
+    let stale = json!({
+        "videoUrl":"https://cdn.example.invalid/old.mp4",
+        "audioUrl":"https://cdn.example.invalid/audio.m4a",
+        "headers":{"Referer":"https://example.invalid/"}
+    });
+    let mut fresh = stale.clone();
+    fresh["videoUrl"] = json!("https://cdn.example.invalid/new.mp4");
+    {
+        let mut state = app.0.cache.lock().unwrap();
+        state.remember(key.clone(), fresh.clone());
+        state.remember(other_key.clone(), stale.clone());
+        state.remember(cache::key(row(99)["sourceUrl"].as_str().unwrap()), fresh.clone());
+    }
+    assert!(!app.invalidate_failed_resolution("first", &stale));
+    assert!(!app.invalidate_failed_resolution("id-99", &fresh));
+    let mut wrong_headers = fresh.clone();
+    wrong_headers["headers"]["Referer"] = json!("https://example.invalid/other");
+    assert!(!app.invalidate_failed_resolution("first", &wrong_headers));
+
+    fresh["higherQuality"] = json!(true);
+    fresh["audioTrack"] = json!(2);
+    assert!(app.invalidate_failed_resolution("first", &fresh));
+    assert!(!app.invalidate_failed_resolution("first", &fresh));
+    let state = app.0.cache.lock().unwrap();
+    assert!(!state.resolved.contains_key(&key));
+    assert!(state.resolved.contains_key(&other_key));
+    assert!(state.upgrade_retry[&key] > std::time::Instant::now());
+}
+
 #[tokio::test]
 #[ignore = "requires FFmpeg and ffprobe on the isolated CI runner"]
 async fn synthetic_media_pipeline() {
