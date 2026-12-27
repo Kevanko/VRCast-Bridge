@@ -169,15 +169,19 @@ fn delivery_delta(label:&str, first:&Arrivals, other:&Arrivals, fps:u32) -> Resu
     let mut matched=Vec::new();
     let mut early=Vec::new();
     let mut late=Vec::new();
+    let mut timeline:[Vec<f64>;24]=Default::default();
     for (key,a) in first {
         let Some(b)=other.get(key) else { continue; };
         let delta=if b>=a { (*b-*a).as_secs_f64() } else { -(*a-*b).as_secs_f64() };
         if !key.0 && (60..300).contains(&key.1) { early.push(delta); }
         if key.0 { late.push(delta); }
+        if (0..720).contains(&key.1){timeline[usize::from(key.0)*12+key.1 as usize/60].push(delta);}
         matched.push(delta.abs());
     }
     let p99=percentile(&matched,0.99);
     let growth=percentile(&late,0.5)-percentile(&early,0.5);
+    println!("ARRIVALS {label} median_delta_ms_per_second={:?}",
+        timeline.iter().filter(|v|!v.is_empty()).map(|v|(1000.*percentile(v,0.5)).round() as i32).collect::<Vec<_>>());
     println!("VIEWERS {label} identical_frames={} median_ms={:.1} p99_ms={:.1} \
         early_ms={:.1} late_ms={:.1} growth_ms={:.1}",
         matched.len(),percentile(&matched,0.5)*1000.,p99*1000.,
@@ -312,19 +316,20 @@ pub(in super::super) async fn picture_loss() -> Result<()> {
 }
 
 pub(in super::super) async fn run() -> Result<()> {
-    if std::env::var("VRCAST_SEGMENT_TRIAL").as_deref()!=Ok("1") {
-        return scenario(false).await;
+    let align=std::env::var("VRCAST_ALIGN_TRIAL").as_deref()==Ok("1");
+    if !align && std::env::var("VRCAST_SEGMENT_TRIAL").as_deref()!=Ok("1") {
+        return scenario(false,false).await;
     }
     let mut failures=Vec::new();
-    for (index,single) in [false,true,true,false].into_iter().enumerate(){
-        println!("SEGMENT_AB trial={index} single_gop={single}");
-        if let Err(e)=scenario(single).await{failures.push(format!("trial {index}: {e:#}"));}
+    for (index,trial) in [false,true,true,false].into_iter().enumerate(){
+        println!("SEGMENT_AB trial={index} single_gop={} aligned={}",trial&&!align,trial&&align);
+        if let Err(e)=scenario(trial&&!align,trial&&align).await{failures.push(format!("trial {index}: {e:#}"));}
     }
     ensure!(failures.is_empty(),"{}",failures.join(" | "));
     Ok(())
 }
 
-async fn scenario(single:bool) -> Result<()> {
+async fn scenario(single:bool,align:bool) -> Result<()> {
     let idle = std::env::var("VRCAST_IDLE_SECONDS").ok()
         .and_then(|s|s.parse::<u64>().ok()).unwrap_or(12).clamp(10,4200);
     let height = match std::env::var("VRCAST_IDLE_HEIGHT").as_deref() {
@@ -345,6 +350,7 @@ async fn scenario(single:bool) -> Result<()> {
     sandbox.config["tunnelStartOffset"]=json!(2.5);
     let engine = &sandbox.engine;
     if single { engine.state.hls.trial_single_gop(); }
+    if align { engine.state.hls.trial_align(); }
     engine.configure(sandbox.config.clone()).await?;
     let stop = Arc::new(AtomicBool::new(false));
     // Both FFmpeg processes keep the same public-facing address, including

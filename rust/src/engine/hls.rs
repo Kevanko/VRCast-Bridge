@@ -51,6 +51,8 @@ struct Ring {
     tunnel_offset: Option<f64>,
     #[cfg(all(test,target_os="linux"))]
     single_gop: bool,
+    #[cfg(all(test,target_os="linux"))]
+    wait_trial: Option<tokio::sync::watch::Sender<()>>,
 }
 
 fn epoch() -> Duration {
@@ -68,6 +70,8 @@ impl Default for Ring {
             tunnel_offset: None,
             #[cfg(all(test,target_os="linux"))]
             single_gop: false,
+            #[cfg(all(test,target_os="linux"))]
+            wait_trial:None,
         }
     }
 }
@@ -108,6 +112,8 @@ impl Ring {
                 break;
             }
         }
+        #[cfg(all(test,target_os="linux"))]
+        if let Some(tx)=&self.wait_trial {let _=tx.send(());}
     }
 
     fn playlist(&self, preview: bool) -> Option<String> {
@@ -238,6 +244,21 @@ impl Health {
 }
 
 impl Hls {
+    #[cfg(all(test,target_os="linux"))]
+    pub(super) fn trial_align(&self) {
+        self.0.write().unwrap().wait_trial=Some(tokio::sync::watch::channel(()).0);
+    }
+
+    #[cfg(all(test,target_os="linux"))]
+    fn near_boundary(&self)->Option<(Duration,tokio::sync::watch::Receiver<()>)> {
+        let ring=self.0.read().ok()?;
+        let tx=ring.wait_trial.as_ref()?;
+        ring.tunnel_offset?;
+        let last=ring.entries.back()?;
+        let remaining=last.seconds-last.updated.elapsed().as_secs_f64();
+        if last.seconds<0.7 || !(-0.02..=0.2).contains(&remaining){return None;}
+        Some((Duration::from_secs_f64(remaining+0.04),tx.subscribe()))
+    }
     // Benchmark an alternate segment boundary in isolated test builds
     // before changing latency or request rates for real tunnel viewers.
     #[cfg(all(test,target_os="linux"))]
@@ -277,6 +298,12 @@ impl Hls {
 }
 
 async fn serve(State(hls): State<Hls>, Path(name): Path<String>) -> Response {
+    // Controlled experiment: the client can otherwise miss the next
+    // segment by a few ms and defer its next reload by an entire segment.
+    #[cfg(all(test,target_os="linux"))]
+    if name=="live.m3u8" && let Some((limit,mut next))=hls.near_boundary() {
+        let _=tokio::time::timeout(limit,next.changed()).await;
+    }
     let ring = hls.0.read().unwrap_or_else(|e| e.into_inner());
     let result = match name.as_str() {
         "live.m3u8" | "preview.m3u8" => ring.playlist(name.starts_with("preview"))

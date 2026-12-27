@@ -376,7 +376,6 @@ pub(super) async fn spawn(tools: &Tools, settings: &Value, p: Profile, features:
     let mut input = video(tools, settings, p, "broadcast").await?;
     let args = &mut input.args;
     let mut gain = number(&settings["captureVolume"], 1.5).clamp(0., 6.);
-    #[cfg(all(test,target_os="linux"))]
     let audio_at=args.len();
     match audio_mode(settings) {
         "none" => {
@@ -416,24 +415,16 @@ pub(super) async fn spawn(tools: &Tools, settings: &Value, p: Profile, features:
         _ => bail!("Захват звука на этой платформе недоступен."),
     }
     let audio_filter = format!("aresample=48000:async=1:first_pts=0:min_hard_comp=0.100,volume={gain:.3},alimiter=limit=0.97:level=disabled:latency=1");
-    push(args, &["-map", "0:v:0", "-map", "1:a:0", "-shortest", "-vf", &input.filter, "-af", &audio_filter]);
-    #[cfg(all(test,target_os="linux"))]
-    if let Some(trial)=settings["fixtureAudioTrial"].as_str() {
-        let output=args.len()-9;
-        match trial {
-            "audio-first"=>{
-                args[output+1]="1:v:0".into();
-                args[output+3]="0:a:0".into();
-                args[ffmpeg::base().len()..output].rotate_right(output-audio_at);
-            }
-            "clock"=>{args.splice(audio_at..audio_at,["-wallclock","0","-fragment_size","3840"].map(String::from));}
-            "no-probe"=>{args.insert(audio_at,"-nofind_stream_info".into());}
-            "shortest"=>push(args,&["-shortest_buf_duration","0.125"]),
-            "no-shortest"=>{args.remove(output+4);}
-            "control"=>{}
-            _=>unreachable!(),
-        }
-    }
+    // FFmpeg opens inputs in order. Starting X11's wall clock before
+    // Pulse / parec has negotiated its buffer creates a long first-frame
+    // gap. AAC can then precede the next picture by more than a second,
+    // even with regular PTS in each track. Keep video first in the output.
+    let (video,audio)=if cfg!(target_os="linux") && audio_mode(settings)!="none" {
+        let audio_len=args.len()-audio_at;
+        args[ffmpeg::base().len()..].rotate_right(audio_len);
+        ("1:v:0","0:a:0")
+    }else{("0:v:0","1:a:0")};
+    push(args, &["-map",video,"-map",audio,"-shortest","-vf",&input.filter,"-af",&audio_filter]);
     #[cfg(all(windows,test))]
     if mode(settings) == "window" && input.visibility == Visibility::Visible {
         if std::env::var("VRCAST_ENCODER_TRACE").as_deref() == Ok("1") {

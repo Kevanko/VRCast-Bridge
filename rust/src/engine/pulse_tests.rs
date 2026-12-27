@@ -147,12 +147,10 @@ fn check_tones(mode: &str, samples: &[i16], expected: [bool; 3]) -> Result<()> {
     Ok(())
 }
 
-// Inspect the FFmpeg stream before the session's clock and automatic
-// recovery. The control uses the standard shipping command on the same VM.
-async fn encoder_trace(tools:&Tools, config:&Value, mode:&str, trial:&str) -> Result<()> {
+// Inspect the original FFmpeg output before the session clock and recovery.
+async fn encoder_trace(tools:&Tools, config:&Value, mode:&str) -> Result<()> {
     let mut settings=config.clone();
     settings["audioMode"]=json!(mode);
-    settings["fixtureAudioTrial"]=json!(trial);
     let profile=profile::Profile::from_settings(&settings,profile::Encoder::Cpu,Default::default());
     let features=ffmpeg::Features::detect(tools).await;
     let start=Instant::now();
@@ -181,9 +179,10 @@ async fn encoder_trace(tools:&Tools, config:&Value, mode:&str, trial:&str) -> Re
         if last[0].zip(first_pts[0]).is_some_and(|(at,base)|at-base>=2*transport::TICKS) {break;}
     }
     let _=child.kill().await;
-    println!("PULSE_ENCODER mode={mode} trial={trial} first_ms={first:?} first_pts={first_pts:?} count={count:?} max_step_ticks={steps:?} lead_ms={:?} elapsed_ms={}",
+    println!("PULSE_ENCODER mode={mode} first_ms={first:?} first_pts={first_pts:?} count={count:?} max_step_ticks={steps:?} lead_ms={:?} elapsed_ms={}",
         lead.map(|t|t/90),start.elapsed().as_millis());
-    ensure!(steps==[profile.frame_ticks(),transport::AUDIO_TICKS] && lead[1]<transport::TICKS*2/5,
+    ensure!(steps==[profile.frame_ticks(),transport::AUDIO_TICKS]
+        && lead.into_iter().all(|t|t<transport::TICKS*2/5) && count[1]>=80,
         "{mode}: invalid initial capture timing");
     Ok(())
 }
@@ -233,14 +232,10 @@ async fn x11_pulse_audio_pipeline() -> Result<()> {
     let result = async {
         let mut errors=Vec::new();
         if std::env::var("VRCAST_TRACE_PULSE").as_deref()==Ok("1") {
-            for mode in ["system","process"] {
-                for trial in ["control","no-probe","clock","audio-first","shortest","no-shortest"] {
-                    if trial=="clock" && mode=="process"{continue;}
-                    if let Err(e)=tokio::time::timeout(Duration::from_secs(10),
-                        encoder_trace(&engine.state.tools,&config,mode,trial)).await? {
-                        println!("PULSE_TRIAL {trial} {mode}: {e:#}");
-                        if trial=="control"{errors.push(e.to_string());}
-                    }
+            for mode in ["system","output","process"] {
+                if let Err(e)=tokio::time::timeout(Duration::from_secs(10),
+                    encoder_trace(&engine.state.tools,&config,mode)).await? {
+                    errors.push(e.to_string());
                 }
             }
         }
