@@ -1153,6 +1153,31 @@ fn hard_stop()->bool {
     std::env::var("VRCAST_SYNTHETIC_WGC_HARD_STOP").as_deref()==Ok("1")
 }
 
+// Keep a direct control for tone onset. This is the identical PCM, AAC
+// encoder and limiter without the window, relay, mux or any source changes.
+async fn isolated_tone_start(tools:&Tools)->Result<()> {
+    let input=screen::test_tone_block().repeat(50);
+    for drop_first in [false,true] {
+        let mut encode=tools.ffmpeg();
+        encode.args(["-v","error","-nostdin","-f","s16le","-ar","48000","-ac","2","-i","pipe:0",
+            "-af","aresample=48000:async=1:first_pts=0:min_hard_comp=0.100,volume=1.000,alimiter=limit=0.97:level=disabled:latency=1",
+            "-c:a","aac","-b:a","128k","-ar","48000","-ac","2"]);
+        if drop_first {encode.args(["-bsf:a","noise=drop='eq(n,0)'"]);}
+        encode.args(["-f","adts","pipe:1"]);
+        let encoded=ffmpeg::collect(encode,Some(&input),6).await?;
+        ensure!(encoded.status.success(),"isolated tone encoding failed");
+        let mut decode=tools.ffmpeg();
+        decode.args(["-v","error","-nostdin","-f","aac","-i","pipe:0","-ac","1","-ar","48000",
+            "-f","s16le","pipe:1"]);
+        let audio=ffmpeg::collect(decode,Some(&encoded.stdout),6).await?;
+        ensure!(audio.status.success() && audio.stdout.len()>=96000,"isolated tone decoding failed");
+        let signal=audio.stdout.chunks_exact(2).position(|s|i16::from_le_bytes([s[0],s[1]]).unsigned_abs()>=90)
+            .context("missing isolated tone")?;
+        println!("WGC_CONTROL drop_first={drop_first} first_signal={signal} samples={}",audio.stdout.len()/2);
+    }
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "GitHub-hosted Windows VM, synthetic WGC window and loopback HLS only"]
 async fn windows_hls_motion_recovery() -> Result<()> {
@@ -1176,6 +1201,9 @@ async fn windows_hls_motion_recovery() -> Result<()> {
         std::path::PathBuf::from(std::env::var_os("VRCAST_CAPTURE_HELPER").context("helper path")?);
     std::fs::create_dir(&tools.directory)?;
     std::fs::copy(&helper, tools.directory.join("VRCast.WindowCapture.exe"))?;
+    if std::env::var("VRCAST_WGC_RESIZE").as_deref()==Ok("1") {
+        isolated_tone_start(&tools).await?;
+    }
     let renderer = match std::env::var("VRCAST_WGC_MOTION_SOURCE").as_deref() {
         Ok("dxgi") | Err(std::env::VarError::NotPresent) => Renderer::Dxgi(dxgi::Presenter::default()),
         Ok("gdi") => Renderer::Gdi,

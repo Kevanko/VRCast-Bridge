@@ -605,6 +605,17 @@ pub(super) async fn preview_stream(tools: &Tools, config: &Value) -> Result<(Chi
 #[path = "audio.rs"]
 mod windows_audio;
 
+#[cfg(all(test,windows))]
+pub(super) fn test_tone_block()->Vec<u8> {
+    let mut tone=Vec::with_capacity(3840);
+    for n in 0..960 {
+        let x=(4096.*(std::f64::consts::TAU*(n%48) as f64/48.).sin()) as i16;
+        tone.extend_from_slice(&x.to_le_bytes());
+        tone.extend_from_slice(&x.to_le_bytes());
+    }
+    tone
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;

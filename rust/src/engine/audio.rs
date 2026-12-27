@@ -71,12 +71,7 @@ impl Hub {
         let (controls,_)=watch::channel(commands(settings));
         let cancel=CancellationToken::new();
         let hub=Arc::new(Self{key,controls,receiver,cancel:cancel.clone()});
-        let mut tone=Vec::with_capacity(3840);
-        for n in 0..960 {
-            let x=(4096.*(std::f64::consts::TAU*(n%48) as f64/48.).sin()) as i16;
-            tone.extend_from_slice(&x.to_le_bytes());
-            tone.extend_from_slice(&x.to_le_bytes());
-        }
+        let tone=super::test_tone_block();
         tokio::spawn(async move {
             let tone=Bytes::from(tone);
             let mut beat=tokio::time::interval(std::time::Duration::from_millis(20));
