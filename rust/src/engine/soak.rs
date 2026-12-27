@@ -99,7 +99,7 @@ impl Cost {
                 if let Ok(children) = fs::read_to_string(task.path().join("children")) {
                     for id in children.split_ascii_whitespace().filter_map(|s| s.parse::<u32>().ok()) {
                         let name = fs::read_to_string(format!("/proc/{id}/comm")).unwrap_or_default();
-                        if matches!(name.trim(), "mediamtx" | "ffmpeg") && !ids.contains(&id) { ids.push(id); }
+                        if matches!(name.trim(), "mediamtx" | "ffmpeg" | "original-ffmpeg") && !ids.contains(&id) { ids.push(id); }
                     }
                 }
             }

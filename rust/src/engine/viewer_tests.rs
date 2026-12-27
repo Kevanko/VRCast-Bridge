@@ -111,10 +111,9 @@ async fn browser_playout() -> Result<()> {
     let edits=std::env::var("VRCAST_WATCH_SWITCH").as_deref()==Ok("1");
     ensure!(!edits || titles>=10);
     let restricted=std::env::var("VRCAST_WATCH_TIGHT").unwrap_or_default();
-    let shared_core=if matches!(restricted.as_str(),"1"|"2") {
+    let restricted_core=if matches!(restricted.as_str(),"1"|"2"|"3") {
         ensure!(edits && titles==10 && idle<=12);
-        let core=limit_file_encoders(&tools)?;
-        (restricted=="2").then_some(core)
+        Some(limit_file_encoders(&tools)?)
     }else{None};
     let mut sandbox=Sandbox::start(&tools,720,30).await?;
     let result=async {
@@ -180,18 +179,22 @@ async fn browser_playout() -> Result<()> {
                 }
             }
         }
-        let _pressure=Pressure::new();
-        if let Some(core)=shared_core {
+        let pressure=Pressure::new();
+        let extra=(restricted=="3").then(Pressure::new);
+        for load in std::iter::once(&pressure).chain(extra.iter()) {
+            let Some(core)=restricted_core.filter(|_|restricted!="1") else {break;};
             // Only our just-created CPU pressure thread, in this test
             // process. No changes to the CI host or to unrelated threads.
-            let tid=_pressure.tid.context("missing test pressure thread")?;
-            ensure!(_pressure.worker.as_ref().is_some_and(|thread|!thread.is_finished())
+            let tid=load.tid.context("missing test pressure thread")?;
+            ensure!(load.worker.as_ref().is_some_and(|thread|!thread.is_finished())
                 && std::path::Path::new(&format!("/proc/self/task/{tid}")).is_dir());
             let pin=std::process::Command::new("/usr/bin/taskset")
                 .args(["--cpu-list","--pid",&core.to_string(),&tid.to_string()]).output()?;
             ensure!(pin.status.success(),"failed to bind the test load");
             println!("WATCH contention logical_cpu={core} pressure_ms=12 rest_ms=18");
         }
+        let hz=std::process::Command::new("getconf").arg("CLK_TCK").output().ok()
+            .and_then(|o|String::from_utf8_lossy(&o.stdout).trim().parse::<f64>().ok()).unwrap_or(100.);
         let play=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis();
         child.stdin.take().context("missing control pipe")?.write_all(format!("{play}\n").as_bytes()).await?;
         engine.play("first".into(),a.clone(),0.).await?;
@@ -219,6 +222,9 @@ async fn browser_playout() -> Result<()> {
             let mut target_rate=None;
             let mut switching=Some(Instant::now());
             let mut last_update=0;
+            let mut work=Cost{load_tid:pressure.tid,..Cost::default()};
+            let mut other=Cost{load_tid:extra.as_ref().and_then(|p|p.tid),..Cost::default()};
+            let mut pinned=0;
             loop {
                 tokio::select!{
                     line=out.next_line()=>if let Some(line)=line?{println!("{line}");}else{break;},
@@ -228,6 +234,19 @@ async fn browser_playout() -> Result<()> {
                         // the ring must keep serving the previous complete rendition
                         // until an IDR for the replacement has been segmented.
                         let health=engine.state.hls.health();
+                        if let Some(core)=restricted_core && active==6 && health.shape==(1080,60) {
+                            work.sample();
+                            if extra.is_some(){other.sample();}
+                            for id in work.ticks.keys() {
+                                let status=std::fs::read_to_string(format!("/proc/{id}/status")).unwrap_or_default();
+                                if status.lines().any(|l|l.starts_with("Name:") && l.ends_with("original-ffmpeg")){
+                                    let affinity=status.lines().find_map(|l|l.strip_prefix("Cpus_allowed_list:"))
+                                        .unwrap_or_default().trim();
+                                    ensure!(affinity==core.to_string(),"file encoder affinity lost");
+                                    pinned+=1;
+                                }
+                            }
+                        }
                         if edits && active<10 && health.updated!=last_update {
                             let gap=if last_update==0{0}else{health.updated.saturating_sub(last_update)};
                             last_update=health.updated;
@@ -260,6 +279,14 @@ async fn browser_playout() -> Result<()> {
                         }
                         let next=active+1;
                         if state["currentId"]==format!("title-{next}"){
+                            if active==6 && restricted_core.is_some() {
+                                let first=100.*work.load_busy as f64/(hz*work.elapsed.max(0.01));
+                                let second=100.*other.load_busy as f64/(hz*other.elapsed.max(0.01));
+                                let tree=100.*work.busy as f64/(hz*work.elapsed.max(0.01));
+                                println!("WATCH cost1080 pinned_samples={pinned} load_pct={first:.1}+{second:.1} broadcaster_core_pct={:.1} seconds={:.2}",
+                                    tree-first-second,work.elapsed);
+                                ensure!(pinned>=8,"missing pinned file encoder");
+                            }
                             active=next;
                             if next+1<titles {
                                 engine.queue_next(format!("title-{}",next+1),if next%2==1{a.clone()}else{b.clone()}).await?;

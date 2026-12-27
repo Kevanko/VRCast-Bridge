@@ -316,7 +316,17 @@ def metrics(page,label,play,samples):
         if TITLES<=30 or k%30==0 or bad:
             print(f"WATCH audio={label} title={k} blocks={len(body)} tone_hz={hz:.1f} max_silence_ms={missing}")
         broken |= bad
-    peaks=[row[1] for prev,row in zip(sound,sound[1:]) if prev[2]<.14<=row[2]]
+    rises=[i for i in range(1,len(sound)) if sound[i-1][2]<.14<=sound[i][2]]
+    peaks=[sound[i][1] for i in rises]
+    if SWITCH:
+        # A 150 ms flash/tone starts at .300 in every source second.
+        # Retain short recrossings too. They can otherwise look like a
+        # second, very late A/V cue without showing the actual PCM dip.
+        close=[(a,b) for a,b in zip(rises,rises[1:]) if sound[b][0]-sound[a][0]<24000]
+        for a,b in close[:10]:
+            env=[round(row[2]*1000) for row in sound[max(0,a-1):b+4]]
+            print(f"WATCH envelope={label} at_ms={sound[a][1]-play} "
+                  f"separation_ms={(sound[b][0]-sound[a][0])/48:.1f} rms_milli={env}")
     flashes=[at-(n%60-18)*1000/60 for _,n,at,*_ in frames if 18<=n%60<27]
     flashes.sort()
     offsets=[]
