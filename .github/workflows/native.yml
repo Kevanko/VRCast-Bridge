@@ -223,7 +223,7 @@ jobs:
           key: ${{ steps.optimized-cache.outputs.cache-primary-key }}
       - name: Cold install and first launch without saved window state
         if: always() && steps.previous.outcome == 'success' && steps.optimized.outcome == 'success'
-        timeout-minutes: 5
+        timeout-minutes: 7
         run: |
           python -m pip install -q psutil==7.0.0 pillow playwright
           if ($LASTEXITCODE) { exit $LASTEXITCODE }

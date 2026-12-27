@@ -122,11 +122,17 @@ def geometry(hwnd):
 
 
 class Session:
-    def __init__(self, path, executable, **settings):
+    def __init__(self, path, executable, *, instrumented=False, **settings):
         self.path = path
         self.data = path / "profile"
         self.program = path / "program"
         self.port = free_port()
+        if instrumented:
+            self.endpoint = free_port()
+            while self.endpoint == self.port:
+                self.endpoint = free_port()
+            settings["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = (
+                f"--remote-debugging-address=127.0.0.1 --remote-debugging-port={self.endpoint} --disable-background-networking")
         self.installed = self.program / (MAIN + ".exe")
         self.processes = {}
         self.observed = []
@@ -376,6 +382,58 @@ def stable_link_states(app):
     return initial, replacement
 
 
+def replay_link_states(page, app, shape, label, hwnd=None):
+    origin = f"http://127.0.0.1:{app.port}"
+    page.locator("#firstRun").wait_for(state="visible")
+    page.locator("#hintDeck").wait_for(state="visible")
+    cold = browser_layout(page)
+    record(label+"-cold", cold)
+    assert not cold["modal"] and cold["linkChanged"] is None
+    assert cold["workspace"][3] > cold["window"][1] / 2
+    assert cold["hintDeck"][3] < cold["window"][1] / 4
+    assert cold["statusbar"][1] + cold["statusbar"][3] <= cold["window"][1] + 1
+    # Keep onboarding open. Deliver two successive real watchdog snapshots
+    # to this clean renderer before its first mouse or keyboard event.
+    target, replacement = stable_link_states(app)
+
+    def changed_status(route):
+        response = route.fetch()
+        if not response.ok:
+            route.fulfill(response=response)
+            return
+        state = response.json()
+        state["config"]["outputMode"] = "tunnel"
+        state["tunnel"].update(ready=True, url=target["url"])
+        state["delivery"]["tunnel"] = target
+        route.fulfill(status=200, json=state)
+
+    page.route(f"{origin}/api/status*", changed_status)
+    page.wait_for_function("url=>document.querySelector('#playbackUrl').textContent===url",arg=target["url"])
+    baseline = browser_layout(page)
+    assert baseline["linkChanged"] is None and baseline["hintDeck"] is not None
+    target = replacement
+    page.locator("#linkChanged").wait_for(state="visible")
+    banner = browser_layout(page)
+    record(label+"-synthetic-link-change", banner)
+    assert banner["linkChanged"][3] > banner["window"][1] / 2
+    assert banner["workspace"][3] <= 40 and not banner["modal"]
+    if hwnd is not None:
+        assert app.find(MAIN).value == hwnd.value, "the banner opened a second window"
+        assert geometry(hwnd)["client"] == shape["client"]
+        assert banner["window"] == [round(v*96/shape["dpi"]) for v in shape["client"][2:]]
+        assert banner["linkChangedClose"] and banner["untrustedClose"]
+    page.locator("#linkChangedClose").click()
+    page.locator("#linkChanged").wait_for(state="hidden")
+    assert browser_layout(page)["workspace"] == baseline["workspace"], "stable workspace did not recover"
+    restored = browser_layout(page)
+    assert restored["hintDeck"] is not None, "banner close also dismissed onboarding"
+    if hwnd is not None:
+        record(label+"-restored", restored)
+    page.locator("#untrustedClose").click()
+    page.locator("#hintDeck").wait_for(state="hidden")
+    assert page.locator("#firstRun").is_visible()
+
+
 def stable_browser_probe(app, shape):
     # Separate diagnostic renderer at the installed origin and initial viewport.
     # This browser context has its own blank storage and never drives the WebView.
@@ -390,55 +448,61 @@ def stable_browser_probe(app, shape):
             page.route("**/*", lambda route: route.continue_()
                        if route.request.url.startswith(origin + "/") else route.abort())
             page.goto(origin, wait_until="domcontentloaded")
-            page.locator("#firstRun").wait_for(state="visible")
-            page.locator("#hintDeck").wait_for(state="visible")
-            cold = browser_layout(page)
-            record("stable-browser-cold", cold)
-            assert not cold["modal"] and cold["linkChanged"] is None
-            assert cold["workspace"][3] > cold["window"][1] / 2
-            assert cold["hintDeck"][3] < cold["window"][1] / 4
-            assert cold["statusbar"][1] + cold["statusbar"][3] <= cold["window"][1] + 1
-            # Keep onboarding open. Deliver two successive real watchdog snapshots
-            # to this clean renderer before its first mouse or keyboard event.
-            target, replacement = stable_link_states(app)
-
-            def changed_status(route):
-                response = route.fetch()
-                if not response.ok:
-                    route.fulfill(response=response)
-                    return
-                state = response.json()
-                state["config"]["outputMode"] = "tunnel"
-                state["tunnel"].update(ready=True, url=target["url"])
-                state["delivery"]["tunnel"] = target
-                route.fulfill(status=200, json=state)
-
-            page.route(f"{origin}/api/status*", changed_status)
-            page.wait_for_function("url=>document.querySelector('#playbackUrl').textContent===url",arg=target["url"])
-            baseline = browser_layout(page)
-            assert baseline["linkChanged"] is None and baseline["hintDeck"] is not None
-            target = replacement
-            page.locator("#linkChanged").wait_for(state="visible")
-            banner = browser_layout(page)
-            record("stable-browser-synthetic-link-change", banner)
-            assert banner["linkChanged"][3] > banner["window"][1] / 2
-            assert banner["workspace"][3] <= 40 and not banner["modal"]
-            page.locator("#linkChangedClose").click()
-            page.locator("#linkChanged").wait_for(state="hidden")
-            assert browser_layout(page)["workspace"] == baseline["workspace"], "stable workspace did not recover"
-            page.locator("#untrustedClose").click()
-            page.locator("#hintDeck").wait_for(state="hidden")
-            assert page.locator("#firstRun").is_visible()
+            replay_link_states(page, app, shape, "stable-browser")
         finally:
             browser.close()
 
 
-def stable(path, fixture):
+def installed_renderer(app, shape, hwnd, endpoint):
+    # An additional installation in a separate disposable profile, never
+    # the unaided startup case or any existing browser on the machine.
+    # Require the loopback listener to belong to this launcher's WebView.
+    def owned_listener():
+        app.track()
+        for child in list(app.processes.values()):
+            with suppress(psutil.Error):
+                if child.name().lower() != "msedgewebview2.exe":
+                    continue
+                for conn in child.net_connections(kind="tcp"):
+                    if conn.status == psutil.CONN_LISTEN and conn.laddr.port == endpoint:
+                        assert conn.laddr.ip == "127.0.0.1"
+                        return True
+        return False
+
+    wait("isolated installed WebView did not expose a loopback test endpoint", owned_listener)
+    origin = f"http://127.0.0.1:{app.port}"
+    with sync_playwright() as pw:
+        browser = pw.chromium.connect_over_cdp(f"http://127.0.0.1:{endpoint}",no_defaults=True,timeout=10000)
+        pages = [page for context in browser.contexts for page in context.pages
+                 if page.url.startswith(origin+"/")]
+        assert len(pages)==1, "expected one installed WebView at the verified origin"
+        page = pages[0]
+        page.set_default_timeout(10000)
+        state = json.loads(request(app.port,"/api/status?logs=0"))
+        # A non-default test port disables startup timers in 0.62.6.
+        # Invoke its actual auto-delivery decision without opening any
+        # external tunnel. The renderer fixture below supplies only URLs.
+        if not (state["tools"].get("cloudflared") or state["tools"].get("plink")):
+            response = NET.open(Request(origin+"/api/delivery/auto",data=b'{"auto":true}',
+                headers={"Content-Type":"application/json","Origin":origin}),timeout=4)
+            with response:
+                assert response.status == 200 and response.read()
+            state = json.loads(request(app.port,"/api/status?logs=0"))
+            assert state["config"]["outputMode"]=="local"
+            record("stable-installed-auto", {"tools_present":False, "output":"local"})
+        else:
+            record("stable-installed-auto", {"tools_present":True,"skipped_external_start":True})
+        replay_link_states(page, app, shape, "stable-webview", hwnd)
+        assert app.find(MAIN).value == hwnd.value and not page.is_closed()
+
+
+def stable(path, fixture, instrumented=False):
     source = path.parent / "0.62.6.exe"
     shutil.copyfile(STABLE, source)
     with source.open("rb") as binary:
         assert hashlib.file_digest(binary, "sha256").hexdigest() == STABLE_SHA
-    app = Session(path, source, VRCAST_UPDATE_API=f"http://127.0.0.1:{fixture.server_port}/release")
+    app = Session(path, source, instrumented=instrumented,
+                  VRCAST_UPDATE_API=f"http://127.0.0.1:{fixture.server_port}/release")
     try:
         install(app)
         hwnd = wait("installed main window", lambda: app.find(MAIN), seconds=75)
@@ -497,6 +561,11 @@ def stable(path, fixture):
             state if (state := update_state()).get("checked") else None))
         assert not current.get("available") and not current.get("error")
         assert fixture.release_checks > 0 and fixture.asset_requests == 0
+        if instrumented:
+            wait("missing installed workspace",lambda: controls_with("hero","heroInput","hintClose"))
+            installed_renderer(app, shape, hwnd, app.endpoint)
+            assert all(item["kind"] in (SETUP,MAIN) for item in app.observed)
+            return
 
         def verify_update():
             fixture.tag = "v0.62.7"
@@ -594,5 +663,7 @@ if __name__ == "__main__":
         try:
             with release_fixture() as fixture:
                 stable(Path(folder) / "stable", fixture)
+            with release_fixture() as fixture:
+                stable(Path(folder) / "instrumented", fixture, instrumented=True)
         finally:
             native(Path(folder) / "native")
