@@ -88,6 +88,8 @@ pub(super) struct Setup {
 pub(super) enum Message {
     First(Frame, Option<Control>, Visibility, Encoder),
     Unit {frame:Frame, due:i64},
+    #[cfg(windows)]
+    ReplaceCapture,
     End,
     Error(String, bool),
 }
@@ -206,6 +208,12 @@ async fn encode(setup:&Setup, source:&Source, sender:&mpsc::Sender<Message>) -> 
         }
     };
     let stdout = child.stdout.take().context("FFmpeg не открыл выход.")?;
+    #[cfg(windows)]
+    let _guards={
+        let mut guards=_guards;
+        if let Some(g)=guards.as_mut(){g.watch_window(sender);}
+        guards
+    };
     let stderr = child.stderr.take().context("FFmpeg не открыл диагностику.")?;
     let diagnostic = tokio::spawn(classify(stderr));
     let pipe=EncoderPipe { parser:Parser::default(),control,visibility,first:None,encoder:profile.encoder,

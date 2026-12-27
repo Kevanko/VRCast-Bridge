@@ -755,7 +755,7 @@ impl Viewer {
         println!("WGC_AUDIO losses={losses} checked_ms={} peak_pts_error_samples={peak_gap} max_missing_tone_ms={} max_quiet_ms={:.3}",
             selected.len()/48, longest*10, silent as f64 / 48.);
         ensure!(peak_gap <= 2, "audio timestamp discontinuity of {peak_gap} samples");
-        let (blocks,samples) = if losses==3 {(100,48000)} else {(0,240)};
+        let (blocks,samples) = if hard_stop() && losses==3 {(100,48000)} else {(0,240)};
         ensure!(longest<=blocks && silent<=samples, "lost decoded recovery tone for {} ms ({} quiet samples)", longest*10,silent);
         Ok(())
     }
@@ -964,7 +964,7 @@ impl Viewer {
         // manual restart. Only exhausting the reopen budget can use standby.
         if recovered {
             self.frame_errors+=boundary_errors;
-            if std::env::var("VRCAST_SYNTHETIC_WGC_LOSS").as_deref()!=Ok("3") {
+            if !hard_stop() {
                 self.frame_errors+=preroll-preroll_other_phase;
             }
         }
@@ -1051,6 +1051,10 @@ impl Drop for CpuPressure {
             }
         }
     }
+}
+
+fn hard_stop()->bool {
+    std::env::var("VRCAST_SYNTHETIC_WGC_HARD_STOP").as_deref()==Ok("1")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

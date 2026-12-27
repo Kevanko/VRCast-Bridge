@@ -822,6 +822,23 @@ impl Session {
     }
 
     fn next_frame(&mut self, message: Message) {
+        #[cfg(windows)]
+        if let Message::ReplaceCapture=message {
+            // This signal is scoped to the current producer's own pipe.
+            // Respect a pending user edit and the same retry limit as EOF.
+            if self.pending.is_none() && !self.paused
+                && let Some(old)=self.playing.as_ref().filter(|p|p.published)
+                && let Some(window)=old.source.capture()
+                && window["captureMode"]=="window"
+                && self.wanted.as_ref().and_then(Source::capture)==Some(window)
+                && self.source_failures.retry()
+            {
+                self.quality.note("capture-recovery","Восстанавливаю захват окна без остановки звука.");
+                self.restart();
+                self.publish_status(true);
+            }
+            return;
+        }
         if let Message::Unit{frame:unit,due} = message {
             if self.quality.freeze.is_some() {
                 if !unit.key { return; }

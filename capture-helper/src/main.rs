@@ -292,6 +292,7 @@ fn run() -> Result<()> {
         }
     }
     let expected_pid = argument("--owner-pid").and_then(|v| v.parse::<u32>().ok());
+    let can_handoff=expected_pid.is_some() && std::env::args().any(|v|v=="--handoff-on-close");
     if !selectable(hwnd, expected_pid) {
         return Err(windows::core::Error::new(windows::core::HRESULT(0x80070005u32 as i32), "Окно недоступно для захвата"));
     }
@@ -476,6 +477,21 @@ fn run() -> Result<()> {
                 pool = start_pool(pool_size)?;
                 cadence.last_output = None;
                 None
+            }
+            Err(error) if error.code()==RO_E_CLOSED && can_handoff && has_frame
+                && !stop.load(Ordering::Relaxed) && selectable(hwnd,expected_pid) => {
+                // The in-place budget is exhausted. Keep the existing raw
+                // pipe (and the independent audio clock) alive only until
+                // the parent switches to a fresh producer or the grace
+                // period ends. Never revisit any other window or device.
+                eprintln!("capture_pool replace");
+                let until=Instant::now()+Duration::from_millis(850);
+                while !stop.load(Ordering::Relaxed) && Instant::now()<until && selectable(hwnd,expected_pid) {
+                    if stdout.write_all(&latest).and_then(|_|stdout.flush()).is_err() {break;}
+                    next_frame=next_deadline(next_frame,frame_duration,Instant::now());
+                    thread::sleep(next_frame.saturating_duration_since(Instant::now()));
+                }
+                break;
             }
             Err(error) => return Err(error),
         };

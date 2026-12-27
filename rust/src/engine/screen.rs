@@ -191,6 +191,8 @@ pub(super) struct Guards {
     cancel: CancellationToken,
     #[cfg(windows)]
     audio: Option<Arc<windows_audio::Hub>>,
+    #[cfg(windows)]
+    window_events: Option<tokio::process::ChildStderr>,
 }
 
 impl Drop for Guards {
@@ -203,7 +205,32 @@ impl Guards {
             cancel: CancellationToken::new(),
             #[cfg(windows)]
             audio: None,
+            #[cfg(windows)]
+            window_events:None,
         }
+    }
+
+    #[cfg(windows)]
+    pub fn watch_window(&mut self,sender:&tokio::sync::mpsc::Sender<super::producer::Message>)
+    {
+        use tokio::io::{AsyncBufReadExt,BufReader};
+        let Some(events)=self.window_events.take() else {return;};
+        let mut lines=BufReader::new(events).lines();
+        let trace=std::env::var("VRCAST_CAPTURE_STATS").as_deref()==Ok("1");
+        // The helper pipe is closed by the child reaper below. A weak
+        // sender cannot keep an ended producer alive while draining stats.
+        let sender=sender.downgrade();
+        tokio::spawn(async move {
+            let mut requested=false;
+            while let Ok(Some(line))=lines.next_line().await {
+                if trace {eprintln!("{line}");}
+                if line=="capture_pool replace" && !requested {
+                    requested=true;
+                    let Some(sender)=sender.upgrade() else {break;};
+                    if sender.send(super::producer::Message::ReplaceCapture).await.is_err(){break;}
+                }
+            }
+        });
     }
 
     fn pipe(&self, mut helper: Child) -> Result<Stdio> {
@@ -272,7 +299,18 @@ async fn video(_tools: &Tools, settings: &Value, p: Profile, _stage: &str) -> Re
             } else {
                 Stdio::null()
             };
-            let helper = helper.stdin(Stdio::piped()).stderr(stderr).spawn().context("Не найден компонент захвата окна.")?;
+            // Only a supervised broadcast may request a soft handoff.
+            // Previews, snapshots and helpers without a verified owner
+            // retain the original EOF semantics.
+            let handoff=_stage=="broadcast" && id(settings,"audioProcessId").is_some();
+            #[cfg(test)]
+            let handoff=handoff && std::env::var("VRCAST_SYNTHETIC_WGC_HARD_STOP").as_deref()!=Ok("1");
+            let stderr=if handoff {
+                helper.arg("--handoff-on-close");
+                Stdio::piped()
+            }else{stderr};
+            let mut helper = helper.stdin(Stdio::piped()).stderr(stderr).spawn().context("Не найден компонент захвата окна.")?;
+            if handoff {input.guards.window_events=helper.stderr.take();}
             input.stdin = Some(input.guards.pipe(helper)?);
             push(&mut input.args, &["-f", "rawvideo", "-pixel_format", "nv12", "-video_size", &format!("{width}x{height}"),
                 "-framerate", &fps, "-i", "pipe:0"]);
