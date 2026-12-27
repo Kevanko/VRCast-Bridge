@@ -261,16 +261,22 @@ impl Bridge{
                 }
             },
             "setDisk"=>{
-                let cache=&ui.status["cache"];
                 let row=f.setting(b.row(y,56.),260.,"Где хранить","",false);
-                f.select("cacheRoot",row,string(&cache["root"],"Авто"),true);
+                f.select("cacheRoot",row,&crate::choices::cache_label(ui),true);
                 y+=56.;
-                let row=f.setting(b.row(y,58.),238.,"Сколько места занимать",&format!("Скачано {} МБ",cache["sizeMb"].as_u64().unwrap_or(0)),true);
-                let limit=cache["limitGb"].as_u64().unwrap_or(0);
+                let info=crate::choices::cache_info(ui);
+                let lines=if info.is_empty(){0.}else{f.wrapped(&info,b.w-254.,12.,400.).len() as f32};
+                let height=(17.+22.59*f.scale+lines*17.39*f.scale).max(57.);
+                let row=f.setting(b.row(y,height),238.,"Сколько места занимать",&info,true);
+                if lines>0.{
+                    let label=b.row(y,height).trim(254.);
+                    f.hit("cacheHint",label,Role::Block,true,string(&ui.status["cache"]["path"],""));
+                }
+                let limit=c["cacheLimitGb"].as_u64().unwrap_or(0);
                 let label=if limit==0{"Авто".into()}else{format!("{limit} ГБ")};
                 f.select("cacheLimit",row.left(190.),&label,true);
-                f.button("clearCache",row.end(40.),"trash","",Button::Normal,cache["sizeMb"].as_u64().unwrap_or(0)>0,"Очистить кеш");
-                y+=58.;
+                f.button("clearCache",row.end(40.),"trash","",Button::Normal,!info.is_empty(),"Удалить скачанное");
+                y+=height;
             },
             "setPhone"=>{
                 let lan=c["lanAccess"]==true;

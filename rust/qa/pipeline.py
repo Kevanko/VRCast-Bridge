@@ -559,6 +559,60 @@ def playback_menus(app):
         closed(initial)
 
 
+def windows_cache_drive():
+    # A disposable drive letter backed by a directory inside the job, not a
+    # physical volume. Never proceed on a workstation or a self-hosted runner.
+    if not (WINDOWS and __debug__ and os.environ.get('RUNNER_ENVIRONMENT')=='github-hosted'
+            and os.environ.get('GITHUB_ACTIONS')=='true' and os.environ.get('VRCAST_OFFLINE')=='1'):
+        raise RuntimeError("Only supported on an isolated hosted Windows desktop")
+    volume = PROFILE / 'тестовый-диск'
+    volume.mkdir()
+    mask=ctypes.windll.kernel32.GetLogicalDrives()
+    assert mask and PROFILE.resolve().is_relative_to(Path(os.environ['RUNNER_TEMP']).resolve())
+    drive=next(chr(65+n)+':' for n in range(25,2,-1) if not (mask & 1<<n))
+    root=drive+'\\'
+    subst=str(Path(os.environ['SystemRoot'])/'System32'/'subst.exe')
+    sp.run([subst,drive,str(volume)],check=True,timeout=10)
+    os.environ['VRCAST_QA_DRIVE']=root
+    try:
+        assert Path(root).samefile(volume)
+        store=volume/'VRCastBridge-cache'
+        for restore in (False,True):
+            app=Live()
+            try:
+                app.ready()
+                app.click('openSettings')
+                app.click('setDisk')
+                state=app.wait('disposable drive detected',lambda f,s:s.get('storage',{}).get('testChoice')
+                               and s['storage']['label'])['state']['storage']
+                assert state['selected']==restore and state['default']!=restore
+                app.click('cacheRoot')
+                index=state['testChoice']
+                app.wait('drive selection on open',lambda f,s:f['focus']=='option:'+str(index if restore else 0))
+                if restore:
+                    app.key('Home')
+                    app.key('Return')
+                else:
+                    app.click(f'option:{index}')
+                app.wait('cache root persisted',lambda f,s:f['panel']=='Settings' and not s['pending']
+                         and s['storage']['label'] and (s['storage']['default'] if restore else s['storage']['selected']))
+                assert store.is_dir()
+                sentinel=store/'unrelated.txt'
+                if not restore:
+                    sentinel.write_bytes(b'preserve')
+                else:
+                    assert sentinel.read_bytes()==b'preserve'
+            finally:
+                app.stop()
+            cfg=json.loads((PROFILE/'config.json').read_text(encoding='utf-8-sig'))
+            assert cfg['cacheRoot']==('' if restore else root)
+        print('CACHE_DRIVE selected=true writable=true reopen=true restored=true unrelated=preserved')
+    finally:
+        os.environ.pop('VRCAST_QA_DRIVE',None)
+        if Path(root).samefile(volume):
+            sp.run([subst,drive,'/D'],check=True,timeout=10)
+
+
 def run():
     check_environment()
     PROFILE.mkdir(mode=0o700)
@@ -635,6 +689,8 @@ def run():
         for section in ('setHelp', 'setPhone', 'setDisk'):
             app.click(section)
             app.wait('navigate to ' + section, lambda f,s: f['section'] == section and f['panel'] == 'Settings')
+        app.wait('automatic cache location has a visible label',lambda f,s:s.get('storage',{}).get('label')
+                 and s['storage']['default'] and 'cacheHint' not in f['rects'])
         app.click('cacheLimit')
         app.wait('open disk options', lambda f,s: f['panel'] == 'Select')
         app.escape()
@@ -844,6 +900,8 @@ def run():
     saved = json.loads((PROFILE / 'config.json').read_text(encoding='utf-8-sig'))
     assert saved['videoBitrate'] == 8000 and saved['mediaQuality'] == '1080p'
     print('passed pending edit survives window close')
+    if WINDOWS:
+        windows_cache_drive()
 
 
 if __name__ == '__main__':

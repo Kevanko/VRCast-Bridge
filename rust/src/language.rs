@@ -19,6 +19,7 @@ static EN:LazyLock<Messages>=LazyLock::new(||{
     let Dictionary{mut exact,patterns}=serde_json::from_str(source).expect("translation table");
     exact.extend(ADDITIONS.iter().map(|(k,v)|(k.to_string(),v.to_string())));
     exact.extend([
+        ("Папка данных программы","Application data folder"),
         ("Перезапустить видео","Restart video"),
         ("Перезапустить","Restart"),
         ("Перезапустить видео без смены ссылки и очереди","Restart video and keep the link and queue"),

@@ -189,6 +189,18 @@ impl Bridge{
         info["loopMode"]=s["playback"]["loopMode"].clone();
         info["playbackSpeed"]=s["playback"]["speed"].clone();
         info["font"]=json!(self.ui.prefs.font);
+        if self.desktop.is_some() && self.ui.section=="setDisk" {
+            let root=self.ui.config()["cacheRoot"].as_str().unwrap_or_default();
+            let choices=crate::choices::cache_options(&self.ui);
+            let label=crate::choices::cache_label(&self.ui);
+            let test=std::env::var("VRCAST_QA_DRIVE").unwrap_or_default();
+            info["storage"]=json!({
+                "default":root.is_empty(),
+                "label":!label.is_empty() && choices.iter().any(|c|c["label"]==label && c["patch"]["cacheRoot"]==root),
+                "testChoice":choices.iter().position(|c|!test.is_empty() && c["patch"]["cacheRoot"]==test),
+                "selected":!test.is_empty() && root==test && s["cache"]["root"]==test
+            });
+        }
         if self.desktop.is_some() && let Some(edit)=self.inputs.get("heroUrl").filter(|edit|!edit.secret){
             // Report only matches against the known fixture. The input and
             // clipboard contents themselves never enter diagnostic output.

@@ -147,13 +147,7 @@ impl Bridge{
                 let text=if limit==0{"Авто".into()}else{format!("{limit} ГБ")};
                 add(&text,json!({"cacheLimitGb":limit}));
             },
-            "cacheRoot"=>{
-                add("Авто",json!({"cacheRoot":""}));
-                for drive in self.ui.status["cache"]["drives"].as_array().into_iter().flatten(){
-                    let root=string(&drive["root"],string(&drive["path"],""));
-                    add(string(&drive["label"],root),json!({"cacheRoot":root}));
-                }
-            },
+            "cacheRoot"=>choices=crate::choices::cache_options(&self.ui),
             "remoteAdapter"=>choices=crate::choices::adapter_options(&self.ui),
             "tunnelProviderSelect"=>for value in crate::choices::PROVIDERS{
                 add(&crate::choices::provider_label(&self.ui.status["tunnel"],value),json!({"tunnelProvider":value}));

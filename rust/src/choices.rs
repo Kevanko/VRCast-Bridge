@@ -6,6 +6,74 @@ fn rows(value:&Value)->&[Value] {
     value.as_array().map(Vec::as_slice).unwrap_or_default()
 }
 
+fn cache_default()->&'static str{
+    if cfg!(windows){"Диск с Windows"}else{"Папка данных программы"}
+}
+
+fn drive(value:&str)->Option<char>{
+    let b=value.trim_end_matches(['\\','/']).as_bytes();
+    (b.len()==2 && b[1]==b':' && b[0].is_ascii_alphabetic()).then(||b[0].to_ascii_uppercase() as char)
+}
+fn drive_label(ui:&Ui,letter:char)->String{
+    if crate::language::english(&ui.prefs.lang){format!("Drive {letter}:")}else{format!("{letter}: диск")}
+}
+
+pub fn cache_options(ui:&Ui)->Vec<Value>{
+    let mut options=vec![json!({"label":cache_default(),"patch":{"cacheRoot":""}})];
+    for row in rows(&ui.status["cache"]["drives"]){
+        // The disk scan returns drive names such as D:, not option records.
+        // D: on its own is drive-relative, while the setting needs a root.
+        let Some(letter)=row.as_str().and_then(drive)else{continue};
+        options.push(json!({"label":drive_label(ui,letter),"patch":{"cacheRoot":format!("{letter}:\\")}}));
+    }
+    let selected=string(&ui.config()["cacheRoot"],"");
+    if !selected.is_empty() && !options.iter().any(|o|o["patch"]["cacheRoot"]==selected){
+        // Show a configured custom location even when its disk is offline.
+        options.push(json!({"label":cache_label(ui),"patch":{"cacheRoot":selected}}));
+    }
+    options
+}
+
+pub fn cache_label(ui:&Ui)->String{
+    let selected=string(&ui.config()["cacheRoot"],"");
+    if selected.is_empty(){return cache_default().into();}
+    if let Some(letter)=drive(selected){return drive_label(ui,letter);}
+    short_path(selected)
+}
+
+fn short_path(path:&str)->String{
+    let parts=path.split(['\\','/']).filter(|p|!p.is_empty()).collect::<Vec<_>>();
+    let private=parts.iter().position(|dir|dir.eq_ignore_ascii_case("users") || *dir=="home");
+    if parts.len()<=3 && private.is_none(){return path.to_owned();}
+    let sep=if path.contains('\\'){"\\"}else{"/"};
+    let root=if path.starts_with('/') { "" } else {parts[0]};
+    let start=private.map_or(0,|i|i+2).max(parts.len().saturating_sub(2));
+    if start>=parts.len(){return format!("{root}{sep}…");}
+    format!("{root}{sep}…{sep}{}",parts[start..].join(sep))
+}
+
+pub fn cache_info(ui:&Ui)->String{
+    let cache=&ui.status["cache"];
+    let used=cache["sizeMb"].as_u64().unwrap_or(0);
+    if used==0{return String::new();}
+    let english=crate::language::english(&ui.prefs.lang);
+    let limit=ui.config()["cacheLimitGb"].as_u64().unwrap_or(0);
+    let unit=if english{"GB"}else{"ГБ"};
+    let cap=if limit>0{format!("{limit} {unit}")}else if english{"auto".into()}else{"авто".into()};
+    let mut text=if english{format!("Used {used} MB of {cap}")}else{format!("Занято {used} МБ из {cap}")};
+    let path=string(&cache["path"],"");
+    if path.is_empty(){return text;}
+    text.push(' ');
+    text.push_str(&short_path(path));
+    let disk=&ui.status["disk"];
+    if let (Some(free),Some(total))=(disk["freeMb"].as_f64(),disk["totalMb"].as_f64()) && total>0.{
+        let (free,total)=(free/1024.,total/1024.);
+        text.push_str(&if english{format!(" · {free:.1} of {total:.0} GB free")}
+            else{format!(" · свободно {free:.1} из {total:.0} ГБ")});
+    }
+    text
+}
+
 fn silent(name:&str)->bool{
     let name=name.to_ascii_lowercase();
     ["steam streaming","cable input","voicemeeter","vb-audio"].iter().any(|key|name.contains(key))
@@ -132,6 +200,26 @@ pub fn tunnel_problem(status:&Value)->Option<&str>{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn storage_choices_keep_absolute_drives_and_private_paths_short(){
+        let mut ui=Ui::default();
+        ui.prefs.lang="ru".into();
+        ui.on_status(json!({"cache":{"drives":["C:","D:",null,"invalid"]},"config":{"cacheRoot":""}}));
+        let choices=cache_options(&ui);
+        assert_eq!(choices.len(),3);
+        assert_eq!(choices[0]["label"],cache_label(&ui));
+        assert_eq!(choices[2]["patch"]["cacheRoot"],"D:\\");
+        assert_eq!(cache_info(&ui),"");
+        ui.on_status(json!({"config":{"cacheRoot":"D:\\","cacheLimitGb":4},
+            "cache":{"sizeMb":300,"path":"D:\\Users\\Private\\AppData\\Bridge\\media-cache","drives":["D:"]},
+            "disk":{"freeMb":1536,"totalMb":16384}}));
+        assert_eq!(cache_label(&ui),"D: диск");
+        assert_eq!(cache_info(&ui),"Занято 300 МБ из 4 ГБ D:\\…\\Bridge\\media-cache · свободно 1.5 из 16 ГБ");
+        assert_eq!(short_path("/home/private/Bridge/media-cache"),"/…/Bridge/media-cache");
+        assert_eq!(short_path("C:\\Users\\Private\\media-cache"),"C:\\…\\media-cache");
+        ui.status["config"]["cacheRoot"]=json!("E:\\");
+        assert_eq!(cache_options(&ui).last().unwrap()["patch"]["cacheRoot"],"E:\\");
+    }
     #[test]
     fn default_headphones_never_receive_a_muted_app(){
         let mut ui=Ui::default();
