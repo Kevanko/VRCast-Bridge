@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 use windows::core::{factory, Interface, Result};
+use windows::Graphics::SizeInt32;
 use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem};
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
@@ -38,9 +39,38 @@ fn output_dimension(value: u32) -> u32 {
     value.clamp(64, D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION) & !1
 }
 
+fn complete_content(size: SizeInt32, texture: &D3D11_TEXTURE2D_DESC) -> bool {
+    size.Width > 0 && size.Height > 0
+        && size.Width as u32 <= texture.Width && size.Height as u32 <= texture.Height
+}
+
 fn next_deadline(previous: Instant, period: Duration, now: Instant) -> Instant {
     let next = previous + period;
     if next + period <= now { now + period } else { next }
+}
+
+#[derive(Default)]
+struct CaptureStats {
+    first_ms: Option<u128>,
+    submitted: u64,
+    repeated: u64,
+    queue_replaced: u64,
+    incomplete: u64,
+    resized: u64,
+    late: u64,
+    max_capture: Duration,
+    max_write: Duration,
+}
+
+impl CaptureStats {
+    fn report(&self, elapsed: Duration) {
+        eprintln!(
+            "capture_stats elapsed_ms={} first_ms={} submitted={} repeated={} queue_replaced={} incomplete={} resized={} late={} max_capture_us={} max_write_us={}",
+            elapsed.as_millis(), self.first_ms.map_or_else(|| "-".to_owned(), |value| value.to_string()),
+            self.submitted, self.repeated, self.queue_replaced, self.incomplete, self.resized, self.late,
+            self.max_capture.as_micros(), self.max_write.as_micros()
+        );
+    }
 }
 
 // WARP is the Direct3D software device supplied by Windows. The desktop
@@ -179,7 +209,7 @@ fn run() -> Result<()> {
 
     let mut staging: Option<(u32, u32, ID3D11Texture2D)> = None;
     let mut pool_size = item_size;
-    let mut last_size_check = Instant::now();
+    let mut last_visibility_check = Instant::now();
 
     // Масштабирование и перевод в NV12 отдаём видеокарте. Если она этого не
     // умеет (старый драйвер, программный адаптер), остаётся прежний путь через
@@ -222,126 +252,170 @@ fn run() -> Result<()> {
     let frame_duration = Duration::from_secs_f64(1.0 / fps as f64);
     let mut next_frame = Instant::now();
     let capture_started = Instant::now();
+    let mut resize_after = capture_started;
+    let mut resize = None;
+    let mut last_report = capture_started;
+    let mut stats = std::env::args().any(|value| value == "--stats").then(CaptureStats::default);
     let mut has_frame = false;
     let mut stdout = io::BufWriter::with_capacity(latest.len() * 2, io::stdout().lock());
     loop {
         if stop.load(Ordering::Relaxed) { break; }
-        // Окно поменяло размер — пересоздаём только пул кадров и приёмник.
-        // Раньше про это узнавала программа снаружи и перезапускала захват
-        // целиком: новый процесс, новый кодировщик, разрыв в эфире на секунду.
-        // Здесь же смена размера обходится одним кадром.
-        // Размер спрашиваем не чаще четырёх раз в секунду. Этот вопрос уходит
-        // в поток чужого окна, и пока окно тащат за угол, ответа можно ждать
-        // долго — цикл захвата вставал вместе с ним, и эфир замирал на всё
-        // время перетаскивания.
-        let пора_проверить = last_size_check.elapsed() >= Duration::from_millis(250);
-        if пора_проверить {
-            last_size_check = Instant::now();
+        let frame_started = stats.as_ref().map(|_| Instant::now());
+        let mut fresh = false;
+        if last_visibility_check.elapsed() >= Duration::from_millis(250) {
+            last_visibility_check = Instant::now();
             // О сворачивании и закрытии окна сообщаем сами. Раньше об этом
             // спрашивал отдельный процесс раз в три секунды — лишний запуск
             // на ровном месте, притом что мы держим окно и знаем о нём всё.
             let существует = unsafe { IsWindow(Some(hwnd)).as_bool() };
             let свёрнуто = существует && unsafe { IsIconic(hwnd).as_bool() };
             let состояние = if !существует { "gone" } else if свёрнуто { "minimized" } else { "visible" };
-            if !свёрнуто && !selectable(hwnd, expected_pid) { break; }
             if состояние != последнее_состояние {
                 последнее_состояние = состояние;
                 eprintln!("state={состояние}");
-                if !существует { break; }
             }
-        }
-        if пора_проверить {
-            if let Ok(current) = item.Size() {
-                if (current.Width != pool_size.Width || current.Height != pool_size.Height)
-                    && current.Width > 0 && current.Height > 0
-                    && frame_pool.Recreate(&winrt_device, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, current).is_ok()
-                {
-                    pool_size = current;
-                    gpu = init_scaler(current.Width as u32, current.Height as u32);
-                    gpu_errors = 0;
-                    if gpu.is_some() {
-                        staging = None;
-                        bgra = Vec::new();
-                    }
-                }
-            }
+            if !существует || (!свёрнуто && !selectable(hwnd, expected_pid)) { break; }
+            // A lost device can stop producing frames altogether. Distinguish
+            // removal from an unchanged desktop or a minimized window.
+            unsafe { device.GetDeviceRemovedReason()?; }
         }
         if let Ok(frame) = frame_pool.TryGetNextFrame() {
             // В пуле два кадра. Если окно обновляется чаще эфира, масштабируем
             // только самый свежий, иначе очередь добавляет задержку.
-            let frame = frame_pool.TryGetNextFrame().unwrap_or(frame);
+            let frame = match frame_pool.TryGetNextFrame() {
+                Ok(newer) => {
+                    drop(frame);
+                    if let Some(stats) = stats.as_mut() { stats.queue_replaced += 1; }
+                    newer
+                }
+                Err(_) => frame,
+            };
             let surface = frame.Surface()?;
             let access: IDirect3DDxgiInterfaceAccess = surface.cast()?;
             let source: ID3D11Texture2D = unsafe { access.GetInterface()? };
             let content = frame.ContentSize()?;
-            // После пересоздания пула возможен кадр прежнего размера. Для
-            // обоих путей важен размер текстуры, а не размеры окна или контента.
             let mut описание = D3D11_TEXTURE2D_DESC::default();
             unsafe { source.GetDesc(&mut описание); }
-            if let Some(масштабатор) = gpu.as_mut() {
-                if описание.Width != масштабатор.source_width() || описание.Height != масштабатор.source_height() {
-                    gpu = init_scaler(описание.Width, описание.Height);
-                }
-                let итог = gpu.as_mut().map(|м| м.blit(&device, &context, &source,
-                    content.Width.max(1) as u32, content.Height.max(1) as u32, &mut latest));
-                match итог {
-                    Some(Ok(())) => { has_frame = true; gpu_errors = 0; }
-                    Some(Err(ошибка)) => {
-                        gpu_errors += 1;
-                        // Одиночный отказ — это кадр не того размера на стыке,
-                        // такой просто пропускаем. Пять подряд означают, что
-                        // видеокарта этого не умеет: уходим на процессор.
-                        if gpu_errors >= 5 {
-                            eprintln!("GPU scaling failed ({ошибка}), switching to CPU path");
-                            gpu = None;
-                        }
-                    }
-                    None => {}
-                }
+            if content.Width > 0 && content.Height > 0 {
+                resize = (content.Width != pool_size.Width || content.Height != pool_size.Height).then_some(content);
             }
-            if gpu.is_none() {
-                let (w, h) = (описание.Width, описание.Height);
-                if !matches!(&staging, Some((sw, sh, _)) if (*sw, *sh) == (w, h)) {
-                    let desc = D3D11_TEXTURE2D_DESC {
-                        Width: w, Height: h, MipLevels: 1, ArraySize: 1,
-                        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                        Usage: D3D11_USAGE_STAGING,
-                        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                        ..Default::default()
-                    };
-                    let mut next = None;
-                    unsafe { device.CreateTexture2D(&desc, None, Some(&mut next))?; }
-                    staging = next.map(|texture| (w, h, texture));
-                }
-                let (_, _, readback) = staging.as_ref().ok_or_else(windows::core::Error::empty)?;
-                bgra.resize(output_width as usize * output_height as usize * 4, 0);
-                unsafe { context.CopyResource(readback, &source); }
-                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                if unsafe { context.Map(readback, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }.is_ok() {
-                    let source_width = (content.Width.max(1) as u32).min(w) as usize;
-                    let source_height = (content.Height.max(1) as u32).min(h) as usize;
-                    // Держим ресурс открытым только на время копирования в память процесса.
-                    unsafe {
-                        copy_bgra(&mapped, source_width, source_height, output_width, output_height, &mut bgra);
-                        context.Unmap(readback, 0);
+            // WGC clips growing windows to the old pool allocation. Keep the
+            // last complete picture until the pool can deliver the whole frame.
+            if complete_content(content, &описание) {
+                if let Some(масштабатор) = gpu.as_mut() {
+                    if описание.Width != масштабатор.source_width() || описание.Height != масштабатор.source_height() {
+                        gpu = init_scaler(описание.Width, описание.Height);
                     }
-                    bgra_to_nv12(&bgra, output_width as usize, output_height as usize, &mut latest);
-                    has_frame = true;
+                    let итог = gpu.as_mut().map(|м| м.blit(&device, &context, &source,
+                        content.Width as u32, content.Height as u32, &mut latest));
+                    match итог {
+                        Some(Ok(())) => { fresh = true; gpu_errors = 0; }
+                        Some(Err(ошибка)) => {
+                            gpu_errors += 1;
+                            // Одиночный отказ — это кадр не того размера на стыке,
+                            // такой просто пропускаем. Пять подряд означают, что
+                            // видеокарта этого не умеет: уходим на процессор.
+                            if gpu_errors >= 5 {
+                                eprintln!("GPU scaling failed ({ошибка}), switching to CPU path");
+                                gpu = None;
+                            }
+                        }
+                        None => {}
+                    }
                 }
+                if gpu.is_none() {
+                    let (w, h) = (описание.Width, описание.Height);
+                    if !matches!(&staging, Some((sw, sh, _)) if (*sw, *sh) == (w, h)) {
+                        let desc = D3D11_TEXTURE2D_DESC {
+                            Width: w, Height: h, MipLevels: 1, ArraySize: 1,
+                            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            Usage: D3D11_USAGE_STAGING,
+                            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                            ..Default::default()
+                        };
+                        let mut next = None;
+                        unsafe { device.CreateTexture2D(&desc, None, Some(&mut next))?; }
+                        staging = next.map(|texture| (w, h, texture));
+                    }
+                    let (_, _, readback) = staging.as_ref().ok_or_else(windows::core::Error::empty)?;
+                    bgra.resize(output_width as usize * output_height as usize * 4, 0);
+                    unsafe { context.CopyResource(readback, &source); }
+                    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                    if unsafe { context.Map(readback, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }.is_ok() {
+                        let source_width = content.Width as usize;
+                        let source_height = content.Height as usize;
+                        // Держим ресурс открытым только на время копирования в память процесса.
+                        unsafe {
+                            copy_bgra(&mapped, source_width, source_height, output_width, output_height, &mut bgra);
+                            context.Unmap(readback, 0);
+                        }
+                        bgra_to_nv12(&bgra, output_width as usize, output_height as usize, &mut latest);
+                        fresh = true;
+                    } else {
+                        // A removed device can never produce new pixels. EOF
+                        // lets the producer recover instead of replaying one
+                        // picture indefinitely while the audio stays live.
+                        unsafe { device.GetDeviceRemovedReason()?; }
+                    }
+                }
+            } else if let Some(stats) = stats.as_mut() {
+                stats.incomplete += 1;
             }
         }
+        // Recreate only after releasing the frame and its surface. The live
+        // pipe keeps its original dimensions and frame rate across the resize.
+        if let Some(size) = resize.filter(|_| Instant::now() >= resize_after) {
+            // A live drag can report a different size on every frame. Bound
+            // the allocation rate of the capture pool and GPU scaler.
+            resize_after = Instant::now() + Duration::from_millis(100);
+            if frame_pool.Recreate(&winrt_device, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, size).is_ok() {
+                resize = None;
+                if let Some(stats) = stats.as_mut() { stats.resized += 1; }
+                pool_size = size;
+                gpu = init_scaler(size.Width as u32, size.Height as u32);
+                gpu_errors = 0;
+                if gpu.is_some() {
+                    staging = None;
+                    bgra = Vec::new();
+                }
+            } else {
+                unsafe { device.GetDeviceRemovedReason()?; }
+            }
+        }
+        has_frame |= fresh;
         if has_frame || capture_started.elapsed() >= Duration::from_secs(1) {
+            let write_started = stats.as_ref().map(|_| Instant::now());
             if stdout.write_all(&latest).is_err() || stdout.flush().is_err() { break; }
+            if let (Some(stats), Some(frame), Some(write)) = (stats.as_mut(), frame_started, write_started) {
+                stats.submitted += 1;
+                stats.repeated += (!fresh) as u64;
+                if fresh && stats.first_ms.is_none() {
+                    stats.first_ms = Some(write.duration_since(capture_started).as_millis());
+                }
+                stats.max_capture = stats.max_capture.max(write.duration_since(frame));
+                stats.max_write = stats.max_write.max(write.elapsed());
+            }
         }
         // Пока нет первого кадра, также соблюдаем частоту эфира.
-        next_frame = next_deadline(next_frame, frame_duration, Instant::now());
+        let now = Instant::now();
+        if let Some(stats) = stats.as_mut() {
+            stats.late += (now > next_frame + frame_duration) as u64;
+            if now.duration_since(last_report) >= Duration::from_secs(10) {
+                stats.report(now.duration_since(capture_started));
+                last_report = now;
+            }
+        }
+        next_frame = next_deadline(next_frame, frame_duration, now);
         thread::sleep(next_frame.saturating_duration_since(Instant::now()));
     }
     // Явно закрываем сессию и пул: так Windows снимает жёлтую рамку сразу,
     // а не когда доберётся до окна следующая перерисовка.
     let _ = session.Close();
     let _ = frame_pool.Close();
+    if let Some(stats) = stats {
+        stats.report(capture_started.elapsed());
+    }
     Ok(())
 }
 
@@ -446,6 +520,18 @@ mod tests {
         assert_eq!(nv12[0], 16);
         assert!(nv12[width - 1] >= 234);
         Ok(())
+    }
+
+    #[test]
+    fn incomplete_wgc_surface_is_never_scaled_to_a_full_frame() {
+        let texture = D3D11_TEXTURE2D_DESC { Width: 641, Height: 361, ..Default::default() };
+        for (width, height, complete) in [
+            (641, 361, true), (413, 279, true), (642, 361, false),
+            (641, 362, false), (640, 0, false), (-1, 359, false),
+        ] {
+            let size = SizeInt32 { Width: width, Height: height };
+            assert_eq!(complete_content(size, &texture), complete, "content {width}x{height}");
+        }
     }
 
     #[test]

@@ -1,0 +1,409 @@
+"""Cold Windows setup and first-window diagnostics on a disposable hosted desktop."""
+
+import ctypes as c
+from ctypes import wintypes as w
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+import tempfile
+import time
+from contextlib import closing, contextmanager, suppress
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Thread
+from urllib.request import ProxyHandler, Request, build_opener
+
+if not (os.name == "nt" and __debug__ and os.environ.get("GITHUB_ACTIONS") == "true"
+        and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+        and os.environ.get("RUNNER_OS") == "Windows"
+        and os.environ.get("VRCAST_OFFLINE") == "1"
+        and os.environ.get("VRCAST_NO_TOOL_DOWNLOAD") == "1"):
+    raise SystemExit("Only enabled for offline GitHub-hosted Windows guests")
+
+import psutil
+from PIL import ImageChops, ImageGrab
+from websocket import create_connection
+
+TEMP = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
+STABLE = TEMP / "vrcast-upgrade" / "Program Files" / "VRCast Bridge" / "VRCast Bridge.exe"
+STABLE_SHA = "a3da48cb074afe935a1bc16e9a08099b5d89f3fe0f7d4dc9bdfcd5e2afab123c"
+NATIVE = Path(__file__).resolve().parents[1] / "target/release/vrcast-bridge.exe"
+MAIN, SETUP = "VRCast Bridge", "Установка VRCast Bridge"
+NET = build_opener(ProxyHandler({}))
+UI = c.WinDLL("user32", use_last_error=True)
+UI.SetProcessDpiAwarenessContext.argtypes = (w.HANDLE,)
+UI.SetProcessDpiAwarenessContext(w.HANDLE(-4))  # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+UI.GetForegroundWindow.restype = w.HWND
+UI.GetAncestor.argtypes = (w.HWND, w.UINT)
+UI.GetAncestor.restype = w.HWND
+UI.WindowFromPoint.argtypes = (w.POINT,)
+UI.WindowFromPoint.restype = w.HWND
+UI.SendMessageW.argtypes = (w.HWND, w.UINT, w.WPARAM, w.LPARAM)
+UI.SendMessageW.restype = w.LPARAM
+ENUM = c.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
+
+
+def wait(label, check, seconds=35):
+    until = time.monotonic() + seconds
+    while time.monotonic() < until:
+        result = check()
+        if result:
+            return result
+        time.sleep(0.12)
+    raise AssertionError(label)
+
+
+def record(phase, evidence):
+    print("FIRST_LAUNCH", phase, json.dumps(evidence, ensure_ascii=True, sort_keys=True))
+
+
+def free_port():
+    for _ in range(32):
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+            if 1024 <= port <= 65400:
+                return port
+    raise RuntimeError("No compatible loopback port")
+
+
+def request(port, path, *, post=False):
+    base = f"http://127.0.0.1:{port}"
+    req = Request(base + path, data=b"" if post else None, headers={"Origin": base})
+    try:
+        with NET.open(req, timeout=1) as response:
+            return response.read()
+    except OSError:
+        return b""
+
+
+def windows(parent=None):
+    found = []
+
+    @ENUM
+    def collect(hwnd, _):
+        if UI.IsWindowVisible(hwnd):
+            found.append(hwnd)
+        return True
+
+    if parent:
+        UI.EnumChildWindows(w.HWND(parent), collect, 0)
+    else:
+        UI.EnumWindows(collect, 0)
+    return found
+
+
+def text(hwnd, read=UI.GetWindowTextW):
+    value = c.create_unicode_buffer(256)
+    read(w.HWND(hwnd), value, len(value))
+    return value.value
+
+
+class MonitorInfo(c.Structure):
+    _fields_ = [("size", w.DWORD), ("monitor", w.RECT), ("work", w.RECT), ("flags", w.DWORD)]
+
+
+UI.MonitorFromWindow.restype = w.HMONITOR
+UI.GetMonitorInfoW.argtypes = (w.HMONITOR, c.POINTER(MonitorInfo))
+
+
+def rectangle(rect):
+    return [rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top]
+
+
+def geometry(hwnd):
+    outer, client, origin = w.RECT(), w.RECT(), w.POINT()
+    assert UI.GetWindowRect(hwnd, c.byref(outer)) and UI.GetClientRect(hwnd, c.byref(client))
+    assert UI.ClientToScreen(hwnd, c.byref(origin))
+    monitor = MonitorInfo(size=c.sizeof(MonitorInfo))
+    assert UI.GetMonitorInfoW(UI.MonitorFromWindow(hwnd, 2), c.byref(monitor))
+    return {"outer": rectangle(outer), "work": rectangle(monitor.work),
+            "client": [origin.x, origin.y, client.right, client.bottom],
+            "dpi": UI.GetDpiForWindow(hwnd), "maximized": bool(UI.IsZoomed(hwnd))}
+
+
+class Session:
+    def __init__(self, path, executable, **settings):
+        self.path = path
+        self.data = path / "profile"
+        self.program = path / "program"
+        self.port = free_port()
+        self.installed = self.program / (MAIN + ".exe")
+        self.processes = {}
+        self.observed = []
+        self.path.mkdir()
+        assert not self.data.exists() and not self.program.exists()
+        env = dict(os.environ, VRCAST_DATA_DIR=str(self.data), VRCAST_PROGRAM_DIR=str(self.program),
+                   VRCAST_TOOLS_DIR=str(path / "empty-tools"), VRCAST_PORT=str(self.port),
+                   VRCAST_RTSP_PORT=str(free_port()), VRCAST_NO_UPDATE="1", **settings)
+        self.launched = subprocess.Popen([str(executable)], cwd=path, env=env,
+                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.processes[self.launched.pid] = psutil.Process(self.launched.pid)
+
+    def track(self):
+        # The stable installer exits after starting a separate installed process.
+        for process in psutil.process_iter(("exe",)):
+            exe = process.info["exe"]
+            if exe and Path(exe) == self.installed:
+                self.processes[process.pid] = process
+        for process in list(self.processes.values()):
+            with suppress(psutil.Error):
+                for child in process.children(recursive=True):
+                    self.processes[child.pid] = child
+
+    def find(self, title):
+        self.track()
+        target = None
+        for handle in windows():
+            hwnd, owner = w.HWND(handle), w.DWORD()
+            UI.GetWindowThreadProcessId(hwnd, c.byref(owner))
+            if owner.value not in self.processes:
+                continue
+            name = text(hwnd)
+            kind = name if name in (SETUP, MAIN) else "other"
+            if text(hwnd, UI.GetClassNameW) == "#32770":
+                kind = "system-dialog"
+            sample = dict(kind=kind, **geometry(hwnd))
+            if sample not in self.observed:
+                self.observed.append(sample)
+            if kind == title:
+                target = hwnd
+        return target
+
+    def close(self):
+        self.track()
+        for process in reversed(self.processes.values()):
+            with suppress(psutil.Error):
+                process.kill()
+        _, survivors = psutil.wait_procs(list(self.processes.values()), timeout=5)
+        assert not survivors, "owned app processes survived cleanup"
+
+
+@contextmanager
+def release_fixture():
+    class Fixture(BaseHTTPRequestHandler):
+        def do_GET(self):
+            tag = self.server.tag
+            body = json.dumps({
+                "tag_name": tag, "body": "Isolated startup fixture",
+                "assets": [{"name": "VRCast.Bridge.exe", "size": 1,
+                            "browser_download_url": "http://127.0.0.1/never-download"}],
+            }).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
+        server.tag = "v0.62.6"
+        worker = Thread(target=server.serve_forever)
+        worker.start()
+        try:
+            yield server
+        finally:
+            server.shutdown()
+            worker.join()
+
+
+def install(app):
+    hwnd = wait("stable setup window", lambda: app.find(SETUP))
+    controls = windows(hwnd)
+    fields = [control for control in controls if ".edit." in text(control, UI.GetClassNameW).lower()]
+    assert len(fields) == 1, "stable setup destination field"
+    destination = c.create_unicode_buffer(str(app.program))
+    assert UI.SendMessageW(fields[0], 0x000C, 0, c.addressof(destination))  # WM_SETTEXT
+    buttons = {}
+    for control in controls:
+        caption = c.create_unicode_buffer(256)
+        UI.SendMessageW(control, 0x000D, len(caption), c.addressof(caption))  # WM_GETTEXT
+        buttons[caption.value] = control
+    UI.SetForegroundWindow(hwnd)
+    for label in ("Создать ярлык на рабочем столе", "Добавить в меню «Пуск»"):
+        # A click updates WinForms' managed CheckBox.Checked as well as native state.
+        assert UI.PostMessageW(w.HWND(buttons[label]), 0x00F5, 0, 0)  # BM_CLICK
+    assert not app.data.exists() and not app.program.exists(), "profile changed before installation"
+    assert UI.PostMessageW(w.HWND(buttons["Установить"]), 0x00F5, 0, 0)  # BM_CLICK
+
+
+def web_target(debug_port, app_port):
+    raw = request(debug_port, "/json/list")
+    for target in json.loads(raw or "[]"):
+        if target.get("url") == f"http://127.0.0.1:{app_port}/":
+            address = target.get("webSocketDebuggerUrl", "")
+            if address.startswith(f"ws://127.0.0.1:{debug_port}/devtools/page/"):
+                return address
+    return None
+
+
+class Renderer:
+    def __init__(self, ws):
+        self.ws = ws
+        self.seq = 0
+
+    def call(self, method, **params):
+        self.seq += 1
+        self.ws.send(json.dumps(dict(id=self.seq, method=method, params=params)))
+        while True:
+            result = json.loads(self.ws.recv())
+            if result.get("id") == self.seq:
+                assert "error" not in result, "DevTools command failed"
+                return result["result"]
+
+    def value(self, expression):
+        reply = self.call("Runtime.evaluate", expression=expression, returnByValue=True)
+        assert "exceptionDetails" not in reply, "startup DOM probe failed"
+        return reply["result"].get("value")
+
+    def click(self, node):
+        x, y = self.value(f"""(() => {{
+            const r = document.getElementById({json.dumps(node)}).getBoundingClientRect();
+            return [r.x + r.width / 2, r.y + r.height / 2];
+        }})()""")
+        for event in ("mousePressed", "mouseReleased"):
+            self.call("Input.dispatchMouseEvent", type=event, x=x, y=y, button="left", clickCount=1)
+
+    def layout(self):
+        return self.value("""(() => {
+            const ids = ['linkChanged','linkChangedClose','hintDeck','untrustedClose',
+                         'firstRun','openSettings','updateDialog','settingsDialog','statusbar'];
+            const rect = n => {
+                if (!n || !n.getClientRects().length) return null;
+                const r = n.getBoundingClientRect();
+                return [r.x, r.y, r.width, r.height].map(Math.round);
+            };
+            const nodes = Object.fromEntries(ids.map(id => [id, rect(document.getElementById(id))]));
+            return {...nodes, window: [innerWidth, innerHeight],
+                    statusbar: rect(document.querySelector('.statusbar')),
+                    workspace: rect(document.querySelector('.workspace')),
+                    grid: getComputedStyle(document.querySelector('.app') || document.body).gridTemplateRows,
+                    modal: Array.from(document.querySelectorAll('dialog[open]'), n => ids.includes(n.id) ? n.id : 'other')};
+        })()""")
+
+
+def stable(path, fixture):
+    source = path.parent / "0.62.6.exe"
+    shutil.copyfile(STABLE, source)
+    with source.open("rb") as binary:
+        assert hashlib.file_digest(binary, "sha256").hexdigest() == STABLE_SHA
+    debug_port = free_port()
+    app = Session(path, source,
+                  WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=f"--remote-debugging-port={debug_port}",
+                  VRCAST_UPDATE_API=f"http://127.0.0.1:{fixture.server_port}/release")
+    try:
+        install(app)
+        hwnd = wait("installed main window", lambda: app.find(MAIN), seconds=75)
+        assert not geometry(hwnd)["maximized"], "stable cold main window maximized"
+        assert app.installed.is_file() and (app.program / "vrcast.installed").is_file()
+        endpoint = wait("stable WebView2 page", lambda: (
+            app.find(MAIN) and web_target(debug_port, app.port)))
+        with closing(create_connection(endpoint, timeout=4, suppress_origin=True)) as ws:
+            browser = Renderer(ws)
+            cold = wait("stable empty workspace and onboarding", lambda: (
+                layout if (layout := browser.layout())["firstRun"] and layout["hintDeck"] else None))
+            record("stable-cold", cold)
+            assert not cold["modal"] and cold["linkChanged"] is None
+            assert cold["workspace"][3] > cold["window"][1] / 2
+            assert cold["hintDeck"][3] < cold["window"][1] / 4
+            assert cold["statusbar"][1] + cold["statusbar"][3] <= cold["window"][1] + 1
+            browser.click("untrustedClose")
+            wait("stable hint dismiss", lambda: browser.layout()["hintDeck"] is None)
+            assert browser.layout()["firstRun"] is not None, "hint dismissal removed the main workspace"
+
+            wait("stable startup release check", lambda: json.loads(
+                (request(app.port, "/api/status?logs=0") if app.find(MAIN) else None)
+                or "{}").get("update", {}).get("checked"))
+            fixture.tag = "v0.62.7"
+            assert json.loads(request(app.port, "/api/update/check", post=True))["update"]["available"]
+            wait("stable update dialog", lambda: "updateDialog" in browser.layout()["modal"])
+            update = browser.layout()
+            record("stable-update-offer", update)
+            assert update["updateDialog"][2] <= 481 and update["updateDialog"][3] < update["window"][1] / 2
+            browser.click("updateLater")
+            wait("stable update dismissal", lambda: not browser.layout()["modal"])
+
+            # Inject route metadata into status reads in this WebView only. No provider
+            # is started and no application files or browser storage are pre-seeded.
+            browser.value("""(() => {
+                const fetchOriginal = window.fetch;
+                const at = Date.now();
+                window.fetch = async (...args) => {
+                    const r = await fetchOriginal(...args);
+                    if (!r.ok || !String(args[0]).startsWith('/api/status')) return r;
+                    const s = await r.json();
+                    s.config.outputMode = 'tunnel';
+                    s.tunnel = {...s.tunnel, ready: true, url: location.origin + '/stream/live.m3u8'};
+                    s.delivery = {...s.delivery, tunnel: {...s.delivery?.tunnel, changedAt: at}};
+                    return new Response(JSON.stringify(s), {headers: {'Content-Type': 'application/json'}});
+                };
+                return true;
+            })()""")
+            banner = wait("stable link-change banner", lambda: (
+                layout if (layout := browser.layout())["linkChanged"] else None))
+            record("stable-changed-link", banner)
+            assert banner["linkChanged"][3] > banner["window"][1] / 2 and banner["workspace"][3] <= 40
+            browser.click("linkChangedClose")
+            wait("stable link-change dismissal", lambda: browser.layout()["linkChanged"] is None)
+            assert browser.layout()["workspace"] == cold["workspace"], "stable workspace did not recover"
+        assert app.find(MAIN).value == hwnd.value, "stable main HWND changed"
+        record("stable-windows", app.observed)
+    finally:
+        app.close()
+
+
+def native(path):
+    app = Session(path, NATIVE)
+    try:
+        hwnd = wait("native main window", lambda: app.find(MAIN))
+        wait("native local streaming origin", lambda: (
+            app.find(MAIN) and request(app.port, "/stream/ping") == b"vrcast"))
+        wait("native foreground", lambda: UI.GetForegroundWindow() == hwnd.value)
+        shape = geometry(hwnd)
+        record("native-cold", shape)
+        assert not shape["maximized"]
+        x, y, width, height = shape["client"]
+        scale = shape["dpi"] / 96
+        pad = 14 if width / scale <= 1140 else 20
+        target = w.POINT(x + width - round((pad + 18) * scale),
+                         y + round((26 if height / scale <= 760 else 30) * scale))
+        center = (x + width // 2, y + height // 2)
+        crop = (center[0] - 100, center[1] - 60, center[0] + 100, center[1] + 60)
+
+        def pixels():
+            return ImageGrab.grab(crop, all_screens=True).convert("RGB")
+
+        def changed(before):
+            counts = ImageChops.difference(before, pixels()).convert("L").histogram()
+            return round(100 * sum(counts[18:]) / sum(counts))
+
+        assert UI.GetAncestor(UI.WindowFromPoint(target), 2) == hwnd.value, "native settings target is obscured"
+        assert UI.SetCursorPos(target.x, target.y)
+        time.sleep(0.25)
+        cold = pixels()
+        UI.mouse_event(2, 0, 0, 0, 0)
+        UI.mouse_event(4, 0, 0, 0, 0)
+        opened = wait("native settings did not open on first launch", lambda: (
+            percent if (percent := changed(cold)) >= 8 else None), seconds=4)
+        UI.keybd_event(0x1B, 0, 0, 0)  # Escape
+        UI.keybd_event(0x1B, 0, 2, 0)
+        wait("native settings did not close", lambda: changed(cold) <= 3, seconds=4)
+        assert app.find(MAIN).value == hwnd.value
+        assert all(item["kind"] == MAIN for item in app.observed), "unexpected native top-level window"
+        record("native-settings", {"opened_changed_percent": opened, "closed_changed_percent": changed(cold)})
+        record("native-windows", app.observed)
+    finally:
+        app.close()
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory(prefix="vrcast-first-launch-", dir=TEMP) as folder:
+        try:
+            with release_fixture() as fixture:
+                stable(Path(folder) / "stable", fixture)
+        finally:
+            native(Path(folder) / "native")

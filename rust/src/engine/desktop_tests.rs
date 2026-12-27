@@ -87,17 +87,18 @@ mod win {
         thread,
     };
 
-    use tokio::{io::AsyncReadExt, time::timeout};
+    use tokio::{io::{AsyncRead, AsyncReadExt}, time::timeout};
     use windows_sys::Win32::{
-        Foundation::{HINSTANCE,RECT},
+        Foundation::{HINSTANCE,HWND,RECT},
         Graphics::Gdi::{CreateSolidBrush, DeleteObject, FillRect, GetDC, ReleaseDC},
         System::{
             LibraryLoader::GetModuleHandleW,
             Threading::{GetCurrentProcess, GetGuiResources, GR_GDIOBJECTS, GR_USEROBJECTS},
         },
         UI::WindowsAndMessaging::{
-            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, IDI_INFORMATION,
-            LoadIconW, MSG, PM_REMOVE, PeekMessageW, RegisterClassW, TranslateMessage,
+            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, IDI_INFORMATION,
+            LoadIconW, MSG, PM_REMOVE, PeekMessageW, RegisterClassW, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
+            SWP_NOMOVE, SWP_NOZORDER, SetWindowPos, TranslateMessage,
             UnregisterClassW, WNDCLASSW, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
         },
     };
@@ -157,29 +158,43 @@ mod win {
                     let mut msg = MSG::default();
                     let dark = CreateSolidBrush(0x00101010);
                     let light = CreateSolidBrush(0x00eeeeee);
+                    let red = CreateSolidBrush(0x000000ff);
                     let start = Instant::now();
                     while running.load(Ordering::Relaxed) {
                         while PeekMessageW(&mut msg,ptr::null_mut(),0,0,PM_REMOVE) != 0 {
                             TranslateMessage(&msg);
                             DispatchMessageW(&msg);
                         }
-                        let dc = GetDC(hwnd);
-                        if !dc.is_null() {
-                            let split = 240 + (start.elapsed().as_millis() / 5 % 160) as i32;
-                            FillRect(dc, &RECT { left:0,top:0,right:split,bottom:360 }, dark);
-                            FillRect(dc, &RECT { left:split,top:0,right:640,bottom:360 }, light);
-                            ReleaseDC(hwnd,dc);
+                        let mut rect = RECT::default();
+                        if GetClientRect(hwnd, &mut rect) != 0 {
+                            let dc = GetDC(hwnd);
+                            if !dc.is_null() {
+                                let split = rect.right * (38 + (start.elapsed().as_millis() / 5 % 25) as i32) / 100;
+                                FillRect(dc, &RECT { right:split, ..rect }, dark);
+                                FillRect(dc, &RECT { left:split, ..rect }, light);
+                                FillRect(dc, &RECT { top:rect.bottom * 3 / 4, ..rect }, red);
+                                ReleaseDC(hwnd,dc);
+                            }
                         }
                         thread::sleep(Duration::from_millis(32));
                     }
                     DeleteObject(light);
                     DeleteObject(dark);
+                    DeleteObject(red);
                     DestroyWindow(hwnd);
                 }
             });
             let mut pattern = Self { alive, task:Some(task), hwnd:String::new() };
             pattern.hwnd = receive.recv_timeout(Duration::from_secs(5))?;
             Ok(pattern)
+        }
+
+        pub fn resize(&self, width: i32, height: i32) -> Result<()> {
+            let hwnd = self.hwnd.parse::<usize>()? as HWND;
+            // SAFETY: this is the process-local window created by Pattern.
+            ensure!(unsafe { SetWindowPos(hwnd, ptr::null_mut(), 0, 0, width, height,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS) } != 0);
+            Ok(())
         }
     }
 
@@ -215,38 +230,73 @@ mod win {
         Ok(())
     }
 
-    pub async fn read(executable: &Path, hwnd: &str, warp: bool) -> Result<()> {
+    const CAPTURE_WIDTH: usize = 322;
+    const CAPTURE_HEIGHT: usize = 182;
+
+    async fn observe(stdout: &mut (impl AsyncRead + Unpin), narrow: bool) -> Result<()> {
+        let (w,h) = (CAPTURE_WIDTH,CAPTURE_HEIGHT);
+        let mut pixels = vec![0u8; w * h * 3 / 2];
+        let mut splits = vec![];
+        let mut first = None;
+        timeout(Duration::from_secs(7), async {
+            while splits.len() < 6 {
+                stdout.read_exact(&mut pixels).await?;
+                let row = &pixels[h/2*w..(h/2+1)*w];
+                let (left,right) = if narrow { (w*3/8,w*5/8) } else { (w/8,w*7/8) };
+                if row[right].saturating_sub(row[left]) <= 120 { continue; }
+                let uv = |x: usize, y: usize| {
+                    let i = w*h + (y/2)*w + (x & !1);
+                    (pixels[i],pixels[i+1])
+                };
+                let (u,v) = uv(w/2,h*7/8);
+                let (_,outer_v) = uv(w/8,h*7/8);
+                // The red stripe must reach the bottom of the full source.
+                // Its outer extent distinguishes the old and new aspect ratios.
+                if u >= 120 || v <= 170 || (outer_v > 170) == narrow { continue; }
+                for x in [left,right] {
+                    let (u,v) = uv(x,h/2);
+                    ensure!(u.abs_diff(128) < 12 && v.abs_diff(128) < 12, "Grayscale source acquired false chroma");
+                }
+                first.get_or_insert_with(Instant::now);
+                splits.push(row[left..=right].iter().position(|v|*v > 120));
+            }
+            Ok::<_,anyhow::Error>(())
+        }).await.context("Timed out reading a complete moving WGC frame")??;
+        ensure!(splits.iter().any(|v| *v != splits[0]), "Capture frozen at the first frame");
+        println!("WINDOW narrow={narrow} valid_frames={} first_to_last_ms={}", splits.len(),
+            first.context("missing WGC timing")?.elapsed().as_millis());
+        Ok(())
+    }
+
+    pub async fn read(executable: &Path, pattern: &Pattern, warp: bool) -> Result<()> {
         let mut cmd = ffmpeg::command(executable);
-        cmd.args(["--hwnd",hwnd,"--width","320","--height","180","--fps","15"]).stdin(Stdio::piped());
+        cmd.args(["--hwnd",&pattern.hwnd,"--width",&CAPTURE_WIDTH.to_string(),"--height",&CAPTURE_HEIGHT.to_string(),
+            "--fps","15","--stats"]).stdin(Stdio::piped());
         if warp { cmd.arg("--warp"); }
         let mut child = cmd.spawn()?;
         let stdin = child.stdin.take();
         let mut stdout = child.stdout.take().context("window capture output")?;
-        let mut pixels = vec![0; 320 * 180 * 3 / 2];
-        let mut samples = 0;
-        let mut splits = vec![];
         let started = Instant::now();
-        let read = timeout(Duration::from_secs(7), async {
-            while samples < 6 {
-                stdout.read_exact(&mut pixels).await?;
-                let row = &pixels[90*320..91*320];
-                if row[280].saturating_sub(row[40]) > 120 {
-                    splits.push(row.iter().position(|v|*v > 120).unwrap_or_default());
-                    samples += 1;
-                }
-            }
-            Ok::<_,std::io::Error>(())
-        }).await;
+        let read: Result<()> = async {
+            observe(&mut stdout,false).await?;
+            pattern.resize(520,580)?;
+            observe(&mut stdout,true).await?;
+            pattern.resize(640,360)?;
+            observe(&mut stdout,false).await?;
+            Ok(())
+        }.await;
         drop(stdin);
         drop(stdout);
         let stopped = timeout(Duration::from_secs(3),child.wait_with_output()).await??;
         let diagnostics = String::from_utf8_lossy(&stopped.stderr);
-        ensure!(read.is_ok_and(|r| r.is_ok()) && samples == 6 && stopped.status.success(),
-            "No valid WGC samples for warp={warp}. Received {samples}. {diagnostics}");
-        ensure!(splits.iter().any(|v| *v != splits[0]), "Capture frozen at the first frame.");
+        read.with_context(|| format!("WGC frame validation failed for warp={warp}. {diagnostics}"))?;
+        ensure!(stopped.status.success() && diagnostics.contains("capture_stats"), "{diagnostics}");
         ensure!(!warp || diagnostics.contains("WARP"), "Software renderer not selected");
-        println!("WINDOW warp={warp} valid_frames={samples} elapsed_ms={} implementation={}",
+        println!("WINDOW warp={warp} elapsed_ms={} implementation={}",
             started.elapsed().as_millis(), if diagnostics.contains("WARP") { "WARP" } else { "hardware-selected" });
+        for line in diagnostics.lines().filter(|line| line.starts_with("capture_stats ")) {
+            println!("WINDOW {line}");
+        }
         Ok(())
     }
 }
@@ -272,8 +322,8 @@ async fn windows_capture_pipeline() -> Result<()> {
     let state: Value = serde_json::from_slice(&ffmpeg::collect(cmd,None,5).await?.stdout)?;
     ensure!(state["exists"] == true && state["minimized"] == false);
     println!("WINDOW visible test rectangle={}x{}", state["width"], state["height"]);
-    win::read(&path,&pattern.hwnd,true).await?;
-    win::read(&path,&pattern.hwnd,false).await?;
+    win::read(&path,&pattern,true).await?;
+    win::read(&path,&pattern,false).await?;
     Ok(())
 }
 
@@ -333,6 +383,18 @@ async fn windows_ffmpeg_pipeline() -> Result<()> {
     }
     ensure!(changes == 4, "No moving test pattern in the decoded GPUI monitor");
     let active = engine.status()["playback"]["revision"].clone();
+    let red_geometry = |narrow: bool| engine.preview_frame().is_some_and(|(w,h,pixels)| {
+        let red = |x: u32| {
+            let i = ((h * 7 / 8 * w + x) * 4) as usize;
+            pixels[i+2].saturating_sub(pixels[i+1]) > 120 && pixels[i+2].saturating_sub(pixels[i]) > 120
+        };
+        red(w/2) && red(w/8) != narrow
+    });
+    wait_for(&engine,"original decoded chroma",8,|_|red_geometry(false)).await?;
+    pattern.resize(520,580)?;
+    wait_for(&engine,"portrait decoded chroma",8,|s|s["playback"]["revision"] == active && red_geometry(true)).await?;
+    pattern.resize(640,360)?;
+    wait_for(&engine,"restored decoded chroma",8,|s|s["playback"]["revision"] == active && red_geometry(false)).await?;
     let mut draft = config.clone();
     draft["captureWindowHandle"] = json!("");
     draft["audioMode"] = json!("process");
@@ -348,7 +410,7 @@ async fn windows_ffmpeg_pipeline() -> Result<()> {
     ensure!(engine.capture_preview().await.is_err(), "A different process reused the selected HWND");
     engine.shutdown().await?;
     drop(pattern);
-    println!("WINDOW FFmpeg WGC -> H264/AAC -> HLS and GPUI, private preview {w}x{h}, changes={changes}, wrong PID rejected");
+    println!("WINDOW FFmpeg WGC -> H264/AAC -> HLS and GPUI, private preview {w}x{h}, changes={changes}, decoded resize and chroma without restart, wrong PID rejected");
     Ok(())
 }
 

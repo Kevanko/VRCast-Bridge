@@ -108,8 +108,7 @@ impl Bridge{
         let icon=self.tray.as_ref().is_some_and(|t|t.icon_present());
         #[cfg(not(windows))]
         let icon=false;
-        let info=json!({"running":self.ui.running(),"ready":self.ui.ready(),"busy":self.ui.busy,
-            "trayAttached":self.tray.is_some(),"trayIcon":icon,"closeToTray":self.ui.config()["closeToTray"],
+        let mut info=json!({"running":self.ui.running(),"ready":self.ui.ready(),"busy":self.ui.busy,
             "collectionCount":groups.len(),"collectionBusy":self.ui.data["collBusy"]==true,
             "testName":active.is_some_and(|row|row["name"]=="123"),
             "renamed":active.is_some_and(|row|row["name"]=="456"),
@@ -128,6 +127,9 @@ impl Bridge{
             "current":self.ui.queue().iter().position(|q|q["id"]==s["currentId"]),
             "active":w.is_window_active(),"visible":w.is_visible(),"pending":!self.ui.pending_config.is_null(),
             "error":self.ui.notification.as_ref().is_some_and(|n|n.1),"startup":s["appVersion"].is_string()});
+        info["trayAttached"]=json!(self.tray.is_some());
+        info["trayIcon"]=json!(icon);
+        info["closeToTray"]=self.ui.config()["closeToTray"].clone();
         let data=json!({"name":stem,"rects":marks,"theme":self.ui.prefs.theme,"state":info,
             "focus":self.ui.focus,"section":self.ui.section,"panel":format!("{:?}",self.ui.panel),
             "tab":format!("{:?}",self.ui.tab),"dpi":w.scale_factor()});

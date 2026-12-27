@@ -266,7 +266,13 @@ async fn video(_tools: &Tools, settings: &Value, p: Profile) -> Result<Input> {
             if let Some(pid) = id(settings,"audioProcessId") {
                 helper.arg("--owner-pid").arg(pid.to_string());
             }
-            let helper = helper.stdin(Stdio::piped()).stderr(Stdio::null()).spawn().context("Не найден компонент захвата окна.")?;
+            let stderr = if std::env::var("VRCAST_CAPTURE_STATS").as_deref() == Ok("1") {
+                helper.arg("--stats");
+                Stdio::inherit()
+            } else {
+                Stdio::null()
+            };
+            let helper = helper.stdin(Stdio::piped()).stderr(stderr).spawn().context("Не найден компонент захвата окна.")?;
             input.stdin = Some(input.guards.pipe(helper)?);
             push(&mut input.args, &["-f", "rawvideo", "-pixel_format", "nv12", "-video_size", &format!("{width}x{height}"),
                 "-framerate", &fps, "-i", "pipe:0"]);
