@@ -209,6 +209,13 @@ MEASURE = """() => {
      const range = document.createRange();
      range.selectNodeContents(element);
      item.lines = Array.from(range.getClientRects(), line => Math.round(line.width*100)/100);
+     const marker=document.createElement('span');
+     marker.style.cssText='display:inline-block;width:0;height:0;vertical-align:baseline;visibility:hidden';
+     element.append(marker);
+     try {
+       const h=parseFloat(style.lineHeight);
+       item.baseline=marker.getBoundingClientRect().top-element.getBoundingClientRect().bottom+h/2;
+     } finally { marker.remove(); }
    }
    result[name] = item;
  }

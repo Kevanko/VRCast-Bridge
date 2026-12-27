@@ -500,7 +500,9 @@ impl Frame {
             line=shape(&format!("{}…",&line.text[..end]));
         }
         let mut target=target;
-        if family=="Golos Text" && (11.0..=16.0).contains(&size) && spacing==0. {
+        let small_label=(11.0..=16.0).contains(&size) && spacing==0.;
+        let heading=(size==20. || size==24.) && spacing!=0.;
+        if family=="Golos Text" && (small_label || heading) {
             let zoom=self.transform.zoom;
             let (up,down)=(f32::from(line.ascent),f32::from(line.descent));
             let em=size*self.scale;

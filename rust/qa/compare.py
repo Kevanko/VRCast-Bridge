@@ -216,6 +216,7 @@ def compare(original, actual, reference_rects, rects, required, detail):
         'rects': rects,
         'reference_rects': {key: value['r'] for key,value in reference_rects.items()} if detail else {},
         'heading_lines': reference_rects.get('H1',{}).get('lines',[]) if detail else [],
+        'heading_baseline': reference_rects.get('H1',{}).get('baseline') if detail else None,
         'rgb_mean': [np.round(i.mean((0,1)),2).tolist() for i in [original,actual]],
     }
 

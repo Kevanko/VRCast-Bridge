@@ -632,6 +632,9 @@ impl Viewer {
             "2",
             "-filter_threads",
             "1",
+            // Correlate a decoded reversal with the engine's exact 90 kHz
+            // CAPTURE_CUT timestamp, even if the HLS reader joined late.
+            "-copyts",
             "-live_start_index",
             "0",
             "-analyzeduration",
@@ -752,8 +755,8 @@ impl Viewer {
         println!("WGC_AUDIO losses={losses} checked_ms={} peak_pts_error_samples={peak_gap} max_missing_tone_ms={} max_quiet_ms={:.3}",
             selected.len()/48, longest*10, silent as f64 / 48.);
         ensure!(peak_gap <= 2, "audio timestamp discontinuity of {peak_gap} samples");
-        let limit = if losses == 3 { 100 } else { 3 };
-        ensure!(longest <= limit && silent <= limit * 480, "lost decoded recovery tone for {} ms", longest * 10);
+        let (blocks,samples) = if losses==3 {(100,48000)} else {(0,240)};
+        ensure!(longest<=blocks && silent<=samples, "lost decoded recovery tone for {} ms ({} quiet samples)", longest*10,silent);
         Ok(())
     }
 
@@ -781,6 +784,7 @@ impl Viewer {
         let mut transition = previous_phase;
         let (mut peak_hold,mut peak_transition_step) = (0_f64,0_f64);
         let mut boundary_errors = 0;
+        let mut transition_ticks=std::collections::VecDeque::with_capacity(64);
         let mut invalid_reasons = [0; 6];
         let (mut max_repeat, mut max_gap) = (0.0f64, 0.0f64);
         let mut latency = Vec::new();
@@ -803,7 +807,15 @@ impl Viewer {
                     let new_tick = code & COUNT_MASK;
                     peak_hold = peak_hold.max(pts-changed);
                     peak_transition_step = peak_transition_step.max(pts-preroll_last.unwrap_or(previous_phase.unwrap().1));
-                    if new_tick < tick { boundary_errors += 1; }
+                    if transition_ticks.len()==64 {transition_ticks.pop_front();}
+                    transition_ticks.push_back(((pts*90000.).round() as i64,new_tick));
+                    if new_tick < tick {
+                        if boundary_errors<3 {
+                            println!("WGC_REVERSE outgoing_tick={tick} observed_tick={new_tick} pts={pts:.6} before_new_paint={} elapsed_ms={}",
+                                code&PHASE_BIT==0,now.duration_since(epoch).as_millis());
+                        }
+                        boundary_errors += 1;
+                    }
                     if new_tick > tick { transition=Some((new_tick,pts)); }
                 }
                 let marker = raw.and_then(|code| {
@@ -859,6 +871,7 @@ impl Viewer {
                             tick - old_tick, (pts - old_pts) * 1000.);
                         println!("WGC_BOUNDARY motion_gap_ms={:.2} pts_step_ms={:.2} standby_or_invalid={} reversed={boundary_errors}",
                             peak_hold*1000.,peak_transition_step*1000.,preroll-preroll_other_phase);
+                        if trace || boundary_errors!=0 {println!("WGC_HANDOFF (pts90k,marker) {transition_ticks:?}");}
                     }
                 }
                 let start = *first_pts.get_or_insert(pts);
@@ -947,8 +960,15 @@ impl Viewer {
         // Keep collecting the second phase even if the first was corrupt.
         // Each bad frame still fails this trial, after both helpers report.
         self.frame_errors += corrupt as usize + reversals;
+        // Include all pictures between the two sample windows even for a
+        // manual restart. Only exhausting the reopen budget can use standby.
+        if recovered {
+            self.frame_errors+=boundary_errors;
+            if std::env::var("VRCAST_SYNTHETIC_WGC_LOSS").as_deref()!=Ok("3") {
+                self.frame_errors+=preroll-preroll_other_phase;
+            }
+        }
         if recovered && std::env::var("VRCAST_WGC_MOTION_EDIT").is_ok_and(|s|!s.is_empty()) {
-            self.frame_errors += boundary_errors + preroll-preroll_other_phase;
             ensure!(peak_hold<0.2 && peak_transition_step<0.1, "WGC quality change interrupted movement");
         }
         if recovered && matches!(std::env::var("VRCAST_SYNTHETIC_WGC_LOSS").as_deref(), Ok("1" | "2")) {

@@ -390,6 +390,8 @@ impl Bridge {
                 let text=crate::language::translate(title_text,f.english);
                 let advance=f.measure_face(&text,face,font_size,weight,spacing);
                 f.mark("headingAdvance",rect(0.,0.,advance,line_height));
+                let heading=f.line(&text,face,font_size,weight,p.text);
+                f.mark("headingMetrics",rect(0.,0.,f32::from(heading.ascent),f32::from(heading.descent)));
             }
             let title_width=if compact{width.min((r.w-92.).max(1.))}else{width};
             let lines=f.wrap_face(title_text,title_width,face,font_size,weight,spacing);
