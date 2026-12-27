@@ -135,7 +135,7 @@ pub(super) struct Producer {
     pub handoff: Option<Handoff>,
     // A gain/mute change can leave pre-change samples in the bounded pipe.
     // Do not use any of them to complete a later video-only switch.
-    pub capture_audio_unchanged: bool,
+    pub audio_unchanged: bool,
     #[cfg(windows)]
     pub window_clock:Option<Arc<screen::WindowClock>>,
     #[cfg(windows)]
@@ -159,7 +159,7 @@ impl Producer {
             }
         });
         Self { source, profile, requested_encoder:profile.encoder, receiver, opened: Instant::now(), poster_deadline:None, control: None,
-            visibility: Visibility::Visible, published: false, handoff: None, capture_audio_unchanged:true,
+            visibility: Visibility::Visible, published: false, handoff: None, audio_unchanged:true,
             #[cfg(windows)]
             window_clock:None,
             #[cfg(windows)]

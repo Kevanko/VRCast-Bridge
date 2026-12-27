@@ -264,7 +264,7 @@ pub(super) async fn run(state: Arc<Shared>, settings: Value, mut commands: mpsc:
                             deadline.saturating_duration_since(Instant::now()).as_micros(),
                             Instant::now().saturating_duration_since(deadline).as_micros());
                     }
-                    session.finish_capture_audio().await;
+                    session.finish_outgoing_audio().await;
                 }
                 session.arrival(incoming);
             },
@@ -731,9 +731,9 @@ impl Session {
         let gain_restart = selected.as_ref().is_some_and(|s| screen::gain_restart(s,&self.settings,&config));
         let controls_changed = ["captureVolume","localAppVolume","muteLocalApp"].into_iter()
             .any(|k| self.settings[k] != config[k]);
-        if controls_changed || gain_restart {
+        if controls_changed || gain_restart || old_volume!=level(&config) {
             for producer in self.playing.iter_mut().chain(self.pending.iter_mut()) {
-                producer.capture_audio_unchanged=false;
+                producer.audio_unchanged=false;
             }
         }
         let quality_changed = ["quality", "fps", "mediaQuality", "mediaFps", "encoderMode", "outputMode", "videoBitrate", "autoQuality"]
@@ -873,16 +873,26 @@ impl Session {
         ).map(|old|old.profile)
     }
 
-    // At a video-only cut the exact next AAC unit can still be in the old
-    // pipe when the new IDR arrives. Give it one packet period, once, then
-    // discard the outgoing producer. Never bridge a mute or a source edit.
-    async fn finish_capture_audio(&mut self) {
+    // At a cut the exact AAC unit *before* the incoming IDR can still be in
+    // the outgoing pipe. Give it one packet period, once. Only use real
+    // samples from the same capture or from the still-playing finite clip
+    // being replaced by a manual choice. No replay, seek or mute bridging.
+    async fn finish_outgoing_audio(&mut self) {
         let Some(incoming)=self.pending.as_ref() else {return;};
-        let Some(profile)=self.same_capture(incoming) else {return;};
+        let Some(old)=self.playing.as_ref() else {return;};
+        if !old.audio_unchanged || !incoming.audio_unchanged {return;}
+        let profile=if let Some(profile)=self.same_capture(incoming) {
+            profile
+        } else if old.published && !self.advanced && incoming.handoff.is_none()
+            && old.source.duration().is_some() && incoming.source.duration().is_some()
+            && old.source.id()!=incoming.source.id() && !self.paused && self.still.is_none()
+            && self.picture_gap.is_none() && self.quality.freeze.is_none()
+            && self.last_emit.is_some_and(|t|t.elapsed()<Duration::from_millis(300)) {
+            incoming.profile
+        } else {return;};
         let target=self.mux.next_source(self.clock(),profile.frame_ticks(),false);
         let Some(slot)=self.mux.capture_cut_slot(target) else {return;};
         let Some(old)=self.playing.as_mut() else {return;};
-        if !old.capture_audio_unchanged || !incoming.capture_audio_unchanged {return;}
         let start=tokio::time::Instant::now();
         let deadline=start+Duration::from_secs_f64(AUDIO_TICKS as f64/TICKS as f64);
         for _ in 0..4 {
