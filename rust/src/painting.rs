@@ -82,6 +82,29 @@ fn paint_bounds(r:Rect,scale:f32)->Rect{
     rect(left,top,snap(r.right())-left,snap(r.bottom())-top)
 }
 
+// Chromium rounds the font metrics before splitting extra line height,
+// with any odd pixel going below the baseline. GPUI centers fractional
+// metrics. Keep the line box, edit targets and hit areas exactly as laid
+// out, shifting only the painted origin of small Golos labels.
+fn inline_baseline(height:f32,ascent:f32,descent:f32)->f32{
+    let up=ascent.round();
+    let down=descent.round();
+    up+((height-up-down)*0.5).floor()-height*0.5
+}
+
+#[test]
+fn golos_inline_baselines_match_the_reference_at_fractional_line_heights(){
+    for (size,expected) in [
+        (11.,[4.5,4.3,3.75]),(12.,[4.,3.6,4.]),(13.,[4.5,4.9,4.25]),
+        (14.,[5.,5.2,5.5]),(15.,[5.5,5.5,5.75]),(16.,[6.,5.8,6.]),
+    ] {
+        for (height,offset) in [1.,1.4,1.5].into_iter().zip(expected){
+            let actual=inline_baseline(size*height,size*0.98,size*0.22);
+            assert!((actual-offset).abs()<0.01,"{size}px at {height} expected {offset}, got {actual}");
+        }
+    }
+}
+
 #[test]
 fn icon_edges_snap_after_dpi_conversion(){
     assert_eq!(paint_bounds(rect(930.,7.5,36.,36.),1.),rect(930.,8.,36.,36.));
@@ -467,6 +490,18 @@ impl Frame {
             let mut end=line.index_for_x(px((target.w-dots).max(0.))).unwrap_or(line.text.len());
             while !line.text.is_char_boundary(end){end-=1;}
             line=shape(&format!("{}…",&line.text[..end]));
+        }
+        let mut target=target;
+        if family=="Golos Text" && (11.0..=16.0).contains(&size) && spacing==0. {
+            let zoom=self.transform.zoom;
+            let (up,down)=(f32::from(line.ascent),f32::from(line.descent));
+            let em=size*self.scale;
+            // A tall control centers a single line of text in its padding.
+            // A paragraph already supplies its actual line height per row.
+            let height=if r.h>=2.*em { em } else { r.h };
+            let baseline=target.cy()+inline_baseline(height,up/zoom,down/zoom)*zoom;
+            let rounded=(baseline*self.pixels_per_point).round()/self.pixels_per_point;
+            target.y+=rounded-(target.cy()+(up-down)*0.5);
         }
         self.push(Primitive::Label(target,line,align));
     }
