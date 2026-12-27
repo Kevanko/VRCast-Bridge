@@ -171,6 +171,10 @@ async fn x11_pulse_audio_pipeline() -> Result<()> {
     config["audioProcessId"] = json!(pids[1].to_string());
     config["audioOutputId"] = json!(SECONDARY);
     let engine = Engine::new(dir.path().to_path_buf(), dir.path().join("tools"), config.clone())?;
+    let windows = engine.windows().await?;
+    ensure!(windows.as_array().is_some_and(|rows| rows.iter().any(|row|
+        row["handle"] == config["captureWindowHandle"] && row["pid"] == pids[1])),
+        "The X11 window picker did not resolve the fixture PID");
     let router = engine.routes();
     let _server = AbortOnDropHandle::new(tokio::spawn(async move { axum::serve(listener, router).await }));
     let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(3)).build()?;

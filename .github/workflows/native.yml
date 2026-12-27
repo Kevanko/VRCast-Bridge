@@ -363,6 +363,9 @@ jobs:
       - name: Measure H264 bitrate and keyframes
         if: always() && steps.media.outcome == 'success'
         run: cargo test --locked --lib engine::tests::encoded_bitrate -- --ignored --nocapture
+      - name: Compare standby transport and decoded luma against the original PNG
+        if: always() && steps.media.outcome == 'success' && contains(github.event.head_commit.message, '(poster)')
+        run: cargo test --locked --lib engine::tests::poster::poster_efficiency_pipeline -- --ignored --exact --nocapture
       - name: Native private and on-air preview
         if: always() && steps.media.outcome == 'success'
         run: cargo test --locked --lib engine::tests::preview_pipeline -- --ignored --nocapture

@@ -12,6 +12,9 @@ use super::*;
 #[path = "desktop_tests.rs"]
 mod desktop;
 
+#[path = "poster_tests.rs"]
+mod poster;
+
 #[cfg(target_os = "linux")]
 #[path = "soak.rs"]
 mod soak;
