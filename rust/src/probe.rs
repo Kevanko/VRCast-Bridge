@@ -189,6 +189,9 @@ impl Bridge{
         info["previewError"]=json!(s["previewError"].is_string());
         info["trayIcon"]=json!(icon);
         info["closeToTray"]=self.ui.config()["closeToTray"].clone();
+        info["encoderChoice"]=self.ui.config()["encoderMode"].clone();
+        info["hwEncoder"]=s["performance"]["hardware"].clone();
+        info["encoder"]=s["performance"]["encoder"].clone();
         info["manualRestarts"]=s["performance"]["quality"]["manualRestarts"].clone();
         info["handoffs"]=s["performance"]["quality"]["handoffApplied"].clone();
         info["replacing"]=s["playback"]["busy"].clone();

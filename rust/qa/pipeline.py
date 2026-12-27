@@ -368,6 +368,32 @@ def rapid_quality_edit(app):
         and s['profile']['fps']==30 and s['profile']['bitrateKbps']==1500)
 
 
+def live_encoder_controls(app):
+    """On a guest without NVENC, all three choices can keep the same x264 process."""
+    app.click('openSettings')
+    app.click('setApp')
+    if 'encoderModeauto' not in app.frame()['rects']:
+        app.click('appAdvancedSummary')
+    before=app.wait('encoder settings during broadcast',lambda f,s:
+        f['panel']=='Settings' and s['running'] and s['encoderChoice']=='cpu'
+        and not s['pending'] and not s['replacing'] and s['hwEncoder'] is False)['state']
+    for mode in ('auto','gpu','cpu'):
+        app.click('encoderMode'+mode)
+        after=app.wait('choose encoder '+mode,lambda f,s:
+            f['panel']=='Settings' and s['running'] and s['linkCopied']
+            and s['encoderChoice']==mode and s['profile']['encoderMode']==mode
+            and not s['pending'] and not s['replacing'] and s['elapsed']>before['elapsed'])['state']
+        assert after['current']==before['current'] and after['queue']==before['queue']
+        assert after['manualRestarts']==before['manualRestarts'] and not after['paused']
+        if not (after['hwEncoder'] or before['hwEncoder']):
+            assert after['encoder']==before['encoder'] and after['handoffs']==before['handoffs']
+        print('LIVE_ENCODER choice',mode,'actual',after['encoder'],'hardware',after['hwEncoder'],
+              'handoffs',after['handoffs']-before['handoffs'],'same_link',after['linkCopied'],flush=True)
+        before=after
+    app.escape()
+    app.wait('leave encoder settings during playback',lambda f,s:f['panel']=='None' and s['running'])
+
+
 def first_link_replacement(app):
     """Same GPUI window, real pointer, no dismissal before the link changes."""
     first=reference.scenario('tunnel')
@@ -1068,6 +1094,7 @@ def run():
         rapid_quality_edit(app)
         app.escape()
         app.wait('leave quality during playback',lambda f,s:f['panel']=='None')
+        live_encoder_controls(app)
         app.click('togglePause')
         app.wait('on-air pause', lambda f, s: s['paused'] and s['running'] and not s['meter'] and s['energy']==0)
         playback_menus(app)

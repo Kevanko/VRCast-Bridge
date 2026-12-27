@@ -17,6 +17,10 @@ use std::{
 use tokio::{net::TcpListener,sync::{Mutex,broadcast},task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 
+const IDLE_ROUTE_SETTINGS:[&str;7]=[
+    "port","outputMode","activeServerId","tunnelProvider","deliveryAuto","directAccess","whiteIp",
+];
+
 #[derive(Clone)]
 pub struct Service(Arc<Inner>);
 
@@ -613,11 +617,25 @@ impl Service{
         let old=bind_address(self.port(),lan_enabled(&current));
         let running=self.engine().status()["running"]==true;
         if running{
-            for key in ["port","outputMode","activeServerId","tunnelProvider","deliveryAuto","directAccess"]{
+            if current["deliveryAuto"]==true{
+                // Status exposes the live automatic choice. A client may
+                // echo it while saving settings unrelated to delivery.
+                let route=self.0.delivery.status();
+                let route=&route["delivery"];
+                let fields=patch.as_object_mut().unwrap();
+                if fields.get("outputMode")==Some(&route["mode"]){fields.remove("outputMode");}
+                if route["mode"]=="remote" && fields.get("activeServerId")==Some(&route["activeServerId"]){
+                    fields.remove("activeServerId");
+                }
+            }
+            for key in IDLE_ROUTE_SETTINGS{
                 ensure!(patch.get(key).is_none_or(|v|current[key]==*v),"Сначала остановите показ.");
             }
+        }else if patch.get("outputMode").is_some() && patch.get("deliveryAuto").is_none(){
+            // While stopped, clicking Local explicitly pins it even when
+            // the stored fallback behind the current auto route is Local.
+            patch["deliveryAuto"]=false.into();
         }
-        if patch.get("outputMode").is_some() && patch.get("deliveryAuto").is_none(){patch["deliveryAuto"]=false.into();}
         let desired_port=if let Some(value)=patch.get("port"){
             value.as_u64().and_then(|n|u16::try_from(n).ok()).filter(|n|(1024..=65400).contains(n))
                 .context("Порт должен быть от 1024 до 65400.")?
@@ -634,6 +652,7 @@ impl Service{
             if address!=old{self.rebind(old).await?;}
             let mut rollback=json!({});
             for key in patch.as_object().unwrap().keys(){rollback[key]=current[key].clone();}
+            if patch.get("outputMode").is_some(){rollback["deliveryAuto"]=current["deliveryAuto"].clone();}
             self.library().configure(rollback).await?;
             self.sync(true).await?;
             return Err(error);
@@ -765,7 +784,8 @@ impl Service{
             ("POST","/api/config")=>{
                 ensure!(["servers","pairedPhones","deviceId","remotePushUrl"].iter()
                     .all(|k|body.get(*k).is_none()),"Параметр доступен только внутренней службе.");
-                let _guard=if body.get("outputMode").is_some() || body.get("activeServerId").is_some(){
+                let _guard=if IDLE_ROUTE_SETTINGS.into_iter().chain(["routeAuto","remoteBindAddress","remoteBindName"])
+                    .any(|key|body.get(key).is_some()){
                     Some(self.0.transport.lock().await)
                 }else{None};
                 self.configure(body).await?;
@@ -814,11 +834,27 @@ impl Service{
                 return Ok(out);
             },
             _ if path.starts_with("/api/servers")||matches!(path,"/api/link/check"|"/api/tunnels/test"|"/api/delivery/auto")=>{
-                // Server selection and the launch decision share the transport lock,
-                // including a launch sent independently by a paired phone.
-                let _guard=if method=="POST" && path.starts_with("/api/servers/") && path.ends_with("/activate"){
+                // Server operations return a replacement list from a snapshot.
+                // Serialize reading and saving it with other edits and starts.
+                let server_change=matches!(path,"/api/servers"|"/api/servers/attach")
+                    || path.starts_with("/api/servers/") && path!="/api/servers/speedtest";
+                let _guard=if method=="POST" && (server_change || path=="/api/delivery/auto"){
                     Some(self.0.transport.lock().await)
                 }else{None};
+                if method=="POST" && self.engine().status()["running"]==true{
+                    ensure!(!matches!(path,"/api/servers"|"/api/servers/attach"),"Сначала остановите показ.");
+                    if let Some(id)=path.strip_prefix("/api/servers/").and_then(|path|path.strip_suffix("/remove")){
+                        let route=self.0.delivery.status();
+                        let route=&route["delivery"];
+                        let preferred=self.library().with_config(|config|config["activeServerId"]==id);
+                        let wipe=body["password"].as_str().is_some_and(|password|!password.is_empty());
+                        // Removing the current publisher via SSH is already
+                        // irreversible by the time a config patch comes back.
+                        // An SSH wipe must not also block the on-air Stop button.
+                        ensure!(!wipe && !preferred && (route["mode"]!="remote" || route["activeServerId"]!=id),
+                            "Сначала остановите показ.");
+                    }
+                }
                 let mut reply=self.0.delivery.request(method,path,body).await?;
                 if let Some(fields)=reply.as_object_mut() && let Some(patch)=fields.remove("configPatch"){
                     self.configure(patch).await?;
@@ -1009,6 +1045,35 @@ mod tests{
     }
 
     #[tokio::test]
+    async fn concurrent_server_edits_preserve_both_changes()->Result<()>{
+        if !offline(){return Ok(());}
+        let dir=tempfile::tempdir()?;
+        let app=setup(dir.path()).await?;
+        app.configure(json!({"outputMode":"local","deliveryAuto":true})).await?;
+        app.request("POST","/api/config",json!({"outputMode":"local"})).await?;
+        assert_eq!(app.library().config()["deliveryAuto"],false);
+        let configuration=app.0.configuration.lock().await;
+        let rename=app.request("POST","/api/servers/private/edit",json!({"name":"New display name"}));
+        let channel=app.request("POST","/api/servers/private/channel",json!({"channel":"new-channel"}));
+        tokio::pin!(rename,channel);
+        tokio::select!{
+            biased;
+            _=&mut rename=>bail!("rename wrote settings while configuration was locked"),
+            _=&mut channel=>bail!("channel wrote settings while configuration was locked"),
+            _=std::future::ready(())=>{},
+        }
+        drop(configuration);
+        let (renamed,changed)=tokio::join!(&mut rename,&mut channel);
+        renamed?;
+        changed?;
+        let config=app.library().config();
+        assert_eq!(config["servers"][0]["name"],"New display name");
+        assert_eq!(config["servers"][0]["channel"],"new-channel");
+        app.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn paired_launch_waits_for_desktop_server_selection()->Result<()>{
         if !offline(){return Ok(());}
         let dir=tempfile::tempdir()?;
@@ -1187,6 +1252,9 @@ mod tests{
         fs::copy(&a,&b)?;
         fs::copy(&a,&gone)?;
         let app=setup(dir.path()).await?;
+        let mut servers=app.library().config()["servers"].clone();
+        servers.as_array_mut().context("server fixtures")?.push(json!({"id":"spare","name":"Spare","host":"spare.invalid"}));
+        app.configure(json!({"servers":servers,"activeServerId":"private","deliveryAuto":true})).await?;
         let wait=|what:&'static str, test:Box<dyn Fn(&Value)->bool + Send>|{
             let app=app.clone();
             async move{
@@ -1214,6 +1282,25 @@ mod tests{
         assert!(app.begin_update().await.is_err());
         app.request("POST","/api/playback",json!({"action":"pause"})).await?;
         wait("pause",Box::new(|s|s["playback"]["paused"]==true)).await?;
+        // Echoing the displayed delivery mode is a live settings save, not
+        // a request to change routing. Removing a spare is also independent.
+        app.request("POST","/api/config",json!({"outputMode":"local","mediaVolume":1.25})).await?;
+        let config=app.library().config();
+        assert_eq!(config["deliveryAuto"],true);
+        assert_eq!(config["mediaVolume"],1.25);
+        let rejected=app.request("POST","/api/delivery/auto",json!({"auto":false})).await.unwrap_err();
+        assert_eq!(rejected.to_string(),"Сначала остановите показ.");
+        for (path,body) in [("/api/servers/private/remove",json!({})),
+            ("/api/servers/spare/remove",json!({"password":"fixture"}))]{
+            let rejected=app.request("POST",path,body).await.unwrap_err();
+            assert_eq!(rejected.to_string(),"Сначала остановите показ.");
+        }
+        app.request("POST","/api/servers/private/edit",json!({"name":"Renamed while paused"})).await?;
+        app.request("POST","/api/servers/spare/remove",json!({})).await?;
+        let config=app.library().config();
+        assert_eq!(config["servers"].as_array().map(Vec::len),Some(1));
+        assert_eq!(config["servers"][0]["name"],"Renamed while paused");
+        assert_eq!(app.summary()["playbackUrl"],link);
         let second=app.request("POST","/api/collections",json!({"name":"Вторая"})).await?;
         let other=second["active"].as_str().context("active collection")?.to_owned();
         assert_ne!(other,primary);
