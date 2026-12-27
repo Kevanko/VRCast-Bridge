@@ -640,7 +640,7 @@ impl Viewer {
         })
     }
 
-    async fn resize_sequence(&mut self,pattern:&win::Pattern,case:&MotionCase)->Result<()> {
+    async fn resize_sequence(&mut self,pattern:&win::Pattern,case:&MotionCase,onset:usize)->Result<()> {
         let mut size=(640,360);
         let mut first=None;
         let mut prior=None;
@@ -693,7 +693,7 @@ impl Viewer {
         self.child.kill().await?;
         println!("WGC_RESIZE frames={} invalid={invalid} green={green} backwards={backwards} stale_size={out_of_order} hold_ms={:.2}",
             self.decoded,peak_hold*1000.);
-        self.check_sound(first.context("no resize frame")?+1.,last,0)?;
+        self.check_sound(first.context("no resize frame")?+1.,last,0,Some(onset))?;
         ensure!(invalid+green+backwards+out_of_order==0 && peak_hold<0.35,"corrupt or stalled picture during resize");
         Ok(())
     }
@@ -799,7 +799,7 @@ impl Viewer {
         })
     }
 
-    fn check_sound(&self, before: f64, after: f64, losses: i32) -> Result<()> {
+    fn check_sound(&self, before: f64, after: f64, losses: i32, onset:Option<usize>) -> Result<()> {
         // The same FFmpeg instance reads both tracks. Never fill gaps with
         // silence or discard timestamps just because PCM arrived contiguously.
         let bytes = std::fs::read(&self.sound)?;
@@ -807,6 +807,7 @@ impl Viewer {
         let mut previous_end: Option<i64> = None;
         let mut selected = Vec::new();
         let mut start = None;
+        let mut attack = None;
         let mut peak_gap = 0;
         let from = ((before - 1.) * 48000.).round() as i64;
         let to = ((after - 0.6) * 48000.).round() as i64;
@@ -814,8 +815,12 @@ impl Viewer {
             let Some(frame) = bytes.get(offset..offset + count * 2) else { break; };
             offset += count * 2;
             if pts >= to { break; }
-            if pts < from { continue; }
+            if onset.is_none() && pts < from { continue; }
             start.get_or_insert((pts,offset/2-count,count));
+            if onset.is_some() && attack.is_none()
+                && let Some(n)=frame.chunks_exact(2).position(|s|i16::from_le_bytes([s[0],s[1]]).unsigned_abs()>=90) {
+                attack=Some((selected.len()+n,pts+n as i64,n));
+            }
             let expected = previous_end.unwrap_or(from);
             if previous_end.is_some() {
                 peak_gap = peak_gap.max((pts - expected).abs());
@@ -825,6 +830,17 @@ impl Viewer {
         }
         ensure!(previous_end.is_some_and(|v| v >= to) && selected.len() as i64 >= to-from-2048,
             "incomplete audio across WGC recovery: expected {from}..{to}, got {previous_end:?} samples={}",selected.len());
+        // The resize test starts with genuine silent standby packets.
+        // Check the *first* signal against the actual independent encode
+        // and the first decoded picture, including a straddling AAC unit.
+        // No subsequent silence is excluded, even in the first 10 ms.
+        let selected=if let Some(control)=onset {
+            let (index,pts,in_packet)=attack.context("tone never started")?;
+            println!("WGC_ONSET reference={control} actual={in_packet} relative_to_picture_samples={}",pts-from);
+            ensure!(in_packet.abs_diff(control)<=48 && in_packet<=512,"unexpected cold AAC attack");
+            ensure!(pts.abs_diff(from)<=1024,"initial audio and picture differ by more than one AAC unit");
+            &selected[index..]
+        }else{selected.as_slice()};
         let mut missing = 0;
         let mut longest = 0;
         let mut quiet = 0;
@@ -1155,7 +1171,7 @@ fn hard_stop()->bool {
 
 // Keep a direct control for tone onset. This is the identical PCM, AAC
 // encoder and limiter without the window, relay, mux or any source changes.
-async fn isolated_tone_start(tools:&Tools)->Result<()> {
+async fn isolated_tone_start(tools:&Tools)->Result<usize> {
     let input=screen::test_tone_block().repeat(50);
     for drop_first in [false,true] {
         let mut encode=tools.ffmpeg();
@@ -1174,8 +1190,9 @@ async fn isolated_tone_start(tools:&Tools)->Result<()> {
         let signal=audio.stdout.chunks_exact(2).position(|s|i16::from_le_bytes([s[0],s[1]]).unsigned_abs()>=90)
             .context("missing isolated tone")?;
         println!("WGC_CONTROL drop_first={drop_first} first_signal={signal} samples={}",audio.stdout.len()/2);
+        if drop_first {return Ok(signal);}
     }
-    Ok(())
+    anyhow::bail!("no isolated tone control")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1201,9 +1218,9 @@ async fn windows_hls_motion_recovery() -> Result<()> {
         std::path::PathBuf::from(std::env::var_os("VRCAST_CAPTURE_HELPER").context("helper path")?);
     std::fs::create_dir(&tools.directory)?;
     std::fs::copy(&helper, tools.directory.join("VRCast.WindowCapture.exe"))?;
-    if std::env::var("VRCAST_WGC_RESIZE").as_deref()==Ok("1") {
-        isolated_tone_start(&tools).await?;
-    }
+    let onset=if std::env::var("VRCAST_WGC_RESIZE").as_deref()==Ok("1") {
+        Some(isolated_tone_start(&tools).await?)
+    }else{None};
     let renderer = match std::env::var("VRCAST_WGC_MOTION_SOURCE").as_deref() {
         Ok("dxgi") | Err(std::env::VarError::NotPresent) => Renderer::Dxgi(dxgi::Presenter::default()),
         Ok("gdi") => Renderer::Gdi,
@@ -1278,9 +1295,9 @@ async fn windows_hls_motion_recovery() -> Result<()> {
         })
         .await?;
         let mut viewer = Viewer::open(&tools, &url).await?;
-        if std::env::var("VRCAST_WGC_RESIZE").as_deref()==Ok("1") {
+        if let Some(onset)=onset {
             let active=engine.status()["playback"]["revision"].clone();
-            timeout(Duration::from_secs(55),viewer.resize_sequence(&pattern,&case)).await??;
+            timeout(Duration::from_secs(55),viewer.resize_sequence(&pattern,&case,onset)).await??;
             ensure!(engine.status()["playback"]["revision"]==active && engine.status()["localPlaybackUrl"]==url);
             return Ok(());
         }
@@ -1364,7 +1381,7 @@ async fn windows_hls_motion_recovery() -> Result<()> {
         ensure!(engine.status()["playback"]["revision"] == resumed["playback"]["revision"],
             "capture producer changed during the recovered phase");
         viewer.child.kill().await?;
-        viewer.check_sound(first.1,last.1,losses)?;
+        viewer.check_sound(first.1,last.1,losses,None)?;
         ensure!(viewer.frame_errors==0, "{} invalid or reversed decoded frames",viewer.frame_errors);
         Ok::<_, anyhow::Error>(())
     }
