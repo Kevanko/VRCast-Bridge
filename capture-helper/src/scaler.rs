@@ -132,26 +132,58 @@ impl Scaler {
 
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         unsafe { context.Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?; }
-        let шаг = mapped.RowPitch as usize;
-        let ш = self.width as usize;
-        let в = self.height as usize;
-        unsafe {
-            let основа = mapped.pData as *const u8;
-            for строка in 0..в {
-                let источник = std::slice::from_raw_parts(основа.add(строка * шаг), ш);
-                out[строка * ш..строка * ш + ш].copy_from_slice(источник);
-            }
-            // Цветовая плоскость лежит сразу за яркостной.
-            let цвет = основа.add(в * шаг);
-            let сдвиг = в * ш;
-            for строка in 0..в / 2 {
-                let источник = std::slice::from_raw_parts(цвет.add(строка * шаг), ш);
-                out[сдвиг + строка * ш..сдвиг + строка * ш + ш].copy_from_slice(источник);
-            }
-            context.Unmap(&self.staging, 0);
-        }
+        let copied = unsafe { copy_nv12(&mapped, self.width, self.height, out) };
+        unsafe { context.Unmap(&self.staging, 0); }
+        if !copied { return Err(windows::core::Error::empty()); }
         let _ = device;
         Ok(())
+    }
+}
+
+// D3D11 NV12 staging textures have height Y rows followed by height/2 UV
+// rows at the same RowPitch. Never send padding or a partially written frame.
+// The caller must hold a live mapping of the requested texture dimensions.
+unsafe fn copy_nv12(mapped: &D3D11_MAPPED_SUBRESOURCE, width: u32, height: u32, out: &mut [u8]) -> bool {
+    let pitch = mapped.RowPitch as usize;
+    if width == 0 || height == 0 || (width | height) & 1 != 0 || mapped.pData.is_null()
+        || pitch < width as usize || out.len() != nv12_size(width, height) {
+        return false;
+    }
+    let pixels = mapped.pData as *const u8;
+    if pitch == width as usize {
+        let source = unsafe { std::slice::from_raw_parts(pixels, out.len()) };
+        out.copy_from_slice(source);
+    } else {
+        for (row, dst) in out.chunks_exact_mut(width as usize).enumerate() {
+            let src = unsafe { std::slice::from_raw_parts(pixels.add(row * pitch), dst.len()) };
+            dst.copy_from_slice(src);
+        }
+    }
+    true
+}
+
+#[test]
+fn nv12_keeps_luma_and_chroma_aligned_and_rejects_short_pitch() {
+    let (width, height) = (322, 182);
+    let mut dst = vec![0; nv12_size(width, height)];
+    for pitch in [322usize, 384, 512] {
+        let mut bytes = vec![0xee; pitch * (height as usize * 3 / 2)];
+        for (i, row) in bytes.chunks_exact_mut(pitch).enumerate() {
+            for (x, pair) in row[..322].chunks_exact_mut(2).enumerate() {
+                pair.copy_from_slice(if i < 182 { &[28, 213] } else if x < 80 { &[90, 240] } else { &[240, 110] });
+            }
+        }
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE {
+            pData:bytes.as_mut_ptr().cast(), RowPitch:pitch as u32, ..Default::default()
+        };
+        assert!(unsafe { copy_nv12(&mapped, width, height, &mut dst) });
+        for (i, row) in dst.chunks_exact(322).enumerate() {
+            assert_eq!(row, &bytes[i*pitch..i*pitch+322]);
+        }
+        mapped.RowPitch = 320;
+        dst.fill(7);
+        assert!(!unsafe { copy_nv12(&mapped, width, height, &mut dst) });
+        assert!(dst.iter().all(|&b| b == 7));
     }
 }
 

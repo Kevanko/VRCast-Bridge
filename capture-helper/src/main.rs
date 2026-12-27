@@ -230,6 +230,7 @@ fn run() -> Result<()> {
     for byte in latest[..серый].iter_mut() { *byte = 20; }
     for byte in latest[серый..].iter_mut() { *byte = 128; }
     let mut bgra = Vec::new();
+    let mut sampling = Sampling::default();
 
     // Пока мы держим сессию захвата, Windows рисует вокруг окна жёлтую рамку и
     // сама её убирает, когда сессия закрыта. При жёстком убийстве процесса
@@ -263,7 +264,9 @@ fn run() -> Result<()> {
         _ => "direct",
     };
     let mut has_frame = false;
-    let mut stdout = io::BufWriter::with_capacity(latest.len() * 2, io::stdout().lock());
+    // Every raw frame is flushed immediately. A two-frame BufWriter made
+    // an extra full-frame copy even when the pipe could accept it directly.
+    let mut stdout = io::stdout().lock();
     loop {
         if stop.load(Ordering::Relaxed) { break; }
         let frame_started = stats.as_ref().map(|_| Instant::now());
@@ -352,10 +355,12 @@ fn run() -> Result<()> {
                         let source_width = content.Width as usize;
                         let source_height = content.Height as usize;
                         // Держим ресурс открытым только на время копирования в память процесса.
-                        unsafe {
-                            copy_bgra(&mapped, source_width, source_height, output_width, output_height, &mut bgra);
+                        let copied = unsafe {
+                            let copied = copy_bgra(&mapped, source_width, source_height, output_width, output_height, &mut bgra, &mut sampling);
                             context.Unmap(readback, 0);
-                        }
+                            copied
+                        };
+                        if !copied { return Err(windows::core::Error::empty()); }
                         bgra_to_nv12(&bgra, output_width as usize, output_height as usize, &mut latest);
                         fresh = true;
                     } else {
@@ -434,10 +439,33 @@ fn run() -> Result<()> {
     Ok(())
 }
 
+#[derive(Default)]
+struct Sampling {
+    source: usize,
+    offsets: Vec<usize>,
+}
+
+impl Sampling {
+    fn offsets(&mut self, source: usize, scaled: usize) -> &[usize] {
+        if source == scaled { return &[]; }
+        if self.source != source || self.offsets.len() != scaled {
+            self.source = source;
+            self.offsets.clear();
+            self.offsets.extend((0..scaled).map(|x| (x * source / scaled) * 4));
+        }
+        &self.offsets
+    }
+}
+
 // Вызывающий код держит текстуру BGRA8 открытой для чтения. Размер
 // содержимого ограничен размером текстуры, RowPitch учитывает выравнивание.
 unsafe fn copy_bgra(mapped: &D3D11_MAPPED_SUBRESOURCE, source_width: usize, source_height: usize,
-                    output_width: u32, output_height: u32, bgra: &mut [u8]) {
+                    output_width: u32, output_height: u32, bgra: &mut [u8], sampling: &mut Sampling) -> bool {
+    if source_width == 0 || source_height == 0 || mapped.pData.is_null()
+        || source_width > mapped.RowPitch as usize / 4
+        || bgra.len() != output_width as usize * output_height as usize * 4 {
+        return false;
+    }
     let scale = (output_width as f64 / source_width as f64).min(output_height as f64 / source_height as f64);
     let scaled_width = ((source_width as f64 * scale).round() as usize).max(1).min(output_width as usize);
     let scaled_height = ((source_height as f64 * scale).round() as usize).max(1).min(output_height as usize);
@@ -446,27 +474,56 @@ unsafe fn copy_bgra(mapped: &D3D11_MAPPED_SUBRESOURCE, source_width: usize, sour
     if scaled_width != output_width as usize || scaled_height != output_height as usize {
         for pixel in bgra.chunks_exact_mut(4) { pixel.copy_from_slice(&[0x2c, 0x20, 0x24, 0xff]); }
     }
+    // Compute the horizontal sampling positions once per size, rather
+    // than doing a division per pixel. Reuse duplicated scanlines on upscale.
+    let offsets = sampling.offsets(source_width, scaled_width);
+    let stride = output_width as usize * 4;
+    let mut previous = None;
     for destination_y in 0..scaled_height {
         let source_y = destination_y * source_height / scaled_height;
-        let source_row = unsafe { std::slice::from_raw_parts((mapped.pData as *const u8).add(source_y * mapped.RowPitch as usize), source_width * 4) };
-        let destination_row = (destination_y + offset_y) * output_width as usize * 4;
-        if scaled_width == source_width {
-            let start = destination_row + offset_x * 4;
-            bgra[start..start + source_row.len()].copy_from_slice(source_row);
+        let start = (destination_y + offset_y) * stride + offset_x * 4;
+        let end = start + scaled_width * 4;
+        if previous == Some(source_y) {
+            bgra.copy_within(start-stride..end-stride, start);
             continue;
         }
-        for destination_x in 0..scaled_width {
-            let source_x = destination_x * source_width / scaled_width;
-            let source_offset = source_x * 4;
-            let destination_offset = destination_row + (destination_x + offset_x) * 4;
-            bgra[destination_offset..destination_offset + 4].copy_from_slice(&source_row[source_offset..source_offset + 4]);
+        previous = Some(source_y);
+        let source_row = unsafe { std::slice::from_raw_parts((mapped.pData as *const u8).add(source_y * mapped.RowPitch as usize), source_width * 4) };
+        if scaled_width == source_width {
+            bgra[start..end].copy_from_slice(source_row);
+            continue;
+        }
+        for (dst, &src) in bgra[start..end].chunks_exact_mut(4).zip(offsets) {
+            dst.copy_from_slice(&source_row[src..src + 4]);
+        }
+    }
+    true
+}
+
+// Limited-range BT.601, matching the original coefficients. Width and
+// height are even for NV12. Integer sums avoid four float conversions per
+// chroma sample and the row slices let the compiler vectorize the hot loops.
+fn bgra_to_nv12(bgra: &[u8], width: usize, height: usize, out: &mut [u8]) {
+    debug_assert_eq!((width | height) & 1, 0);
+    debug_assert_eq!(bgra.len(), width * height * 4);
+    debug_assert_eq!(out.len(), width * height * 3 / 2);
+    let (luma, chroma) = out.split_at_mut(width * height);
+    for (y, p) in luma.iter_mut().zip(bgra.chunks_exact(4)) {
+        *y = (16 + (257 * p[2] as u32 + 504 * p[1] as u32 + 98 * p[0] as u32) / 1000) as u8;
+    }
+    for (rows, uv) in bgra.chunks_exact(width * 8).zip(chroma.chunks_exact_mut(width)) {
+        let (top, bottom) = rows.split_at(width * 4);
+        for ((a,b), pair) in top.chunks_exact(8).zip(bottom.chunks_exact(8)).zip(uv.chunks_exact_mut(2)) {
+            let sum = |i: usize| a[i] as i32 + a[i+4] as i32 + b[i] as i32 + b[i+4] as i32;
+            let (blue, green, red) = (sum(0), sum(1), sum(2));
+            pair[0] = ((512000 - 148 * red - 291 * green + 439 * blue) / 4000) as u8;
+            pair[1] = ((512000 + 439 * red - 368 * green - 71 * blue) / 4000) as u8;
         }
     }
 }
 
-// Запасной путь: перевод BGRA в NV12 на процессоре по BT.601 — тем же
-// уравнением, каким это сделал бы ffmpeg, если бы получал сырой BGRA.
-fn bgra_to_nv12(bgra: &[u8], width: usize, height: usize, out: &mut [u8]) {
+#[cfg(test)]
+fn reference_bgra_to_nv12(bgra: &[u8], width: usize, height: usize, out: &mut [u8]) {
     let плоскость = width * height;
     for y in 0..height {
         for x in 0..width {
@@ -501,6 +558,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn nv12_integer_path_matches_reference() {
+        let time_conversion = |convert: fn(&[u8],usize,usize,&mut [u8]), bgra: &[u8], w, h, out: &mut [u8]| {
+            let start = Instant::now();
+            convert(std::hint::black_box(bgra),w,h,std::hint::black_box(out));
+            start.elapsed().as_micros()
+        };
+        let sizes = if cfg!(debug_assertions) {
+            &[(322usize,182usize)][..]
+        } else {
+            &[(854usize,480usize),(1280,720),(1920,1080)][..]
+        };
+        for &(w,h) in sizes {
+            let mut bgra = vec![0; w*h*4];
+            let mut sample = 117u32;
+            for byte in &mut bgra {
+                sample = sample.wrapping_mul(1664525).wrapping_add(1013904223);
+                *byte = (sample >> 24) as u8;
+            }
+            let mut expected = vec![0; w*h*3/2];
+            let mut actual = vec![0; expected.len()];
+            let mut old = vec![];
+            let mut new = vec![];
+            for i in 0..if cfg!(debug_assertions) { 1 } else { 14 } {
+                let mut baseline = || time_conversion(reference_bgra_to_nv12,&bgra,w,h,&mut expected);
+                let mut candidate = || time_conversion(bgra_to_nv12,&bgra,w,h,&mut actual);
+                if i%2==0 {
+                    old.push(baseline());
+                    new.push(candidate());
+                } else {
+                    new.push(candidate());
+                    old.push(baseline());
+                }
+            }
+            old.sort_unstable();
+            new.sort_unstable();
+            let delta = expected.iter().zip(&actual).map(|(a,b)|a.abs_diff(*b)).max().unwrap();
+            println!("PIXELS {w}x{h} old_us={} new_us={} max_delta={delta}", old[old.len()/2], new[new.len()/2]);
+            assert!(delta<=1);
+        }
+    }
+
+    #[test]
     #[ignore = "Windows VM, software Direct3D device only"]
     fn warp_texture_readback() -> Result<()> {
         let (device, context, software) = capture_device(true)?;
@@ -526,7 +625,7 @@ mod tests {
         let mut bgra = vec![0; pixels.len()];
         unsafe {
             context.Map(&texture, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
-            copy_bgra(&mapped, width, height, width as u32, height as u32, &mut bgra);
+            assert!(copy_bgra(&mapped, width, height, width as u32, height as u32, &mut bgra, &mut Sampling::default()));
             context.Unmap(&texture, 0);
         }
         assert_eq!(bgra, pixels);
@@ -572,17 +671,21 @@ mod tests {
             pData: pixels.as_mut_ptr().cast(), RowPitch: 12, ..Default::default()
         };
         let mut dst = [0u8; 32];
+        let mut sampling = Sampling::default();
         // Первая строка растягивается на всю ширину. После смены формата
         // копируем без масштабирования, оставляем поля и пропускаем padding.
-        unsafe { copy_bgra(&mapped, 2, 1, 4, 2, &mut dst); }
+        assert!(unsafe { copy_bgra(&mapped, 2, 1, 4, 2, &mut dst, &mut sampling) });
         assert_eq!(dst, [1; 32]);
-        unsafe { copy_bgra(&mapped, 2, 2, 4, 2, &mut dst); }
+        assert!(unsafe { copy_bgra(&mapped, 2, 2, 4, 2, &mut dst, &mut sampling) });
         for row in [0, 1] {
             let data = &dst[row * 16..row * 16 + 16];
             assert_eq!(&data[0..4], &[0x2c, 0x20, 0x24, 0xff]);
             assert_eq!(&data[4..12], &[row as u8 + 1; 8]);
             assert_eq!(&data[12..16], &data[0..4]);
         }
+        let previous = dst;
+        assert!(!unsafe { copy_bgra(&mapped, 4, 2, 4, 2, &mut dst, &mut sampling) });
+        assert_eq!(dst,previous);
     }
 
     #[test]

@@ -49,6 +49,9 @@ jobs:
       - name: Capture helper software renderer
         if: always() && runner.os == 'Windows'
         run: cargo test --locked --manifest-path capture-helper/Cargo.toml -- --include-ignored
+      - name: Time full-size CPU fallback against the floating point reference
+        if: runner.os == 'Windows' && contains(github.event.head_commit.message, '(capture)')
+        run: cargo test --locked --release --manifest-path capture-helper/Cargo.toml tests::nv12_integer_path_matches_reference -- --exact --nocapture
   endurance:
     if: contains(github.event.head_commit.message, '(soak)') || contains(github.event.head_commit.message, '(resume)')
     strategy:
