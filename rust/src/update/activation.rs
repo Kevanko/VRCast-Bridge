@@ -9,6 +9,8 @@ use std::{
 
 const NUMBER: &str = env!("CARGO_PKG_VERSION");
 const SWITCH: &str = "--vrcast-native-switch";
+const TRIAL_ENV: &str = "VRCAST_NATIVE_INSTALL_TRIAL";
+const TRIAL_PREFIX: &str = ".native-trial-";
 const SERVICE: u8 = 1;
 const WINDOW: u8 = 2;
 
@@ -54,6 +56,7 @@ pub(super) struct Install {
 struct Gate {
     install: Install,
     ready: AtomicU8,
+    trial: Option<PathBuf>,
 }
 
 static START: OnceLock<Gate> = OnceLock::new();
@@ -105,7 +108,11 @@ impl Gate {
     fn signal(&self, bit: u8) -> Result<()> {
         let before = self.ready.fetch_or(bit, Ordering::AcqRel);
         if before & bit == 0 && (before | bit) == (SERVICE | WINDOW) {
-            commit(&self.install)?;
+            if let Some(trial) = &self.trial {
+                bundle::write(&trial.join("ready"), b"ready")?;
+            } else {
+                commit(&self.install)?;
+            }
         }
         Ok(())
     }
@@ -123,11 +130,64 @@ pub(super) fn window_ready() {
     }
 }
 
-fn launch(app: &Verified) -> Result<Child> {
+fn launch_with_trial(app: &Verified, trial: Option<&std::ffi::OsStr>) -> Result<Child> {
     let mut cmd = Command::new(&app.executable);
     cmd.current_dir(app.executable.parent().context("Нет папки исполняемого файла.")?)
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    if let Some(trial) = trial {
+        cmd.env(TRIAL_ENV, trial);
+    } else {
+        cmd.env_remove(TRIAL_ENV);
+    }
     Ok(cmd.spawn()?)
+}
+
+fn launch(app: &Verified) -> Result<Child> { launch_with_trial(app, None) }
+
+fn trial_request(id: &Identity) -> String { format!("{}\n{}", id.version, id.sha256) }
+
+fn trial_directory(install: &Install, name: &str) -> Result<PathBuf> {
+    let nonce = name.strip_prefix(TRIAL_PREFIX).unwrap_or_default();
+    ensure!((6..=64).contains(&nonce.len()) && nonce.bytes().all(|b| b.is_ascii_alphanumeric()),
+        "Неверная метка пробного запуска.");
+    let dir = install.root.join("app").join(name);
+    bundle::check_dir(&dir)?;
+    ensure!(bundle::small(&dir.join("request"))?.as_slice() == trial_request(&install.id).as_bytes(),
+        "Метка пробного запуска относится к другому выпуску.");
+    Ok(dir)
+}
+
+/// Manual setup waits for the real app without publishing its version pointer.
+pub(super) fn run_trial(root: &Path, app: Verified) -> Result<()> {
+    let trial = tempfile::Builder::new().prefix(TRIAL_PREFIX).tempdir_in(root.join("app"))?;
+    bundle::write(&trial.path().join("request"), trial_request(&app.id).as_bytes())?;
+    let name = trial.path().file_name().context("Не найдена метка пробного запуска.")?;
+    let mut child = launch_with_trial(&app, Some(name))?;
+    drop(app);
+    let ready = trial.path().join("ready");
+    let started = Instant::now();
+    loop {
+        if child.try_wait()?.is_some() {
+            bail!("Приложение завершилось до подтверждения запуска.");
+        }
+        if bundle::small(&ready).is_ok_and(|bytes| bytes == b"ready") { return Ok(()); }
+        ensure!(started.elapsed() < Duration::from_secs(90),
+            "Приложение не подтвердило запуск. Закройте пробный экземпляр перед повторной установкой.");
+        thread::sleep(Duration::from_millis(150));
+    }
+}
+
+pub(super) fn commit_trial(root: &Path, id: &Identity) -> Result<Option<anyhow::Error>> {
+    let old = current(root);
+    if old.as_deref() == Some(id.version.as_str()) { return Ok(None); }
+    if let Some(number) = &old {
+        ensure!(version(number) < version(&id.version), "Версия приложения уже изменилась.");
+    }
+    // The launcher is already installed. An unavailable previous.txt cannot
+    // invalidate this successful selection, and a failed current.txt write
+    // must not change the existing rollback pointer.
+    bundle::write(&root.join("current.txt"), id.version.as_bytes())?;
+    Ok(old.and_then(|number| bundle::write(&root.join("previous.txt"), number.as_bytes()).err()))
 }
 
 enum ResultOfBoot { Ready, Exited, Pending }
@@ -215,7 +275,9 @@ pub(super) fn startup() -> Result<bool> {
             return Ok(true);
         }
         ensure!(action == Action::Open, "Откройте установщик из основной папки программы.");
-        START.set(Gate { install, ready:AtomicU8::new(0) }).map_err(|_| anyhow::anyhow!("Повторный запуск."))?;
+        let trial = env::var(TRIAL_ENV).ok().map(|name| trial_directory(&install, &name)).transpose()?;
+        START.set(Gate { install, ready:AtomicU8::new(0), trial })
+            .map_err(|_| anyhow::anyhow!("Повторный запуск."))?;
         return Ok(false);
     }
     ensure!(!matches!(action, Action::Switch { .. }), "Недопустимый путь запуска обновления.");
@@ -388,7 +450,7 @@ mod tests {
             "sha256":"aa".repeat(32), "size":123456});
         fs::write(dir.join(bundle::MARKER), serde_json::to_vec(&marker)?)?;
         let id = Identity::from_file(dir)?;
-        Ok(Gate { install:Install { root:dir.to_owned(), id }, ready:AtomicU8::new(0) })
+        Ok(Gate { install:Install { root:dir.to_owned(), id }, ready:AtomicU8::new(0), trial:None })
     }
 
     #[test]
@@ -452,6 +514,33 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn manual_trial_reports_readiness_without_changing_either_version_pointer() -> Result<()> {
+        let system = tempfile::tempdir()?;
+        let root = system.path();
+        let mut state = gate(root)?;
+        let app = root.join("app");
+        fs::create_dir(&app)?;
+        let trial = tempfile::Builder::new().prefix(TRIAL_PREFIX).tempdir_in(app)?;
+        let name = trial.path().file_name().unwrap().to_str().unwrap();
+        assert!(trial_directory(&state.install, "../outside").is_err());
+        assert!(trial_directory(&state.install, name).is_err());
+        fs::write(trial.path().join("request"), trial_request(&state.install.id))?;
+        state.trial = Some(trial_directory(&state.install, name)?);
+        fs::write(root.join("current.txt"), b"0.64.0")?;
+        fs::write(root.join("previous.txt"), b"0.63.0")?;
+        state.signal(WINDOW)?;
+        assert!(!trial.path().join("ready").try_exists()?);
+        state.signal(SERVICE)?;
+        assert_eq!(fs::read(trial.path().join("ready"))?, b"ready");
+        assert_eq!(fs::read(root.join("current.txt"))?, b"0.64.0");
+        assert_eq!(fs::read(root.join("previous.txt"))?, b"0.63.0");
+        assert!(commit_trial(root, &state.install.id)?.is_none());
+        assert_eq!(current(root).as_deref(), Some("0.65.0"));
+        assert_eq!(fs::read(root.join("previous.txt"))?, b"0.64.0");
+        Ok(())
+    }
+
     #[cfg(windows)]
     #[test]
     #[ignore = "qa/upgrade.py on an isolated GitHub Windows VM"]
@@ -492,7 +581,7 @@ mod tests {
         // Simulate an interrupted launch, then restart staging. No program
         // from the fixture is launched, no shortcut or machine state changes.
         let new_gate = || Gate { install:Install { root:root.clone(), id:id.clone() },
-            ready:AtomicU8::new(0) };
+            ready:AtomicU8::new(0), trial:None };
         new_gate().signal(SERVICE)?;
         assert_eq!(fs::read(root.join("current.txt"))?, old);
         assert_eq!(open(&file)?.stage(&root)?, id);

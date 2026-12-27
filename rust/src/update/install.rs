@@ -1,7 +1,7 @@
 //! First launch and in-place native migration from a signed 0.62.x launcher.
 //! Staging, first boot and selection of the permanent launcher are distinct:
 //! no known launcher is replaced before both the service and GPUI open.
-use super::{activation, bundle::{self, EXE, Identity, Image}, release::version, trust};
+use super::{activation, bundle::{self, EXE, Identity, Image}, release::{MAX_BYTES, version}, trust};
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use std::{
@@ -16,6 +16,11 @@ const INSTALLED: &str = "vrcast.installed";
 pub struct Setup {
     pub folder: PathBuf,
     pub installed: bool,
+}
+
+#[derive(Default)]
+pub struct InstallReport {
+    pub warnings: Vec<String>,
 }
 
 fn safe_folder(path: &Path) -> bool {
@@ -73,14 +78,46 @@ fn copy_installer(source: &Path, root: &Path, identity: &Identity,
     Ok(output.into_temp_path())
 }
 
-fn install_marker(folder: &Path) -> Result<()> {
-    let marker = folder.join(INSTALLED);
-    if marker.try_exists()? {
-        bundle::open_file(&marker)?;
-    } else {
-        bundle::write(&marker, chrono::Local::now().format("%Y-%m-%dT%H:%M:%S").to_string().as_bytes())?;
+struct InstallMarker {
+    path: PathBuf,
+    created: Option<Vec<u8>>,
+}
+
+impl Drop for InstallMarker {
+    fn drop(&mut self) {
+        if let Some(bytes) = &self.created
+            && bundle::small(&self.path).is_ok_and(|contents| contents == *bytes) {
+            let _ = fs::remove_file(&self.path);
+        }
     }
-    Ok(())
+}
+
+fn install_marker(folder: &Path) -> Result<InstallMarker> {
+    let path = folder.join(INSTALLED);
+    let created = if path.try_exists()? {
+        bundle::open_file(&path)?;
+        None
+    } else {
+        let bytes = chrono::Local::now().format("%Y-%m-%dT%H:%M:%S").to_string().into_bytes();
+        let mut file = tempfile::NamedTempFile::new_in(folder)?;
+        file.write_all(&bytes)?;
+        file.as_file_mut().sync_all()?;
+        file.persist_noclobber(&path).map_err(|error| error.error)?;
+        Some(bytes)
+    };
+    Ok(InstallMarker { path, created })
+}
+
+fn lock_installation(folder: &Path) -> Result<File> {
+    let path = folder.join(".native-install.lock");
+    if !path.try_exists()?
+        && let Err(error) = tempfile::NamedTempFile::new_in(folder)?.persist_noclobber(&path)
+        && error.error.kind() != std::io::ErrorKind::AlreadyExists {
+        return Err(error.error.into());
+    }
+    let lock = bundle::open_file(&path)?;
+    fs2::FileExt::try_lock_exclusive(&lock).context("Установка в эту папку уже выполняется.")?;
+    Ok(lock)
 }
 
 fn publish(staged: TempPath, destination: &Path, replace: bool) -> Result<Option<PathBuf>> {
@@ -94,14 +131,49 @@ fn publish(staged: TempPath, destination: &Path, replace: bool) -> Result<Option
     // A hard link preserves the exact previous launcher without a copy.
     // On volumes without hard links, write a new, non-overwriting file.
     if fs::hard_link(destination, &backup).is_err() {
-        let mut old = bundle::open_file(destination)?;
-        let mut out = File::create_new(&backup)?;
+        let old = bundle::open_file(destination)?;
         let len = old.metadata()?.len();
-        ensure!(std::io::copy(&mut old, &mut out)? == len, "Копирование прежней версии прервано.");
+        ensure!((1..=MAX_BYTES).contains(&len), "Недопустимый размер предыдущей версии.");
+        let mut out = File::create_new(&backup)?;
+        ensure!(std::io::copy(&mut old.take(len + 1), &mut out)? == len,
+            "Копирование прежней версии прервано.");
         out.sync_all()?;
     }
     bundle::replace(staged, destination)?;
     Ok(Some(backup))
+}
+
+fn restore_launcher(destination: &Path, backup: Option<&Path>, identity: &Identity) -> Result<()> {
+    ensure!(Image::open(destination)?.id == *identity, "Файл основной программы изменился.");
+    if let Some(backup) = backup {
+        fs::rename(backup, destination)
+            .with_context(|| format!("Предыдущий загрузчик сохранён в {}.", backup.display()))?;
+    } else {
+        fs::remove_file(destination)?;
+    }
+    Ok(())
+}
+
+fn publish_trial(folder: &Path, staged: Option<TempPath>, known: bool,
+    identity: &Identity) -> Result<Option<anyhow::Error>> {
+    let destination = folder.join(EXE);
+    let published = staged.is_some();
+    let backup = if let Some(path) = staged {
+        publish(path, &destination, known)
+            .context("Не удалось заменить загрузчик. Закройте пробный экземпляр перед повторной установкой.")?
+    } else {
+        None
+    };
+    match activation::commit_trial(folder, identity) {
+        Ok(warning) => Ok(warning),
+        Err(error) => {
+            if published {
+                restore_launcher(&destination, backup.as_deref(), identity)
+                    .with_context(|| format!("Не удалось выбрать новую версию ({error}) и вернуть загрузчик."))?;
+            }
+            Err(error).context("Не удалось выбрать новую версию. Закройте пробный экземпляр.")
+        }
+    }
 }
 
 fn remember(data: &Path, root: &Path) -> Result<()> {
@@ -112,6 +184,14 @@ fn remember(data: &Path, root: &Path) -> Result<()> {
 /// Run on the installer's background worker, before opening the media service.
 /// Explicit --install invokes this same code with both shortcut options set.
 pub fn install(folder: PathBuf, desktop: bool, menu: bool, progress: impl Fn(u64, u64)) -> Result<()> {
+    for warning in install_report(folder, desktop, menu, progress)?.warnings {
+        eprintln!("VRCast install: {warning}");
+    }
+    Ok(())
+}
+
+pub fn install_report(folder: PathBuf, desktop: bool, menu: bool,
+    progress: impl Fn(u64, u64)) -> Result<InstallReport> {
     ensure!(activation::enabled() && activation::active().is_none(), "Установка отключена в этой сборке.");
     ensure!(safe_folder(&folder), "Укажите полный путь к папке установки.");
     let source = env::current_exe()?;
@@ -123,19 +203,20 @@ pub fn install(folder: PathBuf, desktop: bool, menu: bool, progress: impl Fn(u64
     bundle::check_dir(&folder)?;
     bundle::check_dir(&data)?;
     ensure!(folder.canonicalize()? != data.canonicalize()?, "Выберите папку вне папки данных.");
+    let _lock = lock_installation(&folder)?;
     let destination = folder.join(EXE);
     let known = destination.try_exists()?;
     let same_file = known && source.canonicalize()? == destination.canonicalize()?;
-    if known && !same_file {
+    let old_launcher = if known && !same_file {
         ensure!(existing(&folder), "В папке уже есть неизвестный файл VRCast Bridge.exe.");
         let old = bundle::open_file(&destination)?;
         trust::verify(&destination, &old).context("Не удалось подтвердить издателя установленной программы.")?;
-    }
+        Some(old)
+    } else { None };
     let current = activation::current(&folder);
     if let Some(number) = &current {
         ensure!(version(number) <= version(&image.id.version), "Уже установлена более новая версия.");
     }
-    let previous = current.as_deref().and_then(|v| bundle::installed(&folder, v).ok());
     let identity = image.stage(&folder)?;
     let app = bundle::installed(&folder, &identity.version)?;
     ensure!(app.id == identity, "Файлы программы изменились.");
@@ -148,16 +229,24 @@ pub fn install(folder: PathBuf, desktop: bool, menu: bool, progress: impl Fn(u64
         ensure!(copy.id == identity, "Проверка скопированного установщика не пройдена.");
         Some(path)
     };
-    install_marker(&folder)?;
-    activation::run(&folder, app, previous)?;
-    ensure!(activation::current(&folder).as_deref() == Some(&identity.version),
-        "Новое приложение не подтвердило запуск. Предыдущий файл сохранён.");
-    if let Some(path) = staged {
-        ensure!(Image::open(&path)?.id == identity, "Файл установки изменился.");
-        let _backup = publish(path, &destination, known)?;
+    let mut marker = install_marker(&folder)?;
+    activation::run_trial(&folder, app)?;
+    if let Some(path) = &staged {
+        ensure!(Image::open(path)?.id == identity, "Файл установки изменился.");
     }
-    remember(&data, &folder)?;
-    shortcuts(&destination, desktop, menu)
+    drop(old_launcher);
+    let mut report = InstallReport::default();
+    if let Some(error) = publish_trial(&folder, staged, known, &identity)? {
+        report.warnings.push(format!("Не удалось записать версию для отката: {error}"));
+    }
+    marker.created = None;
+    if let Err(error) = remember(&data, &folder) {
+        report.warnings.push(format!("Не удалось запомнить папку установки: {error}"));
+    }
+    if let Err(error) = shortcuts(&destination, desktop, menu) {
+        report.warnings.push(format!("Не удалось создать все выбранные ярлыки: {error}"));
+    }
+    Ok(report)
 }
 
 #[cfg(windows)]
@@ -315,7 +404,8 @@ mod tests {
                 progress.set(value);
             })?;
             assert_eq!(progress.get(), id.size);
-            install_marker(root)?;
+            let mut marker = install_marker(root)?;
+            marker.created = None;
             let app = root.join("app/0.64.0");
             assert!(synthetic(&data_exe)?.verify_payload(&app, "0.64.0").is_ok());
             assert_eq!(fs::read(app.join("tools/VRCast.AudioCapture.exe"))?, b"sample");
@@ -368,5 +458,75 @@ mod tests {
         assert!(copy_installer(&dir.join("setup.exe"), dir, &id, |_, _| {}).is_err());
         assert_eq!(fs::read(dir.join(EXE))?, b"existing");
         Ok(())
+    }
+
+    #[test]
+    fn late_launcher_collision_keeps_existing_files_and_removes_trial_marker() -> Result<()> {
+        let system = tempfile::tempdir()?;
+        let folder = system.path();
+        let _lock = lock_installation(folder)?;
+        assert!(lock_installation(folder).is_err());
+        let id = test_identity()?;
+        fs::write(folder.join("current.txt"), b"0.64.0")?;
+        fs::write(folder.join("previous.txt"), b"0.63.0")?;
+        let staged = test_launcher(folder)?;
+        {
+            let _marker = install_marker(folder)?;
+            // A foreign file appeared after setup decided this was a new install.
+            fs::write(folder.join(EXE), b"unrelated application")?;
+            assert!(publish_trial(folder, Some(staged), false, &id).is_err());
+        }
+        assert_eq!(fs::read(folder.join(EXE))?, b"unrelated application");
+        assert_eq!(fs::read(folder.join("current.txt"))?, b"0.64.0");
+        assert_eq!(fs::read(folder.join("previous.txt"))?, b"0.63.0");
+        assert!(!folder.join(INSTALLED).try_exists()?);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn locked_existing_launcher_leaves_active_version_and_rollback_unchanged() -> Result<()> {
+        let system = tempfile::tempdir()?;
+        let folder = system.path();
+        fs::create_dir(folder.join("app"))?;
+        fs::write(folder.join(EXE), b"previous launcher")?;
+        fs::write(folder.join(INSTALLED), b"previous marker")?;
+        fs::write(folder.join("current.txt"), b"0.64.0")?;
+        fs::write(folder.join("previous.txt"), b"0.63.0")?;
+        let old_launcher = bundle::open_file(&folder.join(EXE))?;
+        let marker = install_marker(folder)?;
+        assert!(publish_trial(folder, Some(test_launcher(folder)?), true, &test_identity()?).is_err());
+        drop(old_launcher);
+        drop(marker);
+        assert_eq!(fs::read(folder.join(EXE))?, b"previous launcher");
+        assert_eq!(fs::read(folder.join(INSTALLED))?, b"previous marker");
+        assert_eq!(fs::read(folder.join("current.txt"))?, b"0.64.0");
+        assert_eq!(fs::read(folder.join("previous.txt"))?, b"0.63.0");
+        Ok(())
+    }
+
+    #[test]
+    fn unavailable_rollback_pointer_is_reported_after_successful_publication() -> Result<()> {
+        let system = tempfile::tempdir()?;
+        let folder = system.path();
+        fs::write(folder.join("current.txt"), b"0.64.0")?;
+        fs::create_dir(folder.join("previous.txt"))?;
+        let warning = publish_trial(folder, Some(test_launcher(folder)?), false, &test_identity()?)?;
+        assert!(warning.is_some());
+        assert_eq!(fs::read(folder.join(EXE))?, b"new launcher");
+        assert_eq!(fs::read(folder.join("current.txt"))?, b"0.65.0");
+        assert!(folder.join("previous.txt").is_dir());
+        Ok(())
+    }
+
+    fn test_identity() -> Result<Identity> {
+        let data = pack("0.65.0", &["tools/VRCast.AudioCapture.exe", "tools/VRCast.WindowCapture.exe"]);
+        Ok(synthetic(&data)?.id)
+    }
+
+    fn test_launcher(folder: &Path) -> Result<TempPath> {
+        let mut staged = tempfile::NamedTempFile::new_in(folder)?;
+        staged.write_all(b"new launcher")?;
+        Ok(staged.into_temp_path())
     }
 }

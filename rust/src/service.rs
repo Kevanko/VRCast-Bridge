@@ -156,15 +156,19 @@ fn bind_address(port:u16,lan:bool)->SocketAddr{
 
 impl Service{
     pub async fn open(data:PathBuf,tools:PathBuf)->Result<Self>{
-        let library={
+        let (library,(port,listener))={
             let (d,t)=(data.clone(),tools.clone());
-            tokio::task::spawn_blocking(move||Library::open(d,t)).await??
+            tokio::task::spawn_blocking(move||Library::open_after_config(d,t,|saved|{
+                let port=selected_port(saved);
+                let socket=std::net::TcpListener::bind(bind_address(port,lan_enabled(saved)))
+                    .with_context(||format!("Порт {port} занят. Закройте второй экземпляр программы или выберите другой порт."))?;
+                socket.set_nonblocking(true)?;
+                Ok((port,socket))
+            })).await??
         };
+        let local=TcpListener::from_std(listener)?;
         let mut saved=library.config();
-        let port=selected_port(&saved);
         saved["port"]=port.into();
-        let local=TcpListener::bind(bind_address(port,lan_enabled(&saved))).await
-            .with_context(||format!("Порт {port} занят. Закройте второй экземпляр программы или выберите другой порт."))?;
         let public=TcpListener::bind((Ipv4Addr::LOCALHOST,0)).await?;
         let public_port=public.local_addr()?.port();
         let delivery=Delivery::new(data.clone(),tools.clone(),public_port,saved.clone())?;
@@ -840,8 +844,16 @@ mod tests{
         assert_eq!(next_id(&[],"missing","once",1,true),None);
     }
 
+    async fn test_listener()->Result<TcpListener>{
+        for _ in 0..32 {
+            let socket=TcpListener::bind((Ipv4Addr::LOCALHOST,0)).await?;
+            if (1024..=65400).contains(&socket.local_addr()?.port()) {return Ok(socket);}
+        }
+        anyhow::bail!("no free application port")
+    }
+
     async fn setup(dir:&Path)->Result<Service>{
-        let available=TcpListener::bind((Ipv4Addr::LOCALHOST,0)).await?;
+        let available=test_listener().await?;
         let port=available.local_addr()?.port();
         drop(available);
         fs::write(dir.join("config.json"),serde_json::to_vec(&json!({
@@ -931,11 +943,36 @@ mod tests{
     }
 
     #[tokio::test]
+    async fn failed_start_cannot_migrate_legacy_queue_before_the_port_is_reserved()->Result<()>{
+        if !offline(){return Ok(());}
+        let dir=tempfile::tempdir()?;
+        let path=dir.path();
+        let conflict=test_listener().await?;
+        let port=conflict.local_addr()?.port();
+        let config=serde_json::to_vec(&json!({"port":port,"outputMode":"local","deliveryAuto":false}))?;
+        let queue=br#"[{"id":"legacy","title":"from previous version","sourceUrl":"https://sample.invalid/a"}]"#;
+        fs::write(path.join("config.json"),&config)?;
+        fs::write(path.join("queue.json"),queue)?;
+        let open=||Service::open(path.to_owned(),path.join("tools"));
+        let error=open().await.err().context("unexpected service launch")?;
+        assert!(error.to_string().contains(&port.to_string()));
+        assert_eq!(fs::read(path.join("config.json"))?,config);
+        assert_eq!(fs::read(path.join("queue.json"))?,queue);
+        assert_eq!(fs::read_dir(path.join("collections"))?.count(),0);
+        drop(conflict);
+        let service=open().await?;
+        assert_eq!(service.port(),port);
+        assert!(path.join("collections/index.json").is_file());
+        service.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn port_conflict_does_not_replace_the_active_listener_or_settings()->Result<()>{
         if !offline(){return Ok(());}
         let dir=tempfile::tempdir()?;
         let service=setup(dir.path()).await?;
-        let conflict=TcpListener::bind((Ipv4Addr::LOCALHOST,0)).await?;
+        let conflict=test_listener().await?;
         let before=service.port();
         let target=conflict.local_addr()?.port();
         let patch=json!({"port":target});

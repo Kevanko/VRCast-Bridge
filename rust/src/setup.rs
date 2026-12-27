@@ -12,6 +12,7 @@ pub struct Setup{
     text:String,
     progress:Option<(u64,u64)>,
     failed:bool,
+    warnings:Vec<String>,
 }
 
 impl Setup{
@@ -22,7 +23,7 @@ impl Setup{
                 .map(|file|file.len().saturating_mul(2).div_ceil(1<<20)).unwrap_or(60);
             format!("Программа займёт около {mb} МБ.")
         };
-        Self{update:info.installed,desktop:true,menu:true,text,progress:None,failed:false}
+        Self{update:info.installed,desktop:true,menu:true,text,progress:None,failed:false,warnings:Vec::new()}
     }
     pub fn busy(&self)->bool{self.progress.is_some()}
 
@@ -46,6 +47,21 @@ impl Bridge{
         f.focus=self.ui.focus.clone();
         f.keyboard=self.ui.keyboard;
         f.text(rect(20.,20.,480.,24.),"VRCast Bridge",16.,700.,ink);
+        if !state.warnings.is_empty(){
+            // The payload is running. Repeating the installation cannot
+            // repair a read-only shortcut location or a profile warning.
+            f.text(rect(20.,52.,480.,24.),"Программа установлена и запущена.",14.,600.,ink);
+            for (i,warn) in state.warnings.iter().take(3).enumerate(){
+                let area=rect(20.,84.+i as f32*40.,480.,38.);
+                f.hit(&format!("installWarning{i}"),area,Role::Block,true,warn);
+                f.paragraph(area,warn,12.,400.,17.,rgb(0xffda97),false);
+            }
+            let close=rect(380.,216.,120.,34.);
+            f.hit("installNow",close,Role::Button,true,"");
+            f.plate(close,2.,rgb(0xe5f1fb),1.,rgb(0x0078d7));
+            f.center(close,"Закрыть",12.,400.,dark);
+            return f;
+        }
         f.text(rect(20.,50.,480.,20.),"Куда установить:",12.,400.,ink);
         let field=rect(20.,76.,380.,26.);
         f.hit("installFolder",field,Role::Input,enabled,"");
@@ -101,6 +117,10 @@ impl Bridge{
     pub fn setup_action(&mut self,id:&str,cx:&mut Context<Self>){
         let Some(state)=self.setup.as_mut()else{return};
         if state.busy(){return;}
+        if !state.warnings.is_empty(){
+            if id=="installNow"{cx.quit();}
+            return;
+        }
         match id{
             "installDesktop"=>state.desktop=!state.desktop,
             "installMenu"=>state.menu=!state.menu,
@@ -128,7 +148,7 @@ impl Bridge{
                 let folder=PathBuf::from(self.value("installFolder"));
                 let (tx,rx)=async_channel::bounded(1);
                 let job=cx.background_executor().spawn(async move{
-                    update::install(folder,desktop,menu,move|n,total|{let _=tx.force_send((n,total));})
+                    update::install_report(folder,desktop,menu,move|n,total|{let _=tx.force_send((n,total));})
                 });
                 cx.spawn(async move|weak,cx|{
                     while let Ok((n,total))=rx.recv().await{
@@ -143,14 +163,20 @@ impl Bridge{
                     }
                     let outcome=job.await;
                     let _=weak.update(cx,|v,cx|{
-                        if let Err(error)=outcome{
-                            if let Some(s)=v.setup.as_mut(){
-                                s.progress=None;
+                        let Some(s)=v.setup.as_mut() else{return};
+                        s.progress=None;
+                        match outcome{
+                            Ok(report) if report.warnings.is_empty()=>{cx.quit();return;}
+                            Ok(report)=>{
+                                s.warnings=report.warnings;
+                                v.ui.focus="installNow".into();
+                            }
+                            Err(error)=>{
                                 s.failed=true;
                                 s.text=format!("Не удалось установить: {error}");
-                                cx.notify();
                             }
-                        }else{cx.quit();}
+                        }
+                        cx.notify();
                     });
                 }).detach();
             }

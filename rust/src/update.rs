@@ -7,7 +7,7 @@ mod install;
 mod release;
 mod trust;
 
-pub use install::{Setup, install, setup};
+pub use install::{InstallReport, Setup, install, install_report, setup};
 
 use anyhow::{Result, bail, ensure};
 use release::Candidate;

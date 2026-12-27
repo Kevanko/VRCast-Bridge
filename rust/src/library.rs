@@ -240,10 +240,18 @@ impl Reply {
 
 impl Library {
     pub fn open(data_dir: PathBuf, tools_dir: PathBuf) -> Result<Self> {
+        Self::open_after_config(data_dir,tools_dir,|_|Ok(())).map(|(lib,())|lib)
+    }
+
+    /// Reserve the service address under the profile lock, before opening
+    /// or migrating any collections. Keep the reservation through startup.
+    pub(crate) fn open_after_config<T>(data_dir:PathBuf,tools_dir:PathBuf,
+        reserve:impl FnOnce(&Value)->Result<T>) -> Result<(Self,T)> {
         let layout = Layout::new(data_dir, tools_dir)?;
         let profile = layout.prepare()?;
         let recovery = recovery::Recovery::open(&layout.data)?;
         let (mut config, stored_loop) = config::load(&layout, &recovery)?;
+        let reservation=reserve(&config)?;
         let lists = Collections::open(&layout.data, &config["loopMode"], recovery)?;
         if !stored_loop && let Some(mode) = lists.mode() { config["loopMode"] = mode.clone(); }
         let store = Store { layout: layout.clone(), config, lists, _profile: profile };
@@ -277,7 +285,7 @@ impl Library {
             library.scan_storage(false);
             library.schedule_repair();
         }
-        Ok(library)
+        Ok((library,reservation))
     }
 
     fn snapshot(&self) -> Arc<Snapshot> {
