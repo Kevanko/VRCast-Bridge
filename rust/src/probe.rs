@@ -151,6 +151,7 @@ impl Bridge{
         info["energy"]=json!(self.desktop.as_ref().map_or(0,|d|*d.energy.borrow()));
         info["localReady"]=s["localPreview"]["ready"].clone();
         info["localVideo"]=s["localPreview"]["hasVideo"].clone();
+        info["localDecodeFailure"]=s["localPreview"]["decodeFailure"].clone();
         info["localIndex"]=json!(self.ui.queue().iter().position(|q|q["id"]==self.ui.local_preview));
         info["selectedIndex"]=json!(self.ui.queue().iter().position(|q|q["id"]==self.ui.selected));
         info["previewError"]=json!(s["previewError"].is_string());

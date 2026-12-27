@@ -468,6 +468,12 @@ pub(super) fn queue(
     if position==0. && media["fixturePictureLoss"]==true {
         push(&mut args,&["-bsf:v","noise=drop='gte(n,60)'"]);
     }
+    // Test only: a real second H.264 configuration with the same geometry
+    // and rate. No assumption about which headers a GPU will negotiate.
+    #[cfg(test)]
+    if media["fixtureAlternateHeaders"]==true {
+        push(&mut args,&["-x264-params","cabac=0:weightp=0"]);
+    }
     output(&mut args, p, Video::Motion, features);
     Ok(args)
 }

@@ -333,7 +333,9 @@ async fn scenario(single:bool) -> Result<()> {
     let fps = if matches!(idle,1200|3600) || idle==12 && height==1080 { 60 } else { 30 };
     let dir = tempfile::tempdir()?;
     let tools = Tools { data:dir.path().to_path_buf(),directory:dir.path().join("tools") };
-    let a = fixture(&tools,false).await?;
+    let alternate=std::env::var("VRCAST_ALTERNATE_HEADERS").as_deref()==Ok("1");
+    let mut a = fixture(&tools,false).await?;
+    if alternate {a["fixtureAlternateHeaders"]=json!(true);}
     let b = fixture(&tools,true).await?;
     let mut sandbox = Sandbox::start(&tools,height,fps).await?;
     let rate=profile::Profile::from_settings(&sandbox.config,profile::Encoder::Cpu,profile::Limits::default()).bitrate;
@@ -419,7 +421,11 @@ async fn scenario(single:bool) -> Result<()> {
     println!("SEGMENT_AB single_gop={single} playlist_requests={lists} segment_requests={chunks} total={}",lists+chunks);
     segments.detail("resume");
     segments.cadence("resume",fps)?;
-    ensure!(segments.header_changes==0, "SPS or PPS changed across standby, resume or recovery");
+    // In the alternate scenario only A has a different decoder contract.
+    // Expect standby -> A -> standby -> A -> B. Recovery must not add one.
+    let expected=if alternate {4}else{0};
+    ensure!(segments.header_changes==expected,
+        "expected {expected} SPS/PPS changes across standby, resume, recovery and next source");
     sandbox.close().await?;
     ensure!(failures.is_empty(),"{}",failures.join(" | "));
     delivery_delta("HLS-late_HLS",&clients[0],&clients[2],fps)?;

@@ -17,14 +17,14 @@ use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
 use serde_json::{Value, json};
 use tokio::{
-    io::AsyncWriteExt,
-    process::ChildStdout,
+    io::{AsyncReadExt,AsyncWriteExt},
+    process::{ChildStderr,ChildStdout},
     runtime::Handle,
     sync::broadcast,
     time::{sleep, timeout},
 };
 #[cfg(any(not(windows),test))]
-use tokio::io::{AsyncRead,AsyncReadExt};
+use tokio::io::AsyncRead;
 use tokio_util::task::AbortOnDropHandle;
 
 use super::{Event, PreviewUpdate, ffmpeg::{self, Tools}, screen::{self, Visibility}};
@@ -135,6 +135,7 @@ struct Panel {
     ready: bool,
     error: &'static str,
     audio_error: &'static str,
+    local_failure: Value,
     generation: u64,
     decoder: Option<AbortOnDropHandle<()>>,
     #[cfg(test)]
@@ -150,6 +151,7 @@ impl Panel {
         if let Some(clip) = self.local.as_mut() { clip.suspend(); }
         self.audio_error = "";
         self.error = "";
+        self.local_failure = Value::Null;
         if reset {
             self.image = None;
             self.fresh = false;
@@ -178,6 +180,7 @@ impl Monitor {
         out["localPreview"] = p.local.as_ref().map_or(Value::Null, |c| json!({
             "id":c.id, "paused":c.paused, "elapsed":c.elapsed(), "duration":c.duration,
             "ready":p.ready, "error":p.error, "hasVideo":c.video, "hasAudio":c.audio,
+            "decodeFailure":p.local_failure,
         }));
         out["previewAudioError"] = json!((!p.audio_error.is_empty()).then_some(p.audio_error));
         out["previewError"] = json!((!p.error.is_empty()).then_some(p.error));
@@ -541,8 +544,10 @@ impl Decoder {
 
     async fn decode(&self, video: bool, speaker: Option<&audio::Speaker>,
         subscribed: Option<broadcast::Receiver<Bytes>>) -> Result<()> {
+        let private_still = self.paused && video && self.clip.is_some();
         let mut command = self.tools.ffmpeg();
-        command.args(["-hide_banner","-nostdin","-nostats","-loglevel","quiet",
+        command.args(["-hide_banner","-nostdin","-nostats","-loglevel",
+            if private_still { "error" } else { "quiet" },
             "-filter_threads","1","-filter_complex_threads","1","-threads","1"]);
         let input = match &self.clip {
             Some(clip) => {
@@ -572,6 +577,7 @@ impl Decoder {
             if self.paused { command.args(["-frames:v","1"]); }
             command.args(["-pix_fmt","bgra","-f","rawvideo","pipe:1"]);
         } else { command.stdout(Stdio::null()); }
+        if private_still { return self.decode_private_still(command).await; }
         let track = format!("0:a:{}", self.clip.as_ref().and_then(|c|c.tracks["audioTrack"].as_u64()).unwrap_or_default());
         if let Some(device) = speaker {
             // Quiet logging is required: descriptor 2 carries only PCM.
@@ -649,11 +655,112 @@ impl Decoder {
         tokio::try_join!(feed, frames, sound, finish)?;
         Ok(())
     }
+
+    fn local_failure(&self, failure: Value) {
+        self.update(|p| {
+            p.local_failure = failure;
+            false
+        });
+    }
+
+    fn local_io_failure(&self, stage: &'static str, error: io::Error) -> io::Error {
+        self.local_failure(json!({
+            "stage":stage, "ioKind":format!("{:?}",error.kind()), "osCode":error.raw_os_error(),
+        }));
+        error
+    }
+
+    async fn decode_private_still(&self, mut command: tokio::process::Command) -> Result<()> {
+        let mut child = command.spawn().map_err(|err| self.local_io_failure("spawn",err))?;
+        let stdout = child.stdout.take().ok_or_else(||
+            self.local_io_failure("stdout-handle",io::ErrorKind::BrokenPipe.into()))?;
+        let pipe = Pictures::new(stdout).map_err(|err| self.local_io_failure("stdout-handle",err))?;
+        let stderr = child.stderr.take();
+        let mut stdout_finished = false;
+        let picture = async {
+            let mut pipe = pipe;
+            let result = pipe.next(SIZE).await;
+            stdout_finished = true;
+            match result {
+                Ok(frame) => {
+                    self.present(Some(frame));
+                    Ok::<_,anyhow::Error>(true)
+                }
+                // FFmpeg can close stdout before the process status is
+                // available. Keep the exit code and its error category.
+                Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
+                Err(err) => Err(self.local_io_failure("frame-read",err).into()),
+            }
+        };
+        let finish = async {
+            let (status, hint) = tokio::join!(child.wait(), paused_stderr_hint(stderr));
+            let status = status.map_err(|err| self.local_io_failure("child-wait",err))?;
+            Ok::<_,anyhow::Error>((status,hint))
+        };
+        // The first-frame budget also bounds waiting for the child and stderr
+        // after an incomplete read, so diagnostics cannot leave a worker stuck.
+        let result = timeout(Duration::from_secs(8),async { tokio::try_join!(picture,finish) }).await;
+        let (complete,(status,hint)) = result.map_err(|err| {
+            let stage = if stdout_finished { "child-timeout" } else { "first-frame-timeout" };
+            self.local_failure(json!({"stage":stage}));
+            err
+        })??;
+        if !status.success() {
+            self.local_failure(json!({"stage":"child-exit","exitCode":status.code(),"hint":hint}));
+            bail!("Не удалось открыть предпросмотр.");
+        }
+        if !complete {
+            self.local_failure(json!({"stage":"incomplete-frame","hint":hint}));
+            bail!("Предпросмотр не вернул целый кадр.");
+        }
+        Ok(())
+    }
+}
+
+async fn paused_stderr_hint(stderr: Option<ChildStderr>) -> Option<&'static str> {
+    let mut prefix = stderr?.take(8192);
+    let mut bytes = Vec::new();
+    prefix.read_to_end(&mut bytes).await.ok()?;
+    // Keep draining even when the diagnostic prefix is full.
+    let mut stderr = prefix.into_inner();
+    let _ = tokio::io::copy(&mut stderr,&mut tokio::io::sink()).await;
+    stderr_hint(&bytes)
+}
+
+fn stderr_hint(bytes: &[u8]) -> Option<&'static str> {
+    // FFmpeg diagnostics can contain media paths. Only publish fixed categories.
+    let message = String::from_utf8_lossy(bytes).to_ascii_lowercase();
+    [
+        ("resource temporarily unavailable","resource-unavailable"),
+        ("cannot allocate memory","allocation-failed"),
+        ("permission denied","permission-denied"),
+        ("no such file or directory","file-not-found"),
+        ("unable to open","open-failed"),
+        ("error opening input","input-open-failed"),
+        ("invalid data found when processing input","invalid-input"),
+        ("error while decoding","decode-failed"),
+        ("matches no streams","stream-not-found"),
+        ("output file is empty","empty-output"),
+        ("error reinitializing filters","filter-reinit-failed"),
+        ("error initializing","initialization-failed"),
+        ("invalid argument","invalid-argument"),
+        ("conversion failed","conversion-failed"),
+    ].into_iter().find_map(|(signature, hint)| message.contains(signature).then_some(hint))
+        .or_else(|| (!bytes.is_empty()).then_some("unclassified"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paused_preview_diagnostics_never_include_media_paths() {
+        assert_eq!(stderr_hint(b"Error opening input C:\\Users\\private\\clip.mp4"),
+            Some("input-open-failed"));
+        assert_eq!(stderr_hint(b"Unknown error for C:\\Users\\private\\clip.mp4"),
+            Some("unclassified"));
+        assert_eq!(stderr_hint(b""),None);
+    }
 
     #[tokio::test]
     async fn gpui_takes_the_original_pixel_buffer_until_a_shared_observer_subscribes() {

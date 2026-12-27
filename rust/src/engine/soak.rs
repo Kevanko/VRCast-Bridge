@@ -497,6 +497,7 @@ impl Observer {
 
     async fn watch_until(base: String, seconds: u64, stop: Option<Arc<AtomicBool>>) -> Result<Self> {
         let mut observed = Self::default();
+        let mut previous_epoch=None;
         let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(3)).build()?;
         let start = Instant::now();
         while start.elapsed().as_secs() < seconds
@@ -504,8 +505,13 @@ impl Observer {
             let raw = client.get(format!("{base}/live.m3u8")).send().await?.error_for_status()?.text().await?;
             let mut date = None;
             let mut duration = None;
+            let mut epoch=0_u64;
             for line in raw.lines() {
-                if let Some(value) = line.strip_prefix("#EXT-X-PROGRAM-DATE-TIME:") {
+                if let Some(value)=line.strip_prefix("#EXT-X-DISCONTINUITY-SEQUENCE:") {
+                    epoch=value.parse()?;
+                }else if line=="#EXT-X-DISCONTINUITY" {
+                    epoch+=1;
+                }else if let Some(value) = line.strip_prefix("#EXT-X-PROGRAM-DATE-TIME:") {
                     date = Some(chrono::DateTime::parse_from_rfc3339(value)?.timestamp_millis());
                 } else if let Some(value) = line.strip_prefix("#EXTINF:") {
                     duration = Some(value.trim_end_matches(',').parse::<f64>()?);
@@ -513,7 +519,14 @@ impl Observer {
                     let index = n.parse::<u64>()?;
                     if observed.last.is_some_and(|i| index <= i) { continue; }
                     let data = client.get(format!("{base}/{line}")).send().await?.error_for_status()?.bytes().await?;
+                    let before=observed.header_changes;
                     observed.segment(&data,index)?;
+                    let changes=observed.header_changes-before;
+                    if let Some(last)=previous_epoch {
+                        ensure!(changes<=1 && epoch==last+changes as u64,
+                            "HLS {index}: discontinuity {last} -> {epoch}, actual header changes {changes}");
+                    }
+                    previous_epoch=Some(epoch);
                     let age = (chrono::Utc::now().timestamp_millis() - date.context("no program clock")?) as f64/1000.
                         - duration.context("no segment duration")?;
                     if observed.segments > 4 { observed.ages.push(age); }

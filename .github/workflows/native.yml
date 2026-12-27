@@ -87,6 +87,7 @@ jobs:
         working-directory: rust
         env:
           IDLE_CASE: ${{ matrix.path }}
+          VRCAST_ALTERNATE_HEADERS: ${{ matrix.path == 'idle-12' && contains(github.event.head_commit.message, '(headers)') && '1' || '0' }}
           VRCAST_SEGMENT_TRIAL: ${{ matrix.path == 'idle-12' && contains(github.event.head_commit.message, '(segments)') && '1' || '0' }}
           VRCAST_IDLE_HEIGHT: ${{ contains(github.event.head_commit.message, '(matrix)') && (contains(fromJSON('["idle-600","idle-1200"]'), matrix.path) && '480' || '1080') || '720' }}
         run: VRCAST_IDLE_SECONDS="${IDLE_CASE#idle-}" cargo test --locked --lib engine::tests::resume_pipeline -- --ignored --exact --nocapture
