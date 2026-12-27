@@ -525,6 +525,8 @@ def stream_profile(url, title, root):
     assert settings and all(s["pinned"] for s in settings)
     encoders = [s for s in settings if s.get("-c:v") == "libx264"]
     assert len(encoders) == 1 and encoders[0].get("-b:v") == "2500k", settings
+    if title.startswith("gpui-"):
+        assert encoders[0].get("-threads:v")=="2", ("missing input format after reopening",title,settings)
     return pts[-1], sampled
 
 

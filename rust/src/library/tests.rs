@@ -1160,6 +1160,34 @@ async fn synthetic_media_pipeline() {
     assert_eq!(media["fps"].as_f64(), Some(10.));
     assert_eq!(app.queue()[1]["unavailable"], false);
     assert_eq!(app.queue()[1]["missing"], false);
+
+    // A row saved by a previous process has no in-memory probe record.
+    // Resolve through the real collection reader and then replace the file.
+    let restored_dir=fixture();
+    let h264=restored_dir.path().join("Повторный запуск.mp4");
+    let mut cmd=app.0.layout.command("ffmpeg").unwrap();
+    cmd.args(["-v","error","-f","lavfi","-i","testsrc2=s=320x180:r=60:d=1",
+        "-c:v","libx264","-threads","2","-preset","ultrafast"]).arg(&h264);
+    media::output(&mut cmd,30,4096,"AVC fixture failed").await.unwrap();
+    profile(&restored_dir,"queue.json",json!([{"id":"local","title":"local","sourceUrl":h264,
+        "videoCodec":"h264","duration":1,"local":true,"hasVideo":true,"hasAudio":false,"probed":true}]));
+    let restored=open(&restored_dir);
+    let first=restored.resolve("local").await.unwrap();
+    assert_eq!(first["fps"].as_f64(),Some(60.));
+    assert_eq!(first["width"],320);
+    {
+        let _busy=restored.0.probe.lock().await;
+        assert_eq!(restored.resolve("local").await.unwrap()["fps"],first["fps"]);
+        fs::copy(&movie,&h264).unwrap();
+        let no_hint=restored.resolve("local").await.unwrap();
+        assert!(no_hint["fps"].is_null());
+        assert_eq!(no_hint["combinedUrl"],json!(h264));
+    }
+    let changed=restored.resolve("local").await.unwrap();
+    assert_eq!(changed["fps"].as_f64(),Some(10.));
+    assert_eq!(changed["videoCodec"],"mpeg4");
+    assert_eq!(changed["hasAudio"],true);
+    assert_eq!(changed["width"],160);
 }
 
 #[tokio::test]

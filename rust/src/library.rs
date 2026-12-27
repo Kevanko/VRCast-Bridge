@@ -876,8 +876,27 @@ impl Library {
                 self.commit_repairs(snap.active().to_owned(), vec![item.clone()]).await?;
                 Some(info)
             } else {
-                stamp.and_then(|s| self.0.cache.lock().unwrap().inspection(path, s).map(|(info, _)| info))
+                let cached=stamp.and_then(|s| self.0.cache.lock().unwrap().inspection(path,s).map(|(info,_)|info));
+                // 0.62.x lists retain the codec but not the dimensions or
+                // frame rate. After a relaunch, recover that information on
+                // first use only. Never rescan a collection, wait behind a
+                // thumbnail, or make an optional probe a playback requirement.
+                if cached.is_none() && stamp.is_some() && item["videoCodec"]=="h264"
+                    && item["hasVideo"]!=false && !storage::network_path(path)
+                    && let Ok(_slot)=self.0.probe.try_lock()
+                {
+                    tokio::time::timeout(Duration::from_millis(180),
+                        media::inspect_cached(&self.0.layout,&self.0.cache,path,stamp,false))
+                        .await.ok().and_then(Result::ok).map(|(info,_)|info)
+                }else{cached}
             };
+            // A file replaced in place may have different tracks and length.
+            // Use this inspection only for playback, without editing the list.
+            if let Some(info)=&inspected {
+                for key in ["hasVideo","hasAudio","duration"] {
+                    if !info[key].is_null(){item[key]=info[key].clone();}
+                }
+            }
             let mut media = media::combined(&item, &source, false);
             if let Some(info) = inspected { media::video_info(&mut media, &info); }
             return Ok(media);

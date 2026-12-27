@@ -188,9 +188,11 @@ async fn browser_playout() -> Result<()> {
                         if edits && active<10 && health.updated!=last_update {
                             let gap=if last_update==0{0}else{health.updated.saturating_sub(last_update)};
                             last_update=health.updated;
-                            println!("WATCH publish={} title={active} gap={gap} ratio={:.3} t={} height={} fps={}",
+                            let perf=&state["performance"];
+                            println!("WATCH publish={} title={active} gap={gap} ratio={:.3} t={} height={} fps={} lag_ms={:.0} retries={} slow={} cores={}",
                                 health.latest,health.ratio,health.updated as i128-play as i128,
-                                health.shape.0,health.shape.1);
+                                health.shape.0,health.shape.1,perf["edgeLagSec"].as_f64().unwrap_or_default()*1000.,
+                                perf["quality"]["handoffRetries"],perf["quality"]["slowSpells"],std::thread::available_parallelism().map_or(0,usize::from));
                         }
                         ensure!(state["rtsp"]["url"]==sandbox.rtsp && state["rtsp"]["live"]==true
                             && health.ready(),"origin failed during title {active}, age={:?}, live={}",
