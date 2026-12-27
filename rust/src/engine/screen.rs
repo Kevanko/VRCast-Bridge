@@ -443,7 +443,12 @@ pub(super) async fn spawn(tools: &Tools, settings: &Value, p: Profile, features:
             trace_wgc_encoder(args,input.guards.cancel.clone()).await?;
         }
     }
-    ffmpeg::output(args, p, ffmpeg::Video::Motion, features);
+    let kind=if cfg!(windows) && mode(settings)=="window" && input.visibility==Visibility::Visible {
+        ffmpeg::Video::WindowNv12
+    }else{
+        ffmpeg::Video::Motion
+    };
+    ffmpeg::output(args, p, kind, features);
     let mut cmd = tools.ffmpeg();
     if let Some(stdin) = input.stdin { cmd.stdin(stdin); }
     let child = cmd.args(args).spawn().context("Захват экрана не запустился.")?;

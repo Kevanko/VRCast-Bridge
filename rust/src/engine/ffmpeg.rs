@@ -160,10 +160,10 @@ pub(super) fn base() -> Vec<String> {
 }
 
 #[derive(Clone,Copy,PartialEq,Eq)]
-pub(super) enum Video { Motion, Pause, Standby }
+pub(super) enum Video { Motion, WindowNv12, Pause, Standby }
 
 fn encode(args: &mut Vec<String>, p: Profile, kind:Video) {
-    let still=kind!=Video::Motion;
+    let still=matches!(kind,Video::Pause | Video::Standby);
     let poster=kind==Video::Standby;
     // The cached still lasts 1.6 seconds: 75 complete AAC frames and either
     // 48 or 96 video frames. Four 0.4 second GOPs divide it exactly.
@@ -208,9 +208,14 @@ fn encode(args: &mut Vec<String>, p: Profile, kind:Video) {
     // CRF 26 keeps the live ABR picture-init QP in the PPS while limiting
     // the repeated cost of the same IDR. Paused content stays independent.
     if poster {push(args,&["-crf","26"]);} else {push(args,&["-b:v",&rate]);}
+    // The WGC helper already emits packed NV12 at the final size. On HD
+    // x264, keep those planes instead of separating and interleaving UV
+    // again. No gain was measured at 480p. Hardware paths stay unchanged.
+    let nv12 = encoder == Encoder::Qsv
+        || (kind == Video::WindowNv12 && encoder == Encoder::Cpu && p.height >= 720);
     push(args, &["-profile:v", "main", "-level:v", if p.height > 720 && p.fps > 30 { "4.2" } else { "4.1" },
         "-maxrate", &max, "-bufsize", &buffer, "-g", &gop, "-keyint_min", &gop, "-bf", "0",
-        "-pix_fmt", if encoder == Encoder::Qsv { "nv12" } else { "yuv420p" }]);
+        "-pix_fmt", if nv12 { "nv12" } else { "yuv420p" }]);
 }
 
 pub(super) fn output(args: &mut Vec<String>, p: Profile, kind: Video, features: Features) {
@@ -616,6 +621,27 @@ mod tests {
             assert_eq!(option(&args,"-af").contains(",apad=packet_size=1024,arealtime"),pad);
             assert_eq!(option(&args,"-af").contains("adelay=512S:all=1,asettb=1/48000,asetpts=N-1024"),pad);
             assert_eq!(option(&args,"-bsf:a"),"noise=drop='eq(n,0)'");
+        }
+    }
+
+    #[test]
+    fn hd_nv12_window_input_changes_only_the_cpu_pixel_format() {
+        for encoder in [Encoder::Cpu, Encoder::Nvenc, Encoder::Qsv, Encoder::Amf{idr:true}] {
+            for height in [480,720,1080] {
+                let mut p=Profile::from_settings(&Value::Null,encoder,Limits::default());
+                p.encoder=encoder;
+                p.height=height;
+                let mut ordinary=Vec::new();
+                let mut window=Vec::new();
+                encode(&mut ordinary,p,Video::Motion);
+                encode(&mut window,p,Video::WindowNv12);
+                if encoder==Encoder::Cpu && height>=720 {
+                    let pos=ordinary.iter().position(|v|v=="-pix_fmt").unwrap()+1;
+                    assert_eq!(ordinary[pos],"yuv420p");
+                    ordinary[pos]="nv12".to_owned();
+                }
+                assert_eq!(ordinary,window);
+            }
         }
     }
 

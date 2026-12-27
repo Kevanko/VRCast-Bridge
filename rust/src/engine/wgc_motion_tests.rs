@@ -962,7 +962,16 @@ async fn windows_hls_motion_recovery() -> Result<()> {
     let listener = output::fixture_http_listener()?;
     let port = listener.local_addr()?.port();
     let mut config = settings(port);
-    let bitrate = if case.stream_fps == 60 { 2200 } else { 1500 };
+    let height = std::env::var("VRCAST_WGC_MOTION_HEIGHT").unwrap_or_else(|_|"480".into());
+    let bitrate = match height.as_str() {
+        "480" => if case.stream_fps == 60 { 2200 } else { 1500 },
+        "720" => if case.stream_fps == 60 { 4800 } else { 2500 },
+        "1080" => if case.stream_fps == 60 { 8000 } else { 5000 },
+        _ => anyhow::bail!("unsupported WGC fixture height"),
+    };
+    let quality = format!("{height}p");
+    config["quality"] = json!(quality);
+    config["mediaQuality"] = json!(quality);
     config["fps"] = json!(case.stream_fps);
     config["mediaFps"] = json!(case.stream_fps);
     config["videoBitrate"] = json!(bitrate);
@@ -1001,7 +1010,7 @@ async fn windows_hls_motion_recovery() -> Result<()> {
         ensure!(active["localPlaybackUrl"] == url && active["activeKind"] == "screen");
         let profile = &active["performance"]["outputProfile"];
         ensure!(
-            profile["quality"] == "480p"
+            profile["quality"] == quality
                 && profile["fps"] == case.stream_fps
                 && profile["encoderMode"] == "cpu"
                 && profile["bitrateKbps"] == bitrate,
