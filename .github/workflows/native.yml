@@ -111,8 +111,8 @@ jobs:
           if [[ "$WATCH_TRIAL" == 1 && "$VRCAST_WATCH_IDLE" == 12 ]]; then
             result=0
             for path in direct tunnel; do
-              for clock in 0 1 1 0; do
-                VRCAST_WATCH_PATH="$path" VRCAST_WATCH_CLOCK="$clock" observe || result=1
+              for trial in 0:0 1:0 1:12 0:12; do
+                VRCAST_WATCH_PATH="$path" VRCAST_WATCH_CLOCK="${trial%:*}" VRCAST_WATCH_IDLE="${trial#*:}" observe || result=1
               done
             done
             exit "$result"
@@ -535,7 +535,7 @@ jobs:
       - name: Decode moving WGC frames on one HLS client across a manual video restart
         if: always() && runner.os == 'Windows' && steps.windows-media.outcome == 'success' && contains(github.event.head_commit.message, '(capture)')
         shell: pwsh
-        timeout-minutes: 3
+        timeout-minutes: 6
         run: |
           if ('${{ contains(github.event.head_commit.message, '(trace)') }}' -eq 'true') {
             cargo build --locked --release --features motion-trace --manifest-path ../capture-helper/Cargo.toml
@@ -546,7 +546,16 @@ jobs:
           $env:VRCAST_NO_GPU = '0'
           $env:VRCAST_CAPTURE_STATS = '1'
           $env:VRCAST_ENCODER_TRACE = '1'
-          cargo test --locked --lib engine::tests::desktop::motion::windows_hls_motion_recovery -- --ignored --exact --nocapture
+          $trials = @('cadence')
+          if ($env:VRCAST_SYNTHETIC_WGC_TRACE -eq '1' -and '${{ contains(github.event.head_commit.message, '(capture-ab)') }}' -eq 'true') {
+            $trials = @('drain', 'cadence', 'cadence', 'drain')
+          }
+          foreach ($trial in $trials) {
+            Write-Host "WGC_TRIAL selection=$trial"
+            $env:VRCAST_SYNTHETIC_WGC_DRAIN = if ($trial -eq 'drain') { '1' } else { '0' }
+            cargo test --locked --lib engine::tests::desktop::motion::windows_hls_motion_recovery -- --ignored --exact --nocapture
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
       - name: Check both RTSP transports and a busy port on Windows
         if: always() && runner.os == 'Windows' && steps.windows-media.outcome == 'success'
         shell: pwsh

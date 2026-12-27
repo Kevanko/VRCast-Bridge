@@ -11,7 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use windows::core::{factory, Interface, Result};
 use windows::Graphics::SizeInt32;
-use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem};
+use windows::Graphics::Capture::{Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem};
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Win32::Foundation::{HMODULE, HWND, RECT};
@@ -53,6 +53,53 @@ fn next_deadline(previous: Instant, period: Duration, now: Instant) -> Instant {
     if next + period <= now { now + period } else { next }
 }
 
+#[link(name = "kernel32")]
+extern "system" {
+    fn QueryPerformanceCounter(value: *mut i64) -> i32;
+    fn QueryPerformanceFrequency(value: *mut i64) -> i32;
+}
+
+fn performance_counter_frequency() -> Option<i64> {
+    let mut frequency = 0;
+    let read = unsafe { QueryPerformanceFrequency(&mut frequency) };
+    (read != 0 && frequency > 0).then_some(frequency)
+}
+
+fn frame_time_now(frequency: i64) -> Option<i64> {
+    // WGC SystemRelativeTime is QPC converted to 100 ns units.
+    let mut ticks = 0;
+    let read = unsafe { QueryPerformanceCounter(&mut ticks) };
+    if read == 0 { return None; }
+    i64::try_from(i128::from(ticks) * 10_000_000 / i128::from(frequency)).ok()
+}
+
+fn frame_time(frame: &Direct3D11CaptureFrame) -> Option<i64> {
+    frame.SystemRelativeTime().ok().map(|time| time.Duration).filter(|time| *time > 0)
+}
+
+struct FrameCadence {
+    minimum_step: i64,
+    maximum_age: i64,
+    last_output: Option<i64>,
+}
+
+impl FrameCadence {
+    fn new(period: Duration) -> Self {
+        let period = (period.as_nanos() / 100) as i64;
+        Self { minimum_step: period * 3 / 4, maximum_age: period * 3 / 2, last_output: None }
+    }
+
+    fn wants_newer(&self, first: Option<i64>, now: Option<i64>) -> bool {
+        let (Some(first), Some(now), Some(last)) = (first, now, self.last_output) else { return true };
+        let age = now.saturating_sub(first);
+        let step = first.saturating_sub(last);
+        // A recent frame near the next output tick is worth using, leaving
+        // the other pool slot for the next tick. Faster sources and queued
+        // frames older than 1.5 output periods still favor the newest image.
+        !(0..=self.maximum_age).contains(&age) || step < self.minimum_step
+    }
+}
+
 #[derive(Default)]
 struct CaptureStats {
     first_ms: Option<u128>,
@@ -64,15 +111,16 @@ struct CaptureStats {
     late: u64,
     max_capture: Duration,
     max_write: Duration,
+    max_frame_age_us: i64,
 }
 
 impl CaptureStats {
     fn report(&self, stage: &str, elapsed: Duration) {
         eprintln!(
-            "capture_stats stage={stage} elapsed_ms={} first_ms={} submitted={} repeated={} queue_replaced={} incomplete={} resized={} late={} max_capture_us={} max_write_us={}",
+            "capture_stats stage={stage} elapsed_ms={} first_ms={} submitted={} repeated={} queue_replaced={} incomplete={} resized={} late={} max_capture_us={} max_write_us={} max_frame_age_us={}",
             elapsed.as_millis(), self.first_ms.map_or_else(|| "-".to_owned(), |value| value.to_string()),
             self.submitted, self.repeated, self.queue_replaced, self.incomplete, self.resized, self.late,
-            self.max_capture.as_micros(), self.max_write.as_micros()
+            self.max_capture.as_micros(), self.max_write.as_micros(), self.max_frame_age_us
         );
     }
 }
@@ -255,6 +303,8 @@ fn run() -> Result<()> {
     }
 
     let frame_duration = Duration::from_secs_f64(1.0 / fps as f64);
+    let counter_frequency = performance_counter_frequency();
+    let mut cadence = FrameCadence::new(frame_duration);
     let mut next_frame = Instant::now();
     let capture_started = Instant::now();
     let mut resize_after = capture_started;
@@ -269,6 +319,15 @@ fn run() -> Result<()> {
     };
     #[cfg(feature="motion-trace")]
     let mut motion_trace = (stats_stage == "broadcast").then(|| synthetic_motion_trace(hwnd, expected_pid)).flatten();
+    #[cfg(feature="motion-trace")]
+    let force_drain = motion_trace.is_some()
+        && std::env::var("VRCAST_SYNTHETIC_WGC_DRAIN").as_deref() == Ok("1");
+    #[cfg(not(feature="motion-trace"))]
+    let force_drain = false;
+    #[cfg(feature="motion-trace")]
+    if motion_trace.is_some() {
+        eprintln!("capture_motion selection={}", if force_drain { "drain" } else { "cadence" });
+    }
     let mut has_frame = false;
     // Every raw frame is flushed immediately. A two-frame BufWriter made
     // an extra full-frame copy even when the pipe could accept it directly.
@@ -295,10 +354,15 @@ fn run() -> Result<()> {
             unsafe { device.GetDeviceRemovedReason()?; }
         }
         if let Ok(frame) = frame_pool.TryGetNextFrame() {
-            // В пуле два кадра. Если окно обновляется чаще эфира, масштабируем
-            // только самый свежий, иначе очередь добавляет задержку.
-            let frame = match frame_pool.TryGetNextFrame() {
-                Ok(newer) => {
+            let mut timestamp = frame_time(&frame);
+            let now = counter_frequency.and_then(frame_time_now);
+            let newer = if force_drain || cadence.wants_newer(timestamp, now) {
+                frame_pool.TryGetNextFrame().ok()
+            } else {
+                None
+            };
+            let frame = match newer {
+                Some(newer) => {
                     #[cfg(feature="motion-trace")]
                     if let Some(trace) = &mut motion_trace {
                         trace.timestamp(&frame, frame_duration);
@@ -308,9 +372,10 @@ fn run() -> Result<()> {
                     }
                     drop(frame);
                     if let Some(stats) = stats.as_mut() { stats.queue_replaced += 1; }
+                    timestamp = frame_time(&newer);
                     newer
                 }
-                Err(_) => frame,
+                None => frame,
             };
             #[cfg(feature="motion-trace")]
             if let Some(trace) = &mut motion_trace {
@@ -394,6 +459,12 @@ fn run() -> Result<()> {
             } else if let Some(stats) = stats.as_mut() {
                 stats.incomplete += 1;
             }
+            if fresh {
+                cadence.last_output = timestamp;
+                if let (Some(stats), Some(now), Some(timestamp)) = (&mut stats, now, timestamp) {
+                    stats.max_frame_age_us = stats.max_frame_age_us.max(now.saturating_sub(timestamp) / 10);
+                }
+            }
         }
         // Recreate only after releasing the frame and its surface. The live
         // pipe keeps its original dimensions and frame rate across the resize.
@@ -403,6 +474,7 @@ fn run() -> Result<()> {
             resize_after = Instant::now() + Duration::from_millis(100);
             if frame_pool.Recreate(&winrt_device, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, size).is_ok() {
                 resize = None;
+                cadence.last_output = None;
                 if let Some(stats) = stats.as_mut() { stats.resized += 1; }
                 pool_size = size;
                 gpu = init_scaler(size.Width as u32, size.Height as u32);
@@ -716,6 +788,63 @@ mod tests {
         let previous = dst;
         assert!(!unsafe { copy_bgra(&mapped, 4, 2, 4, 2, &mut dst, &mut sampling) });
         assert_eq!(dst,previous);
+    }
+
+    #[test]
+    fn near_rate_bursts_fill_an_empty_tick_without_discarding_motion() {
+        use std::collections::VecDeque;
+
+        for fps in [30, 60] {
+            let period = Duration::from_secs_f64(1.0 / fps as f64);
+            let ticks = (period.as_nanos() / 100) as i64;
+            let start = 2 * ticks;
+            let arrivals: [&[i64]; 6] = [&[0], &[], &[1, 2], &[3], &[4], &[]];
+            let play = |always_drain| {
+                let mut cadence = FrameCadence::new(period);
+                let mut queue = VecDeque::new();
+                let mut output = Vec::new();
+                for (slot, batch) in arrivals.iter().enumerate() {
+                    let now = start + slot as i64 * ticks + ticks / 4;
+                    queue.extend(batch.iter().map(|tick| start + tick * ticks));
+                    assert!(queue.len() <= 2);
+                    if let Some(first) = queue.pop_front() {
+                        let chosen = if always_drain || cadence.wants_newer(Some(first), Some(now)) {
+                            queue.pop_front().unwrap_or(first)
+                        } else {
+                            first
+                        };
+                        assert!(now - chosen <= cadence.maximum_age);
+                        cadence.last_output = Some(chosen);
+                    }
+                    output.push((cadence.last_output.unwrap() - start) / ticks);
+                }
+                output
+            };
+            assert_eq!(play(false), [0, 0, 1, 2, 3, 4], "{fps} fps");
+            assert_eq!(play(true), [0, 0, 2, 3, 4, 4], "{fps} fps");
+        }
+    }
+
+    #[test]
+    fn frame_cadence_drains_fast_sources_stale_frames_and_invalid_timestamps() {
+        for fps in [30, 60] {
+            let period = Duration::from_secs_f64(1.0 / fps as f64);
+            let ticks = (period.as_nanos() / 100) as i64;
+            let last = 4 * ticks;
+            let mut cadence = FrameCadence::new(period);
+            assert!(cadence.wants_newer(Some(last), Some(last + ticks / 4)));
+            cadence.last_output = Some(last);
+
+            let fast = last + ticks / 2;
+            assert!(cadence.wants_newer(Some(fast), Some(last + ticks)));
+            let slow = last + 2 * ticks;
+            assert!(!cadence.wants_newer(Some(slow), Some(slow + ticks / 4)));
+            assert!(cadence.wants_newer(Some(slow), Some(slow + 2 * ticks)));
+            assert!(cadence.wants_newer(Some(last - 1), Some(last + ticks)));
+            assert!(cadence.wants_newer(Some(slow), Some(slow - 1)));
+            assert!(cadence.wants_newer(None, Some(slow)));
+            assert!(cadence.wants_newer(Some(slow), None));
+        }
     }
 
     #[test]

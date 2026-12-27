@@ -703,6 +703,12 @@ async fn windows_hls_motion_recovery() -> Result<()> {
         viewer.phase(epoch, Some(first), &paints).await?;
         ensure!(engine.status()["localPlaybackUrl"] == url);
         viewer.child.kill().await?;
+        // Let the recovered helper close its pipe and report its final
+        // trace before the test runtime shuts down its background tasks.
+        engine.stop().await?;
+        if std::env::var("VRCAST_SYNTHETIC_WGC_TRACE").as_deref()==Ok("1") {
+            tokio::time::sleep(Duration::from_millis(700)).await;
+        }
         Ok::<_, anyhow::Error>(())
     }
     .await;
