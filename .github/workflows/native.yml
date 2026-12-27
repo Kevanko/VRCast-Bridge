@@ -524,6 +524,16 @@ jobs:
           $env:VRCAST_CAPTURE_HELPER = (Resolve-Path -LiteralPath '../capture-helper/target/release/vrcast-window-capture.exe').Path
           $env:VRCAST_NO_GPU = '0'
           python -X utf8 -u qa/pipeline.py
+      - name: Decode moving WGC frames on one HLS client across a manual video restart
+        if: always() && runner.os == 'Windows' && steps.windows-media.outcome == 'success' && contains(github.event.head_commit.message, '(capture)')
+        shell: pwsh
+        timeout-minutes: 3
+        run: |
+          $env:VRCAST_CAPTURE_HELPER = (Resolve-Path -LiteralPath '../capture-helper/target/release/vrcast-window-capture.exe').Path
+          $env:VRCAST_NO_GPU = '0'
+          $env:VRCAST_CAPTURE_STATS = '1'
+          $env:VRCAST_ENCODER_TRACE = '1'
+          cargo test --locked --lib engine::tests::desktop::motion::windows_hls_motion_recovery -- --ignored --exact --nocapture
       - name: Check both RTSP transports and a busy port on Windows
         if: always() && runner.os == 'Windows' && steps.windows-media.outcome == 'success'
         shell: pwsh

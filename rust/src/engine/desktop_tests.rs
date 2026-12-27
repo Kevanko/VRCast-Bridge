@@ -7,6 +7,10 @@ use super::*;
 #[path = "pulse_tests.rs"]
 mod pulse;
 
+#[cfg(windows)]
+#[path = "wgc_motion_tests.rs"]
+mod motion;
+
 fn isolated_runner() -> Result<()> {
     ensure!(std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
         && std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted"),
@@ -102,7 +106,7 @@ mod win {
             CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, IDI_INFORMATION,
             LoadIconW, MSG, PM_REMOVE, PeekMessageW, RegisterClassW, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
             SWP_NOMOVE, SWP_NOZORDER, SetWindowPos, TranslateMessage,
-            UnregisterClassW, WNDCLASSW, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+            UnregisterClassW, WNDCLASSW, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
         },
     };
 
@@ -132,6 +136,14 @@ mod win {
 
     impl Pattern {
         pub fn new() -> Result<Self> {
+            Self::spawn(None)
+        }
+
+        pub fn motion(source: super::motion::Source) -> Result<Self> {
+            Self::spawn(Some(source))
+        }
+
+        fn spawn(mut motion: Option<super::motion::Source>) -> Result<Self> {
             let alive = Arc::new(AtomicBool::new(true));
             let running = alive.clone();
             let (send, receive) = std::sync::mpsc::sync_channel(1);
@@ -150,8 +162,9 @@ mod win {
                     let class=Registered(class,instance);
                     // WGC rejects tool windows. Exercise the same kind of
                     // visible top-level window offered in the application UI.
+                    let style = if motion.is_some() { WS_POPUP } else { WS_OVERLAPPEDWINDOW };
                     let hwnd = CreateWindowExW(WS_EX_APPWINDOW,
-                        class.0.as_ptr(), title.as_ptr(), WS_VISIBLE | WS_OVERLAPPEDWINDOW, 10, 10, 640, 360,
+                        class.0.as_ptr(), title.as_ptr(), WS_VISIBLE | style, 10, 10, 640, 360,
                         ptr::null_mut(),ptr::null_mut(),instance,ptr::null());
                     if hwnd.is_null() { return; }
                     if send.send((hwnd as usize).to_string()).is_err() {
@@ -172,14 +185,18 @@ mod win {
                         if GetClientRect(hwnd, &mut rect) != 0 {
                             let dc = GetDC(hwnd);
                             if !dc.is_null() {
-                                let split = rect.right * (38 + (start.elapsed().as_millis() / 5 % 25) as i32) / 100;
-                                FillRect(dc, &RECT { right:split, ..rect }, dark);
-                                FillRect(dc, &RECT { left:split, ..rect }, light);
-                                FillRect(dc, &RECT { top:rect.bottom * 3 / 4, ..rect }, red);
+                                if let Some(source) = &mut motion {
+                                    source.paint(dc, rect);
+                                } else {
+                                    let split = rect.right * (38 + (start.elapsed().as_millis() / 5 % 25) as i32) / 100;
+                                    FillRect(dc, &RECT { right:split, ..rect }, dark);
+                                    FillRect(dc, &RECT { left:split, ..rect }, light);
+                                    FillRect(dc, &RECT { top:rect.bottom * 3 / 4, ..rect }, red);
+                                }
                                 ReleaseDC(hwnd,dc);
                             }
                         }
-                        thread::sleep(Duration::from_millis(32));
+                        thread::sleep(Duration::from_millis(if motion.is_some() { 8 } else { 32 }));
                     }
                     DeleteObject(light);
                     DeleteObject(dark);

@@ -7,9 +7,7 @@ use gpui::{rgb,rgba};
 impl Frame {
     pub fn popup(&mut self, id:&str,r:Rect,panel:Panel,ms:f32,closing:bool){
         let modal=panel.dialog();
-        let pick=matches!(panel,Panel::Speed|Panel::Loop);
-        let k=if pick{crate::geometry::bezier(ms/140.,0.,0.,0.58,1.)}
-            else{ease(ms/if modal&&!closing{180.}else{140.})};
+        let k=ease(ms/if modal&&!closing{180.}else{140.});
         let p=self.palette;
         let progress=if closing{1.-k}else{k};
         if panel.popup_anchor().is_some(){
@@ -26,8 +24,8 @@ impl Frame {
             let backdrop=if self.midnight(){rgba(0x03040a99)}else{p.shade};
             self.fill(self.window,0.,backdrop.opacity(progress));
         }
-        let offset=if modal {r.h*if closing{0.01}else{0.02}} else if pick{4.}else{-4.};
-        self.transform=Transition{anchor:r,zoom:if pick{1.}else{0.98+progress*0.02},dy:offset*(1.-progress),alpha:progress};
+        let offset=if modal {r.h*if closing{0.01}else{0.02}} else {-4.};
+        self.transform=Transition{anchor:r,zoom:0.98+progress*0.02,dy:offset*(1.-progress),alpha:progress};
         self.mark(id,r);
         self.hit("panel",r,Role::Block,true,"");
         let radius=if modal{20.}else{14.};
@@ -248,8 +246,10 @@ impl Bridge {
                 let width=rows.iter().map(|&(key,label,_)|{
                     f.measure(label,14.,if key==choice{600.}else{400.})+if speed{62.}else{90.}
                 }).fold(190_f32,f32::max).min(l.window.w-16.);
-                let left=(anchor.x+(anchor.w-width)/2.).clamp(8.,(l.window.w-width-8.).max(8.));
-                let r=rect(left,(anchor.y-h-8.).max(8.),width,h);
+                // The original measures getBoundingClientRect on the first
+                // frame of .menu:not([hidden]), at 98% of the final size.
+                let left=(anchor.x+(anchor.w-width*0.98)/2.).clamp(8.,(l.window.w-width-8.).max(8.));
+                let r=rect(left,(anchor.y-h*0.98-8.).max(8.),width,h);
                 f.popup(if speed{"speedMenu"}else{"loopMenu"},r,ui.panel,ms,false);
                 for (i,&(key,label,icon)) in rows.iter().enumerate(){
                     let row=r.inset(7.,0.).row(7.+i as f32*38.,36.);
