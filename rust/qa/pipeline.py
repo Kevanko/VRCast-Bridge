@@ -324,6 +324,46 @@ def small_navigation():
     assert not issues, 'small viewport controls clipped or overlapping'
 
 
+def rapid_quality_edit(app):
+    """Two quick choices at the original targets, as with a real mouse."""
+    opening=app.frame()
+    initial=opening['state']
+    targets=('fps60','videoBitrate2500')
+    assert (initial['height'],initial['fps'],initial['kbps'])==(480,30,1500)
+    left,top,width,height=app.bounds()
+    def tap_original(key):
+        x,y,w,h=opening['rects'][key]
+        dx,dy=round(x+w/2),round(y+h/2)
+        assert 0<dx<width and 0<dy<height
+        app.tap(left+dx,top+dy)
+    tap_original(targets[0])
+    start=time.monotonic()
+    middle=app.frame()
+    tap_original(targets[1])
+    interval=round((time.monotonic()-start)*1000)
+    latest=app.frame()
+    positions=[[round(f['rects'][key][1],2) for key in targets] for f in (opening,middle,latest)]
+    print('LIVE_RAPID interval_ms',interval,'fps_bitrate_y',positions,
+          'choice',latest['state']['fps'],latest['state']['kbps'],flush=True)
+    assert positions[0]==positions[1]==positions[2], 'quality control moved between pointer clicks'
+    applied=app.wait('combine FPS and bitrate on air',lambda f,s:
+        f['panel']=='Quality' and s['running'] and s['linkCopied'] and not s['pending'] and not s['replacing']
+        and (s['height'],s['fps'],s['kbps'])==(480,60,2500)
+        and s['profile']['fps']==60 and s['profile']['bitrateKbps']==2500)
+    final=applied['state']
+    assert [round(applied['rects'][key][1],2) for key in targets]==positions[0]
+    assert initial['current']==final['current'] and initial['queue']==final['queue']
+    assert initial['manualRestarts']==final['manualRestarts'] and final['elapsed']>initial['elapsed']
+    cuts=final['handoffs']-initial['handoffs']
+    assert cuts==1 or (interval>=250 and cuts==2),(interval,cuts)
+    print('LIVE_RAPID applied',final['profile']['fps'],final['profile']['bitrateKbps'],
+          'handoffs',cuts,'same_link',final['linkCopied'],flush=True)
+    app.click('eco')
+    app.wait('return to economy preset without reopening the viewer',lambda f,s:
+        s['running'] and s['linkCopied'] and not s['pending'] and not s['replacing']
+        and s['profile']['fps']==30 and s['profile']['bitrateKbps']==1500)
+
+
 def first_link_replacement(app):
     """Same GPUI window, real pointer, no dismissal before the link changes."""
     first=reference.scenario('tunnel')
@@ -1021,6 +1061,7 @@ def run():
             assert current['elapsed']>previous['elapsed'] and not current['paused']
             print('LIVE_QUALITY',action,'applied_ms',round((time.monotonic()-changed_at)*1000),
                   'fps',fps,'kbps',current['profile']['bitrateKbps'],'same_link',current['linkCopied'],flush=True)
+        rapid_quality_edit(app)
         app.escape()
         app.wait('leave quality during playback',lambda f,s:f['panel']=='None')
         app.click('togglePause')
