@@ -55,7 +55,7 @@ impl Bridge{
                     let height=cmd["h"].as_u64().unwrap_or(760) as u32;
                     let stem=cmd["stem"].as_str().unwrap_or("idle").to_owned();
                     let desired=size(px(width as f32),px(height as f32));
-                    if v.setup.is_none() && w.viewport_size()!=desired {w.resize(desired);}
+                    if width>0 && height>0 && v.setup.is_none() && w.viewport_size()!=desired {w.resize(desired);}
                     if v.desktop.is_some(){
                         if let Some(i)=cmd["paste_example"].as_u64().filter(|n|*n<=24){
                             let text=format!("  HtTp://127.0.0.1:9/track-{i}.m3u8\r\n");
@@ -117,7 +117,7 @@ impl Bridge{
         let Some(probe)=self.probe.as_mut()else{return};
         probe.renders+=1;
         let Some((stem,width,height,attempt))=probe.pending.take()else{return};
-        if attempt<1 || (attempt<12 && (frame.window.w!=width as f32 || frame.window.h!=height as f32)){
+        if attempt<1 || (width>0 && height>0 && attempt<12 && (frame.window.w!=width as f32 || frame.window.h!=height as f32)){
             probe.pending=Some((stem,width,height,attempt+1));
             w.request_animation_frame();
             return;
@@ -217,6 +217,12 @@ impl Bridge{
                 let right=f32::from(line.width);
                 marks.insert("editProbeWord",[r.x+left,r.y,right-left,r.h]);
             }
+        }
+        if width==0 && height==0 {
+            info["hits"]=Value::Array(self.hits.iter().filter(|h|h.area.visible()).map(|h|{
+                let r=h.area;
+                json!([h.id,r.x,r.y,r.w,r.h,h.enabled])
+            }).collect());
         }
         let data=json!({"name":stem,"rects":marks,"theme":self.ui.prefs.theme,"state":info,
             "focus":self.ui.focus,"section":self.ui.section,"panel":format!("{:?}",self.ui.panel),

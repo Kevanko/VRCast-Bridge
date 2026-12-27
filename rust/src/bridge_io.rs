@@ -42,6 +42,12 @@ pub fn initial_bounds(desktop:Option<&Desktop>,cx:&App)->WindowBounds{
     let frame=frame_size();
     let area=|display:&dyn gpui::PlatformDisplay|{
         let work=display.visible_bounds();
+        // Simulate the logical work area of 1024x720 at 125% on the
+        // hosted 96 DPI desktop. Do not change any system display setting.
+        #[cfg(all(windows,feature="qa"))]
+        let work=if desktop.is_none() && std::env::var("VRCAST_QA_SMALL_WINDOW").as_deref()==Ok("1"){
+            Bounds::new(work.origin,work.size.min(&size(px(819.),px(576.))))
+        }else{work};
         // GPUI 0.3 uses WINDOWPLACEMENT for regular windows. Its origin
         // excludes a taskbar at the left/top of the monitor.
         if cfg!(windows){Bounds::new(display.bounds().origin,work.size)}else{work}

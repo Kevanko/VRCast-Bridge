@@ -240,6 +240,82 @@ class CompactWindow(Live):
         time.sleep(.18)
 
 
+class SmallWindow(Live):
+    """Keep the viewport that the OS and initial_bounds actually supplied."""
+    def __init__(self):
+        profile=TMP/'small'/'vrcast-ui-profile'
+        profile.mkdir(mode=0o700,parents=True,exist_ok=True)
+        Desktop.__init__(self, '--visual-probe', env=dict(os.environ, VRCAST_DATA_DIR=str(profile)))
+
+    def frame(self):
+        return self.send('current-size',0,0,250,keep=True)
+
+
+def small_navigation():
+    check_environment()
+    app=SmallWindow()
+    issues=[]
+    try:
+        for scenario in ('idle','newLink','larger','appSource','screenLive','current','downloading'):
+            fixture=reference.scenario(scenario)
+            if scenario in ('screenLive','current'):
+                fixture['check']=reference.FAILED_LINK
+                fixture['status']['config'].update(uiFont='rubik',uiScale=1.2,captureMode='window')
+            frame=app.send(scenario,0,0,250,fixture=fixture)
+            r=frame['rects']
+            hits=frame['state']['hits']
+            width,height=app.bounds()[2:]
+            assert r['app']==[0,0,width,height] and 760<=width<=820 and 490<=height<=550, (r['app'],width,height)
+            def contains(parent,child):
+                x,y,w,h=r[parent]
+                a,b,c,d=r[child]
+                if min(c,d)<=0 or a<x-.5 or b<y-.5 or a+c>x+w+.5 or b+d>y+h+.5:
+                    issues.append((scenario,parent,child,r[parent],r[child]))
+            for name in ('monitor','toolbar','hintDeck','screenDeck'):
+                if name in r:
+                    contains('stage',name)
+            for name in ('dropHero','previewToggle','heroUrl','heroAdd','tileFile','tileScreen'):
+                if name in r:
+                    contains('monitor',name)
+            if 'screenDeck' in r:
+                for name in ('highlightSource','refreshPreview','captureTitle','captureSub'):
+                    contains('screenDeck',name)
+            row=[name for name in ('queueTab','screenTab','recoverVideo','checkChip','playerSettings') if name in r]
+            for name in row:
+                contains('toolbar',name)
+            for a,b in zip(row,row[1:]):
+                if r[a][0]+r[a][2]>r[b][0]+.5:
+                    issues.append((scenario,'overlap',a,b,r[a],r[b]))
+            for name in row+['openSettings','goLive','stopLive','tileScreen','previewToggle',
+                            'linkChangedClose','refreshPreview','highlightSource','heroAdd']:
+                if name not in r:
+                    continue
+                x,y,w,h=r[name]
+                top=next((k for k,a,b,c,d,_ in reversed(hits) if a<=x+w/2<a+c and b<=y+h/2<b+d),None)
+                if top!=name:
+                    issues.append((scenario,'hit',name,top))
+            print('SMALL',scenario,'viewport',r['app'],'dpi',frame['dpi'],'monitor',r['monitor'],
+                  'controls',row,'issues',len(issues),flush=True)
+        app.send('idle',0,0,250,fixture=reference.scenario('idle'))
+        app.click('tileScreen')
+        app.wait('small screen tile',lambda f,s:f['tab']=='Screen',4)
+        app.click('queueTab')
+        app.wait('small video tab',lambda f,s:f['tab']=='Queue',4)
+        app.click('openSettings')
+        app.wait('small settings',lambda f,s:f['panel']!='None',4)
+        app.escape()
+        app.click('playerSettings')
+        app.wait('small quality',lambda f,s:'playerMenu' in f['rects'],4)
+        app.escape()
+        app.click('deliveryButton')
+        app.wait('small delivery',lambda f,s:'deliveryMenu' in f['rects'],4)
+        app.escape()
+    finally:
+        print('SMALL layout conflicts',len(issues),issues[:16],flush=True)
+        app.stop()
+    assert not issues, 'small viewport controls clipped or overlapping'
+
+
 def compact_navigation():
     app=CompactWindow()
     try:
@@ -949,4 +1025,7 @@ def run():
 
 
 if __name__ == '__main__':
-    run()
+    if os.environ.get('VRCAST_QA_SMALL_WINDOW')=='1':
+        small_navigation()
+    else:
+        run()

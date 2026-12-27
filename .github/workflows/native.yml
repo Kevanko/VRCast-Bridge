@@ -540,6 +540,12 @@ jobs:
           $env:VRCAST_CAPTURE_HELPER = (Resolve-Path -LiteralPath '../capture-helper/target/release/vrcast-window-capture.exe').Path
           $env:VRCAST_NO_GPU = '0'
           python -X utf8 -u qa/pipeline.py
+      - name: Exercise narrow logical work areas without changing the Windows display
+        if: always() && runner.os == 'Windows' && steps.windows-media.outcome == 'success' && steps.desktop.outcome == 'success' && contains(github.event.head_commit.message, '(small)')
+        env:
+          VRCAST_QA_SMALL_WINDOW: '1'
+        timeout-minutes: 2
+        run: python -X utf8 -u qa/pipeline.py
       - name: Decode moving WGC frames on one HLS client across a manual video restart
         if: always() && runner.os == 'Windows' && steps.windows-media.outcome == 'success' && contains(github.event.head_commit.message, '(capture)')
         shell: pwsh
@@ -647,6 +653,10 @@ jobs:
         if: always() && steps.display.outcome == 'success' && steps.media.outcome == 'success'
         timeout-minutes: 4
         run: VRCAST_NO_GPU=0 xvfb-run -a -s '-screen 0 1600x1000x24' python -u qa/pipeline.py
+      - name: Exercise first use and controls on a small X11 desktop
+        if: always() && steps.display.outcome == 'success' && contains(github.event.head_commit.message, '(small)')
+        timeout-minutes: 2
+        run: VRCAST_QA_SMALL_WINDOW=1 VRCAST_NO_GPU=0 xvfb-run -a -s '-screen 0 820x550x24' python -u qa/pipeline.py
       - name: Compare original and native browser playback after a failed manifest
         if: always() && steps.display.outcome == 'success' && steps.media.outcome == 'success' && contains(github.event.head_commit.message, '(viewer)')
         timeout-minutes: 3
