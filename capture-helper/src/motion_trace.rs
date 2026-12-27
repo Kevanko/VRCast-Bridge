@@ -80,6 +80,17 @@ pub(super) fn synthetic_motion_trace(hwnd: HWND, expected_pid: Option<u32>) -> O
     Some(MotionTrace::default())
 }
 
+// Only a trace-enabled synthetic owner can ask its own capture to lose
+// the frame pool. Consume the signal before the replacement helper starts.
+pub(super) fn close_requested(hwnd: HWND) -> Result<bool> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetPropW, RemovePropW};
+    let key = windows::core::w!("VRCast.Test.ClosePool");
+    unsafe {
+        if GetPropW(hwnd, key).0 != hwnd.0 { return Ok(false); }
+        Ok(RemovePropW(hwnd, key)?.0 == hwnd.0)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct TraceFrame {
     number: u64,

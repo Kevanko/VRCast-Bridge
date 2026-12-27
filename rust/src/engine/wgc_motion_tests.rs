@@ -924,15 +924,32 @@ async fn windows_hls_motion_recovery() -> Result<()> {
         let revision = active["playback"]["revision"]
             .as_u64()
             .context("missing capture revision")?;
-        engine.recover_video(revision).await?;
-        let resumed = wait_for(&engine, "manual WGC recovery", 6, |s| {
+        let loss = std::env::var("VRCAST_SYNTHETIC_WGC_LOSS").as_deref()==Ok("1");
+        let requested = Instant::now();
+        if loss {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{GetPropW, SetPropW};
+            let (hwnd, _) = trace_window.context("loss trial needs a synthetic trace window")?;
+            let key = windows_sys::w!("VRCast.Test.ClosePool");
+            ensure!(unsafe { SetPropW(hwnd, key, hwnd) } != 0, "could not signal synthetic capture loss");
+            timeout(Duration::from_secs(2), async {
+                while !unsafe { GetPropW(hwnd, key) }.is_null() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }).await.context("capture helper did not consume the fault request")?;
+            println!("WGC_FAULT closed_pool=true previous_revision={revision}");
+        } else {
+            engine.recover_video(revision).await?;
+        }
+        let resumed = wait_for(&engine, "WGC recovery with a new producer", 6, |s| {
             s["playback"]["busy"] == false
+                && s["playback"]["revision"] != revision
                 && s["activeKind"] == "screen"
-                && s["performance"]["quality"]["manualRestarts"] == 1
+                && s["performance"]["quality"]["manualRestarts"] == u64::from(!loss)
         })
         .await?;
         ensure!(resumed["localPlaybackUrl"] == url && resumed["playback"]["revision"] != revision);
         ensure!(resumed["performance"]["outputProfile"] == active["performance"]["outputProfile"]);
+        println!("WGC_RECOVERY automatic={loss} producer_ms={} same_url=true",requested.elapsed().as_millis());
         recovered.store(true, Ordering::Relaxed);
         viewer.phase(epoch, Some(first), &paints, &case).await?;
         ensure!(engine.status()["localPlaybackUrl"] == url);

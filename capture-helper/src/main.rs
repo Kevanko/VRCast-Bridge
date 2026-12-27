@@ -335,6 +335,9 @@ fn run() -> Result<()> {
     #[cfg(feature="motion-trace")]
     let force_drain = motion_trace.is_some()
         && std::env::var("VRCAST_SYNTHETIC_WGC_DRAIN").as_deref() == Ok("1");
+    #[cfg(feature="motion-trace")]
+    let test_loss = motion_trace.is_some()
+        && std::env::var("VRCAST_SYNTHETIC_WGC_LOSS").as_deref() == Ok("1");
     #[cfg(not(feature="motion-trace"))]
     let force_drain = false;
     #[cfg(feature="motion-trace")]
@@ -365,6 +368,12 @@ fn run() -> Result<()> {
             // A lost device can stop producing frames altogether. Distinguish
             // removal from an unchanged desktop or a minimized window.
             unsafe { device.GetDeviceRemovedReason()?; }
+        }
+        #[cfg(feature="motion-trace")]
+        if test_loss && motion_trace::close_requested(hwnd)? {
+            frame_pool.Close()?;
+            eprintln!("capture_motion fault=closed_pool result={:?}",
+                frame_pool.TryGetNextFrame().err().map(|error| error.code()));
         }
         if let Ok(frame) = frame_pool.TryGetNextFrame() {
             let mut timestamp = frame_time(&frame);
