@@ -18,6 +18,8 @@ if not (__debug__ and sys.platform == "linux" and os.environ.get("GITHUB_ACTIONS
 ORIGIN = sys.argv[1]
 IDLE = int(sys.argv[2])
 CLOCK = os.environ.get("VRCAST_WATCH_CLOCK")!="0"
+TITLES = int(os.environ.get("VRCAST_WATCH_TITLES","2"))
+assert TITLES in (2,10,30)
 assert re.fullmatch(r"http://127\.0\.0\.1:\d{1,5}", ORIGIN)
 REFERENCE = Path(__file__).resolve().parents[2] / "public" / "watch.html"
 
@@ -47,7 +49,8 @@ COLLECT = """async () => {
   const v = document.querySelector('#v'), c = document.createElement('canvas');
   c.width=72; c.height=40;
   const g=c.getContext('2d',{willReadFrequently:true});
-  const m=window.sample={frames:[], sound:[], waits:0, errors:0, sizes:[], overflow:false};
+  const m=window.sample={frames:[], sound:[], waits:0, errors:0, sizes:[], overflow:false, title:0};
+  const limit=%TITLES%*12+20;
   // Keep the actual HTMLMediaElement in the pipeline. Inspect the decoded
   // PCM in blocks of 10 ms without copying it out of the browser. The
   // worklet leaves its outputs silent and never uses a microphone.
@@ -60,7 +63,7 @@ COLLECT = """async () => {
   meter.port.onmessage=({data:[sample,power,crossings]})=>{
     const ts=ctx.getOutputTimestamp();
     const base=ts.contextTime>0 ? ts.performanceTime-ts.contextTime*1000 : performance.now()-ctx.currentTime*1000;
-    if(m.sound.length<6400) m.sound.push([sample,Math.round(performance.timeOrigin+base+sample/48),power,crossings]);
+    if(m.sound.length<limit*102) m.sound.push([sample,Math.round(performance.timeOrigin+base+sample/48),power,crossings]);
     else m.overflow=true;
   };
   await ctx.resume();
@@ -81,7 +84,8 @@ COLLECT = """async () => {
     let n=0;
     for(let i=0;i<10;i++) if(p[(2*i+5)*4+1]>128) n|=(1<<i);
     if(!m.sizes.includes(v.videoHeight)) m.sizes.push(v.videoHeight);
-    if(m.frames.length<2400) m.frames.push([Number(second),n,Math.round(performance.timeOrigin+f.expectedDisplayTime)]);
+    if(second !== (m.title%2===1)) ++m.title;
+    if(m.frames.length<limit*32) m.frames.push([m.title,n,Math.round(performance.timeOrigin+f.expectedDisplayTime)]);
     else m.overflow=true;
   }
   v.requestVideoFrameCallback(frame);
@@ -149,7 +153,7 @@ def player(browser, *, reference=False, fail_first=False):
     page.wait_for_function(PLAYING,timeout=12000)
     print(f"WATCH playing=true release={reference} failed_manifest={fail_first} manifests={len(manifests)}")
     if not reference:
-        page.evaluate(COLLECT.replace("%WORKLET%",json.dumps(WORKLET)))
+        page.evaluate(COLLECT.replace("%WORKLET%",json.dumps(WORKLET)).replace("%TITLES%",str(TITLES)))
     return page
 
 
@@ -170,7 +174,7 @@ def metrics(page,label,play):
     stalled=[ms for event,ms,*_ in trace["events"] if event=="waiting" and ms>first_play[1]]
     print(f"WATCH startup={label} first_play_ms={first_play[1]} ahead_ms={first_play[3]} "
           f"waits_after_start={stalled}")
-    groups=[[row for row in frames if row[0]==k] for k in (0,1)]
+    groups=[[row for row in frames if row[0]==k] for k in range(TITLES)]
     gaps=[right[2]-left[2] for left,right in zip(frames,frames[1:])]
     print(f"WATCH client={label} before={len(before)} shown={[len(g) for g in groups]} peak_ms={max(gaps,default=0)} stats={result}")
     assert not result["overflow"], "unbounded active content during standby"
@@ -178,7 +182,7 @@ def metrics(page,label,play):
         assert len(before)>100 and all(row[0]==0 for row in before)
         assert abs(frames[0][2]-before[-1][2]-IDLE*1000)<2300, "wrong visible standby duration"
         assert len(old)>400 and abs(sound[0][1]-old[-1][1]-IDLE*1000)<2300, "wrong audible standby duration"
-    assert all(len(group)>65 for group in groups) and result["errors"]==0
+    assert all(len(group)>65 for group in groups) and result["errors"]==0 and result["title"]==TITLES-1
     assert {720,480}.issubset(result["sizes"])
     assert all(a[0]<=b[0] for a,b in zip(frames,frames[1:]))
     for group in groups:
@@ -189,18 +193,24 @@ def metrics(page,label,play):
     # Validate that the tone, not merely the audio clock, survived. Check
     # the center of each title away from AAC priming at entry and cut.
     broken=max(gaps,default=0)>=200
+    if TITLES>2:
+        drift=statistics.median(lag[-300:])-statistics.median(lag[:300])
+        audio_gap=max(((a[0]-b[0])/48-10 for b,a in zip(sound,sound[1:])),default=0)
+        print(f"WATCH long={label} shown_s={(frames[-1][2]-frames[0][2])/1000:.1f} "
+              f"delay_change_ms={drift:.1f} longest_silence_including_cuts_ms={audio_gap:.1f}")
+        broken |= abs(drift)>=200 or audio_gap>=100 or any(len(group)<300 for group in groups[1:-1])
     for k,group in enumerate(groups):
         body=[row for row in sound if group[0][2]+300<row[1]<group[-1][2]-300]
         missing=max([(b[0]-a[0])//48-10 for a,b in zip(body,body[1:])],default=0)
         hz=sum(row[3] for row in body)*100/max(1,len(body))
         print(f"WATCH audio={label} title={k} blocks={len(body)} tone_hz={hz:.1f} max_silence_ms={missing}")
-        broken |= len(body)<=140 or abs(hz-(883 if k else 617))>=35 or missing>=100
+        broken |= len(body)<=140 or abs(hz-(883 if k%2 else 617))>=35 or missing>=100
     peaks=[row[1] for prev,row in zip(sound,sound[1:]) if prev[2]<.14<=row[2]]
     flashes=[at-(n%60-18)*1000/60 for _,n,at in frames if 18<=n%60<27]
     offsets=[at-min(flashes,key=lambda x:abs(x-at)) for at in peaks
              if flashes and flashes[0]-200<=at<=flashes[-1]+200]
     print(f"WATCH cues={label} count={len(offsets)} audio_minus_video_ms={[round(x) for x in offsets[:28]]}")
-    broken |= len(offsets)<10 or max(map(abs,offsets),default=1000)>=200
+    broken |= len(offsets)<10+10*(TITLES-2) or max(map(abs,offsets),default=1000)>=200
     return {(clip,n):at for clip,n,at in frames},broken
 
 
@@ -284,8 +294,8 @@ def run():
             play=standby(first)
             first.wait_for_timeout(2100)
             late=player(browser)
-            end=time.monotonic()+26
-            done="() => window.sample.frames.some(([clip,n])=>clip===1 && n>=330)"
+            end=time.monotonic()+26+12*(TITLES-2)
+            done=f"() => window.sample.frames.some(([clip,n])=>clip==={TITLES-1} && n>=330)"
             while time.monotonic()<end:
                 if all(page.evaluate(done) for page in [first,late]):
                     break

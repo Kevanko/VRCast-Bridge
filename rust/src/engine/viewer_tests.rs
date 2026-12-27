@@ -15,6 +15,8 @@ async fn browser_playout() -> Result<()> {
     let b=fixture(&tools,true).await?;
     let idle=std::env::var("VRCAST_WATCH_IDLE").unwrap_or_else(|_|"0".into()).parse::<u64>()?;
     ensure!(matches!(idle,0|12|600|1200|1860|3600));
+    let titles=std::env::var("VRCAST_WATCH_TITLES").unwrap_or_else(|_|"2".into()).parse::<u64>()?;
+    ensure!(matches!(titles,2|10|30));
     let mut sandbox=Sandbox::start(&tools,720,30).await?;
     let result=async {
         let direct=std::env::var("VRCAST_WATCH_PATH").as_deref()==Ok("direct");
@@ -68,8 +70,8 @@ async fn browser_playout() -> Result<()> {
         let _pressure=Pressure::new();
         let play=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis();
         child.stdin.take().context("missing control pipe")?.write_all(format!("{play}\n").as_bytes()).await?;
-        engine.play("first".into(),a,0.).await?;
-        engine.queue_next("next".into(),b).await?;
+        engine.play("first".into(),a.clone(),0.).await?;
+        engine.queue_next("title-1".into(),b.clone()).await?;
         let before=wait_for(engine,"live browser recovery",7,|s|
             s["currentId"]=="first" && s["progress"]["elapsed"].as_f64().unwrap_or_default()>3.).await?;
         engine.recover_video(before["playback"]["revision"].as_u64().unwrap()).await?;
@@ -77,9 +79,32 @@ async fn browser_playout() -> Result<()> {
             s["progress"]["elapsed"].as_f64().unwrap_or_default()>6.).await?;
         for key in ["quality","mediaQuality"]{sandbox.config[key]=json!("480p");}
         engine.configure(sandbox.config.clone()).await?;
-        timeout(Duration::from_secs(40),async{
-            while let Some(line)=out.next_line().await?{println!("{line}");}
+        timeout(Duration::from_secs(40+12*(titles-2)),async{
+            let mut active=0;
+            let mut poll=tokio::time::interval(Duration::from_millis(250));
+            loop {
+                tokio::select!{
+                    line=out.next_line()=>if let Some(line)=line?{println!("{line}");}else{break;},
+                    _=poll.tick(),if titles>2=>{
+                        let state=engine.status();
+                        let next=active+1;
+                        if state["currentId"]==format!("title-{next}"){
+                            active=next;
+                            if next+1<titles {
+                                engine.queue_next(format!("title-{}",next+1),if next%2==1{a.clone()}else{b.clone()}).await?;
+                            }
+                            if next==1 {
+                                for key in ["quality","mediaQuality"]{sandbox.config[key]=json!("720p");}
+                                engine.configure(sandbox.config.clone()).await?;
+                            }
+                        }
+                        ensure!(state["stream"]["ready"]==true && state["rtsp"]["url"]==sandbox.rtsp,
+                            "origin failed or changed during long playout");
+                    }
+                }
+            }
             ensure!(child.wait().await?.success(),"browser playback or recovery failed");
+            if titles>2 {ensure!(active+1==titles,"short queue after {active} transitions");}
             Ok::<_,anyhow::Error>(())
         }).await??;
         ensure!(engine.status()["performance"]["quality"]["manualRestarts"]==1);
