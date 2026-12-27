@@ -90,7 +90,7 @@ impl Bridge {
             controls:Default::default(),
             checks:Default::default(),
             phone:Default::default(),
-            ui:Ui::default(),handle,hits:vec![],inputs:BTreeMap::new(),edit_line:None,
+            ui:Ui::initial(),handle,hits:vec![],inputs:BTreeMap::new(),edit_line:None,
             scroll_limits:BTreeMap::new(),preview:None,pictures:BTreeMap::new(),track_labels:BTreeMap::new(),started:Instant::now(),
             queue_drag:None,queue_scroll_task:None,
             brand:artwork::brand(cx),

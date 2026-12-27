@@ -187,7 +187,8 @@ impl Frame {
             .map(|(key,view)|(key,reveal_offset(view,area))).filter(|(_,y)|*y!=0.);
         if !clipped.visible() && reveal.is_none(){return;}
         self.hits.push(Hit{id:id.to_owned(),area:clipped,role,enabled,tip:tip.to_owned(),reveal});
-        if self.keyboard && self.focus==id && enabled {
+        // Playback menu options draw their own filled focus indicator.
+        if self.keyboard && self.focus==id && enabled && !(id.starts_with("speed:") || id.starts_with("loop:")) {
             self.border(area.inset(-3.,-3.),9.,2.,self.palette.accent_strong);
         }
     }

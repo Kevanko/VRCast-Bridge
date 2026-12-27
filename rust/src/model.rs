@@ -131,6 +131,9 @@ pub struct Ui {
 }
 
 impl Ui {
+    /// Until the first physical pointer event, programmatic focus has the
+    /// same visible treatment as keyboard navigation in the reference.
+    pub fn initial()->Self {Self{keyboard:true,..Self::default()}}
     pub fn running(&self)->bool { self.status["running"]==true }
     pub fn queue(&self)->&[Value] {
         self.shared_queue.as_deref().or_else(||self.status["queue"].as_array()).map(Vec::as_slice).unwrap_or_default()
@@ -288,14 +291,17 @@ mod tests{
     use super::*;
     #[test]
     fn playback_popup_follows_the_live_selection_and_never_outlives_the_queue(){
-        let mut ui=Ui::default();
+        let mut ui=Ui::initial();
         ui.on_status(json!({"running":true,"activeKind":"queue","playback":{"loopMode":"one","speed":1.25},
             "config":{"loopMode":"all","playbackSpeed":1}}));
         ui.open(Panel::Loop);
+        assert!(ui.keyboard);
         assert_eq!(ui.focus,"loop:one");
         ui.close();
         assert_eq!(ui.focus,"loopSelect");
+        ui.keyboard=false;
         ui.open(Panel::Speed);
+        assert!(!ui.keyboard);
         assert_eq!(ui.focus,"speed:1.25");
         ui.on_status(json!({"running":true,"activeKind":"screen"}));
         assert_eq!(ui.panel,Panel::None);

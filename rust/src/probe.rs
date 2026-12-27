@@ -75,7 +75,7 @@ impl Bridge{
                             v.request("POST","/api/queue/local",json!({"paths":[dir.join("clip.mp4"),dir.join("next.mp4")]}));
                         }
                     }else if cmd["keep"]!=true{
-                        v.ui=Ui::default();
+                        v.ui=Ui::initial();
                         v.checks.fixture(&cmd["fixture"]["check"]);
                         v.inputs.clear();
                         let fixture=&cmd["fixture"];
