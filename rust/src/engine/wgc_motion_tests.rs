@@ -749,6 +749,10 @@ impl Viewer {
         // Keep collecting the second phase even if the first was corrupt.
         // Each bad frame still fails this trial, after both helpers report.
         self.frame_errors += corrupt as usize + reversals;
+        if recovered && std::env::var("VRCAST_SYNTHETIC_WGC_LOSS").as_deref() == Ok("1") {
+            ensure!(preroll == preroll_other_phase,
+                "in-place recovery inserted {} non-source frames", preroll - preroll_other_phase);
+        }
         ensure!(
             frames >= min_frames && unique * 2 >= expected_motion
                 && max_repeat < 0.5 && max_gap < 0.25,
@@ -924,35 +928,48 @@ async fn windows_hls_motion_recovery() -> Result<()> {
         let revision = active["playback"]["revision"]
             .as_u64()
             .context("missing capture revision")?;
-        let loss = std::env::var("VRCAST_SYNTHETIC_WGC_LOSS").as_deref()==Ok("1");
+        let losses = match std::env::var("VRCAST_SYNTHETIC_WGC_LOSS").as_deref() {
+            Ok("1") => 1,
+            Ok("2") => 2,
+            _ => 0,
+        };
+        let in_place = losses == 1;
+        let loss = losses != 0;
         let requested = Instant::now();
         if loss {
             use windows_sys::Win32::UI::WindowsAndMessaging::{GetPropW, SetPropW};
             let (hwnd, _) = trace_window.context("loss trial needs a synthetic trace window")?;
             let key = windows_sys::w!("VRCast.Test.ClosePool");
-            ensure!(unsafe { SetPropW(hwnd, key, hwnd) } != 0, "could not signal synthetic capture loss");
-            timeout(Duration::from_secs(2), async {
-                while !unsafe { GetPropW(hwnd, key) }.is_null() {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
+            for attempt in 1..=losses {
+                if attempt > 1 {
+                    tokio::time::sleep(Duration::from_millis(700)).await;
                 }
-            }).await.context("capture helper did not consume the fault request")?;
-            println!("WGC_FAULT closed_pool=true previous_revision={revision}");
+                ensure!(unsafe { SetPropW(hwnd, key, hwnd) } != 0, "could not signal synthetic capture loss");
+                timeout(Duration::from_secs(2), async {
+                    while !unsafe { GetPropW(hwnd, key) }.is_null() {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                }).await.context("capture helper did not consume the fault request")?;
+                println!("WGC_FAULT closed_pool=true attempt={attempt} previous_revision={revision}");
+            }
         } else {
             engine.recover_video(revision).await?;
         }
-        let resumed = wait_for(&engine, "WGC recovery with a new producer", 6, |s| {
+        let resumed = wait_for(&engine, "WGC recovery with expected producer", 6, |s| {
             s["playback"]["busy"] == false
-                && s["playback"]["revision"] != revision
+                && (s["playback"]["revision"] == revision) == in_place
                 && s["activeKind"] == "screen"
                 && s["performance"]["quality"]["manualRestarts"] == u64::from(!loss)
         })
         .await?;
-        ensure!(resumed["localPlaybackUrl"] == url && resumed["playback"]["revision"] != revision);
+        ensure!(resumed["localPlaybackUrl"] == url);
         ensure!(resumed["performance"]["outputProfile"] == active["performance"]["outputProfile"]);
-        println!("WGC_RECOVERY automatic={loss} producer_ms={} same_url=true",requested.elapsed().as_millis());
+        println!("WGC_RECOVERY automatic={loss} in_place={in_place} control_ms={} same_url=true",requested.elapsed().as_millis());
         recovered.store(true, Ordering::Relaxed);
         viewer.phase(epoch, Some(first), &paints, &case).await?;
         ensure!(engine.status()["localPlaybackUrl"] == url);
+        ensure!(engine.status()["playback"]["revision"] == resumed["playback"]["revision"],
+            "capture producer changed during the recovered phase");
         viewer.child.kill().await?;
         ensure!(viewer.frame_errors==0, "{} invalid or reversed decoded frames",viewer.frame_errors);
         Ok::<_, anyhow::Error>(())

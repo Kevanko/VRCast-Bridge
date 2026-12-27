@@ -606,7 +606,7 @@ jobs:
             $trials = @('cadence','near','paced','paced','near','cadence')
           }
           if ($env:VRCAST_SYNTHETIC_WGC_TRACE -eq '1' -and '${{ contains(github.event.head_commit.message, '(capture-loss)') }}' -eq 'true') {
-            $trials = @('cadence','closed')
+            $trials = @('cadence','closed','closed-again')
           }
           if ($env:VRCAST_SYNTHETIC_WGC_TRACE -eq '1' -and '${{ contains(github.event.head_commit.message, '(capture-depth)') }}' -eq 'true') {
             # Vary only the capture pool. The synthetic window still owns
@@ -622,7 +622,7 @@ jobs:
             foreach ($trial in $trials) {
               Write-Host "WGC_TRIAL selection=$trial rates=$ratesPair"
               $env:VRCAST_SYNTHETIC_WGC_DRAIN = if ($trial -eq 'drain') { '1' } else { '0' }
-              $env:VRCAST_SYNTHETIC_WGC_LOSS = if ($trial -eq 'closed') { '1' } else { '0' }
+              $env:VRCAST_SYNTHETIC_WGC_LOSS = if ($trial -eq 'closed') { '1' } elseif ($trial -eq 'closed-again') { '2' } else { '0' }
               $env:VRCAST_SYNTHETIC_WGC_INTERVAL = if ($trial -match 'interval') { '1' } elseif ($trial -match 'paced') { '12' } elseif ($trial -match '^near') { '15' } else { '0' }
               $env:VRCAST_WGC_SWAP = if ($trial -match 'blt') { 'blt' } elseif ($trial -match 'triple') { 'triple' } else { 'flip' }
               $env:VRCAST_SYNTHETIC_WGC_SLOTS = if ($trial -match 'single') { '1' } elseif ($trial -match '^near-([34])$') { $Matches[1] } else { '2' }

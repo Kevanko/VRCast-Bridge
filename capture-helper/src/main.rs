@@ -11,7 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use windows::core::{factory, Interface, Result};
 use windows::Graphics::SizeInt32;
-use windows::Graphics::Capture::{Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem};
+use windows::Graphics::Capture::{Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession};
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Win32::Foundation::{HMODULE, HWND, RECT};
@@ -79,7 +79,7 @@ fn frame_time(frame: &Direct3D11CaptureFrame) -> Option<i64> {
 
 // TryGetNextFrame returns S_OK with a null interface for an empty queue.
 // windows-rs represents this as Error::empty(). Failed HRESULTs (notably
-// RO_E_CLOSED) must reach the supervisor. Replaying a cached picture would
+// RO_E_CLOSED) need explicit recovery. Replaying a cached picture would
 // otherwise keep the media clock alive forever after a lost capture.
 fn capture_result<T>(result: Result<T>) -> Result<Option<T>> {
     match result {
@@ -88,6 +88,21 @@ fn capture_result<T>(result: Result<T>) -> Result<Option<T>> {
         Err(error) => Err(error),
     }
 }
+
+struct CapturePool {
+    frames: Direct3D11CaptureFramePool,
+    session: GraphicsCaptureSession,
+}
+
+impl Drop for CapturePool {
+    fn drop(&mut self) {
+        // Also release the border on early returns and failed recovery.
+        let _ = self.session.Close();
+        let _ = self.frames.Close();
+    }
+}
+
+const CLOSED_POOL: windows::core::HRESULT = windows::core::HRESULT(0x80000013u32 as i32);
 
 struct FrameCadence {
     minimum_step: i64,
@@ -274,16 +289,25 @@ fn run() -> Result<()> {
         std::env::var("VRCAST_SYNTHETIC_WGC_SLOTS").ok()
             .and_then(|n| n.parse::<i32>().ok()).filter(|n| (1..=4).contains(n)).unwrap_or(buffers)
     } else { buffers };
-    let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
-        &winrt_device, DirectXPixelFormat::B8G8R8A8UIntNormalized, buffers, item_size)?;
-    let session = frame_pool.CreateCaptureSession(&item)?;
-    let _ = session.SetIsCursorCaptureEnabled(true);
     #[cfg(feature="motion-trace")]
-    if motion_trace.is_some() {
-        eprintln!("capture_motion pool_buffers={buffers}");
-        motion_trace::measure_interval(&session);
-    }
-    session.StartCapture()?;
+    let trace_enabled = motion_trace.is_some();
+    let start_pool = |size| -> Result<CapturePool> {
+        let frames = Direct3D11CaptureFramePool::CreateFreeThreaded(
+            &winrt_device, DirectXPixelFormat::B8G8R8A8UIntNormalized, buffers, size)?;
+        let session = frames.CreateCaptureSession(&item)?;
+        let _ = session.SetIsCursorCaptureEnabled(true);
+        #[cfg(feature="motion-trace")]
+        if trace_enabled {
+            eprintln!("capture_motion pool_buffers={buffers}");
+            motion_trace::measure_interval(&session);
+        }
+        let pool = CapturePool { frames, session };
+        pool.session.StartCapture()?;
+        Ok(pool)
+    };
+    let mut pool = start_pool(item_size)?;
+    let mut last_reopen: Option<Instant> = None;
+    let mut awaiting_frame = false;
 
     let mut staging: Option<(u32, u32, ID3D11Texture2D)> = None;
     let mut pool_size = item_size;
@@ -350,7 +374,7 @@ fn run() -> Result<()> {
         && std::env::var("VRCAST_SYNTHETIC_WGC_DRAIN").as_deref() == Ok("1");
     #[cfg(feature="motion-trace")]
     let test_loss = motion_trace.is_some()
-        && std::env::var("VRCAST_SYNTHETIC_WGC_LOSS").as_deref() == Ok("1");
+        && matches!(std::env::var("VRCAST_SYNTHETIC_WGC_LOSS").as_deref(), Ok("1" | "2"));
     #[cfg(not(feature="motion-trace"))]
     let force_drain = false;
     #[cfg(feature="motion-trace")]
@@ -384,18 +408,43 @@ fn run() -> Result<()> {
         }
         #[cfg(feature="motion-trace")]
         if test_loss && motion_trace::close_requested(hwnd)? {
-            frame_pool.Close()?;
+            pool.frames.Close()?;
             eprintln!("capture_motion fault=closed_pool result={:?}",
-                frame_pool.TryGetNextFrame().err().map(|error| error.code()));
+                pool.frames.TryGetNextFrame().err().map(|error| error.code()));
         }
-        if let Some(frame) = capture_result(frame_pool.TryGetNextFrame())? {
+        let frame = match capture_result(pool.frames.TryGetNextFrame()) {
+            Ok(frame) => frame,
+            Err(error) if error.code() == CLOSED_POOL && has_frame
+                && last_reopen.is_none_or(|t| t.elapsed() >= Duration::from_secs(30))
+                && !stop.load(Ordering::Relaxed) && selectable(hwnd, expected_pid)
+                && !unsafe { IsIconic(hwnd).as_bool() } => {
+                // Reopen only this capture item, with the original device and
+                // dimensions. Keep stdout, FFmpeg and the audio clock alive.
+                // Repeat failure or a missing first frame goes to the bounded
+                // producer retry path rather than looping on a dead session.
+                unsafe { device.GetDeviceRemovedReason()?; }
+                last_reopen = Some(Instant::now());
+                drop(pool);
+                pool = start_pool(pool_size)?;
+                awaiting_frame = true;
+                cadence.last_output = None;
+                None
+            }
+            Err(error) => return Err(error),
+        };
+        if let Some(frame) = frame {
             let mut timestamp = frame_time(&frame);
             let now = counter_frequency.and_then(frame_time_now);
             #[cfg(feature="motion-trace")]
             let mut trace_frame = motion_trace.as_mut()
                 .map(|trace| trace.frame(timestamp, capture_started.elapsed(), frame_duration));
             let newer = if force_drain || cadence.wants_newer(timestamp, now) {
-                capture_result(frame_pool.TryGetNextFrame())?
+                match capture_result(pool.frames.TryGetNextFrame()) {
+                    // Finish the valid frame. A closed queue will be
+                    // handled by the primary read on the next tick.
+                    Err(error) if error.code() == CLOSED_POOL => None,
+                    result => result?,
+                }
             } else {
                 None
             };
@@ -471,7 +520,10 @@ fn run() -> Result<()> {
                     bgra.resize(output_width as usize * output_height as usize * 4, 0);
                     unsafe { context.CopyResource(readback, &source); }
                     let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                    if unsafe { context.Map(readback, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }.is_ok() {
+                    // This is a blocking map. A failure is not an empty WGC
+                    // queue, even when the device itself is still alive.
+                    unsafe { context.Map(readback, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?; }
+                    {
                         let source_width = content.Width as usize;
                         let source_height = content.Height as usize;
                         // Держим ресурс открытым только на время копирования в память процесса.
@@ -487,11 +539,6 @@ fn run() -> Result<()> {
                         if !copied { return Err(windows::core::Error::empty()); }
                         bgra_to_nv12(&bgra, output_width as usize, output_height as usize, &mut latest);
                         fresh = true;
-                    } else {
-                        // A removed device can never produce new pixels. EOF
-                        // lets the producer recover instead of replaying one
-                        // picture indefinitely while the audio stays live.
-                        unsafe { device.GetDeviceRemovedReason()?; }
                     }
                 }
             } else if let Some(stats) = stats.as_mut() {
@@ -517,7 +564,10 @@ fn run() -> Result<()> {
             // A live drag can report a different size on every frame. Bound
             // the allocation rate of the capture pool and GPU scaler.
             resize_after = Instant::now() + Duration::from_millis(100);
-            if frame_pool.Recreate(&winrt_device, DirectXPixelFormat::B8G8R8A8UIntNormalized, buffers, size).is_ok() {
+            if let Err(error) = pool.frames.Recreate(&winrt_device, DirectXPixelFormat::B8G8R8A8UIntNormalized, buffers, size) {
+                unsafe { device.GetDeviceRemovedReason()?; }
+                return Err(error);
+            } else {
                 resize = None;
                 cadence.last_output = None;
                 if let Some(stats) = stats.as_mut() { stats.resized += 1; }
@@ -528,8 +578,15 @@ fn run() -> Result<()> {
                     staging = None;
                     bgra = Vec::new();
                 }
-            } else {
-                unsafe { device.GetDeviceRemovedReason()?; }
+            }
+        }
+        if let Some(started) = last_reopen.filter(|_| awaiting_frame) {
+            let wait = started.elapsed();
+            if fresh {
+                eprintln!("capture_pool recovered_ms={}", wait.as_millis());
+                awaiting_frame = false;
+            } else if wait >= Duration::from_secs(2) {
+                return Err(windows::core::Error::from_hresult(CLOSED_POOL));
             }
         }
         has_frame |= fresh;
@@ -577,8 +634,7 @@ fn run() -> Result<()> {
     // а не когда доберётся до окна следующая перерисовка.
     #[cfg(feature="motion-trace")]
     if let Some(cost) = process_cost { cost.report(); }
-    let _ = session.Close();
-    let _ = frame_pool.Close();
+    drop(pool);
     if let Some(stats) = stats {
         stats.report(stats_stage, capture_started.elapsed());
     }
