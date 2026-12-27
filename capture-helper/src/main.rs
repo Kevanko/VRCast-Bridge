@@ -14,7 +14,7 @@ use windows::Graphics::SizeInt32;
 use windows::Graphics::Capture::{Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession};
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
-use windows::Win32::Foundation::{HMODULE, HWND, RECT};
+use windows::Win32::Foundation::{HMODULE, HWND, RECT, RO_E_CLOSED};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
@@ -102,7 +102,21 @@ impl Drop for CapturePool {
     }
 }
 
-const CLOSED_POOL: windows::core::HRESULT = windows::core::HRESULT(0x80000013u32 as i32);
+fn preferred_interval(fps: u32, current: i64) -> Option<i64> {
+    // At 60 fps a 16 ms floor rejects adjacent 15.625 ms compositor
+    // ticks. Leave faster sessions, lower output rates and platforms
+    // without the optional WGC property alone. Units are 100 ns.
+    (fps == 60 && current > 150_000).then_some(150_000)
+}
+
+fn tune_capture(session: &GraphicsCaptureSession, fps: u32) {
+    if fps != 60 { return; }
+    if let Ok(interval) = session.MinUpdateInterval() {
+        if let Some(duration) = preferred_interval(fps, interval.Duration) {
+            let _ = session.SetMinUpdateInterval(windows::Foundation::TimeSpan { Duration: duration });
+        }
+    }
+}
 
 struct FrameCadence {
     minimum_step: i64,
@@ -299,8 +313,12 @@ fn run() -> Result<()> {
         #[cfg(feature="motion-trace")]
         if trace_enabled {
             eprintln!("capture_motion pool_buffers={buffers}");
-            motion_trace::measure_interval(&session);
+            motion_trace::measure_interval(&session, fps);
+        } else {
+            tune_capture(&session, fps);
         }
+        #[cfg(not(feature="motion-trace"))]
+        tune_capture(&session, fps);
         let pool = CapturePool { frames, session };
         pool.session.StartCapture()?;
         Ok(pool)
@@ -414,7 +432,7 @@ fn run() -> Result<()> {
         }
         let frame = match capture_result(pool.frames.TryGetNextFrame()) {
             Ok(frame) => frame,
-            Err(error) if error.code() == CLOSED_POOL && has_frame
+            Err(error) if error.code() == RO_E_CLOSED && has_frame
                 && last_reopen.is_none_or(|t| t.elapsed() >= Duration::from_secs(30))
                 && !stop.load(Ordering::Relaxed) && selectable(hwnd, expected_pid)
                 && !unsafe { IsIconic(hwnd).as_bool() } => {
@@ -442,7 +460,7 @@ fn run() -> Result<()> {
                 match capture_result(pool.frames.TryGetNextFrame()) {
                     // Finish the valid frame. A closed queue will be
                     // handled by the primary read on the next tick.
-                    Err(error) if error.code() == CLOSED_POOL => None,
+                    Err(error) if error.code() == RO_E_CLOSED => None,
                     result => result?,
                 }
             } else {
@@ -586,7 +604,7 @@ fn run() -> Result<()> {
                 eprintln!("capture_pool recovered_ms={}", wait.as_millis());
                 awaiting_frame = false;
             } else if wait >= Duration::from_secs(2) {
-                return Err(windows::core::Error::from_hresult(CLOSED_POOL));
+                return Err(windows::core::Error::from_hresult(RO_E_CLOSED));
             }
         }
         has_frame |= fresh;
@@ -840,6 +858,17 @@ mod tests {
         assert_eq!(nv12[0], 16);
         assert!(nv12[width - 1] >= 234);
         Ok(())
+    }
+
+    #[test]
+    fn only_a_slow_60hz_capture_session_needs_tuning() {
+        for fps in [24, 30, 50, 90, 120] {
+            assert_eq!(preferred_interval(fps, 160_000), None);
+        }
+        for current in [0, 10_000, 120_000, 150_000] {
+            assert_eq!(preferred_interval(60, current), None);
+        }
+        assert_eq!(preferred_interval(60, 160_000), Some(150_000));
     }
 
     #[test]

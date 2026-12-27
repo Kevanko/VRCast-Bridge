@@ -44,17 +44,23 @@ impl ProcessCost {
 
 // Probe the optional Windows 11 24H2 property only on a verified synthetic
 // source. A write request alone does not establish the effective rate.
-pub(super) fn measure_interval(session: &windows::Graphics::Capture::GraphicsCaptureSession) {
+pub(super) fn measure_interval(session: &windows::Graphics::Capture::GraphicsCaptureSession, fps: u32) {
     let ms = match std::env::var("VRCAST_SYNTHETIC_WGC_INTERVAL").as_deref() {
         Ok("1") => 1,
         Ok("12") => 12,
         Ok("15") => 15,
-        _ => 0,
+        Ok("default") => 0,
+        _ => -1,
     };
     let read = || session.MinUpdateInterval().ok().map(|value| value.Duration);
     let before = read();
-    let applied = ms > 0 && before.is_some()
-        && session.SetMinUpdateInterval(windows::Foundation::TimeSpan { Duration: ms * 10_000 }).is_ok();
+    let applied = if ms < 0 {
+        super::tune_capture(session, fps);
+        before != read()
+    } else {
+        ms > 0 && before.is_some()
+            && session.SetMinUpdateInterval(windows::Foundation::TimeSpan { Duration: ms * 10_000 }).is_ok()
+    };
     eprintln!(
         "capture_motion interval_100ns before={before:?} requested_ms={ms} applied={applied} after={:?}",
         read()

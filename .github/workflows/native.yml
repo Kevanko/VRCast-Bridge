@@ -586,7 +586,7 @@ jobs:
             $rates = @('60-30','60-60')
             $env:VRCAST_WGC_MOTION_PRESSURE = '1'
             $env:VRCAST_WGC_MOTION_SECONDS = '6'
-            $trials = @('cadence','interval','interval','cadence')
+            $trials = @('default','interval','interval','default')
           }
           if ($env:VRCAST_SYNTHETIC_WGC_TRACE -eq '1' -and '${{ contains(github.event.head_commit.message, '(capture-queue)') }}' -eq 'true') {
             # Independently vary source queue, WGC interval and pool size.
@@ -610,7 +610,7 @@ jobs:
             $rates = @('60-60')
             $env:VRCAST_WGC_MOTION_PRESSURE = '1'
             $env:VRCAST_WGC_MOTION_SECONDS = '18'
-            $trials = @('cadence','near','paced','paced','near','cadence')
+            $trials = @('default','cadence','paced','paced','cadence','default')
           }
           if ($env:VRCAST_SYNTHETIC_WGC_TRACE -eq '1' -and '${{ contains(github.event.head_commit.message, '(capture-loss)') }}' -eq 'true') {
             $trials = @('cadence','closed','closed-again')
@@ -623,6 +623,14 @@ jobs:
             $env:VRCAST_WGC_MOTION_SECONDS = '14'
             $trials = @('near','near-3','near-4','near-4','near-3','near')
           }
+          if ($env:VRCAST_SYNTHETIC_WGC_TRACE -eq '1' -and '${{ contains(github.event.head_commit.message, '(capture-repeat)') }}' -eq 'true') {
+            # Same 60 Hz producer, same output, compare WinRT defaults
+            # to the release path with two versus three capture slots.
+            $rates = @('60-60')
+            $env:VRCAST_WGC_MOTION_PRESSURE = '1'
+            $env:VRCAST_WGC_MOTION_SECONDS = '20'
+            $trials = @('default','cadence','cadence-3','cadence-3','cadence','default')
+          }
           $failed = @()
           foreach ($ratesPair in $rates) {
             $env:VRCAST_WGC_MOTION_SOURCE_FPS, $env:VRCAST_WGC_MOTION_FPS = $ratesPair -split '-'
@@ -630,9 +638,9 @@ jobs:
               Write-Host "WGC_TRIAL selection=$trial rates=$ratesPair"
               $env:VRCAST_SYNTHETIC_WGC_DRAIN = if ($trial -eq 'drain') { '1' } else { '0' }
               $env:VRCAST_SYNTHETIC_WGC_LOSS = if ($trial -eq 'closed') { '1' } elseif ($trial -eq 'closed-again') { '2' } else { '0' }
-              $env:VRCAST_SYNTHETIC_WGC_INTERVAL = if ($trial -match 'interval') { '1' } elseif ($trial -match 'paced') { '12' } elseif ($trial -match '^near') { '15' } else { '0' }
+              $env:VRCAST_SYNTHETIC_WGC_INTERVAL = if ($trial -match 'interval') { '1' } elseif ($trial -match 'paced') { '12' } elseif ($trial -match '^near') { '15' } elseif ($trial -match '^(cadence|closed|drain)') { 'production' } else { 'default' }
               $env:VRCAST_WGC_SWAP = if ($trial -match 'blt') { 'blt' } elseif ($trial -match 'triple') { 'triple' } else { 'flip' }
-              $env:VRCAST_SYNTHETIC_WGC_SLOTS = if ($trial -match 'single') { '1' } elseif ($trial -match '^near-([34])$') { $Matches[1] } else { '2' }
+              $env:VRCAST_SYNTHETIC_WGC_SLOTS = if ($trial -match 'single') { '1' } elseif ($trial -match '^(?:near|cadence)-([34])$') { $Matches[1] } else { '2' }
               $env:VRCAST_WGC_WAITABLE_SOURCE = if ($trial -match 'wait') { '1' } else { '0' }
               cargo test --locked --lib engine::tests::desktop::motion::windows_hls_motion_recovery -- --ignored --exact --nocapture
               if ($LASTEXITCODE) { $failed += "$trial-$ratesPair" }
