@@ -29,10 +29,12 @@ def check_environment():
 
 def prepare():
     for name, pattern, freq in [('clip.mp4', 'testsrc2', 440), ('next.mp4', 'smptebars', 712)]:
+        color = 'red' if name == 'clip.mp4' else 'blue'
         sp.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', f'{pattern}=size=320x180:rate=30',
                 '-f', 'lavfi', '-i', f'sine=frequency={freq}:sample_rate=48000',
                 '-f', 'lavfi', '-i', f'sine=frequency={freq+100}:sample_rate=48000', '-t', '45',
                 '-map','0:v','-map','1:a','-map','2:a','-metadata:s:a:0','language=rus','-metadata:s:a:1','language=eng',
+                '-vf', f'drawbox=x=136:y=74:w=48:h=32:color={color}:t=fill',
                 '-codec:v', 'libx264', '-threads', '2', '-preset', 'ultrafast', '-g', '15',
                 '-codec:a', 'aac', str(PROFILE / name)], check=True)
         (PROFILE / name).with_suffix('.ru.srt').write_text('1\n00:00:00,000 --> 00:00:34,000\nCI subtitles\n\n', encoding='utf-8')
@@ -408,16 +410,28 @@ def run():
         rects = app.frame()['rects']
         items = sorted((key for key in rects if key.startswith('item:')), key=lambda key:rects[key][1])
         assert len(items) == 2
-        for i in [0,1,0]:
-            app.click(items[i])
-            app.wait(f'private file {i} ready', lambda f,s: s['hasLocal'] and s['localIndex']==i
-                     and s['localReady'] and s['localVideo'] and s['frame'] and s['paused']
-                     and not s['running'] and not s['previewError'])
-        app.click('previewToggle')
-        app.wait('clear paused picture', lambda f,s:not s['hasLocal'] and not s['frame'] and not s['preview'])
-        app.click('previewToggle')
-        app.wait('reopen paused file', lambda f,s:s['localIndex']==0 and s['localReady'] and s['frame']
-                 and s['paused'] and not s['running'] and not s['previewError'])
+        def verify_private(i):
+            def picture(frame, s):
+                if not (s['hasLocal'] and s['localIndex']==i and s['localReady'] and s['localVideo']
+                        and s['frame'] and s['paused'] and not s['running'] and not s['previewError']):
+                    return False
+                # The UI and decoder are asynchronous. A stale texture can
+                # pass every state check but show the previous file forever.
+                x,y,w,h = frame['rects']['monitor']
+                cx,cy = round(x+w/2),round(y+h/2)
+                rgb = app.grab(*map(round,frame['rects']['app'][2:]))[cy-4:cy+4,cx-4:cx+4].mean((0,1))
+                return rgb[i*2] > 170 and rgb[1] < 65 and rgb[2-i*2] < 65
+            app.wait(f'private file {i} displayed in color',picture)
+
+        for attempt in range(6 if os.environ.get('VRCAST_QA_PREVIEWS') == '1' else 1):
+            for sequence in ([(1,0,1),(0,)] if attempt%2 else [(0,),(1,),(0,)]):
+                for i in sequence:
+                    app.click(items[i])
+                verify_private(sequence[-1])
+            app.click('previewToggle')
+            app.wait('clear paused picture', lambda f,s:not s['hasLocal'] and not s['frame'] and not s['preview'])
+            app.click('previewToggle')
+            verify_private(0)
         assert not {'previousTrack','nextTrack','loopSelect','speedSelect'} & app.frame()['rects'].keys()
         # 0.62.6 automatically selects the best matching file on first import.
         app.wait('audio and automatic sidecar', lambda f,s: 'trackAudio' in f['rects']

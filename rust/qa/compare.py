@@ -253,8 +253,10 @@ def run():
                     overflow = (name in ('downloading','diskLow','update')
                                 and metrics['statusbar']['r'][2] > w + 0.1)
                     if name != 'newLink' and not overflow:
-                        custom = name.startswith(('font-', 'palette-')) or name == 'larger'
-                        ceilings = (11,10,40) if custom else (7,7.5,6)
+                        # Every installed font and theme must meet the same
+                        # bounds. An unwanted line break can displace all
+                        # controls below the heading by more than 25 pixels.
+                        ceilings = (7,7.5,6)
                         scores = (result['mae'],result['over24'],result['max_geometry_delta'])
                         if any(actual > limit for actual,limit in zip(scores,ceilings)):
                             regressions.append((key,scores))

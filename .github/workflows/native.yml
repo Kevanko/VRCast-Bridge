@@ -242,6 +242,7 @@ jobs:
     needs: typefaces
     env:
       VRCAST_QA_FRAMES: ${{ contains(github.event.head_commit.message, '(frames)') && '1' || '0' }}
+      VRCAST_QA_PREVIEWS: ${{ contains(github.event.head_commit.message, '(previews)') && '1' || '0' }}
     strategy:
       fail-fast: false
       matrix:

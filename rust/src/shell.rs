@@ -162,16 +162,17 @@ impl Bridge {
         let screen=ui.tab==Tab::Screen;
         let other=running && state["activeKind"]!=if screen{"screen"}else{"queue"};
         if running{
-            let width=if other {44.} else {63.+if !f.english && f.font=="Golos Text" && f.scale==1.{138.}else{f.measure("Остановить показ",15.,700.)}};
+            let inset=if f.theme=="stage"{21.}else{23.};
+            let width=if other {44.} else {2.*inset+17.+f.control_width("Остановить показ",15.,700.)};
             let stop=rect(end-width,row.cy()-22.,width,44.);
             f.hit("stopLive",stop,Role::Button,true,"Остановить показ");
             let outer=f.press("stopLive",stop,0.96);
             let heat=f.heat("stopLive");
             if f.midnight(){f.button_bg(stop,12.,heat);}
             else{f.plate(stop,12.,p.live.opacity(0.1+heat*0.08),1.,p.live.opacity(0.5));}
-            let x=if other{stop.cx()-4.5}else{stop.x+23.};
+            let x=if other{stop.cx()-4.5}else{stop.x+inset};
             f.fill(rect(x,stop.cy()-4.5,9.,9.),4.5,p.live);
-            if !other{f.text(stop.skip(40.),"Остановить показ",15.,700.,p.live_text);}
+            if !other{f.text(stop.skip(inset+17.),"Остановить показ",15.,700.,p.live_text);}
             f.transform=outer;
             end=stop.x-if other{10.}else{0.};
         }
@@ -432,7 +433,7 @@ impl Bridge {
         }
         if let Some((text,severe,action))=health(&ui.status){
             let right=eye.x-if preview && ui.running(){42.}else{8.};
-            let width=(if !f.english && f.font=="Golos Text" && f.scale==1. && text=="Видеокарта не кодирует — поставьте 720p и 30 кадров"{323.}else{f.measure(&text,12.,600.)})+32.;
+            let width=(f.control_width(&text,12.,600.)+32.).min(520.).min(l.window.w*0.62);
             let width=width.min((right-r.x-16.).max(0.));
             let chip=rect(right-width,eye.y,width,26.);
             let color=if severe{p.live_text}else{p.cue};

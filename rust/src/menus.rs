@@ -131,13 +131,27 @@ impl Bridge {
                 let r=l.window.centered(width,96.+display);
                 f.popup("logDialog",r,ui.panel,ms,ui.closing);
                 let head=r.inset(21.,0.).row(21.,38.);
-                f.text(head.left(120.),"Журнал",16.,700.,p.text);
-                let buttons=head.end(542.);
-                f.mark("logLevel",buttons.left(225.));
-                f.segments(buttons.left(225.),&[("important","Важное"),("all","Всё"),("debug","Подробно")],
-                    filter,&[78.,48.,87.]);
-                f.button("saveReport",buttons.at(233.,3.,171.,32.),"copy","Скопировать отчёт",Button::Normal,true,"");
-                f.button("openLogFolder",buttons.at(412.,3.,86.,32.),"folder-plus","Папка",Button::Normal,true,"");
+                let levels=[("important","Важное"),("all","Всё"),("debug","Подробно")];
+                let mut widths=levels.map(|(id,label)|24.+f.control_width(label,13.,if id==filter{600.}else{500.}));
+                let mut group=widths.iter().sum::<f32>()+12.;
+                let folder=46.+f.control_width("Папка",13.,500.);
+                let report=46.+f.control_width("Скопировать отчёт",13.,500.);
+                let room=(head.w-f.measure("Журнал",16.,700.)-68.).max(0.);
+                let full_folder=group+folder+report<=room;
+                let folder=if full_folder{folder}else{32.};
+                let full_report=group+folder+report<=room;
+                let report=if full_report{report}else{32.};
+                if group+folder+report>room{
+                    let factor=((room-folder-report-12.)/(group-12.)).clamp(0.,1.);
+                    widths=widths.map(|w|w*factor);
+                    group=widths.iter().sum::<f32>()+12.;
+                }
+                let buttons=head.end(group+report+folder+60.);
+                f.text(head.left((buttons.x-head.x-8.).max(0.)),"Журнал",16.,700.,p.text);
+                f.mark("logLevel",buttons.left(group));
+                f.segments(buttons.left(group),&levels,filter,&widths);
+                f.button("saveReport",buttons.at(group+8.,3.,report,32.),"copy",if full_report{"Скопировать отчёт"}else{""},Button::Normal,true,"Скопировать отчёт");
+                f.button("openLogFolder",buttons.at(group+report+16.,3.,folder,32.),"folder-plus",if full_folder{"Папка"}else{""},Button::Normal,true,"Папка");
                 f.button("closeLogs",buttons.end(36.).square(36.),"close","",Button::Plain,true,"Закрыть");
                 let body=r.inset(21.,0.).row(75.,r.h-96.);
                 f.mark("logs",body);
