@@ -676,6 +676,9 @@ impl Viewer {
         let (mut painted_missing, mut decoded_without_paint) = (0, 0);
         let (mut preroll, mut preroll_other_phase) = (0, 0);
         let (mut preroll_first, mut preroll_last) = (None, None);
+        let mut transition = previous_phase;
+        let (mut peak_hold,mut peak_transition_step) = (0_f64,0_f64);
+        let mut boundary_errors = 0;
         let mut invalid_reasons = [0; 6];
         let (mut max_repeat, mut max_gap) = (0.0f64, 0.0f64);
         let mut latency = Vec::new();
@@ -691,7 +694,17 @@ impl Viewer {
                 self.pipe.read_exact(&mut self.pixels).await.context("decoder stopped producing pictures")?;
                 let now = Instant::now();
                 self.decoded += 1;
-                let marker = identify(&self.pixels).and_then(|code| {
+                let raw = identify(&self.pixels);
+                if first_pts.is_none()
+                    && let (Some((tick,changed)), Ok(code)) = (transition, &raw)
+                {
+                    let new_tick = code & COUNT_MASK;
+                    peak_hold = peak_hold.max(pts-changed);
+                    peak_transition_step = peak_transition_step.max(pts-preroll_last.unwrap_or(previous_phase.unwrap().1));
+                    if new_tick < tick { boundary_errors += 1; }
+                    if new_tick > tick { transition=Some((new_tick,pts)); }
+                }
+                let marker = raw.and_then(|code| {
                     if (code & PHASE_BIT != 0) == recovered {
                         Ok(code)
                     } else {
@@ -742,6 +755,8 @@ impl Viewer {
                             "timestamp or source counter reset at recovery: pts={old_pts}->{pts} tick={old_tick}->{tick}");
                         println!("WGC_MOTION recovery source_delta_ticks={} pts_delta_ms={:.1}",
                             tick - old_tick, (pts - old_pts) * 1000.);
+                        println!("WGC_BOUNDARY motion_gap_ms={:.2} pts_step_ms={:.2} standby_or_invalid={} reversed={boundary_errors}",
+                            peak_hold*1000.,peak_transition_step*1000.,preroll-preroll_other_phase);
                     }
                 }
                 let start = *first_pts.get_or_insert(pts);
@@ -830,6 +845,10 @@ impl Viewer {
         // Keep collecting the second phase even if the first was corrupt.
         // Each bad frame still fails this trial, after both helpers report.
         self.frame_errors += corrupt as usize + reversals;
+        if recovered && std::env::var("VRCAST_WGC_MOTION_EDIT").is_ok_and(|s|!s.is_empty()) {
+            self.frame_errors += boundary_errors + preroll-preroll_other_phase;
+            ensure!(peak_hold<0.2 && peak_transition_step<0.1, "WGC quality change interrupted movement");
+        }
         if recovered && matches!(std::env::var("VRCAST_SYNTHETIC_WGC_LOSS").as_deref(), Ok("1" | "2")) {
             ensure!(preroll == preroll_other_phase,
                 "in-place recovery inserted {} non-source frames", preroll - preroll_other_phase);
@@ -980,7 +999,7 @@ async fn windows_hls_motion_recovery() -> Result<()> {
     config["fixtureWgcTone"] = json!(true);
     config["captureWindowHandle"] = json!(&pattern.hwnd);
     config["audioProcessId"] = json!(std::process::id());
-    let engine = Engine::new(tools.data.clone(), tools.directory.clone(), config)?;
+    let engine = Engine::new(tools.data.clone(), tools.directory.clone(), config.clone())?;
     let routes = engine.routes();
     let _server =
         AbortOnDropHandle::new(tokio::spawn(
@@ -1027,8 +1046,23 @@ async fn windows_hls_motion_recovery() -> Result<()> {
         };
         let in_place = matches!(losses, 1 | 2);
         let loss = losses != 0;
+        let edit=std::env::var("VRCAST_WGC_MOTION_EDIT").unwrap_or_default();
+        let mut after=MotionCase{source_fps:case.source_fps,stream_fps:case.stream_fps,seconds:case.seconds};
+        let mut next_rate=bitrate;
+        let mut next_quality=quality.clone();
         let requested = Instant::now();
-        if loss {
+        if !edit.is_empty() {
+            ensure!(!loss && matches!(edit.as_str(),"rate"|"fps"|"height"|"all"));
+            if matches!(edit.as_str(),"fps"|"all") {after.stream_fps=90-case.stream_fps;}
+            if edit=="height" { next_quality="720p".into(); }
+            if edit=="all" { next_quality="1080p".into(); }
+            if edit=="rate" {next_rate=3200;}
+            if edit=="all" {next_rate=if after.stream_fps==60 {8000}else{5000};}
+            for key in ["fps","mediaFps"]{config[key]=json!(after.stream_fps);}
+            for key in ["quality","mediaQuality"]{config[key]=json!(next_quality);}
+            config["videoBitrate"]=json!(next_rate);
+            engine.configure(config).await?;
+        } else if loss {
             use windows_sys::Win32::UI::WindowsAndMessaging::{GetPropW, SetPropW};
             let (hwnd, _) = trace_window.context("loss trial needs a synthetic trace window")?;
             let key = windows_sys::w!("VRCast.Test.ClosePool");
@@ -1051,14 +1085,21 @@ async fn windows_hls_motion_recovery() -> Result<()> {
             s["playback"]["busy"] == false
                 && (s["playback"]["revision"] == revision) == in_place
                 && s["activeKind"] == "screen"
-                && s["performance"]["quality"]["manualRestarts"] == u64::from(!loss)
+                && s["performance"]["quality"]["manualRestarts"] == u64::from(!loss && edit.is_empty())
         })
         .await?;
         ensure!(resumed["localPlaybackUrl"] == url);
-        ensure!(resumed["performance"]["outputProfile"] == active["performance"]["outputProfile"]);
+        let output=&resumed["performance"]["outputProfile"];
+        ensure!(output["quality"]==next_quality && output["bitrateKbps"]==next_rate && output["fps"]==after.stream_fps,
+            "unexpected profile after change: {output}");
+        if edit.is_empty() {
+            ensure!(output == profile);
+        } else {
+            println!("WGC_EDIT field={edit} quality={next_quality} fps={} kbps={next_rate}",after.stream_fps);
+        }
         println!("WGC_RECOVERY automatic={loss} in_place={in_place} control_ms={} same_url=true",requested.elapsed().as_millis());
         recovered.store(true, Ordering::Relaxed);
-        let last = viewer.phase(epoch, Some(first), &paints, &case).await?;
+        let last = viewer.phase(epoch, Some(first), &paints, &after).await?;
         ensure!(engine.status()["localPlaybackUrl"] == url);
         ensure!(engine.status()["playback"]["revision"] == resumed["playback"]["revision"],
             "capture producer changed during the recovered phase");

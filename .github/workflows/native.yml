@@ -651,6 +651,12 @@ jobs:
             $env:VRCAST_WGC_MOTION_SECONDS = '18'
             $trials = @('cadence','cadence-skip','cadence-skip','cadence','cadence-skip','cadence','cadence','cadence-skip')
           }
+          if ('${{ contains(github.event.head_commit.message, '(capture-change)') }}' -eq 'true') {
+            $rates = @('60-30','60-60')
+            $env:VRCAST_WGC_MOTION_PRESSURE = '1'
+            $env:VRCAST_WGC_MOTION_SECONDS = '7'
+            $trials = @('cadence-rate','cadence-fps','cadence-height','cadence-all')
+          }
           $failed = @()
           foreach ($ratesPair in $rates) {
             $env:VRCAST_WGC_MOTION_SOURCE_FPS, $env:VRCAST_WGC_MOTION_FPS = $ratesPair -split '-'
@@ -659,6 +665,7 @@ jobs:
               $env:VRCAST_SYNTHETIC_WGC_PROTECT = if ($trial -eq 'cadence-protected') { '1' } else { '0' }
               $env:VRCAST_SYNTHETIC_WGC_SKIP_DISCARD_READBACK = if ($trial -eq 'cadence-skip') { '1' } else { '0' }
               $env:VRCAST_WGC_MOTION_HEIGHT = if ($trial -eq 'cadence-fullhd') { '1080' } elseif ($trial -eq 'cadence-hd') { '720' } else { '480' }
+              $env:VRCAST_WGC_MOTION_EDIT = if ($trial -match '^cadence-(rate|fps|height|all)$') { $Matches[1] } else { '' }
               $env:VRCAST_SYNTHETIC_WGC_DRAIN = if ($trial -eq 'drain') { '1' } else { '0' }
               $env:VRCAST_SYNTHETIC_WGC_LOSS = if ($trial -eq 'closed') { '1' } elseif ($trial -eq 'closed-again') { '2' } elseif ($trial -eq 'closed-limit') { '3' } else { '0' }
               $env:VRCAST_SYNTHETIC_WGC_INTERVAL = if ($trial -match 'interval') { '1' } elseif ($trial -match 'paced') { '12' } elseif ($trial -match '^near') { '15' } elseif ($trial -match '^(cadence|closed|drain)') { 'production' } else { 'default' }
