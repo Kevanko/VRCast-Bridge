@@ -105,6 +105,7 @@ jobs:
         env:
           VRCAST_WATCH_IDLE: ${{ contains(github.event.head_commit.message, '(short)') && '12' || contains(github.event.head_commit.message, '(extended)') && '3600' || '1860' }}
           WATCH_TRIAL: ${{ contains(github.event.head_commit.message, '(watch-ab)') && '1' || '0' }}
+          WATCH_JOIN: ${{ contains(github.event.head_commit.message, '(watch-join)') && '1' || '0' }}
           VRCAST_WATCH_PROBE_DROP: ${{ contains(github.event.head_commit.message, '(watch-probe)') && '1' || '0' }}
           VRCAST_WATCH_PLAIN: ${{ contains(github.event.head_commit.message, '(watch-plain)') && '1' || '0' }}
           VRCAST_WATCH_TITLES: ${{ contains(github.event.head_commit.message, '(watch-hour)') && contains(github.event.head_commit.message, '(short)') && '302' || contains(github.event.head_commit.message, '(watch-long)') && (contains(github.event.head_commit.message, '(extended)') && '30' || '10') || '2' }}
@@ -113,7 +114,13 @@ jobs:
           observe() {
             cargo test --locked --lib engine::tests::soak::resume::viewer::browser_playout -- --ignored --exact --nocapture
           }
-          if [[ "$WATCH_TRIAL" == 1 && "$VRCAST_WATCH_IDLE" == 12 ]]; then
+          if [[ "$WATCH_JOIN" == 1 && "$VRCAST_WATCH_IDLE" == 12 ]]; then
+            result=0
+            for delay in 2100 2320 2540 2760 2980 2100; do
+              VRCAST_WATCH_JOIN_MS="$delay" observe || result=1
+            done
+            exit "$result"
+          elif [[ "$WATCH_TRIAL" == 1 && "$VRCAST_WATCH_IDLE" == 12 ]]; then
             result=0
             for path in direct tunnel; do
               for trial in 0:0 1:0 1:12 0:12; do

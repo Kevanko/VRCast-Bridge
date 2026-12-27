@@ -22,6 +22,8 @@ if not (__debug__ and sys.platform == "linux" and os.environ.get("GITHUB_ACTIONS
     raise SystemExit("Only enabled for the isolated Linux job")
 ORIGIN = sys.argv[1]
 IDLE = int(sys.argv[2])
+JOIN_MS = int(os.environ.get("VRCAST_WATCH_JOIN_MS","2100"))
+assert 1800<=JOIN_MS<=3000
 CLOCK = os.environ.get("VRCAST_WATCH_CLOCK")!="0"
 PROBE_DROP = os.environ.get("VRCAST_WATCH_PROBE_DROP")=="1"
 PLAIN = os.environ.get("VRCAST_WATCH_PLAIN")=="1"
@@ -478,10 +480,59 @@ def standby(first,plain=None):
     return int(sys.stdin.readline())
 
 
+def replay_join(browser):
+    """Replay the 31-minute standby late join and its stalled variant."""
+    startup=(Path(__file__).resolve().parents[1]/"src"/"watch_start.js").read_text(encoding="utf-8")
+    # Keep Chrome's AbortController and event binding. Only time, segment
+    # arrivals and the initially paused video surface are deterministic.
+    code="""(deliver) => {
+      let t=565, end=8, played=[], id=0;
+      const tasks=new Map(), listeners=new Map();
+      const performance={now:()=>t};
+      const setTimeout=(fn,ms)=>{ tasks.set(++id,{at:t+ms,fn}); return id; };
+      const clearTimeout=k=>tasks.delete(k);
+      function advance(to) {
+        while(tasks.size) {
+          const [k,v]=[...tasks.entries()].sort((a,b)=>a[1].at-b[1].at)[0];
+          if(v.at>to) break;
+          tasks.delete(k); t=v.at; v.fn();
+        }
+        t=to;
+      }
+      const video=Object.assign(new EventTarget(),{
+        currentTime:7.667, readyState:3, seeking:false,
+        buffered:{length:1,start:()=>7,end:()=>end},
+        play(){played.push([Math.round(t),Math.round(this.currentTime*1000),Math.round((end-this.currentTime)*1000)]);
+               this.dispatchEvent(new Event('play')); return Promise.resolve();}
+      });
+      const Hls={Events:{LEVEL_LOADED:1,FRAG_BUFFERED:2,DESTROYING:3}};
+      const hls={config:{},playingDate:new Date(97074),once:(k,f)=>listeners.set(k,f),
+                 on:(k,f)=>listeners.set(k,f),off:k=>listeners.delete(k)};
+    """+startup+"""
+      listeners.get(1)(null,{stats:{loading:{start:251,first:301}},
+        details:{startTimeOffset:-2.25},networkDetails:{getResponseHeader:()=>100276}});
+      for (const [ms,tail] of [[565,8],[920,8.667],[1572,9.667],[2441,10.667],[3056,11.667]]){
+        if(!deliver && ms>2441) break;
+        advance(ms); end=tail; listeners.get(2)?.();
+      }
+      advance(8000);
+      return played;
+    }"""
+    page=browser.new_page()
+    try:
+        aligned=page.evaluate(code,True)
+        stalled=page.evaluate(code,False)
+        print(f"WATCH replay_join played_at_position_ahead_ms={aligned} stalled={stalled}",flush=True)
+        assert aligned==[[3056,10649,1018]], aligned
+        assert stalled==[[3601,9727,940]], stalled
+    finally:
+        page.context.close()
+
+
 def run():
     from playwright.sync_api import sync_playwright
 
-    print(f"WATCH trial path={os.environ.get('VRCAST_WATCH_PATH','tunnel')} clock={CLOCK} idle={IDLE}")
+    print(f"WATCH trial path={os.environ.get('VRCAST_WATCH_PATH','tunnel')} clock={CLOCK} idle={IDLE} join_ms={JOIN_MS}")
     chrome=shutil.which("google-chrome") or shutil.which("google-chrome-stable")
     assert chrome, "Google Chrome is required for the AVC/AAC browser test"
     with sync_playwright() as pw, ExitStack() as cleanup:
@@ -490,6 +541,7 @@ def run():
             "--disable-background-timer-throttling","--disable-background-networking",
             "--autoplay-policy=no-user-gesture-required"])
         try:
+            replay_join(browser)
             original=player(browser,reference=True,fail_first=True)
             original.context.close()
             plain=cleanup.enter_context(plain_browser(chrome)) if PLAIN else None
@@ -508,7 +560,7 @@ def run():
                 if IDLE:
                     assert resumed["at"]-plain_before["at"]>IDLE-3 and resumed["frames"]>plain_before["frames"], resumed
                 memory_sample(first,"resume",IDLE,plain)
-            first.wait_for_timeout(2100)
+            first.wait_for_timeout(JOIN_MS)
             late=player(browser)
             started=time.monotonic()
             end=started+26+12*(TITLES-2)
@@ -539,6 +591,8 @@ def run():
             assert len(delta)>100, "too few common displayed pictures"
             print(f"WATCH matched={len(delta)} display_delta_ms median={statistics.median(delta)} "
                   f"p99={sorted(delta)[int(.99*len(delta))]} max={max(delta)}")
+            if CLOCK and os.environ.get("VRCAST_WATCH_PATH","tunnel")=="tunnel":
+                assert statistics.median(delta)<=250, "late viewer missed publisher clock by over 250 ms"
             if TITLES>2:
                 minute_delta={}
                 for key in a.keys() & b.keys():

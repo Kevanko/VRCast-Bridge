@@ -8,7 +8,7 @@ player.config.backBufferLength = 30;
 video.autoplay = false;
 const pendingStart = new AbortController();
 const { signal } = pendingStart;
-let timer, deadline, fallback, clock;
+let timer, deadline, fallback, clock, extended = false;
 // Use the playlist request already made by Hls.js. Only the publisher's
 // clock and the browser's monotonic clock are compared. A proxy may remove
 // the header or serve a stale playlist, in which case retain normal startup.
@@ -37,6 +37,13 @@ function begin(skip = 0) {
   if (skip > 50) video.currentTime += skip / 1000;
   video.play().catch(() => {});
 }
+function expire() {
+  // Timers can fire a fraction early. Consume all available skip even
+  // on timeout. A seek or lost range must not block startup forever.
+  deadline = 0;
+  checkStart();
+  if (!deadline) begin();
+}
 function checkStart() {
   if (signal.aborted || hls !== player || video.seeking || video.readyState < 2) return;
   const at = video.currentTime;
@@ -58,13 +65,23 @@ function checkStart() {
         // receipt so that fast initial append doesn't shorten their time.
         const budget = Math.min(2100, Math.max(1000, clock.received + 2250 - now));
         deadline = now + budget;
-        // A browser timer may fire just before its fractional deadline.
-        // In that case still consume the available skip before playing.
-        fallback = setTimeout(() => { deadline = 0; checkStart(); begin(); }, budget);
+        fallback = setTimeout(expire, budget);
       }
       const error = lag - clock.target;
       const skip = Math.min(error, Math.max(0, ahead - 940));
-      if (now >= deadline || (error >= -25 && ahead >= 910 && error - skip <= 150)) return begin(skip);
+      const behind = error - skip;
+      if (error >= -25 && ahead >= 910 && behind <= 60) return begin(skip);
+      if (now >= deadline) {
+        // A late join can start on a small standby tail followed by full
+        // video segments. If data has arrived but the next segment is
+        // still in flight, allow one final append before locking in skew.
+        // Never eat the playout reserve or keep delaying a stalled link.
+        if (extended || ahead < 1800 || behind <= 60 || behind > 850) return begin(skip);
+        extended = true;
+        clearTimeout(fallback);
+        deadline = now + 1050;
+        fallback = setTimeout(expire, 1050);
+      }
       clearTimeout(timer);
       timer = error < -25 ? setTimeout(checkStart, -error) : undefined;
       return;
