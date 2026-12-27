@@ -82,11 +82,32 @@ async fn browser_playout() -> Result<()> {
         timeout(Duration::from_secs(40+12*(titles-2)),async{
             let mut active=0;
             let mut poll=tokio::time::interval(Duration::from_millis(250));
+            let mut profile=(480,30);
+            let mut switching=Some(Instant::now());
             loop {
                 tokio::select!{
                     line=out.next_line()=>if let Some(line)=line?{println!("{line}");}else{break;},
                     _=poll.tick(),if titles>2=>{
                         let state=engine.status();
+                        // stream.ready tracks the *requested* profile. During a resize
+                        // the ring must keep serving the previous complete rendition
+                        // until an IDR for the replacement has been segmented.
+                        let health=engine.state.hls.health();
+                        ensure!(state["rtsp"]["url"]==sandbox.rtsp && state["rtsp"]["live"]==true
+                            && health.ready(),"origin failed during title {active}, age={:?}, live={}",
+                            health.age,state["rtsp"]["live"]);
+                        if let Some(start)=switching {
+                            if state["stream"]["ready"]==true && health.shape==profile {
+                                println!("WATCH resized={profile:?} after_ms={}",start.elapsed().as_millis());
+                                switching=None;
+                            } else {
+                                ensure!(start.elapsed()<Duration::from_secs(5),
+                                    "profile switch stalled: {:?} -> {profile:?}",health.shape);
+                            }
+                        } else {
+                            ensure!(state["stream"]["ready"]==true && health.shape==profile,
+                                "profile lost during title {active}: {:?}",health.shape);
+                        }
                         let next=active+1;
                         if state["currentId"]==format!("title-{next}"){
                             active=next;
@@ -94,17 +115,18 @@ async fn browser_playout() -> Result<()> {
                                 engine.queue_next(format!("title-{}",next+1),if next%2==1{a.clone()}else{b.clone()}).await?;
                             }
                             if next==1 {
+                                ensure!(switching.is_none(),"480p output was never ready");
+                                profile=(720,30);
+                                switching=Some(Instant::now());
                                 for key in ["quality","mediaQuality"]{sandbox.config[key]=json!("720p");}
                                 engine.configure(sandbox.config.clone()).await?;
                             }
                         }
-                        ensure!(state["stream"]["ready"]==true && state["rtsp"]["url"]==sandbox.rtsp,
-                            "origin failed or changed during long playout");
                     }
                 }
             }
             ensure!(child.wait().await?.success(),"browser playback or recovery failed");
-            if titles>2 {ensure!(active+1==titles,"short queue after {active} transitions");}
+            if titles>2 {ensure!(active+1==titles && switching.is_none(),"short queue after {active} transitions");}
             Ok::<_,anyhow::Error>(())
         }).await??;
         ensure!(engine.status()["performance"]["quality"]["manualRestarts"]==1);
