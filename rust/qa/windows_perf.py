@@ -505,7 +505,7 @@ def stream_profile(url, title, root):
             if p.name().lower() == "ffmpeg.exe":
                 args = p.cmdline()
                 # Only expose numeric/enum encoder switches, no paths or destinations.
-                allowed = {"-preset", "-threads", "-c:v", "-b:v", "-r", "-g", "-maxrate", "-bufsize", "-tune",
+                allowed = {"-preset", "-threads", "-threads:v", "-c:v", "-b:v", "-r", "-g", "-maxrate", "-bufsize", "-tune",
                            "-thread_queue_size", "-filter_threads", "-filter_complex_threads", "-readrate"}
                 props = {k: v for k,v in zip(args,args[1:]) if k in allowed
                          and v.replace("_","").replace(".","").isalnum() and len(v)<=20}

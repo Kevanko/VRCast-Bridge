@@ -190,6 +190,8 @@ impl Bridge{
         info["trayIcon"]=json!(icon);
         info["closeToTray"]=self.ui.config()["closeToTray"].clone();
         info["encoderChoice"]=self.ui.config()["encoderMode"].clone();
+        info["sourceKind"]=s["activeKind"].clone();
+        info["captureAudio"]=self.ui.config()["audioMode"].clone();
         info["hwEncoder"]=s["performance"]["hardware"].clone();
         info["encoder"]=s["performance"]["encoder"].clone();
         info["manualRestarts"]=s["performance"]["quality"]["manualRestarts"].clone();

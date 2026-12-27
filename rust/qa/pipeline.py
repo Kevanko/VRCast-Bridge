@@ -14,6 +14,7 @@ from compare import Desktop, TMP, WINDOWS, reference
 from ports import free_port
 
 PROFILE = TMP / 'vrcast-ui-profile'
+LIVE_SOURCES = os.environ.get('VRCAST_QA_LIVE_SOURCES')=='1'
 if WINDOWS:
     UI = ctypes.windll.user32
     UI.SetProcessDPIAware()
@@ -42,6 +43,7 @@ def prepare():
     port = free_port()
     (PROFILE / 'config.json').write_text(json.dumps({
         'port': port, 'outputMode': 'local', 'deliveryAuto': False, 'lanAccess': False,
+        **({'captureMode':'monitor','audioMode':'none'} if LIVE_SOURCES else {}),
         'encoderMode': 'cpu', 'quality': '720p', 'mediaQuality': '720p', 'videoBitrate': 0,
         'fps': 60, 'mediaFps': 60, 'theme': 'midnight', 'uiLang': 'ru', 'closeToTray': False,
     }), encoding='utf-8')
@@ -392,6 +394,80 @@ def live_encoder_controls(app):
         before=after
     app.escape()
     app.wait('leave encoder settings during playback',lambda f,s:f['panel']=='None' and s['running'])
+
+
+def live_source_controls(app,port):
+    """Keep one local HLS decoder running through Queue > Screen > Queue."""
+    import re
+    import tempfile
+    from concurrent.futures import ThreadPoolExecutor
+    import numpy as np
+    from PIL import Image, ImageGrab, ImageOps
+    check_environment()
+    before=app.wait('playing a file before screen switch',lambda f,s:
+        s['running'] and s['sourceKind']=='queue' and not s['replacing'] and s['elapsed']>2)['state']
+    assert before['captureAudio']=='none' and before['linkCopied'] and not before['preview']
+    assert before['profile']['fps']==30
+    with tempfile.TemporaryDirectory(dir=TMP) as private, ThreadPoolExecutor(max_workers=1) as pool:
+        pcm=Path(private)/'synthetic.pcm'
+        args=['ffmpeg','-hide_banner','-nostdin','-xerror','-copyts','-start_at_zero',
+              '-filter_threads','1','-threads:v','1','-rw_timeout','5000000','-live_start_index','-2',
+              '-i',f'http://127.0.0.1:{port}/stream/live.m3u8',
+              '-map','0:v:0','-vf','scale=96:54:flags=area,format=rgb24,showinfo=checksum=0',
+              '-fps_mode','passthrough','-t','16','-threads:v','1','-f','rawvideo','pipe:1',
+              '-map','0:a:0','-af','ashowinfo','-t','16','-ac','1','-ar','48000','-f','s16le',str(pcm)]
+        with sp.Popen(args,stdout=sp.PIPE,stderr=sp.PIPE) as client:
+            read=pool.submit(client.communicate,timeout=35)
+            try:
+                time.sleep(2)
+                for tab,kind in [('screenTab','screen'),('queueTab','queue')]:
+                    app.click(tab)
+                    app.wait('show switch option '+kind,lambda f,s:
+                        s['running'] and s['linkCopied'] and 'goLive' in f['rects'])
+                    clicked=time.monotonic()
+                    app.click('goLive')
+                    active=app.wait('on-air source '+kind,lambda f,s:
+                        s['sourceKind']==kind and not s['replacing'] and s['running'] and s['linkCopied'])['state']
+                    assert active['manualRestarts']==before['manualRestarts'] and active['queue']==before['queue']
+                    print('LIVE_SOURCE kind',kind,'applied_ms',round((time.monotonic()-clicked)*1000),
+                          'same_link',active['linkCopied'],flush=True)
+                    if kind=='screen':
+                        assert active['captureAudio']=='none'
+                        time.sleep(1.3)
+                        # Only this disposable hosted monitor, reduced in memory.
+                        # No pictures or media files leave the job.
+                        reference=np.asarray(ImageOps.pad(ImageGrab.grab().convert('RGB'),(96,54),
+                                                            method=Image.Resampling.BOX),dtype=np.int16)
+                        time.sleep(2.)
+                raw,log=read.result(timeout=30)
+            finally:
+                if client.poll() is None:
+                    client.kill()
+                    read.result(timeout=5)
+        assert client.returncode==0,(client.returncode,log[-600:])
+        samples=np.fromfile(pcm,dtype='<i2').astype(np.int32)
+    frames=np.frombuffer(raw,dtype=np.uint8).reshape((-1,54,96,3))
+    video,audio=([float(x) for x in re.findall(rb'Parsed_'+label+rb'_\d+[^\n]*?\bpts_time:\s*([\d.eE+-]+)',log)]
+                 for label in (b'showinfo',b'ashowinfo'))
+    assert len(video)>=465 and len(audio)>=730 and len(frames)>=465
+    gap=[round(max(np.diff(times))*1000,3) for times in (video,audio)]
+    # The test movies have a solid red or blue centre patch. The screen
+    # must match the captured desktop, not merely a dark standby picture.
+    rgb=frames[:,25:29,46:50,:].mean(axis=(1,2))
+    movie=(np.maximum(rgb[:,0],rgb[:,2])>155) & (rgb[:,1]<85)
+    diff=np.abs(frames.astype(np.int16)-reference).mean(axis=(1,2,3))
+    baseline=np.abs(reference-np.median(reference,axis=(0,1))).mean()
+    screen=np.flatnonzero(diff<baseline*.62)
+    assert len(screen)>30,(len(screen),float(min(diff)),baseline)
+    start,end=screen[0],screen[-1]
+    blocks=np.abs(samples[:len(samples)//480*480].reshape(-1,480)).max(axis=1)
+    a,b=round(start/30*100),round(end/30*100)
+    tone=[int((part>500).sum()) for part in (blocks[:a],blocks[a+40:b-40],blocks[b:])]
+    visible=[int(movie[:start].sum()),len(screen),int(movie[end+1:].sum())]
+    print('LIVE_SOURCE decoded',len(frames),'frames_by_source',visible,'tone_10ms',tone,
+          'peak_pts_step_ms',gap,'min_screen_mae',round(float(min(diff)),2),flush=True)
+    assert min(visible)>40 and min(tone[0],tone[2])>120 and tone[1]==0 and b>a+150
+    assert all(min(np.diff(t))>0 for t in (video,audio)) and gap[0]<50 and gap[1]<25
 
 
 def first_link_replacement(app):
@@ -1113,6 +1189,8 @@ def run():
         previous = app.frame()['state']['current']
         app.click('nextTrack' if previous == 0 else 'previousTrack')
         app.wait('change track', lambda f, s: s['running'] and s['current'] is not None and s['current'] != previous)
+        if LIVE_SOURCES:
+            live_source_controls(app,port)
         app.click('playerSettings')
         app.wait('open quality before stop',lambda f,s:f['panel']=='Quality')
         app.click('stopLive')

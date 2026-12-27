@@ -15,6 +15,7 @@ env:
   VRCAST_NO_OPEN: "1"
   VRCAST_NO_GPU: "1"
   VRCAST_NO_PREFETCH: "1"
+  VRCAST_QA_LIVE_SOURCES: ${{ contains(github.event.head_commit.message, '(sources)') && '1' || '0' }}
 jobs:
   device-helpers:
     strategy:
