@@ -34,6 +34,7 @@ CASES = {
     'screen': ['#screenTab'],
     'logs': ['#showLogsBar'],
     'populated': [], 'current': [], 'paused': [], 'screenLive': ['#screenTab'],
+    'tempoOpen': ['#speedSelect'], 'repeatOpen': ['#loopSelect'],
     'english': [], 'larger': [], 'ambient': [], 'lostTools': [], 'tunnel': [],
     'newLink': [], 'downloading': [], 'diskLow': [], 'update': ['#updateButton'],
     'linkError': ['#deliveryButton','#deliveryCheck','#checkChip'],
@@ -104,26 +105,30 @@ def scenario(name):
         state['delivery'].update(mode='tunnel', friendsCanSee=True, friendsReason='')
         if name == 'newLink':
             state['delivery']['tunnel']={'changedAt':1000,'friendsReason':'Предыдущий туннель отключился.'}
-    if name in ('populated','current','paused','linkError'):
+    if name in ('populated','current','paused','linkError','tempoOpen','repeatOpen'):
         state['queue'] = [
             {'id':'clip1', 'title':'Первый ролик', 'duration':126, 'local':True,'sourceUrl':'sample.mp4','hasVideo':True,'hasAudio':True},
             {'id':'clip2', 'title':'Следующий ролик', 'duration':658, 'local':True,'sourceUrl':'second.mp4','hasVideo':True,'hasAudio':True},
             {'id':'clip3', 'title':'Видео на отключённом диске', 'duration':315, 'local':True,'sourceUrl':'missing.mp4','unavailable':True},
         ]
         state['collections']['collections'][0].update(count=3,duration=1099)
-    if name in ('current','paused','screenLive','screenDirty','linkError'):
+    if name in ('current','paused','screenLive','screenDirty','linkError','tempoOpen','repeatOpen'):
         screen = name in ('screenLive','screenDirty')
         state.update(running=True, activeKind='screen' if screen else 'queue',currentId='' if screen else 'clip1',
                      progress={'elapsed':43, 'duration':0 if screen else 126, 'buffered':0, 'startedAt':0, 'speed':1})
         state['playback'].update(paused=name=='paused', revision=1)
         state['performance'].update(outputProfile=state['performance']['desiredProfile'])
         state['captureDirty'] = name == 'screenDirty'
+        if name in ('tempoOpen','repeatOpen'):
+            state['config'].update(loopMode='one',playbackSpeed=1.25)
+            state['playback'].update(loopMode='one',speed=1.25)
+            state['progress']['speed']=1.25
     pointer, _, press = POINTER.get(name, ('', '', False))
     return {'status':state,'lang':'en' if name=='english' else 'ru','ambient':name=='ambient',
             'closing':name=='exitSettings',
             'pointer':pointer, 'press':press, 'sources':SOURCES,
             'pairing':PAIRING if name=='phoneReady' else None,
-            'tracks':TRACKS if name in ('current','paused','linkError') else None,
+            'tracks':TRACKS if name in ('current','paused','linkError','tempoOpen','repeatOpen') else None,
             'check':FAILED_LINK if name=='linkError' else None}
 
 FONTS = {paths(f)[0]: (f, Path(os.environ['VRCAST_FONTS']).joinpath(*paths(f))) for f in FAMILIES}
@@ -179,16 +184,19 @@ FREEZE = """async ms => {
 MEASURE = """() => {
  const result = {};
  for (const element of document.querySelectorAll(
-   '.app,.brand,.brand-mark,.linkbar,.topbar,.toolbar,.side,.stage,.tabs,.hero-form,.hero-tiles,.queue-empty,.statusbar,.settings-nav,.settings-body,.deck-copy,.drop-hero h1,.hero-form button,[id],[data-section],[data-preset],[data-output],button[data-value],.adv summary,.queue-item,.track-card,[data-trk],[data-capture],[data-audio],[data-mode],.phone-copy,.phone-manual,.phone-copy b,.phone-copy small,.sub-title')) {
+   '.app,.pick-menu,.brand,.brand-mark,.linkbar,.topbar,.toolbar,.side,.stage,.tabs,.hero-form,.hero-tiles,.queue-empty,.statusbar,.settings-nav,.settings-body,.deck-copy,.drop-hero h1,.hero-form button,[id],[data-section],[data-preset],[data-output],button[data-value],.adv summary,.queue-item,.track-card,[data-trk],[data-capture],[data-audio],[data-mode],.phone-copy,.phone-manual,.phone-copy b,.phone-copy small,.sub-title')) {
    const r = element.getBoundingClientRect();
    const style = getComputedStyle(element);
    if (!r.width || !r.height || style.visibility === 'hidden' || r.bottom <= 0 ||
        r.top >= innerHeight || r.left >= innerWidth || r.right <= 0 || element.classList.contains('sr')) continue;
    const section = element.id && element.id.startsWith('set') && element.matches('section');
    const row = element.matches('.queue-item') ? 'item:' + element.dataset.id : '';
+   const popup = element.closest('.pick-menu');
+   const prefix = popup ? (document.querySelector('#speedSelect[aria-expanded=true]')?'speed':'loop') : '';
+   const choice = popup ? prefix+(popup===element?'Menu':':'+element.dataset.value) : '';
    const track = element.matches('[data-trk]') ? (element.dataset.trk==='audio'?'trackAudio':'trackSubtitle') : '';
    const card = element.dataset.capture ? 'capture:'+element.dataset.capture : element.dataset.audio ? 'audio:'+element.dataset.audio : '';
-   const name = row || track || card || element.dataset.mode || (section ? 'content-' + element.id : element.id) || element.dataset.section || element.dataset.preset ||
+   const name = choice || row || track || card || element.dataset.mode || (section ? 'content-' + element.id : element.id) || element.dataset.section || element.dataset.preset ||
      element.dataset.output || (element.closest('[data-for]')?.dataset.for || '') + (element.dataset.value || '') ||
      (element.matches('.adv summary') ? element.parentNode.id + 'Summary' :
      element.matches('.hero-form button') ? 'heroAdd' : element.classList[0] || element.tagName);
@@ -213,7 +221,7 @@ def frame_times(name):
         return [0,17,33,50,67,83,100,117,133,139]
     if name in POINTER:
         return [0,17,33,50,67,83,100,117,120,133,150,250]
-    if name in ('quality', 'delivery', 'collections'):
+    if name in ('quality', 'delivery', 'collections') or EXTENDED and name in ('tempoOpen','repeatOpen'):
         return [0, 17, 33, 50, 67, 83, 100, 117, 133, 140, 250]
     if name == 'setNet' or (EXTENDED and name in ('logs','setLook','setPhone','setDisk','setApp','setHelp')):
         return [0, 17, 33, 50, 67, 83, 100, 117, 133, 150, 167, 180, 250]

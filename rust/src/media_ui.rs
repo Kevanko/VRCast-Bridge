@@ -1,5 +1,5 @@
 use crate::{
-    Bridge, edit::Edit, geometry::{Layout,Rect}, model::{elapsed,string},
+    Bridge, edit::Edit, geometry::{Layout,Rect}, model::{Panel,elapsed,string},
     painting::{Button,Frame,Role,gradient,mix},
 };
 use gpui::{TextAlign,rgba};
@@ -424,20 +424,31 @@ impl Bridge{
         let gap=if compact{14.}else{20.};
         let width=if l.narrow{0.}else if compact{150.+gap}else{180.+gap};
         if self.ui.running(){
-        let label=format!("{}×",s["playback"]["speed"].as_f64().or_else(||s["config"]["playbackSpeed"].as_f64()).unwrap_or(1.));
-        let speed_width=(label.chars().count() as f32*7.8*f.scale+22.).max(44.);
+        let tempo=self.ui.playback_speed();
+        let label=format!("{tempo}×");
+        let speed_width=(f.measure_face(&label,"JetBrains Mono",13.,500.,0.)+22.).max(44.);
         let chips=row.trim(width).end(speed_width+44.).inset(0.,4.);
         let speed=chips.left(speed_width);
         let repeat=chips.end(36.);
-        let loop_mode=string(&s["playback"]["loopMode"],string(&s["config"]["loopMode"],"once"));
+        let loop_mode=self.ui.loop_mode();
         let loop_on=loop_mode!="once";
-        f.hit("speedSelect",speed,Role::Button,true,"Скорость");
-        f.border(speed,8.,1.,if f.hover=="speedSelect"{p.edge_strong}else{p.edge});
-        f.label(speed,&label,"JetBrains Mono",13.,500.,p.soft,TextAlign::Center);
-        f.hit("loopSelect",repeat,Role::Button,true,"Повтор");
-        if loop_on{f.plate(repeat,8.,p.accent_soft,1.,p.accent_line);}
-        else{f.border(repeat,8.,1.,if f.hover=="loopSelect"{p.edge_strong}else{p.edge});}
-        f.icon(repeat,"repeat",18.,if loop_on{p.accent_strong}else{p.soft});
+        let speed_open=self.ui.panel==Panel::Speed;
+        let loop_open=self.ui.panel==Panel::Loop;
+        f.hit("speedSelect",speed,Role::Button,true,&format!("Скорость воспроизведения: {label}"));
+        let chip=|f:&mut Frame,r:Rect,active:bool,open:bool,hover:bool|{
+            if active{f.fill(r,8.,p.accent_soft);}
+            f.border(r,8.,1.,if open||hover&&!active{p.edge_strong}else if active{p.accent_line}else{p.edge});
+            if open||hover&&!active{p.text}else if active{p.accent_strong}else{p.soft}
+        };
+        let hover=f.hover=="speedSelect";
+        let color=chip(f,speed,tempo!=1.,speed_open,hover);
+        f.label(speed,&label,"JetBrains Mono",13.,500.,color,TextAlign::Center);
+        f.hit("loopSelect",repeat,Role::Button,true,match loop_mode{
+            "one"=>"Повтор трека","all"=>"Повтор очереди",_=>"Без повтора"
+        });
+        let hover=f.hover=="loopSelect";
+        let color=chip(f,repeat,loop_on,loop_open,hover);
+        f.icon(repeat,if loop_mode=="one"{"repeat-one"}else{"repeat"},18.,color);
         let active=string(&s["currentId"],"");
         if let Some(i)=self.ui.queue().iter().position(|q|q["id"]==active)
             && let Some(next)=self.ui.queue().get(i+1).or_else(||if loop_mode=="all"{self.ui.queue().first()}else{None})

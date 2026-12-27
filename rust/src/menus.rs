@@ -7,7 +7,9 @@ use gpui::{rgb,rgba};
 impl Frame {
     pub fn popup(&mut self, id:&str,r:Rect,panel:Panel,ms:f32,closing:bool){
         let modal=panel.dialog();
-        let k=ease(ms/if modal&&!closing{180.}else{140.});
+        let pick=matches!(panel,Panel::Speed|Panel::Loop);
+        let k=if pick{crate::geometry::bezier(ms/140.,0.,0.,0.58,1.)}
+            else{ease(ms/if modal&&!closing{180.}else{140.})};
         let p=self.palette;
         let progress=if closing{1.-k}else{k};
         if panel.popup_anchor().is_some(){
@@ -24,8 +26,8 @@ impl Frame {
             let backdrop=if self.midnight(){rgba(0x03040a99)}else{p.shade};
             self.fill(self.window,0.,backdrop.opacity(progress));
         }
-        let offset=if modal {r.h*if closing{0.01}else{0.02}} else {-4.};
-        self.transform=Transition{anchor:r,zoom:0.98+progress*0.02,dy:offset*(1.-progress),alpha:progress};
+        let offset=if modal {r.h*if closing{0.01}else{0.02}} else if pick{4.}else{-4.};
+        self.transform=Transition{anchor:r,zoom:if pick{1.}else{0.98+progress*0.02},dy:offset*(1.-progress),alpha:progress};
         self.mark(id,r);
         self.hit("panel",r,Role::Block,true,"");
         let radius=if modal{20.}else{14.};
@@ -237,14 +239,29 @@ impl Bridge {
                 let speed=ui.panel==Panel::Speed;
                 let id=if speed{"speedSelect"}else{"loopSelect"};
                 let Some(anchor)=f.marks.get(id).copied() else{return};
-                let rows:&[(&str,&str)]=if speed{
-                    &[("speed:0.5","0,5×"),("speed:0.75","0,75×"),("speed:1","1×"),("speed:1.25","1,25×"),("speed:1.5","1,5×"),("speed:2","2×")]
-                }else{&[("loop:once","Без повтора"),("loop:all","Повтор очереди"),("loop:one","Повтор трека")]};
-                let h=rows.len() as f32*38.+16.;
-                let r=rect(anchor.right()-178.,anchor.y-h-8.,178.,h);
-                f.popup(id,r,ui.panel,ms,false);
-                for (i,(key,label)) in rows.iter().enumerate(){
-                    f.button(key,r.inset(8.,0.).row(8.+i as f32*38.,36.),"",label,Button::Plain,true,"");
+                let rows:&[(&str,&str,&'static str)]=if speed{
+                    &[("speed:0.5","0,5×",""),("speed:0.75","0,75×",""),("speed:1","1× — обычная",""),
+                      ("speed:1.25","1,25×",""),("speed:1.5","1,5×",""),("speed:2","2×","")]
+                }else{&[("loop:once","Без повтора","repeat-off"),("loop:all","Повтор очереди","repeat"),("loop:one","Повтор трека","repeat-one")]};
+                let choice=ui.playback_choice();
+                let h=rows.len() as f32*38.+12.;
+                let width=rows.iter().map(|&(key,label,_)|{
+                    f.measure(label,14.,if key==choice{600.}else{400.})+if speed{62.}else{90.}
+                }).fold(190_f32,f32::max).min(l.window.w-16.);
+                let left=(anchor.x+(anchor.w-width)/2.).clamp(8.,(l.window.w-width-8.).max(8.));
+                let r=rect(left,(anchor.y-h-8.).max(8.),width,h);
+                f.popup(if speed{"speedMenu"}else{"loopMenu"},r,ui.panel,ms,false);
+                for (i,&(key,label,icon)) in rows.iter().enumerate(){
+                    let row=r.inset(7.,0.).row(7.+i as f32*38.,36.);
+                    let selected=key==choice;
+                    let hover=f.hover==key || f.keyboard && f.focus==key;
+                    let color=if hover||selected{p.text}else{p.soft};
+                    f.hit(key,row,Role::Button,true,"");
+                    if hover{f.fill(row,8.,p.sel);}
+                    let line=row.inset(10.,0.);
+                    if !speed{f.icon(line.left(18.),icon,18.,color);}
+                    f.text(line.skip(if speed{0.}else{28.}).trim(28.),label,14.,if selected{600.}else{400.},color);
+                    if selected{f.icon(line.end(18.),"check",18.,p.accent_strong);}
                 }
             },
             _=>self.secondary(f,l),

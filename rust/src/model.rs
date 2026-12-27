@@ -34,6 +34,8 @@ impl Panel {
         match self{
             Self::Quality=>Some("playerSettings"),
             Self::Delivery=>Some("deliveryButton"),
+            Self::Speed=>Some("speedSelect"),
+            Self::Loop=>Some("loopSelect"),
             _=>None,
         }
     }
@@ -142,6 +144,19 @@ impl Ui {
     }
     pub fn config(&self)->&Value { &self.status["config"] }
     pub fn quality(&self)->Quality{Quality::read(self.config())}
+    pub fn playback_speed(&self)->f64{
+        self.status["playback"]["speed"].as_f64().or_else(||self.config()["playbackSpeed"].as_f64()).unwrap_or(1.)
+    }
+    pub fn loop_mode(&self)->&str{
+        string(&self.status["playback"]["loopMode"],string(&self.config()["loopMode"],"once"))
+    }
+    pub fn playback_choice(&self)->String{
+        match self.panel{
+            Panel::Speed=>format!("speed:{}",self.playback_speed()),
+            Panel::Loop=>format!("loop:{}",self.loop_mode()),
+            _=>String::new(),
+        }
+    }
     pub fn link(&self)->&str{
         let s=&self.status;
         match self.config()["outputMode"].as_str(){
@@ -183,6 +198,10 @@ impl Ui {
         // opened. Do not reopen a manually collapsed section on every poll.
         self.reveal_modes(&status["config"]);
         self.status=status;
+        if matches!(self.panel,Panel::Speed|Panel::Loop) && !(self.running() && self.transport()){
+            self.close();
+            self.focus.clear();
+        }
         if queue_changed && !self.selected.is_empty() && !self.queue().iter().any(|row| row["id"]==self.selected) {
             self.selected.clear();
         }
@@ -225,7 +244,7 @@ impl Ui {
         self.panel=panel;
         self.panel_since=Some(Instant::now());
         self.closing=false;
-        self.focus.clear();
+        self.focus=self.playback_choice();
         self.pressed.clear();
         self.hover.clear();
         if self.section.is_empty(){self.section="setNet".into();}
@@ -267,6 +286,21 @@ impl Ui {
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn playback_popup_follows_the_live_selection_and_never_outlives_the_queue(){
+        let mut ui=Ui::default();
+        ui.on_status(json!({"running":true,"activeKind":"queue","playback":{"loopMode":"one","speed":1.25},
+            "config":{"loopMode":"all","playbackSpeed":1}}));
+        ui.open(Panel::Loop);
+        assert_eq!(ui.focus,"loop:one");
+        ui.close();
+        assert_eq!(ui.focus,"loopSelect");
+        ui.open(Panel::Speed);
+        assert_eq!(ui.focus,"speed:1.25");
+        ui.on_status(json!({"running":true,"activeKind":"screen"}));
+        assert_eq!(ui.panel,Panel::None);
+        assert!(ui.focus.is_empty());
+    }
     #[test]
     fn nested_settings_keep_the_scroll_position_and_return_focus(){
         let mut ui=Ui::default();
