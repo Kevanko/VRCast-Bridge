@@ -6,10 +6,11 @@
 mod audio;
 
 use std::{
+    collections::BTreeMap,
     io,
     path::PathBuf,
     process::Stdio,
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex, Weak, atomic::{AtomicBool, AtomicUsize, Ordering}},
     time::{Duration, Instant},
 };
 
@@ -17,14 +18,12 @@ use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
 use serde_json::{Value, json};
 use tokio::{
-    io::{AsyncReadExt,AsyncWriteExt},
-    process::{ChildStderr,ChildStdout},
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    process::ChildStdout,
     runtime::Handle,
     sync::broadcast,
     time::{sleep, timeout},
 };
-#[cfg(any(not(windows),test))]
-use tokio::io::AsyncRead;
 use tokio_util::task::AbortOnDropHandle;
 
 use super::{Event, PreviewUpdate, ffmpeg::{self, Tools}, screen::{self, Visibility}};
@@ -33,17 +32,25 @@ const WIDTH: u32 = 800;
 const HEIGHT: u32 = 450;
 const SIZE: usize = WIDTH as usize * HEIGHT as usize * 4;
 
+#[derive(Default)]
+struct FrameRead {
+    started: AtomicBool,
+    bytes: AtomicUsize,
+}
+
 /// Read directly into spare capacity. A zero-fill before every frame is
 /// unnecessary. Limit the reader so a partial read can never eat the first
 /// pixels of the next frame, even when the allocator reserved extra space.
 #[cfg(any(not(windows),test))]
-async fn picture<R:AsyncRead+Unpin>(reader:&mut R, size:usize) -> io::Result<Bytes> {
+async fn picture<R:AsyncRead+Unpin>(reader:&mut R, size:usize, progress:Option<&FrameRead>) -> io::Result<Bytes> {
     let mut frame=Vec::with_capacity(size);
     let mut input=reader.take(size as u64);
+    if let Some(progress)=progress { progress.started.store(true,Ordering::Relaxed); }
     while frame.len()<size {
         if input.read_buf(&mut frame).await?==0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
+        if let Some(progress)=progress { progress.bytes.store(frame.len(),Ordering::Relaxed); }
     }
     Ok(Bytes::from(frame))
 }
@@ -62,23 +69,48 @@ impl Pictures {
         Ok(Self{input})
     }
 
-    #[cfg(not(windows))]
     async fn next(&mut self, size:usize) -> io::Result<Bytes> {
-        picture(&mut self.input,size).await
+        self.next_traced(size,None).await
+    }
+
+    #[cfg(not(windows))]
+    async fn next_traced(&mut self, size:usize, progress:Option<Arc<FrameRead>>) -> io::Result<Bytes> {
+        picture(&mut self.input,size,progress.as_deref()).await
     }
 
     #[cfg(windows)]
-    async fn next(&mut self, size:usize) -> io::Result<Bytes> {
+    async fn next_traced(&mut self, size:usize, progress:Option<Arc<FrameRead>>) -> io::Result<Bytes> {
         // A 1.44 MB frame can require hundreds of reads from an anonymous
         // Windows pipe. Dispatch a single blocking task per complete picture.
         // Dropping the owner kills the child, waking a pending read at EOF.
         let mut input=self.input.take().ok_or_else(||io::Error::from(io::ErrorKind::BrokenPipe))?;
         let (input,frame)=tokio::task::spawn_blocking(move || {
-            let frame=read_picture(&mut input,size);
+            let frame=if let Some(progress)=progress {
+                progress.started.store(true,Ordering::Relaxed);
+                let mut traced=TracedRead { reader: &mut input, progress: &progress };
+                read_picture(&mut traced,size)
+            } else {
+                read_picture(&mut input,size)
+            };
             (input,frame)
         }).await.map_err(io::Error::other)?;
         self.input=Some(input);
         frame
+    }
+}
+
+#[cfg(windows)]
+struct TracedRead<'a, R> {
+    reader: R,
+    progress: &'a FrameRead,
+}
+
+#[cfg(windows)]
+impl<R: io::Read> io::Read for TracedRead<'_, R> {
+    fn read(&mut self, buffer:&mut [u8]) -> io::Result<usize> {
+        let bytes=self.reader.read(buffer)?;
+        self.progress.bytes.fetch_add(bytes,Ordering::Relaxed);
+        Ok(bytes)
     }
 }
 
@@ -547,7 +579,8 @@ impl Decoder {
         let private_still = self.paused && video && self.clip.is_some();
         let mut command = self.tools.ffmpeg();
         command.args(["-hide_banner","-nostdin","-nostats","-loglevel",
-            if private_still { "error" } else { "quiet" },
+            if private_still && cfg!(feature="qa") { "verbose" }
+            else if private_still { "error" } else { "quiet" },
             "-filter_threads","1","-filter_complex_threads","1","-threads","1"]);
         let input = match &self.clip {
             Some(clip) => {
@@ -671,15 +704,19 @@ impl Decoder {
     }
 
     async fn decode_private_still(&self, mut command: tokio::process::Command) -> Result<()> {
+        let started = Instant::now();
         let mut child = command.spawn().map_err(|err| self.local_io_failure("spawn",err))?;
+        let spawn_ms = started.elapsed().as_millis() as u64;
         let stdout = child.stdout.take().ok_or_else(||
             self.local_io_failure("stdout-handle",io::ErrorKind::BrokenPipe.into()))?;
-        let pipe = Pictures::new(stdout).map_err(|err| self.local_io_failure("stdout-handle",err))?;
+        let mut pipe = Pictures::new(stdout).map_err(|err| self.local_io_failure("stdout-handle",err))?;
         let stderr = child.stderr.take();
+        let read = Arc::new(FrameRead::default());
+        let mut trace = PausedStderr::default();
         let mut stdout_finished = false;
+        let mut child_exited = false;
         let picture = async {
-            let mut pipe = pipe;
-            let result = pipe.next(SIZE).await;
+            let result = pipe.next_traced(SIZE, Some(read.clone())).await;
             stdout_finished = true;
             match result {
                 Ok(frame) => {
@@ -693,43 +730,121 @@ impl Decoder {
             }
         };
         let finish = async {
-            let (status, hint) = tokio::join!(child.wait(), paused_stderr_hint(stderr));
-            let status = status.map_err(|err| self.local_io_failure("child-wait",err))?;
-            Ok::<_,anyhow::Error>((status,hint))
+            let wait = async {
+                let status = child.wait().await;
+                child_exited = status.is_ok();
+                status.map_err(|err| self.local_io_failure("child-wait",err))
+            };
+            let drain = async {
+                if let Some(stderr) = stderr { paused_stderr_trace(stderr, &mut trace, started).await; }
+            };
+            let (status,()) = tokio::join!(wait,drain);
+            status.map_err(anyhow::Error::from)
         };
         // The first-frame budget also bounds waiting for the child and stderr
         // after an incomplete read, so diagnostics cannot leave a worker stuck.
         let result = timeout(Duration::from_secs(8),async { tokio::try_join!(picture,finish) }).await;
-        let (complete,(status,hint)) = result.map_err(|err| {
+        let diagnostics = |stage, exit_code: Option<i32>| {
+            let bytes = read.bytes.load(Ordering::Relaxed);
+            self.local_failure(json!({
+                "stage":stage, "exitCode":exit_code, "hint":trace.hint(),
+                "elapsedMs":started.elapsed().as_millis() as u64, "spawnMs":spawn_ms,
+                "stdoutStarted":bytes > 0 || read.started.load(Ordering::Relaxed),
+                "stdoutBytes":bytes, "childExited":child_exited, "stderrEof":trace.eof,
+                "ffmpegMs":trace.phases, "fontLoads":trace.font_loads,
+            }));
+        };
+        let (complete,status) = result.map_err(|err| {
             let stage = if stdout_finished { "child-timeout" } else { "first-frame-timeout" };
-            self.local_failure(json!({"stage":stage}));
+            diagnostics(stage,None);
             err
         })??;
         if !status.success() {
-            self.local_failure(json!({"stage":"child-exit","exitCode":status.code(),"hint":hint}));
+            diagnostics("child-exit",status.code());
             bail!("Не удалось открыть предпросмотр.");
         }
         if !complete {
-            self.local_failure(json!({"stage":"incomplete-frame","hint":hint}));
+            diagnostics("incomplete-frame",status.code());
             bail!("Предпросмотр не вернул целый кадр.");
         }
         Ok(())
     }
 }
 
-async fn paused_stderr_hint(stderr: Option<ChildStderr>) -> Option<&'static str> {
-    let mut prefix = stderr?.take(8192);
-    let mut bytes = Vec::new();
-    prefix.read_to_end(&mut bytes).await.ok()?;
-    // Keep draining even when the diagnostic prefix is full.
-    let mut stderr = prefix.into_inner();
-    let _ = tokio::io::copy(&mut stderr,&mut tokio::io::sink()).await;
-    stderr_hint(&bytes)
+#[derive(Default)]
+struct PausedStderr {
+    phases: BTreeMap<&'static str, u64>,
+    font_loads: u32,
+    hint: Option<&'static str>,
+    seen: bool,
+    eof: bool,
 }
 
-fn stderr_hint(bytes: &[u8]) -> Option<&'static str> {
-    // FFmpeg diagnostics can contain media paths. Only publish fixed categories.
-    let message = String::from_utf8_lossy(bytes).to_ascii_lowercase();
+impl PausedStderr {
+    fn observe(&mut self, line: &[u8], elapsed_ms: u64) {
+        if line.is_empty() { return; }
+        self.seen = true;
+        let message = String::from_utf8_lossy(line);
+        let phase = if message.starts_with("Input #0,") {
+            "input"
+        } else if message.starts_with("Stream mapping:") {
+            "mapping"
+        } else if message.starts_with("Output #0, rawvideo,") {
+            "rawOutput"
+        } else if message.starts_with("[out#0/rawvideo @") && message.contains("video:") {
+            "muxSummary"
+        } else if message.starts_with("[Parsed_subtitles_") {
+            if message.contains("Loading font file") {
+                self.font_loads = self.font_loads.saturating_add(1);
+                self.phases.insert("lastFontLoad",elapsed_ms);
+                "firstFontLoad"
+            } else if message.contains("Using font provider") {
+                "fontProvider"
+            } else if message.contains("fontselect:") {
+                "fontSelect"
+            } else if message.contains("libass API version") {
+                "libass"
+            } else {
+                "subtitles"
+            }
+        } else if message.starts_with("[Parsed_scale_") {
+            "scale"
+        } else {
+            ""
+        };
+        if !phase.is_empty() { self.phases.entry(phase).or_insert(elapsed_ms); }
+        if self.hint.is_none() { self.hint = stderr_hint(&message); }
+    }
+
+    fn hint(&self) -> Option<&'static str> {
+        self.hint.or_else(|| self.seen.then_some("unclassified"))
+    }
+}
+
+async fn paused_stderr_trace(mut stderr: impl AsyncRead + Unpin, trace: &mut PausedStderr, started: Instant) {
+    // Keep draining stderr even past a long line. Only fixed labels, counts
+    // and timings survive the reader. Paths, metadata and subtitle text do not.
+    const LINE_LIMIT: usize = 512;
+    let mut line = Vec::with_capacity(LINE_LIMIT);
+    let mut buffer = [0; 4096];
+    while let Ok(count) = stderr.read(&mut buffer).await {
+        if count == 0 {
+            trace.observe(&line,started.elapsed().as_millis() as u64);
+            trace.eof = true;
+            return;
+        }
+        for piece in buffer[..count].split_inclusive(|&byte|byte == b'\n') {
+            line.extend_from_slice(&piece[..piece.len().min(LINE_LIMIT-line.len())]);
+            if piece.ends_with(b"\n") {
+                trace.observe(&line,started.elapsed().as_millis() as u64);
+                line.clear();
+            }
+        }
+    }
+}
+
+fn stderr_hint(message: &str) -> Option<&'static str> {
+    let message = message.to_ascii_lowercase();
     [
         ("resource temporarily unavailable","resource-unavailable"),
         ("cannot allocate memory","allocation-failed"),
@@ -746,7 +861,6 @@ fn stderr_hint(bytes: &[u8]) -> Option<&'static str> {
         ("invalid argument","invalid-argument"),
         ("conversion failed","conversion-failed"),
     ].into_iter().find_map(|(signature, hint)| message.contains(signature).then_some(hint))
-        .or_else(|| (!bytes.is_empty()).then_some("unclassified"))
 }
 
 #[cfg(test)]
@@ -755,11 +869,33 @@ mod tests {
 
     #[test]
     fn paused_preview_diagnostics_never_include_media_paths() {
-        assert_eq!(stderr_hint(b"Error opening input C:\\Users\\private\\clip.mp4"),
-            Some("input-open-failed"));
-        assert_eq!(stderr_hint(b"Unknown error for C:\\Users\\private\\clip.mp4"),
-            Some("unclassified"));
-        assert_eq!(stderr_hint(b""),None);
+        let mut trace = PausedStderr::default();
+        assert_eq!(trace.hint(),None);
+        trace.observe(b"Unknown error for C:\\Users\\private\\clip.mp4",1);
+        assert_eq!(trace.hint(),Some("unclassified"));
+        trace.observe(b"[Parsed_subtitles_1 @ 0x1234] Loading font file C:\\secret\\font.ttf",2);
+        trace.observe(b"[Parsed_subtitles_1 @ 0x1234] Loading font file C:\\secret\\font2.ttf",3);
+        trace.observe(b"Error opening input C:\\Users\\private\\clip.mp4",4);
+        assert_eq!(json!({"ffmpegMs":trace.phases,"hint":trace.hint(),"fontLoads":trace.font_loads}),
+            json!({"ffmpegMs":{"firstFontLoad":2,"lastFontLoad":3},"hint":"input-open-failed","fontLoads":2}));
+    }
+
+    #[tokio::test]
+    async fn paused_preview_trace_survives_timeout_with_open_stderr() {
+        let (mut output,input) = tokio::io::duplex(16);
+        let mut trace = PausedStderr::default();
+        let write = async {
+            output.write_all(&[b'x'; 800]).await.unwrap();
+            output.write_all(b"\n[Parsed_subtitles_1 @ 0x123] Using font provider directwrite\n").await.unwrap();
+            // Extend past the pipe capacity so the reader has seen the line.
+            output.write_all(&[b'x'; 800]).await.unwrap();
+        };
+        tokio::select! {
+            () = write => {}
+            () = paused_stderr_trace(input,&mut trace,Instant::now()) => panic!("stderr closed early"),
+        }
+        assert!(trace.phases.contains_key("fontProvider"));
+        assert!(!trace.eof);
     }
 
     #[tokio::test]
@@ -799,9 +935,12 @@ mod tests {
             output.shutdown().await.unwrap();
         };
         let read=async move {
-            assert_eq!(&picture(&mut input,8).await.unwrap()[..],b"01234567");
-            assert_eq!(&picture(&mut input,8).await.unwrap()[..],b"89abcdef");
-            assert_eq!(picture(&mut input,8).await.unwrap_err().kind(),io::ErrorKind::UnexpectedEof);
+            let progress = FrameRead::default();
+            assert_eq!(&picture(&mut input,8,Some(&progress)).await.unwrap()[..],b"01234567");
+            assert!(progress.started.load(Ordering::Relaxed));
+            assert_eq!(progress.bytes.load(Ordering::Relaxed),8);
+            assert_eq!(&picture(&mut input,8,None).await.unwrap()[..],b"89abcdef");
+            assert_eq!(picture(&mut input,8,None).await.unwrap_err().kind(),io::ErrorKind::UnexpectedEof);
         };
         tokio::join!(write,read);
     }

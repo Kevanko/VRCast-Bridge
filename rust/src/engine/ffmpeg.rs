@@ -494,6 +494,42 @@ mod tests {
     use super::*;
     use super::super::profile::Limits;
 
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore="Real FFmpeg on the isolated Windows guest"]
+    async fn windows_subtitle_preview() -> Result<()> {
+        ensure!(env::var("RUNNER_ENVIRONMENT").as_deref()==Ok("github-hosted"));
+        let temp=tempfile::tempdir()?;
+        let sub=temp.path().join("clip.ru.srt");
+        std::fs::write(&sub,"1\n00:00:00,000 --> 00:00:03,000\nCI subtitles — первый кадр\n\n")?;
+        let case=json!({"subtitle":{"kind":"external","path":sub}});
+        let (original,_)=preview_subtitles(&case,"",0.);
+        let (start,rest)=original.split_once(":fontsdir=").context("missing comparison directory")?;
+        let (_,style)=rest.split_once(":force_style=").context("missing subtitle style")?;
+        let system=format!("{start}:force_style={style}");
+        let mut baseline:Option<Vec<u8>>=None;
+        for (i,filter) in [&original,&system,&system,&original].into_iter().enumerate(){
+            let mut cmd=command("ffmpeg");
+            let vf=format!("{filter}scale=800:450:flags=fast_bilinear,format=bgra");
+            cmd.args(["-hide_banner","-nostdin","-nostats","-benchmark","-loglevel","info",
+                "-filter_threads","1","-threads","1","-f","lavfi","-i","color=black:s=320x180:r=30",
+                "-vf",&vf,"-an","-threads","1","-frames:v","1","-pix_fmt","bgra","-f","rawvideo","pipe:1"]);
+            let start=std::time::Instant::now();
+            let out=collect(cmd,None,35).await?;
+            let ms=start.elapsed().as_millis();
+            let log=String::from_utf8_lossy(&out.stderr);
+            let font_files=log.matches("Loading font file").count();
+            let directwrite=log.to_lowercase().contains("directwrite");
+            let bench:Vec<_>=log.lines().filter(|l|l.starts_with("bench:")).collect();
+            let lit=out.stdout.chunks_exact(4).filter(|p|p[0]>128).count();
+            let changed=baseline.as_ref().map_or(0,|b|b.iter().zip(&out.stdout).filter(|(l,r)|l!=r).count());
+            println!("PREVIEW_FONTS trial={i} directory={} elapsed_ms={ms} directwrite={directwrite} files={font_files} white={lit} changed_bytes={changed} {bench:?}",filter==&original);
+            ensure!(out.status.success() && out.stdout.len()==800*450*4 && lit>100,"missing text in trial {i}");
+            baseline.get_or_insert(out.stdout);
+        }
+        Ok(())
+    }
+
     fn make(media: Value, mut profile: Profile) -> Vec<String> {
         profile.remote = true;
         queue(&json!({"playbackSpeed":1.25, "mediaVolume":0}), &media,

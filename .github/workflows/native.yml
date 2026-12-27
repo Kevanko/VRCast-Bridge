@@ -459,6 +459,9 @@ jobs:
       - name: Compare standby and live H264 decoder parameters on Windows
         if: always() && runner.os == 'Windows' && steps.windows-media.outcome == 'success'
         run: cargo test --locked --lib engine::tests::decoder_contract_pipeline -- --ignored --exact --nocapture
+      - name: Time actual first-frame subtitle rendering on Windows
+        if: always() && runner.os == 'Windows' && steps.windows-media.outcome == 'success' && contains(github.event.head_commit.message, '(fonts)')
+        run: cargo test --locked --lib engine::ffmpeg::tests::windows_subtitle_preview -- --ignored --exact --nocapture
       - name: Windows region selection and highlight lifecycle
         if: always() && runner.os == 'Windows' && steps.desktop.outcome == 'success'
         run: cargo test --locked --lib region::tests::native_overlay_lifecycle -- --ignored --exact --nocapture
