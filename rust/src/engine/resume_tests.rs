@@ -137,8 +137,8 @@ async fn viewer(tools:Tools, url:String, label:&'static str, stop:Arc<AtomicBool
     let pcm=tools.data.join(format!("{label}.pcm"));
     let seen=decode(tools,url,label,stop).await?;
     seen.inspect(label,&pcm,fps,idle,late)?;
-    let mut cues=fs::read(tools.data.join(format!("{label}.video")))?;
-    cues.extend(fs::read(tools.data.join(format!("{label}.audio")))?);
+    let mut cues=fs::read(pcm.with_extension("video"))?;
+    cues.extend(fs::read(pcm.with_extension("audio"))?);
     let (flashes,tones)=tunnel::markers(&cues);
     let mut offsets=Vec::new();
     for &tone in &tones {
