@@ -257,6 +257,12 @@ pub(super) async fn run(state: Arc<Shared>, settings: Value, mut commands: mpsc:
             }
             incoming = read(&mut session.pending), if accept_first => {
                 if matches!(&incoming, Message::First(..)) {
+                    #[cfg(all(test,windows))]
+                    if let Some(deadline)=session.window_hold() {
+                        println!("CAPTURE_SETTLE remaining_us={} late_us={}",
+                            deadline.saturating_duration_since(Instant::now()).as_micros(),
+                            Instant::now().saturating_duration_since(deadline).as_micros());
+                    }
                     session.finish_capture_audio().await;
                 }
                 session.arrival(incoming);
@@ -1207,14 +1213,15 @@ impl Session {
     fn window_hold(&self)->Option<Instant> {
         let pending=self.pending.as_ref()?;
         let replacement=pending.window_clock.as_ref()?;
-        let (_,picture)=self.frame.as_ref()?;
+        let (time,picture)=self.frame.as_ref()?;
         if !picture.video || self.paused || self.still.is_some() {return None;}
         let active=self.playing.as_ref()?;
         let old=active.window_clock.as_ref()?;
         if !active.published || active.source.capture()!=pending.source.capture(){return None;}
         let step=active.profile.frame_ticks();
         let seq=(picture.pts-active.first_input_pts+step/2)/step;
-        old.hold_until(u64::try_from(seq).ok()?,replacement)
+        let due=self.origin?.checked_add(Duration::from_secs_f64((*time).max(0) as f64/TICKS as f64))?;
+        old.hold_until(u64::try_from(seq).ok()?,replacement,due)
     }
 
     fn due(&self) -> Option<Instant> {

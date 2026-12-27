@@ -1,7 +1,7 @@
 //! Offline adapter used only by queue_links.py on disposable hosted desktops.
 //! Preserve the app's complete format selector and invoke the real yt-dlp
 //! against local info JSON, without handing it any external watch URL.
-use std::{env,fs,process::Command};
+use std::{env,fs,io::Write,process::Command};
 
 fn main() {
     for (name,value) in [("GITHUB_ACTIONS","true"),("RUNNER_ENVIRONMENT","github-hosted"),
@@ -25,15 +25,21 @@ fn main() {
     let flat=args.iter().any(|a|a=="--flat-playlist");
     let phase=if flat {"inspect"}else{"resolve"};
     let log=dir.join(format!("{id}.{phase}"));
-    let attempt=fs::read_to_string(&log).map_or(1,|s|s.parse::<u32>().unwrap()+1);
-    fs::write(log,attempt.to_string()).unwrap();
+    let mark=|path|fs::OpenOptions::new().create(true).append(true).open(path).unwrap().write_all(b"1\n").unwrap();
+    mark(log);
     if flat {
         // This is the external site's only simulated response. Keep
         // sourceUrl on the incoming permanent page.
         println!(r#"{{"id":"{id}","title":"Synthetic {id}","duration":36}}"#);
         return;
     }
-    let media=if id=="expired" && attempt>1 {"renewed"} else {id};
+    // A speculative resolution can be cancelled by an immediate click
+    // before FFmpeg has opened anything. Count a renewal only after the
+    // origin actually rejected the first input.
+    let media=if id=="expired" && dir.join("expired.denied").is_file() {
+        mark(dir.join("expired.refresh"));
+        "renewed"
+    } else {id};
     let end=args.iter().position(|a|a=="--").unwrap();
     assert_eq!(end+2,args.len());
     let result=Command::new(env::var_os("VRCAST_QA_PYTHON").unwrap())

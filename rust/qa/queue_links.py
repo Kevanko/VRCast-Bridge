@@ -44,6 +44,7 @@ class Origin(BaseHTTPRequestHandler):
             Origin.alternate += 1
         if self.path == '/expired.mp4':
             Origin.denied += 1
+            (TOOLS/'expired.denied').touch()
             self.send_error(403)
             return
         asset = self.assets.get(self.path)
@@ -190,6 +191,13 @@ def exercise(app,port):
             assert frame['state']['queueOrder']==order and frame['state']['running']
             started=time.monotonic()
             app.click('item:'+order[index],fraction=.44)
+            if retry:
+                # The outgoing source must continue to reach the original
+                # decoder while the new address accepts TCP but sends nothing.
+                prior=(ROOT/'seen.rgb').stat().st_size
+                assert observe(viewer,0,3.4)
+                assert (ROOT/'seen.rgb').stat().st_size>prior
+                print('LINK_WAIT outgoing_continued',True,'stall_count',Origin.stalls,flush=True)
             until=time.monotonic()+8
             while time.monotonic()<until:
                 s=app.frame()['state']
@@ -211,9 +219,12 @@ def exercise(app,port):
                 else:
                     assert Origin.alternate==0
                     Origin.block_video=True
-        attempts={name:int(p.read_text()) if (p:=TOOLS/(name+'.resolve')).exists() else 0 for name in TAGS[2:]}
-        print('LINK_SUMMARY attempts',attempts,'denied',Origin.denied,'missing',failed,flush=True)
-        assert Origin.denied>0 and attempts['expired']==2 and not failed
+        def attempts(path):
+            return len(path.read_bytes().splitlines()) if path.exists() else 0
+        opened={name:attempts(TOOLS/(name+'.resolve')) for name in TAGS[2:]}
+        refreshed=attempts(TOOLS/'expired.refresh')
+        print('LINK_SUMMARY attempts',opened,'denied',Origin.denied,'refreshed',refreshed,'missing',failed,flush=True)
+        assert Origin.denied>0 and refreshed==1 and not failed
     finally:
         if viewer.poll() is None:
             viewer.terminate()

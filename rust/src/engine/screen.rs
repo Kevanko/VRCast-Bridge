@@ -209,7 +209,7 @@ impl WindowClock {
         self.recent.lock().unwrap()[index as usize%32]=(index,stamp);
     }
 
-    pub fn hold_until(&self,index:u64,replacement:&Self)->Option<std::time::Instant> {
+    pub fn hold_until(&self,index:u64,replacement:&Self,due:std::time::Instant)->Option<std::time::Instant> {
         // The first complete surface may still be in the GPU readback.
         // A confirmed frame overrides its estimate, without restarting
         // the deadline if conversion was slow.
@@ -218,9 +218,11 @@ impl WindowClock {
         if let Some((_,start))=pending {arrived=arrived.min(*start);}
         let (seq,stamp)=self.recent.lock().unwrap()[index as usize%32];
         if seq!=index || stamp<first {return None;}
-        // Never stall on a missing encoder. This bound only defers socket
-        // delivery while waiting for the new IDR. Media PTS do not change.
-        Some(arrived+Duration::from_millis(110))
+        // The new surface can precede the outgoing packet by multiple
+        // frames. Its readback and encode time do not count as a stall.
+        // Bound both the actual deferral of this packet and the entire
+        // observation, even if the new encoder never supplies an IDR.
+        Some((arrived+Duration::from_millis(180)).min(due+Duration::from_millis(110)))
     }
 }
 
@@ -615,25 +617,29 @@ mod tests {
         let new=WindowClock::default();
         let now=std::time::Instant::now();
         old.record(496,6563593750,now);
-        assert_eq!(old.hold_until(496,&new),None);
+        assert_eq!(old.hold_until(496,&new,now),None);
         new.announce(0,now);
-        assert_eq!(old.hold_until(496,&new),None);
+        assert_eq!(old.hold_until(496,&new,now),None);
         new.announce(6563437500,now);
         old.record(495,6563437500,now);
         old.record(497,6563750000,now);
         let limit=Some(now+Duration::from_millis(110));
-        assert_eq!(old.hold_until(495,&new),limit);
+        assert_eq!(old.hold_until(495,&new,now),limit);
         new.announce(6563593750,now+Duration::from_millis(12));
         new.record(0,6563593750,now+Duration::from_millis(65));
-        assert_eq!(old.hold_until(495,&new),None);
-        assert_eq!(old.hold_until(496,&new),limit);
-        assert_eq!(old.hold_until(497,&new),limit);
+        assert_eq!(old.hold_until(495,&new,now),None);
+        assert_eq!(old.hold_until(496,&new,now),limit);
+        assert_eq!(old.hold_until(497,&new,now),limit);
+        assert_eq!(old.hold_until(497,&new,now+Duration::from_millis(50)),
+            Some(now+Duration::from_millis(160)));
+        assert_eq!(old.hold_until(497,&new,now+Duration::from_millis(110)),
+            Some(now+Duration::from_millis(180)));
         // A late duplicate cannot extend the deadline. Never rely on
         // timestamps from a previous use of the same ring slot.
         new.record(0,6563437500,now+Duration::from_secs(3));
-        assert_eq!(old.hold_until(497,&new),limit);
+        assert_eq!(old.hold_until(497,&new,now),limit);
         old.record(528,6563750000,now);
-        assert_eq!(old.hold_until(496,&new),None);
+        assert_eq!(old.hold_until(496,&new,now),None);
     }
 
     #[test]
