@@ -369,6 +369,9 @@ jobs:
       - name: Source stall and recovery
         if: always() && steps.media.outcome == 'success'
         run: cargo test --locked --lib engine::tests::stalled_pipeline -- --ignored --nocapture
+      - name: Follow live quality changes on two continuous decoders
+        if: always() && steps.media.outcome == 'success' && runner.os == 'Linux'
+        run: cargo test --locked --lib engine::tests::soak::resume::adaptive::live_profile_switch_pipeline -- --ignored --exact --nocapture
       - name: Measure H264 bitrate and keyframes
         if: always() && steps.media.outcome == 'success'
         run: cargo test --locked --lib engine::tests::encoded_bitrate -- --ignored --nocapture

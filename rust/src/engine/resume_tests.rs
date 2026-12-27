@@ -2,6 +2,9 @@
 //! through real wall-clock standby. A second HLS client joins after resume.
 use super::*;
 
+#[path = "adaptive_tests.rs"]
+mod adaptive;
+
 const W: usize = 72;
 const H: usize = 40;
 const RATE: usize = 8000;

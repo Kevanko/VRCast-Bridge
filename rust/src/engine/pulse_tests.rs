@@ -148,14 +148,22 @@ fn check_tones(mode: &str, samples: &[i16], expected: [bool; 3]) -> Result<()> {
 }
 
 // Inspect the original FFmpeg output before the session clock and recovery.
-async fn encoder_trace(tools:&Tools, config:&Value, mode:&str) -> Result<()> {
+async fn encoder_trace(tools:&Tools, config:&Value, mode:&str, clock:&str) -> Result<()> {
     let mut settings=config.clone();
     settings["audioMode"]=json!(mode);
+    settings["fixturePulseClock"]=json!(clock);
     let profile=profile::Profile::from_settings(&settings,profile::Encoder::Cpu,Default::default());
     let features=ffmpeg::Features::detect(tools).await;
     let start=Instant::now();
     let (mut child,_guards,_) = screen::spawn(tools,&settings,profile,features,&screen::Audio::default()).await?;
     let mut output=child.stdout.take().context("missing encoder output")?;
+    let mut diagnostic=child.stderr.take().context("missing encoder status")?;
+    let trace=tokio::spawn(async move {
+        let mut bytes=Vec::new();
+        diagnostic.read_to_end(&mut bytes).await?;
+        Ok::<_,std::io::Error>(bytes)
+    });
+    let mut raw=Vec::new();
     let mut parser=transport::Parser::default();
     let mut data=vec![0;64*1024];
     let mut first=[None;2];
@@ -167,6 +175,7 @@ async fn encoder_trace(tools:&Tools, config:&Value, mode:&str) -> Result<()> {
     loop {
         let n=output.read(&mut data).await?;
         ensure!(n>0,"{mode}: early capture EOF");
+        raw.extend_from_slice(&data[..n]);
         for frame in parser.read(&data[..n])? {
             let i=usize::from(!frame.video);
             first[i].get_or_insert(start.elapsed().as_millis());
@@ -179,8 +188,18 @@ async fn encoder_trace(tools:&Tools, config:&Value, mode:&str) -> Result<()> {
         if last[0].zip(first_pts[0]).is_some_and(|(at,base)|at-base>=2*transport::TICKS) {break;}
     }
     let _=child.kill().await;
-    println!("PULSE_ENCODER mode={mode} first_ms={first:?} first_pts={first_pts:?} count={count:?} max_step_ticks={steps:?} lead_ms={:?} elapsed_ms={}",
+    println!("PULSE_ENCODER mode={mode} clock={clock} first_ms={first:?} first_pts={first_pts:?} count={count:?} max_step_ticks={steps:?} lead_ms={:?} elapsed_ms={}",
         lead.map(|t|t/90),start.elapsed().as_millis());
+    for line in String::from_utf8_lossy(&trace.await??).lines().filter(|s|s.contains("SWR") || s.contains("silence") || s.contains("discarding")).take(10){
+        println!("PULSE_ADJUST {mode} {clock} {line}");
+    }
+    let mut cmd=tools.ffmpeg();
+    cmd.args(["-v","error","-f","mpegts","-i","pipe:0","-map","0:a:0","-ac","1","-ar","48000","-f","s16le","pipe:1"]);
+    let decoded=ffmpeg::collect(cmd,Some(&raw),3).await?;
+    ensure!(decoded.status.success(),"raw tone failed");
+    let samples:Vec<_>=decoded.stdout.chunks_exact(2).map(|p|i16::from_le_bytes([p[0],p[1]])).collect();
+    let expect=[mode=="system",mode!="system",mode=="output"];
+    if let Err(e)=check_tones(&format!("raw-{mode}-{clock}"),&samples,expect){println!("PULSE_RAW {e}");}
     ensure!(steps==[profile.frame_ticks(),transport::AUDIO_TICKS]
         && lead.into_iter().all(|t|t<transport::TICKS*2/5) && count[1]>=80,
         "{mode}: invalid initial capture timing");
@@ -232,9 +251,10 @@ async fn x11_pulse_audio_pipeline() -> Result<()> {
     let result = async {
         let mut errors=Vec::new();
         if std::env::var("VRCAST_TRACE_PULSE").as_deref()==Ok("1") {
-            for mode in ["system","output","process"] {
-                if let Err(e)=tokio::time::timeout(Duration::from_secs(10),
-                    encoder_trace(&engine.state.tools,&config,mode)).await? {
+            for (mode,clock) in [("system","default"),("output","default"),("output","samples"),
+                ("output","samples"),("output","default"),("system","samples"),("process","default")] {
+                if let Err(e)=tokio::time::timeout(Duration::from_secs(12),
+                    encoder_trace(&engine.state.tools,&config,mode,clock)).await? {
                     errors.push(e.to_string());
                 }
             }

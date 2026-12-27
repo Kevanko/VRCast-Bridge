@@ -409,12 +409,21 @@ pub(super) async fn spawn(tools: &Tools, settings: &Value, p: Profile, features:
                 "output" => format!("{}.monitor", setting(settings, "audioOutputId", "")),
                 _ => "@DEFAULT_MONITOR@".to_owned(),
             };
+            #[cfg(test)]
+            if settings["fixturePulseClock"]=="samples" {
+                push(args, &["-wallclock", "0"]);
+            }
             push(args, &["-f", "pulse", "-i", &device]);
         }
         #[cfg(not(any(windows, target_os = "linux")))]
         _ => bail!("Захват звука на этой платформе недоступен."),
     }
     let audio_filter = format!("aresample=48000:async=1:first_pts=0:min_hard_comp=0.100,volume={gain:.3},alimiter=limit=0.97:level=disabled:latency=1");
+    #[cfg(all(test,target_os="linux"))]
+    if settings["fixturePulseClock"].is_string() {
+        let index=args.iter().position(|a|a=="-loglevel").unwrap();
+        args[index+1]="verbose".into();
+    }
     // FFmpeg opens inputs in order. Starting X11's wall clock before
     // Pulse / parec has negotiated its buffer creates a long first-frame
     // gap. AAC can then precede the next picture by more than a second,
