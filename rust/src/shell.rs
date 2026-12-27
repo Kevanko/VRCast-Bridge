@@ -293,8 +293,10 @@ impl Bridge {
         let url=if ui.link().is_empty(){if delivery["phase"]=="failed"{"Ссылка пока недоступна"}else{"Подготовка ссылки…"}}else{ui.link()};
         let link=bar.skip(38.).left((copy.x-bar.x-52.).max(0.));
         let label_width=(url.chars().count() as f32*7.8*f.scale).min(link.w);
-        f.mark("playbackUrl",link.left(label_width).centered(label_width,17.*f.scale));
-        f.label(link,url,"JetBrains Mono",13.,500.,p.text,TextAlign::Left);
+        let line_height=(17.*f.scale).ceil();
+        let line=link.centered(link.w,line_height);
+        f.mark("playbackUrl",line.left(label_width));
+        f.label(line,url,"JetBrains Mono",13.,500.,p.text,TextAlign::Left);
     }
 
     fn toolbar(&self,f:&mut Frame,l:Layout){

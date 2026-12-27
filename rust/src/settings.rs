@@ -308,7 +308,10 @@ impl Bridge{
                 let info=crate::choices::cache_info(ui);
                 let lines=if info.is_empty(){0.}else{f.wrapped(&info,b.w-254.,12.,400.).len() as f32};
                 let height=(17.+22.59*f.scale+lines*17.39*f.scale).max(57.);
-                let row=f.setting(b.row(y,height),238.,"Сколько места занимать",&info,true);
+                // The separator occupies the first pixel. Center controls
+                // in the remaining content box, matching the first row.
+                f.fill(b.row(y,1.),0.,p.edge);
+                let row=f.setting(b.row(y+1.,height-1.),238.,"Сколько места занимать",&info,false);
                 if lines>0.{
                     let label=b.row(y,height).trim(254.);
                     f.hit("cacheHint",label,Role::Block,true,string(&ui.status["cache"]["path"],""));
@@ -394,7 +397,8 @@ impl Bridge{
         y+=list.h+10.;
         let adding=ui.data["serverAdding"]==true;
         if !ui.expand.contains("addServerToggle"){
-            f.button("addServerToggle",b.row(y,36.).left(165.),"plus","Добавить сервер",Button::Normal,!ui.running()&&!adding,"");
+            let width=f.button_width("Добавить сервер",13.,500.,54.,165.).min(b.w);
+            f.button("addServerToggle",b.row(y,36.).left(width),"plus","Добавить сервер",Button::Normal,!ui.running()&&!adding,"");
             y+=46.;
         }else{
             let deploy=ui.data["deploy"]==true;
@@ -449,8 +453,10 @@ impl Bridge{
             y+=4.;
             let perf=&ui.status["performance"];
             let busy=perf["remoteSpeedTest"]["running"]==true;
-            let row=f.advanced_setting(b,&mut y,92.,"Скорость до сервера",&crate::choices::speed_note(perf),false,36.);
-            f.button("serverSpeedTest",row.inset(0.,2.),"",if busy{"Меряю…"}else{"Замерить"},Button::Normal,
+            let label=if busy{"Меряю…"}else{"Замерить"};
+            let width=f.button_width(label,13.,500.,30.,92.).min(b.w*0.5);
+            let row=f.advanced_setting(b,&mut y,width,"Скорость до сервера",&crate::choices::speed_note(perf),false,36.);
+            f.button("serverSpeedTest",row.inset(0.,2.),"",label,Button::Normal,
                 !busy && !string(&c["activeServerId"],"").is_empty() && !ui.running(),
                 if ui.running(){"Остановите эфир — замер займёт весь канал"}else{"Шесть секунд гоним тестовое видео на сервер и считаем скорость"});
             let (label,hint)=crate::choices::adapter_field(ui);
@@ -458,14 +464,18 @@ impl Bridge{
             f.select("remoteAdapter",row,&label,ui.pending_config.get("remoteBindAddress").is_none());
         }
         y+=12.;
-        f.text(b.row(y,18.),"В вашей сети",13.,600.,p.muted);
-        let row=f.setting(b.row(y+36.,91.),260.,"Доступ по RTSP","Все устройства в сети смогут смотреть без PIN. Для интернета нужен белый IP.",false);
+        let heading=18.1875*f.scale;
+        let hint="Все устройства в сети смогут смотреть без PIN. Для интернета нужен белый IP.";
+        let lines=f.wrapped(hint,b.w-276.,12.,400.).len() as f32;
+        let height=(16.+(22.59375+17.390625*lines)*f.scale).max(56.);
+        f.text(b.row(y+17.,heading),"В вашей сети",13.,600.,p.muted);
+        let row=f.setting(b.row(y+17.+heading+10.,height),260.,"Доступ по RTSP",hint,false);
         let checkbox=row.centered(row.w,13.).offset(-3.,0.);
         f.hit("directAccess",checkbox,Role::Button,true,"Доступ по RTSP");
         let control=checkbox.square(13.);
         f.plate(control,2.,p.surface,1.,p.muted);
         if c["directAccess"]==true{f.icon(control,"check",14.,p.accent);}
-        y+=148.56;
+        y+=17.+heading+10.+height+30.;
         let advanced=ui.expand.contains("netAdvancedSummary");
         f.summary("netAdvancedSummary",b.row(y,41.),"Дополнительно",advanced);
         y+=41.;
