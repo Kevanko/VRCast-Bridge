@@ -61,6 +61,7 @@ struct Quality {
     last_change: Option<Instant>,
     last_pressure: u64,
     rate_change: Option<Instant>,
+    last_unstable: Option<Instant>,
     events: VecDeque<Value>,
 }
 
@@ -571,6 +572,7 @@ impl Session {
             self.limits.uplink = None;
             self.quality.last_pressure = if changed_route { 0 } else { self.outputs.remote_stats().congestion };
             self.quality.rate_change = None;
+            self.quality.last_unstable = None;
         }
         if self.settings["encoderMode"] != config["encoderMode"] { self.gpu_failed = false; }
         self.settings = config;
@@ -1193,15 +1195,19 @@ impl Session {
 
     fn adapt_uplink(&mut self, active: Profile) -> bool {
         let remote = self.outputs.remote_stats();
+        if !remote.pushing || !remote.live || remote.backlog >= 0.2 {
+            self.quality.last_unstable=Some(Instant::now());
+        }
         if !remote.pushing { return false; }
         let recent = self.quality.rate_change.map_or(f64::MAX, |t| t.elapsed().as_secs_f64());
-        // A resolution change recreates the publisher and its counters.
+        // A new server connection may start its counters from zero.
         if remote.congestion < self.quality.last_pressure { self.quality.last_pressure = 0; }
         if remote.congestion > self.quality.last_pressure {
             self.quality.last_pressure = remote.congestion;
+            self.quality.last_unstable=Some(Instant::now());
             if recent < 10. { return false; }
             self.quality.rate_change = Some(Instant::now());
-            if number(&self.settings["videoBitrate"], 0.) > 0. {
+            if self.settings["autoQuality"]==false && number(&self.settings["videoBitrate"], 0.) > 0. {
                 self.quality.note("remote-congestion", "Канал до сервера перегружен. Уменьшите битрейт или выберите автоматический режим.");
                 self.event(Event::Changed);
                 return false;
@@ -1211,7 +1217,8 @@ impl Session {
             self.limits.uplink = Some(rate);
             self.quality.slow += 1;
             self.quality.note("remote-congestion", "Снижаю битрейт под канал до сервера.");
-        } else if let Some(cap) = self.limits.uplink && remote.live && remote.backlog < 0.2 && recent > 60. {
+        } else if let Some(cap) = self.limits.uplink && remote.live && remote.backlog < 0.2 && recent > 60.
+            && self.quality.last_unstable.is_none_or(|t|t.elapsed()>Duration::from_secs(60)) {
             self.limits.uplink = None;
             let target = self.profile().bitrate;
             if cap * 5 / 4 < target { self.limits.uplink = Some(cap * 5 / 4); }
@@ -1290,6 +1297,7 @@ impl Session {
             "outputProfile":current.describe(settings), "desiredProfile":desired.describe(settings),
             "pendingProfile":requested != desired, "targetBitrateKbps":desired.bitrate,
             "bitrateLimited":f64::from(desired.bitrate) < number(&settings["videoBitrate"],0.),
+            "remoteRateLimited":settings["outputMode"]=="remote" && self.limits.uplink.is_some(),
             "remoteBacklogSec":self.outputs.remote_stats().backlog,
             "remoteBudgetKbps":self.limits.uplink.unwrap_or_else(||number(&settings["remoteBudgetKbps"],0.) as u32),
             "remoteCapacityKbps":number(&settings["remoteCapacityKbps"],0.),

@@ -55,7 +55,10 @@ impl Frame{
     // fractional advances are rounded. Leave room for the description at
     // large text sizes, including when a translated label is much longer.
     fn choice_widths<const N:usize>(&self,area:Rect,items:&[(&str,&str);N],selected:&str,initial:[f32;N])->(f32,[f32;N]){
-        let widths=if self.default_linux_metrics() && items.first().is_some_and(|(id,_)|*id==selected){
+        // The Russian selector keeps the same intrinsic cells for an
+        // explicit language choice and the matching system language.
+        let widths=if self.default_linux_metrics() &&
+            (selected=="lang:ru" || items.first().is_some_and(|(id,_)|*id==selected)){
             initial
         }else{
             items.map(|(id,label)|24.+self.control_width(label,13.,if id==selected{600.}else{500.}))

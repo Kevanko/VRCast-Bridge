@@ -855,17 +855,28 @@ async fn delayed_loopback(
 }
 
 pub(super) async fn remote() -> Result<()> {
+    pressure_on_server(false).await?;
+    if std::env::var("VRCAST_REMOTE_MAX").as_deref()==Ok("1") {
+        pressure_on_server(true).await?;
+    }
+    Ok(())
+}
+
+async fn pressure_on_server(maximum:bool) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let tools = Tools { data:dir.path().to_path_buf(),directory:dir.path().join("tools") };
     let file = dir.path().join("original.mp4");
     synthesize(&tools,&file).await?;
     let long = dir.path().join("loop.mp4");
     let mut cmd = tools.ffmpeg();
-    cmd.args(["-hide_banner","-loglevel","error","-stream_loop","7","-i"]).arg(&file)
+    let repeats=if maximum {18}else{8};
+    cmd.args(["-hide_banner","-loglevel","error","-stream_loop",&(repeats-1).to_string(),"-i"]).arg(&file)
         .args(["-map","0:v","-map","0:a","-c","copy","-y"]).arg(&long);
     ensure!(ffmpeg::collect(cmd,None,15).await?.status.success(), "source generation failed");
-    let media = json!({"combinedUrl":long,"cached":true,"hasVideo":true,"hasAudio":true,"duration":48.});
-    let mut sandbox = Sandbox::start(&tools,720,60).await?;
+    let media = json!({"combinedUrl":long,"cached":true,"hasVideo":true,"hasAudio":true,"duration":6*repeats});
+    let target=if maximum {8000u64}else{4800};
+    let mut sandbox = Sandbox::start(&tools,if maximum{1080}else{720},60).await?;
+    if maximum {sandbox.config["videoBitrate"]=json!(target);}
     let engine = &sandbox.engine;
     let (port, password, _remote) = output::isolated_server(&tools).await?;
     let blocked = Arc::new(AtomicBool::new(false));
@@ -879,7 +890,7 @@ pub(super) async fn remote() -> Result<()> {
     engine.configure(sandbox.config.clone()).await?;
     engine.play("loop".into(),media,0.).await?;
     let started = wait_for(engine, "own server publishing",10, |v|
-        v["rtsp"]["remote"]["live"] == true && v["performance"]["outputProfile"]["bitrateKbps"] == 4800
+        v["rtsp"]["remote"]["live"] == true && v["performance"]["outputProfile"]["bitrateKbps"] == target
     ).await?;
     ensure!(started["rtsp"]["remote"]["url"] == playback && !started.to_string().contains(&password));
     ensure!(started["rtsp"]["remote"]["sourceAddress"]=="127.0.0.1"
@@ -893,13 +904,16 @@ pub(super) async fn remote() -> Result<()> {
     let at = Instant::now();
     blocked.store(true,Ordering::Relaxed);
     let reduced = wait_for(engine, "server rate reduction",14, |v|
-        v["performance"]["outputProfile"]["bitrateKbps"].as_u64().is_some_and(|r| r < 4800)
+        v["performance"]["outputProfile"]["bitrateKbps"].as_u64().is_some_and(|r| r < target)
     ).await;
     blocked.store(false,Ordering::Relaxed);
     let seconds = at.elapsed().as_secs_f64();
     let reduced = reduced?;
     let rate = &reduced["performance"]["outputProfile"]["bitrateKbps"];
-    ensure!(*rate == 3360 && reduced["rtsp"]["live"] == true && reduced["stream"]["ready"] == true);
+    ensure!(*rate == target*7/10 && reduced["rtsp"]["live"] == true && reduced["stream"]["ready"] == true);
+    ensure!(reduced["performance"]["remoteRateLimited"]==true
+        && reduced["performance"]["bitrateLimited"]==maximum
+        && reduced["rtsp"]["remote"]["url"]==playback);
     let healthy = wait_for(engine,"server recovery",10,|v|
         v["rtsp"]["remote"]["live"] == true && v["performance"]["remoteBacklogSec"].as_f64().is_some_and(|s|s < 0.1)
     ).await?;
@@ -915,14 +929,29 @@ pub(super) async fn remote() -> Result<()> {
     hls.detail("remote_pressure");
     hls.cadence("remote_pressure",60)?;
     ensure!(healthy["performance"]["quality"]["freezes"] == 0);
+    if maximum {
+        // Keep the new rate through the cooldown. The first recovery step
+        // must not disturb the link or change the user's configured target.
+        let protected=Instant::now();
+        let raised=wait_for(engine,"gradual recovery of the maximum preset",75,|v|
+            v["performance"]["outputProfile"]["bitrateKbps"].as_u64().is_some_and(|r|r>5600)
+        ).await?;
+        ensure!(raised["performance"]["outputProfile"]["bitrateKbps"]==7000
+            && raised["rtsp"]["remote"]["url"]==playback && raised["rtsp"]["remote"]["live"]==true
+            && raised["performance"]["remoteRateLimited"]==true
+            && engine.state.settings.read().unwrap()["videoBitrate"]==8000);
+        println!("UPLINK max target=8000 reduced=5600 raised=7000 protected_s={:.2} same_url=true",
+            protected.elapsed().as_secs_f64());
+    }
     // Selecting another delivery method must immediately forget this
     // publisher's temporary rate cap without mutating user quality settings.
     sandbox.config["outputMode"] = json!("local");
     engine.configure(sandbox.config.clone()).await?;
     wait_for(engine,"switch to local",8,|v|
-        v["rtsp"]["remote"].is_null() && v["performance"]["outputProfile"]["bitrateKbps"] == 4800
+        v["rtsp"]["remote"].is_null() && v["performance"]["outputProfile"]["bitrateKbps"] == target
+            && v["performance"]["remoteRateLimited"]==false
     ).await?;
-    println!("UPLINK 4800 -> {rate} -> 4800 blocked_s={seconds:.2} local + remote viewers verified");
+    println!("UPLINK initial={target} reduced={rate} local={target} blocked_s={seconds:.2} local + remote viewers verified");
     sandbox.close().await?;
     Ok(())
 }

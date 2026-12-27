@@ -309,7 +309,8 @@ def browser_pss(groups=None):
                         if groups is not None:
                             kind="driver" if depth==1 else "browser"
                             if depth>1:
-                                for arg in (proc/"cmdline").read_bytes().split(b"\0"):
+                                # Chromium may rewrite argv as one process title.
+                                for arg in (proc/"cmdline").read_bytes().replace(b"\0",b" ").split():
                                     if arg.startswith(b"--type="):
                                         role=arg[7:].decode("ascii","replace")
                                         kind=role if role in ("renderer","utility","gpu-process","zygote") else "other"

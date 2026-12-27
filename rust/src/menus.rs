@@ -297,7 +297,13 @@ impl Bridge {
             else{caption+=&format!(" · битрейт {mb} Мбит/с");}
         }
         let mut notices=Vec::new();
-        if perf["pendingProfile"]==true {notices.push("Новый формат применится при следующем запуске эфира.");}
+        if perf["pendingProfile"]==true {
+            notices.push(if ui.status["playback"]["busy"]==true {
+                "Меняю качество без смены ссылки."
+            } else {
+                "Новый формат применится при следующем запуске эфира."
+            });
+        }
         if perf["bitrateLimited"]==true {notices.push("Битрейт снижен из-за скорости канала.");}
         else if notices.is_empty() && (h!=format!("{}p",q.height) || fps!=q.fps){
             notices.push("Программа снизила качество для стабильного эфира.");

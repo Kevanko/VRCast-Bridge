@@ -21,6 +21,9 @@ static EN:LazyLock<Messages>=LazyLock::new(||{
     exact.extend([
         ("Папка данных программы","Application data folder"),
         ("Перезапустить видео","Restart video"),
+        ("Меняю качество без смены ссылки.","Changing quality on the same link."),
+        ("Канал до сервера перегружен — снизьте битрейт","The server connection is congested. Lower the bitrate."),
+        ("Канал до сервера перегружен — снижаю битрейт","Lowering the bitrate to relieve server congestion."),
         ("Перезапустить","Restart"),
         ("Перезапустить видео без смены ссылки и очереди","Restart video and keep the link and queue"),
         ("Восстанавливаю видео без смены ссылки","Recovering video on the same link"),

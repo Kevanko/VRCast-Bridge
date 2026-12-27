@@ -657,14 +657,17 @@ fn health(state:&serde_json::Value)->Option<(String,bool,bool)>{
         let error=string(&state["tunnel"]["error"],"");
         return bad(if error.is_empty(){"Ссылка не отдаёт поток"}else{error});
     }
-    if perf["hardware"]==false && (profile["quality"]=="1080p" || profile["fps"].as_u64().unwrap_or(0)>30){
-        return bad("Видеокарта не кодирует — поставьте 720p и 30 кадров");
-    }
-    if perf["events"].as_array().is_some_and(|events|events.iter().any(|e|e["kind"]=="remote-congestion" &&
+    if output=="remote" && perf["events"].as_array().is_some_and(|events|events.iter().any(|e|e["kind"]=="remote-congestion" &&
         e["at"].as_i64().is_some_and(|ms|(0..15000).contains(&(chrono::Utc::now().timestamp_millis().saturating_sub(ms)))))){
+        if perf["remoteRateLimited"]!=true{return warning("Канал до сервера перегружен — снизьте битрейт");}
+        if perf["pendingProfile"]==true{return warning("Канал до сервера перегружен — снижаю битрейт");}
         return warning("Свой сервер не успевал — битрейт снижен автоматически");
     }
-    if lag>=1.{return warning(&format!("Свой сервер отстаёт на {lag:.1} с").replace('.',","));}
+    if output=="remote" && lag>=1.{return warning(&format!("Свой сервер отстаёт на {lag:.1} с").replace('.',","));}
+    if state["config"]["encoderMode"]!="cpu" && perf["hardware"]==false
+        && (profile["quality"]=="1080p" || profile["fps"].as_u64().unwrap_or(0)>30){
+        return bad("Видеокарта не кодирует — поставьте 720p и 30 кадров");
+    }
     if output=="tunnel" && speed>0. && speed<1.2{return warning(&format!("Туннель медленный (~{speed} Мбит/с) — нужен свой сервер").replace('.',","));}
     if output!="local" && state["network"]["route"]=="vpn" && !vpn.is_empty(){
         return Some((format!("Поток идёт через VPN ({vpn}) — нажмите, чтобы обойти"),false,true));
@@ -673,6 +676,26 @@ fn health(state:&serde_json::Value)->Option<(String,bool,bool)>{
     if state["playback"]["buffering"]==true{return warning("Загружаю видео");}
     if !ready{return warning("Запускаю показ");}
     None
+}
+
+#[test]
+fn health_distinguishes_manual_cpu_and_rate_protection_from_failures(){
+    let mut state=serde_json::json!({
+        "running":true,"config":{"outputMode":"local","encoderMode":"cpu"},
+        "stream":{"ready":true},
+        "performance":{"hardware":false,"outputProfile":{"quality":"1080p","fps":60},
+            "events":[{"kind":"remote-congestion","at":chrono::Utc::now().timestamp_millis()}]}
+    });
+    assert_eq!(health(&state),None);
+    state["config"]["outputMode"]="remote".into();
+    assert_eq!(health(&state).unwrap().0,"Канал до сервера перегружен — снизьте битрейт");
+    state["performance"]["remoteRateLimited"]=true.into();
+    state["performance"]["pendingProfile"]=true.into();
+    assert_eq!(health(&state).unwrap().0,"Канал до сервера перегружен — снижаю битрейт");
+    state["performance"]["pendingProfile"]=false.into();
+    assert_eq!(health(&state).unwrap().0,"Свой сервер не успевал — битрейт снижен автоматически");
+    state["config"]["outputMode"]="tunnel".into();
+    assert_eq!(health(&state),None);
 }
 
 #[test]

@@ -435,6 +435,8 @@ jobs:
         run: cargo test --locked --lib engine::tests::preview_pipeline -- --ignored --nocapture
       - name: Own server publishing under link pressure
         if: always() && steps.media.outcome == 'success'
+        env:
+          VRCAST_REMOTE_MAX: ${{ contains(github.event.head_commit.message, '(uplink)') && '1' || '0' }}
         run: cargo test --locked --lib engine::tests::remote_pipeline -- --ignored --nocapture
       - name: Local synthetic X11 surface
         if: always() && steps.media.outcome == 'success'

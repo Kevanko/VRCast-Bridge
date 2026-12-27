@@ -126,7 +126,13 @@ impl Profile {
             // Until the first measurement, avoid saturating an unknown
             // uplink. A measured server budget already includes headroom.
             rate = rate.min(if server_budget > 0 { server_budget } else { 4500 });
-            if let Some(cap) = limit.uplink { rate = rate.min(cap); }
+        }
+        // A saved speed estimate is not a reason to override a manual
+        // target. Only real, sustained publisher backpressure can impose
+        // a temporary ceiling when automatic protection is enabled.
+        if server && (explicit==0 || settings["autoQuality"]!=false)
+            && let Some(cap) = limit.uplink {
+            rate = rate.min(cap);
         }
         if tunnel {
             rate = rate.min(if tunnel_budget == 0 { 2200 } else { tunnel_budget });
@@ -195,6 +201,13 @@ mod tests {
         config["outputMode"] = json!("remote");
         config["remoteBudgetKbps"] = json!(1000);
         assert_eq!(read(&config), (1080, 60, 8000));
+        let emergency=Limits{uplink:Some(5600),..Default::default()};
+        config["autoQuality"]=json!(true);
+        assert_eq!(Profile::from_settings(&config,Encoder::Cpu,emergency).bitrate,5600);
+        assert_eq!(config["videoBitrate"],8000);
+        config["autoQuality"]=json!(false);
+        assert_eq!(Profile::from_settings(&config,Encoder::Cpu,emergency).bitrate,8000);
+        config["autoQuality"]=json!(true);
         config["videoBitrate"] = json!(0);
         assert_eq!(read(&config), (480, 30, 1000));
         config["remoteBudgetKbps"] = json!(0);
