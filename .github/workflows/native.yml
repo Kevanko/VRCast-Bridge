@@ -104,6 +104,7 @@ jobs:
         if: matrix.path == 'relay'
         working-directory: rust
         env:
+          VRCAST_MEASURED_LINK: ${{ contains(github.event.head_commit.message, '(measured)') && '1' || '0' }}
           VRCAST_SEGMENT_TRIAL: ${{ contains(github.event.head_commit.message, '(segments)') && contains(github.event.head_commit.message, '(short)') && '1' || '0' }}
           VRCAST_TUNNEL_SECONDS: ${{ contains(github.event.head_commit.message, '(short)') && '35' || contains(github.event.head_commit.message, '(extended)') && '600' || '180' }}
         run: cargo test --locked --lib engine::tests::tunnel_pipeline -- --ignored --nocapture

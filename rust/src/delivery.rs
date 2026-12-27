@@ -1021,6 +1021,30 @@ impl Runner {
     }
 }
 
+/// Use the actual one-use measurement route and bandwidth decision with
+/// the same paced HTTP edge that serves the synthetic HLS viewers.
+#[cfg(all(test,target_os="linux"))]
+pub(crate) struct TunnelProbe(Options);
+
+#[cfg(all(test,target_os="linux"))]
+impl TunnelProbe {
+    pub(crate) fn new() -> Result<Self> {
+        let mut options=Options::new(PathBuf::new(),PathBuf::new(),8100,true)?;
+        options.client=reqwest::Client::builder().no_proxy().timeout(std::time::Duration::from_secs(8)).build()?;
+        Ok(Self(options))
+    }
+
+    pub(crate) fn routes(&self) -> Router { self.0.samples.routes() }
+
+    pub(crate) async fn measure(&self, base:&str) -> Result<(u32,u32,u32,u32,f64)> {
+        ensure!(base.starts_with("http://127.0.0.1:"));
+        let speed=speed::measure(&self.0,base).await?;
+        let short=speed::short(&self.0,base).await?;
+        let budget=media::Budget::from_speed(speed.kbps,speed.ttfb).kbps;
+        Ok((speed.kbps,short.kbps,speed.ttfb,budget,media::offset(budget,speed.ttfb)))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

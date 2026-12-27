@@ -7,7 +7,7 @@ use std::sync::atomic::AtomicU64;
 use axum::{
     Router,
     body::Body,
-    extract::{Path as Route, State},
+    extract::{Path as Route, RawQuery, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::get,
@@ -38,11 +38,18 @@ fn index(name: &str) -> Option<u64> {
     name.strip_prefix("segment-")?.strip_suffix(".ts")?.parse().ok()
 }
 
-async fn forward(State(link):State<Shape>,Route(name):Route<String>,headers:HeaderMap) -> Response {
+async fn forward(State(link):State<Shape>,Route(name):Route<String>,RawQuery(query):RawQuery,headers:HeaderMap) -> Response {
     let n = index(&name);
-    if name != "live.m3u8" && n.is_none() { return StatusCode::NOT_FOUND.into_response(); }
-    link.requests[usize::from(n.is_some())].fetch_add(1,Ordering::Relaxed);
-    let Ok(result) = link.client.get(format!("{}/{}",link.origin,name)).send().await else {
+    let path=if name=="speedtest.bin" {
+        let Some(ticket)=query.filter(|s|s.len()==32 && s.bytes().all(|c|c.is_ascii_hexdigit()))
+            else{return StatusCode::NOT_FOUND.into_response();};
+        format!("{name}?{ticket}")
+    }else{
+        if name != "live.m3u8" && n.is_none() { return StatusCode::NOT_FOUND.into_response(); }
+        link.requests[usize::from(n.is_some())].fetch_add(1,Ordering::Relaxed);
+        name
+    };
+    let Ok(result) = link.client.get(format!("{}/{}",link.origin,path)).send().await else {
         return StatusCode::BAD_GATEWAY.into_response();
     };
     if !result.status().is_success() { return result.status().into_response(); }
@@ -77,6 +84,7 @@ fn client() -> Result<reqwest::Client> {
 pub(super) struct Edge {
     base: String,
     kbps:u32,
+    offset:f64,
     requests:Arc<[AtomicU64;2]>,
     _task: AbortOnDropHandle<()>,
 }
@@ -98,16 +106,17 @@ impl Edge {
         let task = tokio::spawn(async move {
             let _ = axum::serve(listener,router).await;
         });
-        Ok(Self { base, kbps, requests, _task:AbortOnDropHandle::new(task) })
+        Ok(Self { base, kbps, offset:START, requests, _task:AbortOnDropHandle::new(task) })
     }
 
     async fn receive(self, duration:u64, capture:bool, bursts:bool) -> Result<Playback> {
         let start = Instant::now();
         let http = client()?;
-        let mut read = Playback::default();
+        let mut read = Playback{offset:self.offset,..Playback::default()};
+        let expected=format!("TIME-OFFSET=-{},",self.offset);
         while start.elapsed().as_secs() < duration {
             let playlist = http.get(format!("{}/live.m3u8",self.base)).send().await?.error_for_status()?.text().await?;
-            ensure!(playlist.contains("TIME-OFFSET=-2.5") && playlist.contains("#EXT-X-INDEPENDENT-SEGMENTS"));
+            ensure!(playlist.contains(&expected) && playlist.contains("#EXT-X-INDEPENDENT-SEGMENTS"));
             ensure!(!playlist.contains("ENDLIST") && !playlist.contains("DISCONTINUITY"));
             let mut first = None;
             let mut length = None;
@@ -141,7 +150,7 @@ impl Edge {
                 let now = chrono::Utc::now().timestamp_millis();
                 let ready = (now - pdt) as f64 / 1000. - len;
                 read.longest=read.longest.max(len);
-                if ready+len>START {
+                if ready+len>self.offset {
                     println!("EDGE_LATE rate={} len_s={len:.3} bytes={} read_ms={} age_ms={:.1}",
                         self.kbps,data.len(),before.elapsed().as_millis(),(ready+len)*1000.);
                 }
@@ -166,6 +175,7 @@ impl Edge {
 
 #[derive(Default)]
 struct Playback {
+    offset:f64,
     hls: Observer,
     received: BTreeMap<u64,(f64,u64)>,
     raw: Vec<u8>,
@@ -201,10 +211,10 @@ impl Playback {
         ensure!(ages.len() >= (duration as usize * 7 / 10).saturating_sub(2), "too few completed segments");
         let k = ages.len().min(6);
         let growth = percentile(&ages[ages.len()-k..],0.5) - percentile(&ages[..k],0.5);
-        let missed = self.received.values().filter(|(age,_)| *age > START).count();
+        let missed = self.received.values().filter(|(age,_)| *age > self.offset).count();
         let latest = self.received.values().map(|(age,_)|*age).fold(0.,f64::max);
         println!("EDGE {label} age_median_ms={:.1} age_peak_ms={:.1} age_growth_ms={:.1} min_playout_margin_ms={:.1} over_offset={missed} longest_segment_s={:.3}",
-            percentile(ages,0.5)*1000.,percentile(ages,1.)*1000.,growth*1000.,(START-latest)*1000.,self.longest);
+            percentile(ages,0.5)*1000.,percentile(ages,1.)*1000.,growth*1000.,(self.offset-latest)*1000.,self.longest);
         ensure!(self.longest<=1.,"overlong HLS segment");
         ensure!(missed == 0 && growth < 0.6, "delayed segments {missed}, age growth {growth:.3}s");
         Ok(())
@@ -375,25 +385,44 @@ pub(in super::super) async fn sync_check() -> Result<()> {
     Ok(())
 }
 
-async fn two_edges(tools:&Tools,media:&Value,height:u32,fps:u32,duration:u64,trial:Option<bool>) -> Result<()> {
-    let tag = format!("{height}p{fps}{}",match trial {None=>"",Some(true)=>"_single",Some(false)=>"_paired"});
-    let mut sandbox = Sandbox::start(tools,height,fps).await?;
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum Channel { Preset, Single, Paired, Measured }
+
+async fn two_edges(tools:&Tools,media:&Value,height:u32,fps:u32,duration:u64,trial:Channel) -> Result<()> {
+    let tag = format!("{height}p{fps}{}",match trial {
+        Channel::Preset=>"",Channel::Single=>"_single",Channel::Paired=>"_paired",Channel::Measured=>"_auto"});
+    let probe=if trial==Channel::Measured {Some(crate::delivery::TunnelProbe::new()?)}else{None};
+    let extra=probe.as_ref().map(|p|p.routes()).unwrap_or_default();
+    let mut sandbox = Sandbox::with_routes(tools,height,fps,extra).await?;
     let requested = profile::Profile::from_settings(&sandbox.config,profile::Encoder::Cpu,profile::Limits::default());
     let rate = requested.bitrate;
     sandbox.config["outputMode"] = json!("tunnel");
-    // Keep auto adaptation from silently reducing the requested preset.
-    // Exercise two independent last-mile links and a common playout offset.
-    sandbox.config["tunnelBudgetKbps"] = json!(rate.max(4500));
-    sandbox.config["tunnelStartOffset"] = json!(START);
     let engine = &sandbox.engine;
-    if trial==Some(true) { engine.state.hls.trial_single_gop(); }
-    engine.configure(sandbox.config.clone()).await?;
+    if trial==Channel::Single { engine.state.hls.trial_single_gop(); }
     // Both sides of the comparison get the same constrained channel.
     // Request round trips can dominate small chunks on a slow last mile.
-    let (slow,slow_ms) = if trial.is_some() { ((rate+300)*5/4,120) } else { ((rate+300)*8/5,65) };
+    let (slow,slow_ms) = if trial!=Channel::Preset { ((rate+300)*5/4,120) } else { ((rate+300)*8/5,65) };
     let fast = (rate+300)*13/5;
-    let a = Edge::new(&sandbox.base,fast,25).await?;
-    let b = Edge::new(&sandbox.base,slow,slow_ms).await?;
+    let mut a = Edge::new(&sandbox.base,fast,25).await?;
+    let mut b = Edge::new(&sandbox.base,slow,slow_ms).await?;
+    // The full-preset runs intentionally pin quality. The calibrated run
+    // downloads real one-use speed blocks via the slower shaped channel.
+    let (budget,offset)=if let Some(probe)=probe {
+        let (large,small,ttfb,budget,offset)=probe.measure(b.base.trim_end_matches("/stream")).await?;
+        println!("CAPACITY {tag} actual={slow} large={large} short={small} ttfb_ms={ttfb} budget={budget} offset={offset}");
+        (budget,offset)
+    }else{(rate.max(4500),START)};
+    a.offset=offset;
+    b.offset=offset;
+    sandbox.config["tunnelBudgetKbps"] = json!(budget);
+    sandbox.config["tunnelStartOffset"] = json!(offset);
+    engine.configure(sandbox.config.clone()).await?;
+    let output=profile::Profile::from_settings(&sandbox.config,profile::Encoder::Cpu,profile::Limits::default());
+    if trial!=Channel::Measured {
+        ensure!((output.height,output.fps,output.bitrate)==(height,fps,rate),"preset reduced under test");
+    }
+    let (height,fps,rate)=(output.height,output.fps,output.bitrate);
+    println!("OUTPUT {tag} {height}p{fps} video_kbps={rate}");
     let mut events = engine.subscribe();
     let pressure = Pressure::new();
     let start = Instant::now();
@@ -448,7 +477,7 @@ async fn two_edges(tools:&Tools,media:&Value,height:u32,fps:u32,duration:u64,tri
         if let Some((second,other)) = b.received.get(number) {
             ensure!(hash == other, "two clients received different data for the same segment");
             skew.push((first-second).abs());
-            if first.max(*second) > START { overruns += 1; }
+            if first.max(*second) > offset { overruns += 1; }
         }
     }
     let k = skew.len().min(6);
@@ -472,17 +501,18 @@ pub(in super::super) async fn all() -> Result<()> {
     let media = json!({"combinedUrl":clip,"cached":true,"hasVideo":true,"hasAudio":true,"duration":6.});
     let mut failures = vec![];
     let compare=std::env::var("VRCAST_SEGMENT_TRIAL").as_deref()==Ok("1");
-    let delay=if compare{120}else{65};
-    println!("TUNNEL synthetic HTTP only, seconds={seconds}, response_delay_ms=25/{delay} + jitter 0..210, playout_offset_s={START}");
+    let measure=std::env::var("VRCAST_MEASURED_LINK").as_deref()==Ok("1");
+    let delay=if compare||measure{120}else{65};
+    println!("TUNNEL synthetic HTTP only, seconds={seconds}, response_delay_ms=25/{delay} + jitter 0..210, auto={measure}");
     for height in [480,720,1080] {
         for fps in [30,60] {
-            let first=fps==60;
-            let pair=[Some(first),Some(!first)];
-            let trials:&[Option<bool>]=if compare{&pair}else{&[None]};
+            let mut pair=[Channel::Paired,Channel::Single];
+            if fps==60{pair.reverse();}
+            let trials:&[Channel]=if measure{&[Channel::Measured]}else if compare{&pair}else{&[Channel::Preset]};
             for &trial in trials {
                 if let Err(error) = two_edges(&tools,&media,height,fps,seconds,trial).await {
-                    println!("TUNNEL {height}p{fps} single_gop={trial:?} error={error:#}");
-                    failures.push(format!("{height}p{fps} single_gop={trial:?}: {error}"));
+                    println!("TUNNEL {height}p{fps} mode={trial:?} error={error:#}");
+                    failures.push(format!("{height}p{fps} mode={trial:?}: {error}"));
                 }
                 sleep(Duration::from_millis(400)).await;
             }

@@ -557,6 +557,10 @@ struct Sandbox {
 
 impl Sandbox {
     async fn start(tools: &Tools, height: u32, fps: u32) -> Result<Self> {
+        Self::with_routes(tools,height,fps,axum::Router::new()).await
+    }
+
+    async fn with_routes(tools: &Tools, height: u32, fps: u32, extra: axum::Router) -> Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
         let mut config = settings(port);
@@ -565,7 +569,7 @@ impl Sandbox {
         config["videoBitrate"] = json!(0);
         config["autoQuality"] = json!(true);
         let engine = Engine::new(tools.data.clone(), tools.directory.clone(), config.clone())?;
-        let routes = engine.routes();
+        let routes = engine.routes().merge(extra);
         let server = AbortOnDropHandle::new(tokio::spawn(async move {
             let _ = axum::serve(listener, routes).await;
         }));
