@@ -1163,6 +1163,40 @@ fn failed_resolution_invalidates_only_the_matching_remote_inputs() {
 }
 
 #[tokio::test]
+#[ignore = "Hosted loopback yt-dlp media fixtures only"]
+async fn cache_recovers_a_denied_split_media_file_without_publishing_a_partial() -> Result<()> {
+    for (name,value) in [("GITHUB_ACTIONS","true"),("RUNNER_ENVIRONMENT","github-hosted"),
+        ("VRCAST_OFFLINE","1"),("VRCAST_QA_LINKS","1")] {
+        assert_eq!(std::env::var(name).as_deref(),Ok(value));
+    }
+    let root=std::path::PathBuf::from(std::env::var("RUNNER_TEMP")?).canonicalize()?;
+    let tools=root.join("vrcast-video-links").join("vrcast-ui-profile").join("tools");
+    let dir=fixture();
+    let source="https://www.youtube.com/watch?v=vrcTest005e";
+    profile(&dir,"queue.json",json!([{"id":"download","sourceUrl":source,"title":"Synthetic cache","duration":36}]));
+    let lib=Library::open(dir.path().to_owned(),tools.clone())?;
+    let layout=&lib.0.layout;
+    assert_eq!(layout.tool("yt-dlp")?.parent(),Some(tools.as_path()));
+    assert!(tools.join("cached.json").is_file());
+    let mut snap=lib.snapshot().config.clone();
+    snap["mediaQuality"]=json!("480p");
+    let root=layout.cache(&snap);
+    let key=cache::key(source);
+    let item=lib.queue()[0].clone();
+    let prepared=cache::prepare_download(layout,&lib.0.client,&item,&snap,true).await?;
+    assert!(cache::media_path(&root,&key).is_none());
+    let (path,_,info,_)=prepared.commit().await?;
+    assert_eq!(info["hasVideo"],true);
+    assert_eq!(info["hasAudio"],true);
+    assert_eq!(cache::media_path(&root,&key).as_ref(),Some(&path));
+    assert_eq!(fs::read_dir(path.parent().unwrap())?.count(),1);
+    let existing=cache::prepare_download(layout,&lib.0.client,&item,&snap,false).await?;
+    assert!(matches!(existing,cache::PreparedDownload::Existing(ref file) if file==&path));
+    println!("LINK_CACHE playable=true audio=true before_commit=false remaining_files=1 reused=true");
+    Ok(())
+}
+
+#[tokio::test]
 #[ignore = "requires FFmpeg and ffprobe on the isolated CI runner"]
 async fn synthetic_media_pipeline() {
     let dir = fixture();

@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+from socketserver import BaseRequestHandler, ThreadingTCPServer
 import subprocess as sp
 import sys
 import threading
@@ -22,8 +23,19 @@ TONES = (440, 712, 910, 1140, 1330, 1510)
 COLORS = ((255,0,0), (0,0,255), (255,255,0), (255,0,255), (8,6,17), (0,255,255))
 
 
+class SilentEndpoint(BaseRequestHandler):
+    def handle(self):
+        # A local TLS listener receives a handshake and never replies. No
+        # certificate, trust store, proxy or external endpoint is involved.
+        self.request.settimeout(4)
+        if self.request.recv(1)==b'\x16':
+            Origin.stalls+=1
+            Origin.released.wait(24)
+
+
 class Origin(BaseHTTPRequestHandler):
     assets = {}
+    refused_cache = 0
     denied = 0
     stalls = 0
     alternate = 0
@@ -34,11 +46,15 @@ class Origin(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self, head=False):
+        if self.path=='/refused.mp4':
+            Origin.refused_cache+=1
+            self.send_error(403)
+            return
         if self.path=='/two.mp4' and Origin.block_video:
-            # Accept a connection but never provide an HTTP response. This
-            # exercises a real FFmpeg read timeout, not an expired URL.
-            Origin.stalls += 1
-            Origin.released.wait(24)
+            self.send_response(302)
+            self.send_header('Location',f'https://127.0.0.1:{Origin.tls_port}/blocked.mp4')
+            self.send_header('Content-Length','0')
+            self.end_headers()
             return
         if self.path=='/combined.mp4':
             Origin.alternate += 1
@@ -112,6 +128,10 @@ def fixtures(port):
             (TOOLS/'renewed.json').write_text(json.dumps(info),'utf-8')
             formats[0]['url']=base+'expired.mp4'
         (TOOLS/(tag+'.json')).write_text(json.dumps(info),'utf-8')
+        if tag=='two':
+            info['id']='cached'
+            formats[0]['url']=base+'refused.mp4'
+            (TOOLS/'cached.json').write_text(json.dumps(info),'utf-8')
     return app_port
 
 
@@ -238,8 +258,10 @@ def main():
     ui.check_environment()
     assert os.environ['VRCAST_QA_LINKS']=='1'
     ROOT.mkdir(mode=0o700,parents=True)
-    with ThreadingHTTPServer(('127.0.0.1',0), Origin) as server:
+    with ThreadingHTTPServer(('127.0.0.1',0), Origin) as server, ThreadingTCPServer(('127.0.0.1',0),SilentEndpoint) as tls:
         app_port=fixtures(server.server_port)
+        Origin.tls_port=tls.server_address[1]
+        threading.Thread(target=tls.serve_forever,daemon=True).start()
         threading.Thread(target=server.serve_forever,daemon=True).start()
         try:
             app=ui.Live()
@@ -247,6 +269,14 @@ def main():
                 order=exercise(app,app_port)
             finally:
                 app.stop()
+            prior=Origin.alternate
+            try:
+                sp.run(['cargo','test','--offline','--locked','--lib',
+                        'library::tests::cache_recovers_a_denied_split_media_file_without_publishing_a_partial',
+                        '--','--ignored','--exact','--nocapture'],check=True,timeout=80)
+            finally:
+                print('LINK_CACHE denied',Origin.refused_cache,'combined',Origin.alternate-prior,flush=True)
+            assert Origin.refused_cache>0 and Origin.alternate>prior
             app=ui.Live()
             try:
                 app.ready()
@@ -256,6 +286,7 @@ def main():
         finally:
             Origin.released.set()
             server.shutdown()
+            tls.shutdown()
 
 
 if __name__=='__main__':

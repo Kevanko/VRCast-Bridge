@@ -503,16 +503,34 @@ pub(super) async fn prepare_download(
     let fps = if config["mediaFps"] == 30 { 30 } else { 60 };
     let cap = format!("[height<=?{height}][fps<=?{fps}]");
     let format = format!("bv*[vcodec^=avc1]{cap}+ba[ext=m4a]/b[ext=mp4]{cap}/bv*{cap}+ba/best{cap}/best[height<=?{height}]/worstvideo[height<=?1080]+bestaudio/bestvideo{cap}/bestaudio");
-    let mut cmd = layout.command("yt-dlp")?;
-    cmd.args(["--ignore-config", "--no-warnings", "--no-playlist", "--no-progress",
-        "--retries", "3", "--fragment-retries", "3", "--socket-timeout", "20",
-        "--concurrent-fragments", if playing { "1" } else { "2" }, "--max-filesize"])
-        .arg(allowed.to_string()).arg("--ffmpeg-location").arg(ffmpeg);
-    if playing { cmd.arg("--limit-rate").arg(format!("{}K", prefetch_kib(config))); }
-    cmd.args(["-f", &format, "--merge-output-format", "mp4", "--remux-video", "mp4", "-o"])
-        .arg(stage.path().join("source.%(ext)s")).arg("--").arg(source);
-    media::extractor_output(&mut cmd, 900, 512 * 1024, "Не удалось сохранить видео в кеше.").await?;
-    let file = stage.path().join("source.mp4");
+    let combined = format!("best[ext=mp4]{cap}/best{cap}/best[height<=?{height}]");
+    let transfer=|selection:&str,stem:&str,retry:bool| -> Result<_> {
+        let mut cmd=layout.command("yt-dlp")?;
+        cmd.args(["--ignore-config","--no-warnings","--no-playlist","--no-progress",
+            "--retries",if retry {"0"}else{"3"},"--fragment-retries",if retry {"0"}else{"3"},
+            "--socket-timeout",if retry {"5"}else{"20"},
+            "--concurrent-fragments",if playing {"1"}else{"2"},"--max-filesize"])
+            .arg(allowed.to_string()).arg("--ffmpeg-location").arg(&ffmpeg);
+        if playing {cmd.arg("--limit-rate").arg(format!("{}K",prefetch_kib(config)));}
+        cmd.args(["-f",selection,"--merge-output-format","mp4","--remux-video","mp4","-o"])
+            .arg(stage.path().join(format!("{stem}.%(ext)s"))).arg("--").arg(&source);
+        Ok(cmd)
+    };
+    const FAILURE:&str="Не удалось сохранить видео в кеше.";
+    let mut cmd=transfer(&format,"source",false)?;
+    let file=match media::extractor_output(&mut cmd,900,512*1024,FAILURE).await {
+        Ok(_)=>stage.path().join("source.mp4"),
+        Err(error) if error.downcast_ref::<media::ExtractorIssue>()==Some(&media::ExtractorIssue::MediaInputDenied)
+            && item["hasAudio"]!=false=>{
+            // Metadata succeeded but an individual media URL was rejected.
+            // Try a single combined rendition once, never a partial file
+            // from the split transfer. Respect all original cache limits.
+            let mut other=transfer(&combined,"combined",true)?;
+            media::extractor_output(&mut other,900,512*1024,FAILURE).await?;
+            stage.path().join("combined.mp4")
+        }
+        Err(error)=>return Err(error),
+    };
     let meta = tokio::fs::symlink_metadata(&file).await?;
     ensure!(meta.is_file() && (1025..=allowed).contains(&meta.len()), "Некорректный размер видео.");
     let raw = file.to_str().context("Неверный путь к файлу.")?;

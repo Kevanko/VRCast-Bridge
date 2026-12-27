@@ -63,8 +63,9 @@ pub(super) enum ExtractorIssue {
     FormatUnavailable,
     JavaScriptChallenge,
     UnsupportedLink,
-    Unavailable,
     AccessDenied,
+    MediaInputDenied,
+    Unavailable,
     RateLimited,
     VerificationRequired,
 }
@@ -76,7 +77,7 @@ impl std::fmt::Display for ExtractorIssue {
             Self::JavaScriptChallenge => "Загрузчик не смог выполнить проверку JavaScript у источника.",
             Self::UnsupportedLink => "Загрузчик не поддерживает эту ссылку.",
             Self::Unavailable => "Источник сообщил, что ролик недоступен.",
-            Self::AccessDenied => "Источник отказал в доступе к потоку (HTTP 403).",
+            Self::AccessDenied | Self::MediaInputDenied => "Источник отказал в доступе к потоку (HTTP 403).",
             Self::RateLimited => "Источник временно ограничил число запросов (HTTP 429).",
             Self::VerificationRequired => "Источник требует войти в аккаунт или подтвердить доступ.",
         })
@@ -92,6 +93,7 @@ async fn extractor_issue(mut stderr: impl tokio::io::AsyncRead + Unpin) -> Resul
         (VerificationRequired, "requires authentication"),
         (RateLimited, "http error 429"),
         (AccessDenied, "http error 403"),
+        (MediaInputDenied, "unable to download video data: http error 403"),
         (Unavailable, "video unavailable"),
         (Unavailable, "private video"),
         (Unavailable, "this video is private"),
@@ -528,6 +530,12 @@ mod tests {
         let issue = issue.unwrap().unwrap();
         assert_eq!(issue, ExtractorIssue::AccessDenied);
         assert_eq!(issue.to_string(), "Источник отказал в доступе к потоку (HTTP 403).");
+        let denied="ERROR: unable to download video data: HTTP Error 403: Forbidden";
+        assert_eq!(extractor_issue(denied.as_bytes()).await.unwrap(),Some(ExtractorIssue::MediaInputDenied));
+        for warning in ["Sign in to confirm","requires authentication","HTTP Error 429","private video"] {
+            assert_ne!(extractor_issue(format!("{denied}\n{warning}").as_bytes()).await.unwrap(),
+                Some(ExtractorIssue::MediaInputDenied));
+        }
         assert_eq!(extractor_issue(&b"ERROR: Sign in to confirm your access"[..]).await.unwrap(),
             Some(ExtractorIssue::VerificationRequired));
         assert_eq!(extractor_issue(&b"unclassified provider message"[..]).await.unwrap(), None);

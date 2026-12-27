@@ -19,9 +19,14 @@ fn main() {
         Some("https://music.youtube.com/watch?v=vrcTest002b")=>"two",
         Some("https://youtu.be/vrcTest003c")=>"audio",
         Some("https://www.youtube.com/watch?v=vrcTest004d")=>"expired",
-        _=>panic!("only the four synthetic fixture handles are accepted"),
+        Some("https://www.youtube.com/watch?v=vrcTest005e")=>"cached",
+        _=>panic!("only synthetic fixture handles are accepted"),
     };
-    assert!(args.iter().any(|a|a=="--skip-download") && args.iter().any(|a|a=="--dump-single-json"));
+    if id=="cached" {
+        assert!(args.iter().any(|a|a=="--max-filesize") && args.iter().any(|a|a=="--limit-rate"));
+    } else {
+        assert!(args.iter().any(|a|a=="--skip-download") && args.iter().any(|a|a=="--dump-single-json"));
+    }
     let flat=args.iter().any(|a|a=="--flat-playlist");
     let phase=if flat {"inspect"}else{"resolve"};
     let log=dir.join(format!("{id}.{phase}"));
