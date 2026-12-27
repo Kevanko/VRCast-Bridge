@@ -376,12 +376,8 @@ pub(super) async fn spawn(tools: &Tools, settings: &Value, p: Profile, features:
     let mut input = video(tools, settings, p, "broadcast").await?;
     let args = &mut input.args;
     let mut gain = number(&settings["captureVolume"], 1.5).clamp(0., 6.);
-    // Both Pulse and the per-process raw pipe have known audio formats.
-    // A long second-input probe stalls X11 after its first timestamp.
-    #[cfg(target_os = "linux")]
-    if audio_mode(settings)!="none" && !(cfg!(test) && settings["fixtureLongProbe"]==true) {
-        push(args, &["-probesize", "32"]);
-    }
+    #[cfg(all(test,target_os="linux"))]
+    let audio_at=args.len();
     match audio_mode(settings) {
         "none" => {
             gain = 1.;
@@ -421,6 +417,23 @@ pub(super) async fn spawn(tools: &Tools, settings: &Value, p: Profile, features:
     }
     let audio_filter = format!("aresample=48000:async=1:first_pts=0:min_hard_comp=0.100,volume={gain:.3},alimiter=limit=0.97:level=disabled:latency=1");
     push(args, &["-map", "0:v:0", "-map", "1:a:0", "-shortest", "-vf", &input.filter, "-af", &audio_filter]);
+    #[cfg(all(test,target_os="linux"))]
+    if let Some(trial)=settings["fixtureAudioTrial"].as_str() {
+        let output=args.len()-9;
+        match trial {
+            "audio-first"=>{
+                args[output+1]="1:v:0".into();
+                args[output+3]="0:a:0".into();
+                args[ffmpeg::base().len()..output].rotate_right(output-audio_at);
+            }
+            "clock"=>{args.splice(audio_at..audio_at,["-wallclock","0","-fragment_size","3840"].map(String::from));}
+            "no-probe"=>{args.insert(audio_at,"-nofind_stream_info".into());}
+            "shortest"=>push(args,&["-shortest_buf_duration","0.125"]),
+            "no-shortest"=>{args.remove(output+4);}
+            "control"=>{}
+            _=>unreachable!(),
+        }
+    }
     #[cfg(all(windows,test))]
     if mode(settings) == "window" && input.visibility == Visibility::Visible {
         if std::env::var("VRCAST_ENCODER_TRACE").as_deref() == Ok("1") {

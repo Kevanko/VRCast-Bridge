@@ -148,11 +148,11 @@ fn check_tones(mode: &str, samples: &[i16], expected: [bool; 3]) -> Result<()> {
 }
 
 // Inspect the FFmpeg stream before the session's clock and automatic
-// recovery. The control uses the former default audio probe on the same VM.
-async fn encoder_trace(tools:&Tools, config:&Value, mode:&str, control:bool) -> Result<()> {
+// recovery. The control uses the standard shipping command on the same VM.
+async fn encoder_trace(tools:&Tools, config:&Value, mode:&str, trial:&str) -> Result<()> {
     let mut settings=config.clone();
     settings["audioMode"]=json!(mode);
-    settings["fixtureLongProbe"]=json!(control);
+    settings["fixtureAudioTrial"]=json!(trial);
     let profile=profile::Profile::from_settings(&settings,profile::Encoder::Cpu,Default::default());
     let features=ffmpeg::Features::detect(tools).await;
     let start=Instant::now();
@@ -181,11 +181,10 @@ async fn encoder_trace(tools:&Tools, config:&Value, mode:&str, control:bool) -> 
         if last[0].zip(first_pts[0]).is_some_and(|(at,base)|at-base>=2*transport::TICKS) {break;}
     }
     let _=child.kill().await;
-    println!("PULSE_ENCODER mode={mode} control={control} first_ms={first:?} first_pts={first_pts:?} count={count:?} max_step_ticks={steps:?} lead_ms={:?}",lead.map(|t|t/90));
-    if !control {
-        ensure!(steps==[profile.frame_ticks(),transport::AUDIO_TICKS] && lead[1]<transport::TICKS*2/5,
-            "{mode}: invalid initial capture timing");
-    }
+    println!("PULSE_ENCODER mode={mode} trial={trial} first_ms={first:?} first_pts={first_pts:?} count={count:?} max_step_ticks={steps:?} lead_ms={:?} elapsed_ms={}",
+        lead.map(|t|t/90),start.elapsed().as_millis());
+    ensure!(steps==[profile.frame_ticks(),transport::AUDIO_TICKS] && lead[1]<transport::TICKS*2/5,
+        "{mode}: invalid initial capture timing");
     Ok(())
 }
 
@@ -232,11 +231,16 @@ async fn x11_pulse_audio_pipeline() -> Result<()> {
     let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(3)).build()?;
     let base = format!("http://127.0.0.1:{port}/stream");
     let result = async {
+        let mut errors=Vec::new();
         if std::env::var("VRCAST_TRACE_PULSE").as_deref()==Ok("1") {
             for mode in ["system","process"] {
-                for control in [true,false] {
-                    tokio::time::timeout(Duration::from_secs(12),
-                        encoder_trace(&engine.state.tools,&config,mode,control)).await??;
+                for trial in ["control","no-probe","clock","audio-first","shortest","no-shortest"] {
+                    if trial=="clock" && mode=="process"{continue;}
+                    if let Err(e)=tokio::time::timeout(Duration::from_secs(10),
+                        encoder_trace(&engine.state.tools,&config,mode,trial)).await? {
+                        println!("PULSE_TRIAL {trial} {mode}: {e:#}");
+                        if trial=="control"{errors.push(e.to_string());}
+                    }
                 }
             }
         }
@@ -258,10 +262,12 @@ async fn x11_pulse_audio_pipeline() -> Result<()> {
             let state=engine.status();
             println!("PULSE_PATH {mode} setup_ms={setup} elapsed_ms={} delivery={}",start.elapsed().as_millis(),
                 state["performance"]["quality"]);
-            check_tones(mode, &samples, expected)?;
-            ensure!(state["performance"]["quality"]["videoGaps"]==0,
-                "{mode}: healthy capture triggered a recovery");
+            if let Err(e)=check_tones(mode,&samples,expected){errors.push(e.to_string());}
+            if state["performance"]["quality"]["videoGaps"]!=0 {
+                errors.push(format!("{mode}: healthy capture triggered a recovery"));
+            }
         }
+        ensure!(errors.is_empty(),"{}",errors.join(" | "));
         Ok(())
     }.await;
     let shutdown = engine.shutdown().await;
