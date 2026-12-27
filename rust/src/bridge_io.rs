@@ -242,6 +242,7 @@ impl Bridge{
             }
         };
         match path{
+            "/native/recover-video" if self.ui.running()=>self.ui.notice("Восстанавливаю видео без смены ссылки",false),
             "/native/selectRegion" if result.is_object()=>{
                 self.ui.notice(format!("Выбрано {}×{}",result["regionWidth"],result["regionHeight"]),false);
             }

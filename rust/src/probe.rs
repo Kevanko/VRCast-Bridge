@@ -130,6 +130,9 @@ impl Bridge{
         info["trayAttached"]=json!(self.tray.is_some());
         info["trayIcon"]=json!(icon);
         info["closeToTray"]=self.ui.config()["closeToTray"].clone();
+        info["manualRestarts"]=s["performance"]["quality"]["manualRestarts"].clone();
+        info["handoffs"]=s["performance"]["quality"]["handoffApplied"].clone();
+        info["replacing"]=s["playback"]["busy"].clone();
         let data=json!({"name":stem,"rects":marks,"theme":self.ui.prefs.theme,"state":info,
             "focus":self.ui.focus,"section":self.ui.section,"panel":format!("{:?}",self.ui.panel),
             "tab":format!("{:?}",self.ui.tab),"dpi":w.scale_factor()});

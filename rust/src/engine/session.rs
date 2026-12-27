@@ -49,6 +49,7 @@ struct Quality {
     handoff_retries: u64,
     handoff_applied: u64,
     handoff_deferred: u64,
+    manual_restarts: u64,
     slow: u64,
     worst_ratio: Option<f64>,
     max_lag: f64,
@@ -598,6 +599,26 @@ impl Session {
         Ok(())
     }
 
+    fn recover_video(&mut self, revision:u64) -> Result<()> {
+        ensure!(self.wanted.is_some(), "Нет активного видео.");
+        ensure!(revision == self.revision, "Источник уже изменился.");
+        ensure!(self.pending.as_ref().is_none_or(|p|p.opened.elapsed() >= Duration::from_secs(3)),
+            "Видео уже запускается.");
+        if self.paused {
+            // Re-extract the selected picture without starting playback.
+            self.pause(self.elapsed(),true)?;
+        } else {
+            // Keep the session clock, mux, outputs, route, next item and the
+            // last working encoder until a complete replacement IDR arrives.
+            // Finite sources switch on the exact next scheduled cut.
+            self.restart();
+            ensure!(self.pending.is_some(), "Ролик уже заканчивается.");
+        }
+        self.quality.manual_restarts += 1;
+        self.quality.note("video-restart","Запрошен перезапуск видео без смены ссылки.");
+        Ok(())
+    }
+
     fn action(&mut self, action: Action) -> Result<()> {
         match action {
             Action::Play(source) => self.start(source)?,
@@ -626,6 +647,7 @@ impl Session {
                 if let Some(source) = self.wanted.clone() { self.open(source, false, None); }
             }
             Action::Pause | Action::Resume => {}
+            Action::RecoverVideo(revision) => self.recover_video(revision)?,
             Action::Seek(position) => {
                 let mut source = self.wanted.clone().context("Нет активного видео.")?;
                 ensure!(source.duration().is_some(), "У прямого эфира нет перемотки.");
@@ -1123,6 +1145,7 @@ impl Session {
             "freezes":q.freezes, "freezeSeconds":q.freeze_seconds, "driftCorrections":q.corrections,
             "handoffRetries":q.handoff_retries,"handoffApplied":q.handoff_applied,
             "handoffDeferred":q.handoff_deferred,
+            "manualRestarts":q.manual_restarts,
             "slowSpells":q.slow, "worstRatio":q.worst_ratio.unwrap_or(1.0),
             "currentFreezeSec":q.freeze.map_or(0.,|t|t.elapsed().as_secs_f64()),
         });

@@ -114,13 +114,16 @@ impl Bridge{
         let p=f.palette;
         let pending=self.checks.pending();
         let text=self.checks.label();
-        let width=if l.narrow{40.}else{(50.+f.measure(&text,13.,500.)).min(quality.x-l.toolbar.x-228.)};
+        // Reserve room for the independent video recovery action even if the
+        // stream check returns a long diagnostic or the font is enlarged.
+        let room=quality.x-l.toolbar.x-210.-40.-24.;
+        let width=if l.narrow || room<100.{40.}else{(50.+f.measure(&text,13.,500.)).min(room)};
         let r=rect(quality.x-width-8.,l.toolbar.cy()-20.,width,40.);
         f.hit("checkChip",r,Role::Button,true,&text);
         f.border(r,10.,1.,if self.ui.panel==Panel::Check{p.accent_line}else if pending{p.edge}else{p.live.opacity(0.45)});
         let color=if pending{p.soft}else{p.live_text};
         let icon=if pending{"refresh"}else{"alert"};
-        if l.narrow{f.icon(r,icon,16.,color);}
+        if width<=40.{f.icon(r,icon,16.,color);}
         else{
             f.icon(r.col(13.,16.),icon,16.,color);
             let area=r.skip(37.).trim(13.);

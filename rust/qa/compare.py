@@ -238,6 +238,12 @@ def run():
                                             if name.startswith('set') else REQUIRED['idle'])
                     results[key] = compare(original, native, metrics, frame['rects'], required, ms == 250)
                     result = results[key]
+                    if 'stopLive' in frame['rects']:
+                        r = frame['rects']
+                        x,y,rw,rh = r['recoverVideo']
+                        neighbor = r.get('checkChip',r['playerSettings'])
+                        assert rw>=39.9 and rh>=39.9 and x>=r['tabs'][0]+r['tabs'][2]+7.9 and x+rw<=neighbor[0]-7.9, (name,'recovery target',w,h)
+                        assert y>=r['toolbar'][1] and y+rh<=r['toolbar'][1]+r['toolbar'][3]+.1
                     if name == 'phoneReady' and ms == 250:
                         import zxingcpp
                         expected = reference.PAIRING['addresses'][0]+'/m#'+reference.PAIRING['pin']

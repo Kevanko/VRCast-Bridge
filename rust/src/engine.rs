@@ -72,6 +72,7 @@ enum Action {
     Tracks(String,Value),
     Pause,
     Resume,
+    RecoverVideo(u64),
     Seek(f64),
     Stop,
     Configure(Value),
@@ -161,6 +162,12 @@ impl Engine {
 
     pub async fn pause(&self) -> Result<()> { self.dispatch(Action::Pause).await }
     pub async fn resume(&self) -> Result<()> { self.dispatch(Action::Resume).await }
+
+    /// Reopen only the media producer for the on-air selection the user saw.
+    /// A queued click must never restart a newer source or a stopped show.
+    pub async fn recover_video(&self, revision:u64) -> Result<()> {
+        self.dispatch(Action::RecoverVideo(revision)).await
+    }
 
     pub async fn seek(&self, position: f64) -> Result<()> {
         ensure!(position.is_finite(), "Некорректная позиция.");

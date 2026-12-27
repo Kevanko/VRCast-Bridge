@@ -402,6 +402,12 @@ async fn windows_ffmpeg_pipeline() -> Result<()> {
     engine.configure(draft).await?;
     ensure!(engine.status()["captureDirty"] == true && engine.screen().await.is_err());
     ensure!(engine.status()["playback"]["revision"] == active && engine.status()["audio"]["phase"] == "idle");
+    engine.recover_video(active.as_u64().context("missing capture revision")?).await?;
+    let state=wait_for(&engine,"recover the applied window, not draft settings",10,|s|
+        s["playback"]["busy"]==false && s["activeKind"]=="screen" && s["captureDirty"]==true
+        && s["performance"]["quality"]["manualRestarts"]==1 && red_geometry(false)).await?;
+    ensure!(state["playback"]["revision"]!=active && state["audio"]["phase"]=="idle");
+    let active=state["playback"]["revision"].clone();
     engine.configure(config.clone()).await?;
     ensure!(engine.status()["captureDirty"] == false && engine.status()["playback"]["revision"] == active);
     engine.stop().await?;

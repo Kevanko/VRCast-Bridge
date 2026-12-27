@@ -514,6 +514,7 @@ async fn live_pipeline() -> Result<()> {
     let server = tokio::spawn(async move { axum::serve(listener, router).await });
     let base = format!("http://127.0.0.1:{port}/stream");
     let output = wait_for(&engine, "idle HLS + RTSP", 20, |v| v["stream"]["ready"] == true && v["rtsp"]["live"] == true).await?;
+    ensure!(engine.recover_video(output["playback"]["revision"].as_u64().unwrap()).await.is_err());
     ensure!(engine.preview().await?.starts_with(b"\x89PNG"));
     check_hls(&base).await?;
     let url = output["rtsp"]["url"].as_str().context("RTSP URL")?.to_owned();
@@ -530,6 +531,11 @@ async fn live_pipeline() -> Result<()> {
     engine.seek(1.25).await?;
     sleep(Duration::from_millis(800)).await;
     ensure!(engine.status()["progress"]["elapsed"] == 1.25, "Paused seek drifted");
+    let revision=engine.status()["playback"]["revision"].as_u64().unwrap();
+    engine.recover_video(revision).await?;
+    let still=wait_for(&engine,"recovered paused picture",8,|v| v["playback"]["stillReady"]==true).await?;
+    ensure!(still["playback"]["paused"]==true && still["progress"]["elapsed"]==1.25);
+    ensure!(engine.recover_video(revision).await.is_err(),"stale restart accepted");
     engine.resume().await?;
     wait_for(&engine, "resume", 8, playing).await?;
     config["videoBitrate"] = json!(2500);
@@ -537,12 +543,21 @@ async fn live_pipeline() -> Result<()> {
     wait_for(&engine, "bitrate", 8, |v| playing(v) && v["performance"]["outputProfile"]["bitrateKbps"] == 2500).await?;
     let mut events = engine.subscribe();
     engine.queue_next("second".into(), media.clone()).await?;
+    let before=engine.status();
+    let revision=before["playback"]["revision"].as_u64().unwrap();
+    engine.recover_video(revision).await?;
+    let recovered=wait_for(&engine,"recovered playing picture",5,|v| playing(v)
+        && v["performance"]["quality"]["manualRestarts"]==2).await?;
+    ensure!(recovered["rtsp"]["url"]==output["rtsp"]["url"] && recovered["currentId"]=="first");
+    ensure!(recovered["performance"]["outputProfile"]==before["performance"]["outputProfile"]);
+    ensure!(recovered["progress"]["elapsed"].as_f64()>=before["progress"]["elapsed"].as_f64());
     let state = wait_for(&engine, "pre-roll", 11, |v| playing(v) && v["currentId"] == "second").await?;
     let mut advanced = false;
     while let Ok(event) = events.try_recv() {
         if matches!(event, Event::Advanced(id) if id == "second") { advanced = true; }
     }
     ensure!(advanced, "Missing automatic queue transition");
+    ensure!(engine.recover_video(revision).await.is_err(),"late restart accepted after automatic transition");
     ensure!(state["performance"]["quality"]["freezes"] == 0);
     ensure!(state["performance"]["maxLiveLatencySec"].as_f64().unwrap_or_default() < 1.);
     check_hls(&base).await?;

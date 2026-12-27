@@ -18,6 +18,16 @@ static EN:LazyLock<Messages>=LazyLock::new(||{
     let source=include_str!(concat!(env!("OUT_DIR"),"/english.json"));
     let Dictionary{mut exact,patterns}=serde_json::from_str(source).expect("translation table");
     exact.extend(ADDITIONS.iter().map(|(k,v)|(k.to_string(),v.to_string())));
+    exact.extend([
+        ("Перезапустить видео","Restart video"),
+        ("Перезапустить","Restart"),
+        ("Перезапустить видео без смены ссылки и очереди","Restart video and keep the link and queue"),
+        ("Восстанавливаю видео без смены ссылки","Recovering video on the same link"),
+        ("Запрошен перезапуск видео без смены ссылки.","Requested video recovery on the same link."),
+        ("Видео уже запускается.","Video is already starting."),
+        ("Источник уже изменился.","The source has already changed."),
+        ("Ролик уже заканчивается.","This video is about to end."),
+    ].into_iter().map(|(k,v)|(k.to_owned(),v.to_owned())));
     let templates=patterns.into_iter().map(|(ru,en)|(ru.split("{}").map(str::to_owned).collect(),en)).collect();
     Messages{exact,templates}
 });

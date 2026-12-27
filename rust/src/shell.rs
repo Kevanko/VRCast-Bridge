@@ -325,6 +325,19 @@ impl Bridge {
         f.icon(b.col(width-29.,14.),"chevron",14.,p.muted);
         f.transform=outer;
         self.check_toggle(f,l,b);
+        if self.ui.running(){
+            let right=f.marks.get("checkChip").map_or(b.x,|r|r.x)-8.;
+            let available=right-tabs.right()-8.;
+            let (mut text,tip)=("Перезапустить видео","Перезапустить видео без смены ссылки и очереди");
+            let mut width=48.+f.measure(text,13.,500.);
+            if width>available{
+                text="Перезапустить";
+                width=48.+f.measure(text,13.,500.);
+            }
+            if width>available { text=""; width=40.; }
+            let recover=rect(right-width,l.toolbar.cy()-20.,width,40.);
+            f.button("recoverVideo",recover,"refresh",text,Button::Normal,!self.ui.busy,tip);
+        }
     }
 
     fn monitor(&mut self,f:&mut Frame,l:Layout){

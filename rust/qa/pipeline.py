@@ -378,6 +378,13 @@ def run():
         time.sleep(6)
         app.paint_stats(begin,6,'live')
         app.wait('automatic stream verification', lambda f,s:s['linkVerified'] and not s['checking'],24)
+        before=app.frame()['state']
+        app.click('recoverVideo')
+        app.wait('video recovery on the same viewer link', lambda f,s:
+                 s['running'] and s['manualRestarts']==before['manualRestarts']+1
+                 and s['handoffs']>before['handoffs'] and not s['replacing'] and s['linkCopied']
+                 and s['current']==before['current'] and s['queue']==before['queue']
+                 and s['profile']==before['profile'] and s['elapsed']>=before['elapsed'])
         app.click('togglePause')
         app.wait('on-air pause', lambda f, s: s['paused'] and s['running'])
         app.click('trackAudio')
@@ -396,6 +403,7 @@ def run():
         app.wait('change track', lambda f, s: s['running'] and s['current'] is not None and s['current'] != previous)
         app.click('stopLive')
         app.wait('stopped', lambda f, s: not s['running'] and not s['busy'])
+        assert 'recoverVideo' not in app.frame()['rects']
         app.measure(5)
         collections(app)
     finally:

@@ -512,6 +512,9 @@ impl Bridge{
                 if id=="goLive" && self.ui.busy{self.checks.launch(self.ui.running());}
             },
             "stopLive"=>{self.checks.reset();self.post("/api/stop",json!({}));}
+            "recoverVideo" if self.ui.running()=>{
+                self.post("/native/recover-video",json!({"revision":self.ui.status["playback"]["revision"]}));
+            }
             "togglePause" if !self.ui.running()=>self.post("/native/control-local",json!({"action":"toggle"})),
             "togglePause"=>self.post("/api/playback",json!({"action":if self.ui.status["playback"]["paused"]==true{"resume"}else{"pause"}})),
             "previousTrack"|"nextTrack" if !self.ui.running()=>{

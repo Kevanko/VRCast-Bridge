@@ -479,6 +479,11 @@ async fn run_command(service:&Service,images:&Sender<Option<Arc<RenderImage>>>,m
     match path{
         "/native/collections"=>service.library().request("GET","/api/collections",Value::Null).await,
         "/native/retry-components"=>{service.retry_components()?;Ok(Value::Null)}
+        "/native/recover-video" if method=="POST"=>{
+            let revision=body["revision"].as_u64().context("Источник уже изменился.")?;
+            service.engine().recover_video(revision).await?;
+            Ok(Value::Null)
+        }
         "/native/selectRegion"=>{
             let Some(patch)=vrcast_bridge::region::select_region().await? else{return Ok(Value::Null);};
             service.desktop_command("POST","/api/config",patch.clone()).await?;

@@ -206,6 +206,11 @@ pub(in super::super) async fn run() -> Result<()> {
     engine.queue_next("other".into(),b).await?;
     wait_for(engine,"resume",10,|s|s["progress"]["elapsed"].as_f64().unwrap_or(0.)>2.).await?;
     let late = connect("late",playlist,true);
+    let before = wait_for(engine,"restart point",6,|s|s["progress"]["elapsed"].as_f64().unwrap_or(0.)>5.).await?;
+    engine.recover_video(before["playback"]["revision"].as_u64().unwrap()).await?;
+    let recovered = wait_for(engine,"replacement IDR",5,|s|s["performance"]["quality"]["handoffApplied"]==1
+        && s["playback"]["busy"]==false).await?;
+    ensure!(recovered["currentId"]=="resumed" && recovered["rtsp"]["url"]==sandbox.rtsp);
     wait_for(engine,"queued successor",18,|s|s["currentId"]=="other"
         && s["progress"]["elapsed"].as_f64().unwrap_or(0.)>7.).await?;
     let status=engine.status();
