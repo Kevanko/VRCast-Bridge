@@ -43,6 +43,13 @@ fn main() {
         println!(r#"{{"id":"{id}","title":"Synthetic {id}","duration":36}}"#);
         return;
     }
+    if legacy.is_none() && id=="two" && dir.join("two.hold").is_file() {
+        mark(dir.join("two.held"));
+        for _ in 0..400 {
+            if !dir.join("two.hold").is_file() {break;}
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+    }
     // A speculative resolution can be cancelled by an immediate click
     // before FFmpeg has opened anything. Count a renewal only after the
     // origin actually rejected the first input.

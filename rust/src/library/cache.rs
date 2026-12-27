@@ -402,6 +402,20 @@ pub(super) fn improves(file: &Value, candidate: &Value, config: &Value) -> bool 
     to > from
 }
 
+// A format selector can succeed with just the surviving track. A cache
+// hit takes priority over future online opens, so publishing it as a
+// complete video would make the missing track permanent.
+fn complete_transfer(item: &Value, info: &Value) -> bool {
+    if info["hasVideo"] != true || (item["hasAudio"] == true && info["hasAudio"] != true) {
+        return false;
+    }
+    if let (Some(expected), Some(actual)) = (number(&item["duration"]), number(&info["duration"]))
+        && expected > 0. && actual + 2.0_f64.max(expected * 0.02) < expected {
+        return false;
+    }
+    true
+}
+
 /// The UI uses kbit/s, yt-dlp takes KiB/s. Limit a single next-track
 /// transfer to approximately twice the selected stream bitrate. The old
 /// fixed 4 MiB/s could consume 33.6 Mbit/s even on the lowest preset.
@@ -502,7 +516,8 @@ pub(super) async fn prepare_download(
     let height = sources::height(config);
     let fps = if config["mediaFps"] == 30 { 30 } else { 60 };
     let cap = format!("[height<=?{height}][fps<=?{fps}]");
-    let format = format!("bv*[vcodec^=avc1]{cap}+ba[ext=m4a]/b[ext=mp4]{cap}/bv*{cap}+ba/best{cap}/best[height<=?{height}]/worstvideo[height<=?1080]+bestaudio/bestvideo{cap}/bestaudio");
+    let mut format = format!("bv*[vcodec^=avc1]{cap}+ba[ext=m4a]/b[ext=mp4]{cap}/bv*{cap}+ba/best{cap}/best[height<=?{height}]/worstvideo[height<=?1080]+bestaudio");
+    if item["hasAudio"]==false {format.push_str(&format!("/bestvideo{cap}"));}
     let combined = format!("best[ext=mp4]{cap}/best{cap}/best[height<=?{height}]");
     let transfer=|selection:&str,stem:&str,retry:bool| -> Result<_> {
         let mut cmd=layout.command("yt-dlp")?;
@@ -536,7 +551,7 @@ pub(super) async fn prepare_download(
     let raw = file.to_str().context("Неверный путь к файлу.")?;
     let (info, start) = tokio::join!(media::probe(layout, raw, false), media::start_at(layout, &file));
     let info = info?;
-    ensure!(info["hasAudio"] == true || info["hasVideo"] == true, "Нет звука и видео.");
+    ensure!(complete_transfer(item,&info), "Копия ролика неполная. Воспроизведение продолжится из сети.");
     Ok(PreparedDownload::Staged { file, out, stage, stamp: FileStamp::from(&meta), info, start })
 }
 
@@ -617,6 +632,22 @@ mod tests {
         assert!(state.resolved.contains_key("film"));
         state.remember("film".into(), json!({"live":true}));
         assert!(state.resolved.is_empty());
+    }
+
+    #[test]
+    fn incomplete_video_never_replaces_the_online_source() {
+        let item=json!({"hasVideo":true,"hasAudio":true,"duration":120});
+        let mut file=json!({"hasVideo":true,"hasAudio":true,"duration":119.7});
+        assert!(complete_transfer(&item,&file));
+        file["duration"]=json!(52);
+        assert!(!complete_transfer(&item,&file));
+        file["duration"]=json!(120);
+        file["hasVideo"]=json!(false);
+        assert!(!complete_transfer(&item,&file));
+        file["hasVideo"]=json!(true);
+        file["hasAudio"]=json!(false);
+        assert!(!complete_transfer(&item,&file));
+        assert!(complete_transfer(&json!({"hasAudio":false}),&file));
     }
 
     #[test]

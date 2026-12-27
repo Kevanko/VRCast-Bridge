@@ -168,12 +168,18 @@ def tail(path, count):
         return f.read(count)
 
 
-def observe(viewer, index, seconds=9,output=ROOT):
+def observe(viewer, index, seconds=9,output=ROOT,*,reference_stall_count=None):
     until=time.monotonic()+seconds
     observed=None
     good=0
     while time.monotonic()<until:
-        assert viewer.poll() is None, 'the persistent HLS decoder exited'
+        if viewer.poll() is not None:
+            # Only the historical control can end the subscription. Require
+            # an actual failed handshake on the second link to attribute it.
+            if reference_stall_count is not None and Origin.stalls>reference_stall_count:
+                print('LINK_REFERENCE subscriber_exited',viewer.returncode,flush=True)
+                return False
+            raise AssertionError('the persistent HLS decoder exited')
         rgb=tail(output/'seen.rgb',64*36*3*4)
         pcm=tail(output/'seen.pcm',8000)
         if rgb and pcm:
@@ -294,7 +300,9 @@ def release_control(origin):
         tls,combined=Origin.stalls,Origin.alternate
         start=time.monotonic()
         call('/api/playback',{'action':'jump','id':ids[1]})
-        ok=observe(viewer,3,18,home)
+        ok=observe(viewer,3,18,home,reference_stall_count=tls)
+        assert old.poll() is None, 'reference server exited'
+        assert call('/api/status?logs=0')['appVersion']=='0.62.6'
         print('LINK_REFERENCE second_viewed',ok,'tls_stalls',Origin.stalls-tls,
               'alternate_requests',Origin.alternate-combined,'elapsed_ms',round((time.monotonic()-start)*1000),flush=True)
         assert Origin.stalls>tls or ok
@@ -411,6 +419,47 @@ def exercise(app,port):
     return order
 
 
+def delayed_controls(app,order):
+    # Fresh process, no resolution cache. Hold the extractor before it
+    # returns media URLs. The original source remains on air.
+    hold=TOOLS/'two.hold'
+    held=TOOLS/'two.held'
+    app.click('item:'+order[0],fraction=.44)
+    app.click('goLive')
+    app.wait('original live again',lambda f,s:s['running'] and s['current']==0 and (s['elapsed'] or 0)>.55)
+    hold.touch()
+    def blocked():
+        count=held.stat().st_size if held.exists() else 0
+        app.click('item:'+order[3],fraction=.44)
+        app.wait('extractor held',lambda f,s:held.is_file() and held.stat().st_size>count,5)
+
+    def within(duration,check):
+        end=time.monotonic()+duration
+        while time.monotonic()<end:
+            if check(app.frame()['state']):
+                return True
+            time.sleep(.09)
+        return False
+
+    try:
+        blocked()
+        app.click('togglePause')
+        paused=within(1.7,lambda s:s['current']==0 and s['paused'])
+        app.click('item:'+order[1],fraction=.44)
+        selected=within(2.5,lambda s:s['current']==1 and not s['opening'] and not s['paused'])
+        print('LINK_PENDING paused',paused,'newer_played',selected,'held',hold.is_file(),flush=True)
+        if selected:
+            blocked()
+            app.click('item:'+order[0],fraction=.44)
+        app.click('stopLive')
+        app.wait('Stop while resolving',lambda f,s:not s['running'],4)
+    finally:
+        hold.unlink(missing_ok=True)
+    restarted=within(3.2,lambda s:s['running'] or s['opening'])
+    print('LINK_PENDING restarted_after_stop',restarted,flush=True)
+    assert paused and selected and not restarted
+
+
 def main():
     ui.check_environment()
     assert os.environ['VRCAST_QA_LINKS']=='1'
@@ -428,18 +477,19 @@ def main():
                 app.stop()
             if os.environ.get('VRCAST_LINK_REFERENCE')=='1':
                 release_control(f'http://127.0.0.1:{server.server_port}')
-            prior=Origin.alternate
+            prior,refused=Origin.alternate,Origin.refused_cache
             try:
                 sp.run(['cargo','test','--offline','--locked','--lib',
                         'library::tests::cache_recovers_a_denied_split_media_file_without_publishing_a_partial',
                         '--','--ignored','--exact','--nocapture'],check=True,timeout=80)
             finally:
-                print('LINK_CACHE denied',Origin.refused_cache,'combined',Origin.alternate-prior,flush=True)
-            assert Origin.refused_cache>0 and Origin.alternate>prior
+                print('LINK_CACHE denied',Origin.refused_cache-refused,'combined',Origin.alternate-prior,flush=True)
+            assert Origin.refused_cache>refused and Origin.alternate>prior
             app=ui.Live()
             try:
                 app.ready()
                 app.wait('same queue after restart',lambda f,s:s['queueOrder']==order and not s['running'])
+                delayed_controls(app,order)
             finally:
                 app.stop()
         finally:

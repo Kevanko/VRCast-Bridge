@@ -855,7 +855,7 @@ impl Library {
     // edits. Do not follow a reused id into a different page or collection.
     fn extracted_item(&self,id:&str,media:&Value)->Option<(Arc<Snapshot>,Value)> {
         let expected=media["resolvedFor"]["key"].as_str()?;
-        if media["cached"]==true || media["live"]==true {return None;}
+        if media["live"]==true {return None;}
         let snap=self.snapshot();
         let item=snap.item(id).ok().or_else(||self.0.cache.lock().unwrap().playing_item.as_ref()
             .filter(|entry|entry["id"]==id).cloned())?;
@@ -872,11 +872,16 @@ impl Library {
         let fps=if snap.config["mediaFps"]==30 {30}else{60};
         if target["height"]==height && target["fps"]==fps {return None;}
         let (snap,item)=self.extracted_item(id,media)?;
+        // A cached movie already at the target requires neither a new
+        // network lookup nor another disk probe. Never exchange a usable
+        // local track for an inferior online rendition.
+        if media["cached"]==true && !cache::needs_upgrade(&item,media,&snap.config) {return None;}
         let fresh=tokio::time::timeout(Duration::from_millis(1850),self.resolve_item(&snap,item)).await.ok()?.ok()?;
         // A disappearing format must never turn a playing video into just
         // audio, switch movies, or drop an existing audio track on an edit.
         if fresh["hasVideo"]!=true || (media["hasAudio"]==true && fresh["hasAudio"]!=true)
-            || fresh["live"]==true || (fresh["cached"]!=true && fresh["resolvedFor"]["key"]!=target["key"])
+            || fresh["live"]==true || fresh["resolvedFor"]["key"]!=target["key"]
+            || (media["cached"]==true && !cache::improves(media,&fresh,&snap.config))
             || matches!((media["duration"].as_f64(),fresh["duration"].as_f64()),
                 (Some(a),Some(b)) if (a-b).abs()>2.0_f64.max(a*0.02)) {return None;}
         Some(fresh)
@@ -886,7 +891,8 @@ impl Library {
         // An FPS/quality change clears the lookup cache. The encoder may
         // still hold the previous rendition. A verified source identity is
         // sufficient to re-resolve it without deleting a newer entry.
-        self.invalidate_failed_resolution(id,failed) || self.extracted_item(id,failed).is_some()
+        failed["cached"]!=true &&
+            (self.invalidate_failed_resolution(id,failed) || self.extracted_item(id,failed).is_some())
     }
 
     /// Discard just the network inputs that failed to start. Another caller
@@ -905,6 +911,9 @@ impl Library {
         if item["local"] == true || item["direct"] == true || item["live"] == true { return false; }
         let Some(source) = item["sourceUrl"].as_str() else { return false; };
         let key = cache::key(source);
+        if failed["resolvedFor"]["key"].as_str().is_some_and(|expected|expected!=key) {
+            return false;
+        }
         if !state.resolved.get(&key).is_some_and(|(_, current)| {
             INPUTS.iter().all(|field| current[*field] == failed[*field])
         }) {
@@ -1006,6 +1015,8 @@ impl Library {
                 let mut media = media::combined(&item, file, true);
                 media::video_info(&mut media, &info);
                 media["startAt"] = json!(start);
+                media["resolvedFor"]=json!({"key":key,"height":sources::height(&snap.config),
+                    "fps":if snap.config["mediaFps"]==30 {30}else{60}});
                 return Ok(media);
             }
         }

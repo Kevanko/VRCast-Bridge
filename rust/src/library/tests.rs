@@ -1113,6 +1113,14 @@ fn retry_after_profile_clear_requires_the_original_queue_identity() {
     assert!(app.retry_failed_resolution("first",&media));
     assert!(!app.retry_failed_resolution("second",&media));
     assert!(!app.retry_failed_resolution("unknown",&media));
+    // Two entries can resolve to the same CDN object. Expiring one must
+    // never remove the other's still-valid resolution.
+    let other=cache::key("https://example.invalid/watch?id=other");
+    let mut second=media.clone();
+    second["resolvedFor"]["key"]=json!(other);
+    app.0.cache.lock().unwrap().remember(other.clone(),second);
+    assert!(!app.retry_failed_resolution("second",&media));
+    assert!(app.0.cache.lock().unwrap().resolved.contains_key(&other));
     for field in ["cached","live"] {
         let mut protected=media.clone();
         protected[field]=json!(true);
@@ -1213,6 +1221,24 @@ async fn cache_recovers_a_denied_split_media_file_without_publishing_a_partial()
     let existing=cache::prepare_download(layout,&lib.0.client,&item,&snap,false).await?;
     assert!(matches!(existing,cache::PreparedDownload::Existing(ref file) if file==&path));
     println!("LINK_CACHE playable=true audio=true before_commit=false remaining_files=1 reused=true");
+    lib.configure(json!({"mediaQuality":"480p","mediaFps":30})).await?;
+    let playing=lib.resolve("download").await?;
+    assert_eq!(playing["cached"],true);
+    assert!(lib.reselect_for_edit("download",&playing).await.is_none());
+    lib.configure(json!({"mediaQuality":"720p","mediaFps":30})).await?;
+    let upgraded=json!({"combinedUrl":"http://127.0.0.1:1/high.mp4","hasAudio":true,
+        "hasVideo":true,"duration":36,"height":720,"fps":30,
+        "resolvedFor":{"height":720,"fps":30,"key":key}});
+    lib.0.cache.lock().unwrap().remember(key.clone(),upgraded);
+    let hd=lib.reselect_for_edit("download",&playing).await.expect("upgrade a cached open");
+    assert_eq!(hd["height"],720);
+    assert_eq!(hd["higherQuality"],true);
+    assert!(lib.retry_failed_resolution("download",&hd));
+    let fallback=lib.resolve("download").await?;
+    assert_eq!(fallback["cached"],true);
+    assert_eq!(fallback["combinedUrl"],playing["combinedUrl"]);
+    assert!(path.is_file());
+    println!("LINK_CACHE same_selection=true upgraded=true restored_original=true");
     Ok(())
 }
 
