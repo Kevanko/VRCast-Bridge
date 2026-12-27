@@ -485,8 +485,8 @@ def replay_join(browser):
     startup=(Path(__file__).resolve().parents[1]/"src"/"watch_start.js").read_text(encoding="utf-8")
     # Keep Chrome's AbortController and event binding. Only time, segment
     # arrivals and the initially paused video surface are deterministic.
-    code="""(deliver) => {
-      let t=565, end=8, played=[], id=0;
+    code="""([deliver,full]) => {
+      let t=full?1096:565, end=full?8.867:8, played=[], id=0;
       const tasks=new Map(), listeners=new Map();
       const performance={now:()=>t};
       const setTimeout=(fn,ms)=>{ tasks.set(++id,{at:t+ms,fn}); return id; };
@@ -500,19 +500,21 @@ def replay_join(browser):
         t=to;
       }
       const video=Object.assign(new EventTarget(),{
-        currentTime:7.667, readyState:3, seeking:false,
+        currentTime:full?7.871:7.667, readyState:3, seeking:false,
         buffered:{length:1,start:()=>7,end:()=>end},
         play(){played.push([Math.round(t),Math.round(this.currentTime*1000),Math.round((end-this.currentTime)*1000)]);
                this.dispatchEvent(new Event('play')); return Promise.resolve();}
       });
       const Hls={Events:{LEVEL_LOADED:1,FRAG_BUFFERED:2,DESTROYING:3}};
-      const hls={config:{},playingDate:new Date(97074),once:(k,f)=>listeners.set(k,f),
+      const hls={config:{},playingDate:new Date(full?97300:97074),once:(k,f)=>listeners.set(k,f),
                  on:(k,f)=>listeners.set(k,f),off:k=>listeners.delete(k)};
     """+startup+"""
       listeners.get(1)(null,{stats:{loading:{start:251,first:301}},
         details:{startTimeOffset:-2.25},networkDetails:{getResponseHeader:()=>100276}});
-      for (const [ms,tail] of [[565,8],[920,8.667],[1572,9.667],[2441,10.667],[3056,11.667]]){
-        if(!deliver && ms>2441) break;
+      const arrivals=full?[[1096,8.867],[1758,9.867],[2430,10.867],[3090,11.467],[3712,12.467]]
+                         :[[565,8],[920,8.667],[1572,9.667],[2441,10.667],[3056,11.667]];
+      for (const [ms,tail] of arrivals){
+        if(!deliver && ms>arrivals.at(-2)[0]) break;
         advance(ms); end=tail; listeners.get(2)?.();
       }
       advance(8000);
@@ -520,11 +522,13 @@ def replay_join(browser):
     }"""
     page=browser.new_page()
     try:
-        aligned=page.evaluate(code,True)
-        stalled=page.evaluate(code,False)
-        print(f"WATCH replay_join played_at_position_ahead_ms={aligned} stalled={stalled}",flush=True)
+        aligned=page.evaluate(code,[True,False])
+        stalled=page.evaluate(code,[False,False])
+        active=page.evaluate(code,[True,True])
+        print(f"WATCH replay_join played_at_position_ahead_ms={aligned} stalled={stalled} active={active}",flush=True)
         assert aligned==[[3056,10649,1018]], aligned
-        assert stalled==[[3601,9727,940]], stalled
+        assert stalled==[[3715,9727,940]], stalled
+        assert active==[[3712,11283,1184]], active
     finally:
         page.context.close()
 

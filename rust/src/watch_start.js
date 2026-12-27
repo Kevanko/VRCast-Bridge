@@ -22,7 +22,6 @@ player.once(Hls.Events.LEVEL_LOADED, (_, { stats, details, networkDetails }) => 
   clock = {
     delta: stamp - (start + first) / 2,
     target: Math.max(offset + 750, rtt < 25 ? 2200 : 2800),
-    received: first,
   };
 });
 function cancelStart() {
@@ -60,10 +59,10 @@ function checkStart() {
       // with periodic jumps or pitch/rate changes. Leave about a segment of
       // reserve and bound extra startup time even if a request is stalled.
       if (deadline === undefined) {
-        // A tiny last standby fragment can arrive several hundred ms
-        // sooner than real video. Budget the next requests from playlist
-        // receipt so that fast initial append doesn't shorten their time.
-        const budget = Math.min(2100, Math.max(1000, clock.received + 2250 - now));
+        // Start this bound at the first playable frame. Charging the
+        // initial download against it gave late joiners on full-size
+        // video fragments less time than viewers on the standby tail.
+        const budget = 2100;
         deadline = now + budget;
         fallback = setTimeout(expire, budget);
       }
