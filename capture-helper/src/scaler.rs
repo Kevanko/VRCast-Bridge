@@ -44,6 +44,20 @@ fn texture(device: &ID3D11Device, width: u32, height: u32, staging: bool) -> win
     Ok(result.unwrap())
 }
 
+// Both paths write NV12. Even offsets and extents keep each 2x2 chroma
+// sample fully inside the picture or fully inside the background. Use the
+// same rectangle when the D3D video processor falls back to CPU scaling.
+pub(super) fn destination(src_w: u32, src_h: u32, width: u32, height: u32) -> RECT {
+    debug_assert!(src_w > 0 && src_h > 0 && width >= 2 && height >= 2);
+    let scale = (width as f64 / src_w as f64).min(height as f64 / src_h as f64);
+    let fit = |n: u32, limit| ((n as f64 * scale).round() as u32).clamp(2, limit) & !1;
+    let w = fit(src_w, width);
+    let h = fit(src_h, height);
+    let left = ((width - w) / 2) & !1;
+    let top = ((height - h) / 2) & !1;
+    RECT { left: left as i32, top: top as i32, right: (left+w) as i32, bottom: (top+h) as i32 }
+}
+
 impl Scaler {
     pub fn new(device: &ID3D11Device, context: &ID3D11DeviceContext,
                source_width: u32, source_height: u32, width: u32, height: u32) -> windows::core::Result<Self> {
@@ -99,19 +113,12 @@ impl Scaler {
 
         let ширина = content_width.max(1).min(self.source_width);
         let высота = content_height.max(1).min(self.source_height);
-        let масштаб = (self.width as f64 / ширина as f64).min(self.height as f64 / высота as f64);
-        // Чётные размеры: у NV12 цветовая плоскость вдвое меньше.
-        let вписано_ш = (((ширина as f64 * масштаб).round() as u32).max(2).min(self.width) / 2) * 2;
-        let вписано_в = (((высота as f64 * масштаб).round() as u32).max(2).min(self.height) / 2) * 2;
-        let отступ_x = ((self.width - вписано_ш) / 2 / 2) * 2;
-        let отступ_y = ((self.height - вписано_в) / 2 / 2) * 2;
+        let target = destination(ширина, высота, self.width, self.height);
 
         unsafe {
             self.video_context.VideoProcessorSetStreamSourceRect(&self.processor, 0, true,
                 Some(&RECT { left: 0, top: 0, right: ширина as i32, bottom: высота as i32 }));
-            self.video_context.VideoProcessorSetStreamDestRect(&self.processor, 0, true,
-                Some(&RECT { left: отступ_x as i32, top: отступ_y as i32,
-                    right: (отступ_x + вписано_ш) as i32, bottom: (отступ_y + вписано_в) as i32 }));
+            self.video_context.VideoProcessorSetStreamDestRect(&self.processor, 0, true, Some(&target));
             // Представление входа отдаём в структуру без clone и сами освобождаем
             // после Blt. Раньше clone() добавлял ссылку, а ManuallyDrop её не
             // отпускал: на каждом кадре (60 в секунду) в драйвере оставался

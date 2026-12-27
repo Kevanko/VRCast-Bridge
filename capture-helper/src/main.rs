@@ -686,15 +686,16 @@ impl Sampling {
 unsafe fn copy_bgra(mapped: &D3D11_MAPPED_SUBRESOURCE, source_width: usize, source_height: usize,
                     output_width: u32, output_height: u32, bgra: &mut [u8], sampling: &mut Sampling) -> bool {
     if source_width == 0 || source_height == 0 || mapped.pData.is_null()
+        || output_width < 2 || output_height < 2 || (output_width | output_height) & 1 != 0
         || source_width > mapped.RowPitch as usize / 4
         || bgra.len() != output_width as usize * output_height as usize * 4 {
         return false;
     }
-    let scale = (output_width as f64 / source_width as f64).min(output_height as f64 / source_height as f64);
-    let scaled_width = ((source_width as f64 * scale).round() as usize).max(1).min(output_width as usize);
-    let scaled_height = ((source_height as f64 * scale).round() as usize).max(1).min(output_height as usize);
-    let offset_x = (output_width as usize - scaled_width) / 2;
-    let offset_y = (output_height as usize - scaled_height) / 2;
+    let target = scaler::destination(source_width as u32, source_height as u32, output_width, output_height);
+    let scaled_width = (target.right - target.left) as usize;
+    let scaled_height = (target.bottom - target.top) as usize;
+    let offset_x = target.left as usize;
+    let offset_y = target.top as usize;
     if scaled_width != output_width as usize || scaled_height != output_height as usize {
         for pixel in bgra.chunks_exact_mut(4) { pixel.copy_from_slice(&[0x2c, 0x20, 0x24, 0xff]); }
     }
@@ -924,13 +925,45 @@ mod tests {
         assert!(unsafe { copy_bgra(&mapped, 2, 2, 4, 2, &mut dst, &mut sampling) });
         for row in [0, 1] {
             let data = &dst[row * 16..row * 16 + 16];
-            assert_eq!(&data[0..4], &[0x2c, 0x20, 0x24, 0xff]);
-            assert_eq!(&data[4..12], &[row as u8 + 1; 8]);
-            assert_eq!(&data[12..16], &data[0..4]);
+            assert_eq!(&data[..8], &[row as u8 + 1; 8]);
+            assert_eq!(&data[8..12], &[0x2c, 0x20, 0x24, 0xff]);
+            assert_eq!(&data[12..16], &data[8..12]);
         }
         let previous = dst;
         assert!(!unsafe { copy_bgra(&mapped, 4, 2, 4, 2, &mut dst, &mut sampling) });
         assert_eq!(dst,previous);
+    }
+
+    #[test]
+    fn cpu_and_video_processor_share_nv12_edges_without_chroma_bleed() {
+        for (sw,sh,w,h,expected) in [
+            (4,3,854,480,[106,0,746,480]),
+            (9,16,1280,720,[438,0,842,720]),
+            (16,9,640,486,[0,62,640,422]),
+            (16,9,1920,1080,[0,0,1920,1080]),
+        ] {
+            let r = scaler::destination(sw,sh,w,h);
+            assert_eq!([r.left,r.top,r.right,r.bottom],expected);
+            let mut input = [0u8,0,255,255].repeat((sw*sh) as usize);
+            let mapped = D3D11_MAPPED_SUBRESOURCE {
+                pData:input.as_mut_ptr().cast(), RowPitch:4*sw, ..Default::default()
+            };
+            let mut bgra = vec![0u8;(w*h*4) as usize];
+            assert!(unsafe { copy_bgra(&mapped,sw as usize,sh as usize,w,h,&mut bgra,&mut Sampling::default()) });
+            let mut nv12 = vec![0u8;scaler::nv12_size(w,h)];
+            bgra_to_nv12(&bgra,w as usize,h as usize,&mut nv12);
+            let uv = &nv12[(w*h) as usize..];
+            let first = (r.top as usize/2)*w as usize + r.left as usize;
+            let picture = &uv[first..first+2];
+            let border = &uv[..2];
+            if first>0 { assert_ne!(picture,border); }
+            for (i,pair) in uv.chunks_exact(2).enumerate() {
+                let x = (2*i % w as usize) as i32;
+                let y = (2*(2*i / w as usize)) as i32;
+                let inside = (r.left..r.right).contains(&x) && (r.top..r.bottom).contains(&y);
+                assert_eq!(pair,if inside {picture}else{border},"chroma at {x},{y} in {w}x{h}");
+            }
+        }
     }
 
     #[test]
