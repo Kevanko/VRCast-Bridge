@@ -73,6 +73,22 @@ impl Transition {
     }
 }
 
+// GPUI snaps exact half-pixel edges towards zero. The reference puts the
+// top-bar icons one device pixel lower at those ties. Round both painted
+// edges together while leaving fractional layout and input geometry intact.
+fn paint_bounds(r:Rect,scale:f32)->Rect{
+    let snap=|v:f32|(v*scale).round()/scale;
+    let (left,top)=(snap(r.x),snap(r.y));
+    rect(left,top,snap(r.right())-left,snap(r.bottom())-top)
+}
+
+#[test]
+fn icon_edges_snap_after_dpi_conversion(){
+    assert_eq!(paint_bounds(rect(930.,7.5,36.,36.),1.),rect(930.,8.,36.,36.));
+    assert_eq!(paint_bounds(rect(10.,10.,16.,16.),1.25),rect(10.4,10.4,16.,16.));
+    assert_eq!(paint_bounds(rect(10.,7.5,16.,16.),2.),rect(10.,7.5,16.,16.));
+}
+
 enum Primitive {
     Box(Rect, f32, Background, f32, Rgba, BorderStyle),
     Shadow(Rect, f32, BoxShadow),
@@ -220,7 +236,7 @@ impl Frame {
     fn shape(&mut self,r:Rect,radius:f32,bg:Background,width:f32,edge:Rgba,style:BorderStyle) {
         if !r.intersect(self.clip).visible(){return;}
         let tr=self.transform;
-        self.push(Primitive::Box(tr.map(r),radius*tr.zoom,bg.opacity(tr.alpha),
+        self.push(Primitive::Box(paint_bounds(tr.map(r),self.pixels_per_point),radius*tr.zoom,bg.opacity(tr.alpha),
             width,edge.opacity(tr.alpha),style));
     }
     pub fn dashed(&mut self,r:Rect,radius:f32,bg:Rgba,edge:Rgba) {
@@ -277,7 +293,8 @@ impl Frame {
     }
     pub fn icon(&mut self,r:Rect,name:&'static str,side:f32,color:Rgba){
         if !name.is_empty() && r.intersect(self.clip).visible() {
-            self.push(Primitive::Vector(self.transform.map(r.square(side)),name,color.opacity(self.transform.alpha)));
+            let bounds=paint_bounds(self.transform.map(r.square(side)),self.pixels_per_point);
+            self.push(Primitive::Vector(bounds,name,color.opacity(self.transform.alpha)));
         }
     }
     pub fn image(&mut self,r:Rect,radius:f32,image:Arc<RenderImage>,cover:bool) {

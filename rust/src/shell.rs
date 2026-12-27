@@ -285,7 +285,7 @@ impl Bridge {
         f.fill(dot_rect,4.,dot);
         let label_rect=pill.skip(27.).trim(33.);
         f.mark("deliveryLabel",label_rect.centered(label_rect.w,13.*f.scale));
-        f.text(label_rect.inset(-1.,0.),label,13.,600.,color);
+        f.text(label_rect.left(label_rect.w+2.),label,13.,600.,color);
         f.icon(pill.col(pill.w-25.,14.),"chevron",14.,p.muted);
         let copy=rect(pill.x-36.,pill.y,32.,32.);
         f.button("copyUrl",copy,"copy","",Button::Plain,!ui.link().is_empty(),"Скопировать ссылку");
@@ -478,7 +478,7 @@ impl Bridge {
             f.fill(chip.col(10.,6.).square(6.),3.,color);
             let label=chip.skip(22.).trim(10.);
             f.mark("healthChipText",label.centered(label.w,12.*f.scale));
-            f.text(label.inset(-1.,0.),&text,12.,600.,color);
+            f.text(label.left(label.w+2.),&text,12.,600.,color);
         }
     }
 
