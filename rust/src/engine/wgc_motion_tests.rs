@@ -3,7 +3,7 @@
 use super::*;
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU32, Ordering},
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, BufReader},
@@ -26,11 +26,27 @@ const WIDTH: usize = 160;
 const HEIGHT: usize = 40;
 const COUNT_MASK: u32 = (1 << 12) - 1;
 const PHASE_BIT: u32 = COUNT_MASK + 1;
+const SOURCE_CODES: usize = (PHASE_BIT * 2) as usize;
+const ERROR_SAMPLES: usize = 12;
+
+struct Paints {
+    // Zero means this marker never completed a GDI paint. This is completion
+    // on the source thread, independent of compositor delivery or WGC.
+    completed_us: [AtomicU32; SOURCE_CODES],
+    failed: AtomicU32,
+}
+
+impl Paints {
+    fn time(&self, code: u32) -> Option<u32> {
+        self.completed_us[code as usize].load(Ordering::Acquire).checked_sub(1)
+    }
+}
 
 pub(super) struct Source {
     epoch: Instant,
     recovered: Arc<AtomicBool>,
     last: Option<u32>,
+    paints: Arc<Paints>,
 }
 
 impl Source {
@@ -94,50 +110,92 @@ impl Source {
         };
         if rows != 0 && rows != -1 {
             self.last = Some(code);
+            self.paints.completed_us[code as usize].store(
+                self.epoch.elapsed().as_micros() as u32 + 1,
+                Ordering::Release,
+            );
+        } else {
+            self.paints.failed.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
 
-fn identify(frame: &[u8]) -> Option<u32> {
+enum Invalid {
+    RedGuard { row: usize, col: usize, rgb: [u8; 3] },
+    BlueGuard { row: usize, col: usize, rgb: [u8; 3] },
+    DataLevel { row: usize, col: usize, rgb: [u8; 3] },
+    RowMismatch { row: usize, bits: u32, first: u32 },
+    Parity { row: usize, bits: u32 },
+    WrongPhase { code: u32 },
+}
+
+fn sample(frame: &[u8], row: usize, col: usize) -> [u8; 3] {
+    let x = WIDTH * (2 * col + 1) / (2 * COLS);
+    let y = HEIGHT * (2 * row + 1) / (2 * ROWS);
+    let i = (y * WIDTH + x) * 3;
+    [frame[i], frame[i + 1], frame[i + 2]]
+}
+
+impl std::fmt::Display for Invalid {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            Self::RedGuard { row, col, rgb } => write!(f, "red_guard row={row} col={col} rgb={rgb:?}"),
+            Self::BlueGuard { row, col, rgb } => write!(f, "blue_guard row={row} col={col} rgb={rgb:?}"),
+            Self::DataLevel { row, col, rgb } => write!(f, "data_level row={row} col={col} rgb={rgb:?}"),
+            Self::RowMismatch { row, bits, first } => write!(f, "row_mismatch row={row} bits={bits:#06x} first={first:#06x}"),
+            Self::Parity { row, bits } => write!(f, "parity row={row} bits={bits:#06x}"),
+            Self::WrongPhase { code } => write!(f, "wrong_phase code={code:#06x} tick={}", code & COUNT_MASK),
+        }
+    }
+}
+
+fn identify(frame: &[u8]) -> std::result::Result<u32, Invalid> {
     let mut payload = None;
     for row in 0..ROWS {
-        let rgb = |col: usize| {
-            let x = WIDTH * (2 * col + 1) / (2 * COLS);
-            let y = HEIGHT * (2 * row + 1) / (2 * ROWS);
-            let i = (y * WIDTH + x) * 3;
-            (frame[i], frame[i + 1], frame[i + 2])
-        };
         let (red, blue) = if row < 2 {
             (0, COLS - 1)
         } else {
             (COLS - 1, 0)
         };
-        let (r, g, b) = rgb(red);
+        let rgb @ [r, g, b] = sample(frame, row, red);
         if r < 150 || g > 100 || b > 100 {
-            return None;
+            return Err(Invalid::RedGuard { row, col: red, rgb });
         }
-        let (r, g, b) = rgb(blue);
+        let rgb @ [r, g, b] = sample(frame, row, blue);
         if b < 150 || g > 120 || r > 100 {
-            return None;
+            return Err(Invalid::BlueGuard { row, col: blue, rgb });
         }
         let mut bits = 0u32;
         for col in 1..COLS - 1 {
-            let (r, g, b) = rgb(col);
+            let rgb @ [r, g, b] = sample(frame, row, col);
             let low = r.min(g).min(b);
             let high = r.max(g).max(b);
             if high - low > 24 || (low < 175 && high > 75) {
-                return None;
+                return Err(Invalid::DataLevel { row, col, rgb });
             }
             if (low >= 175) ^ (row % 2 == 1) {
                 bits |= 1 << (col - 1);
             }
         }
-        if payload.is_some_and(|first| first != bits) || bits.count_ones() % 2 != 0 {
-            return None;
+        if let Some(first) = payload && first != bits {
+            return Err(Invalid::RowMismatch { row, bits, first });
+        }
+        if bits.count_ones() % 2 != 0 {
+            return Err(Invalid::Parity { row, bits });
         }
         payload = Some(bits);
     }
-    payload.map(|bits| bits & (COUNT_MASK | PHASE_BIT))
+    Ok(payload.unwrap_or_default() & (COUNT_MASK | PHASE_BIT))
+}
+
+fn log_cells(frame: &[u8]) {
+    for row in 0..ROWS {
+        let rgb = (0..COLS).map(|col| {
+            let [r, g, b] = sample(frame, row, col);
+            format!("{r:02x}{g:02x}{b:02x}")
+        }).collect::<Vec<_>>().join(" ");
+        println!("WGC_MOTION cells row={row} RGB={rgb}");
+    }
 }
 
 struct Viewer {
@@ -146,6 +204,7 @@ struct Viewer {
     timestamps: mpsc::Receiver<f64>,
     _logs: AbortOnDropHandle<()>,
     pixels: [u8; WIDTH * HEIGHT * 3],
+    decoded: usize,
 }
 
 impl Viewer {
@@ -214,6 +273,7 @@ impl Viewer {
             timestamps,
             _logs: AbortOnDropHandle::new(logs),
             pixels: [0; WIDTH * HEIGHT * 3],
+            decoded: 0,
         })
     }
 
@@ -221,6 +281,7 @@ impl Viewer {
         &mut self,
         epoch: Instant,
         previous_phase: Option<(u32, f64)>,
+        paints: &Paints,
     ) -> Result<(u32, f64)> {
         let recovered = previous_phase.is_some();
         let label = if recovered { "recovered" } else { "initial" };
@@ -229,8 +290,13 @@ impl Viewer {
         let mut last_change = 0.0;
         let mut previous = 0;
         let (mut frames, mut unique, mut missing, mut corrupt) = (0, 0, 0, 0);
+        let (mut painted_missing, mut decoded_without_paint) = (0, 0);
+        let (mut preroll, mut preroll_other_phase) = (0, 0);
+        let (mut preroll_first, mut preroll_last) = (None, None);
+        let mut invalid_reasons = [0; 6];
         let (mut max_repeat, mut max_gap) = (0.0f64, 0.0f64);
         let mut latency = Vec::new();
+        let mut paint_age = Vec::new();
         let mut last_arrival = Instant::now();
         let mut max_arrival_gap = Duration::ZERO;
         timeout(Duration::from_secs(18), async {
@@ -238,18 +304,58 @@ impl Viewer {
                 let pts = self.timestamps.recv().await.context("decoder stopped reporting timestamps")?;
                 self.pipe.read_exact(&mut self.pixels).await.context("decoder stopped producing pictures")?;
                 let now = Instant::now();
-                let marker = identify(&self.pixels).filter(|code| (code & PHASE_BIT != 0) == recovered);
+                self.decoded += 1;
+                let marker = identify(&self.pixels).and_then(|code| {
+                    if (code & PHASE_BIT != 0) == recovered {
+                        Ok(code)
+                    } else {
+                        Err(Invalid::WrongPhase { code })
+                    }
+                });
                 // Standby pictures and queued pictures from the previous
                 // producer can precede the first marked picture in each phase.
-                if first_pts.is_none() && marker.is_none() {
-                    continue;
+                if let Err(reason) = &marker {
+                    let reason_index = match reason {
+                        Invalid::RedGuard { .. } => 0,
+                        Invalid::BlueGuard { .. } => 1,
+                        Invalid::DataLevel { .. } => 2,
+                        Invalid::RowMismatch { .. } => 3,
+                        Invalid::Parity { .. } => 4,
+                        Invalid::WrongPhase { .. } => 5,
+                    };
+                    let phase_started = first_pts.is_some();
+                    if phase_started {
+                        invalid_reasons[reason_index] += 1;
+                    } else {
+                        preroll += 1;
+                        preroll_other_phase += usize::from(reason_index == 5);
+                        preroll_first.get_or_insert(pts);
+                        preroll_last = Some(pts);
+                    }
+                    if (phase_started && corrupt < ERROR_SAMPLES) || (!phase_started && preroll <= 3) {
+                        println!("WGC_MOTION {label} invalid decoded_frame={} phase_frame={} pts={pts:.6} \
+                            elapsed_ms={} previous_tick={previous} started={phase_started} reason={reason}",
+                            self.decoded, frames + 1, now.duration_since(epoch).as_millis());
+                        log_cells(&self.pixels);
+                    }
+                    if !phase_started {
+                        continue;
+                    }
                 }
-                if frames == 0 && let Some((old_tick, old_pts)) = previous_phase {
-                    let tick = marker.context("missing recovery marker")? & COUNT_MASK;
-                    ensure!(tick > old_tick && pts > old_pts,
-                        "timestamp or source counter reset at recovery: pts={old_pts}->{pts} tick={old_tick}->{tick}");
-                    println!("WGC_MOTION recovery source_delta_ticks={} pts_delta_ms={:.1}",
-                        tick - old_tick, (pts - old_pts) * 1000.);
+                if frames == 0 {
+                    let code = marker.as_ref().copied().unwrap_or_default();
+                    println!("WGC_MOTION {label} boundary pre_frames={preroll} pre_other_phase={preroll_other_phase} \
+                        pre_first_pts={preroll_first:?} pre_last_pts={preroll_last:?} decoded_frame={} first_pts={pts:.6} \
+                        first_tick={} painted_us={:?} elapsed_ms={}",
+                        self.decoded, code & COUNT_MASK, paints.time(code), now.duration_since(epoch).as_millis());
+                    log_cells(&self.pixels);
+                    if let Some((old_tick, old_pts)) = previous_phase {
+                        let tick = code & COUNT_MASK;
+                        ensure!(tick > old_tick && pts > old_pts,
+                            "timestamp or source counter reset at recovery: pts={old_pts}->{pts} tick={old_tick}->{tick}");
+                        println!("WGC_MOTION recovery source_delta_ticks={} pts_delta_ms={:.1}",
+                            tick - old_tick, (pts - old_pts) * 1000.);
+                    }
                 }
                 let start = *first_pts.get_or_insert(pts);
                 if frames > 0 {
@@ -259,19 +365,27 @@ impl Viewer {
                 }
                 last_pts = pts;
                 last_arrival = now;
-                if let Some(code) = marker {
+                if let Ok(code) = marker {
                     let tick = code & COUNT_MASK;
                     ensure!(frames == 0 || tick >= previous, "{label}: source counter reversed ({previous} -> {tick})");
                     if frames == 0 || tick != previous {
                         if frames > 0 {
                             max_repeat = max_repeat.max(pts - last_change);
                             missing += tick - previous - 1;
+                            let phase = code & PHASE_BIT;
+                            painted_missing += (previous + 1..tick)
+                                .filter(|t| paints.time(*t | phase).is_some()).count();
                         }
                         last_change = pts;
                         previous = tick;
                         unique += 1;
                     }
                     latency.push(now.duration_since(epoch).as_secs_f64() - f64::from(tick) / f64::from(FPS));
+                    if let Some(painted_us) = paints.time(code) {
+                        paint_age.push(now.duration_since(epoch).as_secs_f64() * 1000. - f64::from(painted_us) / 1000.);
+                    } else {
+                        decoded_without_paint += 1;
+                    }
                 } else {
                     corrupt += 1;
                 }
@@ -283,9 +397,20 @@ impl Viewer {
                 ensure!(frames < 240, "{label}: exceeded the bounded 480p30 sample");
             }
             Ok::<_, anyhow::Error>(())
-        }).await.with_context(|| format!("{label}: decoder timed out after {frames} frames ({unique} unique)"))??;
+        }).await.with_context(|| format!("{label}: decoder timed out after {frames} frames ({unique} unique), \
+            pre_frames={preroll} pre_other_phase={preroll_other_phase} pre_first_pts={preroll_first:?} \
+            pre_last_pts={preroll_last:?}"))??;
 
         latency.sort_by(f64::total_cmp);
+        paint_age.sort_by(f64::total_cmp);
+        println!(
+            "WGC_MOTION {label} invalid_counts red_guard={} blue_guard={} data_level={} row_mismatch={} \
+             parity={} wrong_phase={} skipped_painted_ticks={painted_missing} skipped_unpainted_ticks={} \
+             decoded_without_successful_paint={decoded_without_paint} total_failed_paints={} median_paint_age_ms={:?}",
+            invalid_reasons[0], invalid_reasons[1], invalid_reasons[2], invalid_reasons[3],
+            invalid_reasons[4], invalid_reasons[5], missing as usize - painted_missing,
+            paints.failed.load(Ordering::Relaxed), paint_age.get(paint_age.len() / 2),
+        );
         println!(
             "WGC_MOTION {label} frames={frames} unique={unique} repeated={} skipped_source_ticks={missing} corrupt={corrupt} \
              max_motion_gap_ms={:.1} max_pts_gap_ms={:.1} max_arrival_gap_ms={} median_source_age_ms={:.1}",
@@ -334,10 +459,15 @@ async fn windows_hls_motion_recovery() -> Result<()> {
     std::fs::copy(&helper, tools.directory.join("VRCast.WindowCapture.exe"))?;
     let epoch = Instant::now();
     let recovered = Arc::new(AtomicBool::new(false));
+    let paints = Arc::new(Paints {
+        completed_us: std::array::from_fn(|_| AtomicU32::new(0)),
+        failed: AtomicU32::new(0),
+    });
     let pattern = win::Pattern::motion(Source {
         epoch,
         recovered: recovered.clone(),
         last: None,
+        paints: paints.clone(),
     })?;
     let listener = output::fixture_http_listener()?;
     let port = listener.local_addr()?.port();
@@ -359,7 +489,7 @@ async fn windows_hls_motion_recovery() -> Result<()> {
         })
         .await?;
         let mut viewer = Viewer::open(&tools, &url)?;
-        let first = viewer.phase(epoch, None).await?;
+        let first = viewer.phase(epoch, None, &paints).await?;
         let active = engine.status();
         ensure!(active["localPlaybackUrl"] == url && active["activeKind"] == "screen");
         let profile = &active["performance"]["outputProfile"];
@@ -383,7 +513,7 @@ async fn windows_hls_motion_recovery() -> Result<()> {
         ensure!(resumed["localPlaybackUrl"] == url && resumed["playback"]["revision"] != revision);
         ensure!(resumed["performance"]["outputProfile"] == active["performance"]["outputProfile"]);
         recovered.store(true, Ordering::Relaxed);
-        viewer.phase(epoch, Some(first)).await?;
+        viewer.phase(epoch, Some(first), &paints).await?;
         ensure!(engine.status()["localPlaybackUrl"] == url);
         viewer.child.kill().await?;
         Ok::<_, anyhow::Error>(())
