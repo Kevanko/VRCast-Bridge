@@ -429,6 +429,9 @@ impl Frame {
         if self.pixels_per_point==1. {
             let advance=match (self.font,text,size,weight,self.scale,self.english) {
                 ("Golos Text","Видеокарта не кодирует — поставьте 720p и 30 кадров",12.,600.,1.,false)=>323.,
+                ("Golos Text","Не открывается · 1 проблема",13.,500.,1.,false)=>188.,
+                ("Golos Text","Добавить",15.,500.,1.2,false)=>87.,
+                ("Playfair Display","Добавить",15.,500.,1.,false)=>69.,
                 ("Golos Text","Только вы — исправить",13.,600.,1.,true)=>88.,
                 ("Geist"|"Rubik","Только вы — исправить",13.,600.,1.,false)=>154.,
                 ("Exo 2","Только вы — исправить",13.,600.,1.,false)=>149.,

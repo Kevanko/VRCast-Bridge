@@ -87,8 +87,8 @@ impl Bridge{
         let header=23.8*f.scale;
         let progress=if downloading{19.}else{0.};
         let now=(f.control_width(&label,13.,700.)+30.).min(438.);
-        let skip=(f.control_width("Пропустить версию",13.,500.)+30.).min(340.);
-        let later=(f.control_width("Позже",13.,500.)+30.).min(90.);
+        let skip=f.button_width("Пропустить версию",13.,500.,30.,159.).min(340.);
+        let later=f.button_width("Позже",13.,500.,30.,74.).min(90.);
         let wrap=now+skip+later+16.>438.;
         let actions_h=if wrap{80.}else{36.};
         let r=l.window.centered(480.,42.+header+10.+height+12.+state_h+progress+18.+actions_h);

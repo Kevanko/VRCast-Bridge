@@ -290,6 +290,16 @@ def run():
                                        'queueTab','screenTab','showLogsBar','untrustedHelp','playerSettings']
                         if name in ('current','paused','screenLive','screenDirty','tempoOpen','repeatOpen','linkError'):
                             required+=['healthChip','healthChipText']
+                        if name in ('current','paused','populated','tempoOpen','repeatOpen','linkError'):
+                            required+=['collectionButton','pickLocal']
+                        if name in ('larger','font-serif'):
+                            required+=['heroUrl','heroAdd']
+                        if name=='linkError':
+                            required+=['checkChip']
+                            if w>=1180:
+                                required+=['checkChipText']
+                        if name=='update' and not overflow:
+                            required+=['updateLater','updateSkip','updateNow']
                         for control in required:
                             delta = result['positions'].get(control)
                             if delta is None or delta > .25:

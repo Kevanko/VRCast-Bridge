@@ -617,9 +617,12 @@ impl Bridge {
         f.scale=user_scale.min(1.);
         let panel=l.side.skip(1.);
         let head=panel.row(0.,l.side_head);
+        // The tall header in the reference has 14px above and 12px
+        // below its contents. All children share that same centerline.
+        let aligned=head.offset(0.,if l.short{0.}else{1.});
         if self.ui.tab==Tab::Screen{
             f.mark("screenPanel",panel);
-            f.text(head.inset(20.,0.),"Что показывать",18.,700.,p.text);
+            f.text(aligned.inset(20.,0.),"Что показывать",18.,700.,p.text);
             f.scale=user_scale;
             self.screen_controls(f,panel.row(head.h,panel.h-head.h));
             return;
@@ -633,7 +636,7 @@ impl Bridge {
         let multiple=collections["collections"].as_array().is_some_and(|c|c.len()>1);
         let weight=if multiple{700.}else{600.};
         let width=(70.+f.control_face_width(title,f.font,16.,weight)).min(head.w-145.);
-        let b=head.at(14.,if l.short{10.}else{15.},width,40.);
+        let b=aligned.skip(14.).left(width).centered(width,40.);
         f.hit("collectionButton",b,Role::Button,true,"Коллекции");
         if f.hover=="collectionButton"||self.ui.panel==Panel::Collections || multiple{
             f.plate(b,10.,p.surface,1.,p.edge);
@@ -647,7 +650,7 @@ impl Bridge {
         let mut list=panel.row(head.h,panel.h-head.h);
         if !self.ui.first(){
             let pick_width=if f.english || f.scale!=1.{46.+f.measure("Файлы",13.,500.)}else{90.};
-            f.button("pickLocal",head.trim(12.).end(pick_width).centered(pick_width,32.),"folder-plus","Файлы",Button::Plain,true,"Выбрать файлы — или просто перетащите их в окно");
+            f.button("pickLocal",aligned.trim(12.).end(pick_width).centered(pick_width,32.),"folder-plus","Файлы",Button::Plain,true,"Выбрать файлы — или просто перетащите их в окно");
             f.scale=user_scale;
             let row=list.row(0.,40.).inset(20.,0.);
             f.mark("addForm",row);
