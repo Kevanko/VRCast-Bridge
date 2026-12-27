@@ -517,7 +517,13 @@ pub(super) async fn spawn(tools: &Tools, settings: &Value, p: Profile, features:
         #[cfg(not(any(windows, target_os = "linux")))]
         _ => bail!("Захват звука на этой платформе недоступен."),
     }
-    let audio_filter = format!("aresample=48000:async=1:first_pts=0:min_hard_comp=0.100,volume={gain:.3},alimiter=limit=0.97:level=disabled:latency=1");
+    // On gdigrab, an unclocked lavfi input can put 35 future AAC units
+    // on the wire before the first desktop IDR. Pace that synthetic
+    // input at the filter only. WGC and real PCM have their own clocks.
+    let pace=if cfg!(windows) && audio_mode(settings)=="none"
+        && args.windows(2).any(|w|w[0]=="-f" && w[1]=="gdigrab")
+    {",arealtime=limit=8"}else{""};
+    let audio_filter = format!("aresample=48000:async=1:first_pts=0:min_hard_comp=0.100,volume={gain:.3},alimiter=limit=0.97:level=disabled:latency=1{pace}");
     // FFmpeg opens inputs in order. Starting X11's wall clock before
     // Pulse / parec has negotiated its buffer creates a long first-frame
     // gap. AAC can then precede the next picture by more than a second,
