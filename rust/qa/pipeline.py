@@ -966,6 +966,30 @@ def run():
                  and s['handoffs']>before['handoffs'] and not s['replacing'] and s['linkCopied']
                  and s['current']==before['current'] and s['queue']==before['queue']
                  and s['profile']==before['profile'] and s['elapsed']>=before['elapsed'])
+        # Exercise the real popup while the same title is playing. The UI
+        # updates optimistically. Wait for encoder confirmation as well.
+        app.click('playerSettings')
+        app.wait('quality controls after video recovery',lambda f,s:f['panel']=='Quality')
+        if 'fps60' not in app.frame()['rects']:
+            app.click('qualityAdvancedSummary')
+        for action,height,fps,kbps in [('fps60',480,60,1500),('videoBitrate2500',480,60,2500),
+                                       ('quality720p',720,60,2500),('auto',720,30,0),('eco',480,30,1500)]:
+            previous=app.frame()['state']
+            changed_at=time.monotonic()
+            app.click(action)
+            current=app.wait('live quality '+action,lambda f,s:
+                f['panel']=='Quality' and s['running'] and s['linkCopied']
+                and (s['height'],s['fps'],s['kbps'])==(height,fps,kbps) and not s['pending']
+                and not s['replacing'] and s['profile']['quality']==f'{height}p'
+                and s['profile']['fps']==fps and s['profile']['bitrateKbps']==(kbps or 3200)
+                and s['handoffs']==previous['handoffs']+1)['state']
+            assert current['manualRestarts']==previous['manualRestarts']
+            assert current['current']==before['current'] and current['queue']==before['queue']
+            assert current['elapsed']>previous['elapsed'] and not current['paused']
+            print('LIVE_QUALITY',action,'applied_ms',round((time.monotonic()-changed_at)*1000),
+                  'fps',fps,'kbps',current['profile']['bitrateKbps'],'same_link',current['linkCopied'],flush=True)
+        app.escape()
+        app.wait('leave quality during playback',lambda f,s:f['panel']=='None')
         app.click('togglePause')
         app.wait('on-air pause', lambda f, s: s['paused'] and s['running'] and not s['meter'] and s['energy']==0)
         playback_menus(app)

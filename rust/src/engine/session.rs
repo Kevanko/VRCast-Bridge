@@ -105,6 +105,9 @@ struct Session {
     frame: Option<(i64, Frame)>,
     advanced: bool,
     started: Option<Instant>,
+    // The selection can change while its first picture is still pending.
+    // Retain the outgoing presentation clock, including any hot speed edit.
+    outgoing_clock: Option<(f64, Instant)>,
     paused: bool,
     frozen_source: Option<Source>,
     first_still_pts: Option<i64>,
@@ -151,7 +154,7 @@ pub(super) async fn run(state: Arc<Shared>, settings: Value, mut commands: mpsc:
         limits: Limits::default(), audio: Audio::default(), mux: Mux::default(),
         audio_tail: None, join_audio: false,
         origin: None, last_emit: None, picture_gap: None, wanted: None, next: None, playing: None, pending: None,
-        preroll: None, frame: None, advanced: false, started: None, paused: false, frozen_source: None,
+        preroll: None, frame: None, advanced: false, started: None, outgoing_clock: None, paused: false, frozen_source: None,
         first_still_pts: None, revision: 0,
         standby: None, still: None, still_generation: 0, build: None, freeze: None, pause_started: None,
         controls: None, window: None, probe: None, encoder_probe: None,
@@ -303,6 +306,7 @@ impl Session {
     }
 
     fn clear_playing(&mut self) {
+        self.outgoing_clock = None;
         self.picture_gap = None;
         self.finish_freeze();
         self.playing = None;
@@ -372,6 +376,11 @@ impl Session {
     fn open(&mut self, source: Source, advanced: bool, preroll: Option<Producer>) {
         self.invalidate();
         self.state.monitor.broadcast(true, false);
+        if self.playing.is_none() {
+            self.outgoing_clock=None;
+        } else if let (Some(anchor),Some(outgoing))=(self.started,&self.wanted) {
+            self.outgoing_clock=Some((outgoing.position(),anchor));
+        }
         // Never continue showing a desktop after a switch away from screen.
         if self.quality.freeze.is_some() || (self.playing.as_ref().is_some_and(|p| p.source.capture().is_some())
             && source.capture().is_none())
@@ -748,10 +757,11 @@ impl Session {
         if self.playing.is_some() && self.pending.is_none() {
             if let Some(previous) = &self.playing {
                 let mut source = previous.source.clone();
-                let elapsed = previous.opened.elapsed().as_secs_f64() * speed(&self.settings);
-                source.seek(source.position() + elapsed);
+                let (position,anchor)=self.outgoing_clock.take()
+                    .unwrap_or_else(||(source.position(),previous.opened));
+                source.seek(position);
                 self.wanted = Some(source);
-                self.started = Some(Instant::now());
+                self.started = Some(anchor);
                 self.advanced = false;
             }
         } else if failed.source.capture().is_some() && let Some(delay)=self.source_failures.capture_retry() {
@@ -1103,7 +1113,12 @@ impl Session {
         if let Some(pending) = &self.pending {
             let wait = pending.opened.elapsed().as_secs_f64();
             let stalled=self.last_emit.is_some_and(|t|t.elapsed()>=Duration::from_millis(650));
-            let replace=if pending.handoff.is_some() {stalled} else {wait>4.};
+            // A slow first picture is not an outage in the active stream.
+            // Keep a healthy clip or same-screen producer until the cut.
+            // Never extend a previous desktop after a selection change.
+            let other_screen=self.playing.as_ref().and_then(|p|p.source.capture())
+                .is_some_and(|s|Some(s)!=pending.source.capture());
+            let replace=stalled || (other_screen && wait>4.);
             if replace && self.playing.is_some() {
                 self.clear_playing();
                 self.fallback();
