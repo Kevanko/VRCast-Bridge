@@ -42,7 +42,8 @@ async fn browser_playout() -> Result<()> {
             }
             bail!("Browser did not confirm playback");
         };
-        timeout(Duration::from_secs(52),startup).await??;
+        let probes=std::env::var("VRCAST_WATCH_PROBE_DROP").as_deref()==Ok("1");
+        timeout(Duration::from_secs(if probes{100}else{52}),startup).await??;
         let engine=&sandbox.engine;
         if idle>0 {
             engine.play("initial".into(),a.clone(),0.).await?;

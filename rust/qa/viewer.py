@@ -19,6 +19,7 @@ if not (__debug__ and sys.platform == "linux" and os.environ.get("GITHUB_ACTIONS
 ORIGIN = sys.argv[1]
 IDLE = int(sys.argv[2])
 CLOCK = os.environ.get("VRCAST_WATCH_CLOCK")!="0"
+PROBE_DROP = os.environ.get("VRCAST_WATCH_PROBE_DROP")=="1"
 TITLES = int(os.environ.get("VRCAST_WATCH_TITLES","2"))
 assert TITLES in (2,10,30,302)
 assert re.fullmatch(r"http://127\.0\.0\.1:\d{1,5}", ORIGIN)
@@ -121,9 +122,11 @@ PLAYING = """() => {
 def player(browser, *, reference=False, fail_first=False):
     page=browser.new_page(viewport={"width":960, "height":760})
     manifests=0
+    observe=False
+    probes=0
 
     def serve(route):
-        nonlocal manifests
+        nonlocal manifests, probes
         url=route.request.url
         if not url.startswith(ORIGIN+"/"):
             return route.abort()
@@ -131,6 +134,12 @@ def player(browser, *, reference=False, fail_first=False):
             return route.fulfill(path=REFERENCE,content_type="text/html; charset=utf-8")
         if url.split("?")[0]==ORIGIN+"/stream/live.m3u8":
             manifests+=1
+            # Only the page's redundant fetch(). Leave the XHR media
+            # loader and every segment request on the real shaped link.
+            if observe and route.request.resource_type=="fetch":
+                probes+=1
+                if probes==1:
+                    return route.fulfill(status=503,body="temporary probe failure")
             if fail_first and manifests==2:
                 # The page's initial probe succeeds. Only the player's first
                 # manifest is malformed. All subsequent requests are real.
@@ -154,6 +163,29 @@ def player(browser, *, reference=False, fail_first=False):
         page.locator("#retry").click()
     page.wait_for_function(PLAYING,timeout=12000)
     print(f"WATCH playing=true release={reference} failed_manifest={fail_first} manifests={manifests}")
+    if PROBE_DROP and fail_first:
+        page.evaluate("""() => {
+          const v=document.getElementById("v");
+          window.playbackCheck={src:v.currentSrc, at:v.currentTime, resets:0};
+          v.addEventListener("emptied",()=>window.playbackCheck.resets++);
+        }""")
+        observed_at=manifests
+        observe=True
+        page.wait_for_timeout(22500)
+        observe=False
+        result=page.evaluate("""() => {
+          const v=document.getElementById("v"), prior=window.playbackCheck;
+          return {same_source:prior.src===v.currentSrc, resets:prior.resets,
+                  progress:v.currentTime-prior.at, playing:!v.paused && v.readyState>=2};
+        }""")
+        media=manifests-observed_at-probes
+        print(f"WATCH_PROBE release={reference} probes={probes} manifests={media} result={result}",flush=True)
+        assert media>=10, "expected ongoing live playlist requests"
+        if reference:
+            assert probes>=2 and not result["same_source"] and result["resets"]>0
+        else:
+            assert probes==0 and result["same_source"] and result["resets"]==0
+            assert result["progress"]>21 and result["playing"]
     if not reference:
         page.evaluate(COLLECT.replace("%WORKLET%",json.dumps(WORKLET)).replace("%TITLES%",str(TITLES)))
     return page
