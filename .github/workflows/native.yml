@@ -565,13 +565,24 @@ jobs:
             $env:VRCAST_WGC_MOTION_SECONDS = '6'
             $trials = @('cadence','interval','interval','cadence')
           }
+          if ($env:VRCAST_SYNTHETIC_WGC_TRACE -eq '1' -and '${{ contains(github.event.head_commit.message, '(capture-queue)') }}' -eq 'true') {
+            # Independently vary source queue, WGC interval and pool size.
+            # Repeat in reverse order on the same display and CPU load.
+            $rates = @('60-60')
+            $env:VRCAST_WGC_MOTION_PRESSURE = '1'
+            $env:VRCAST_WGC_MOTION_SECONDS = '4'
+            $trials = @('cadence','wait','wait-interval','interval','interval-single','wait-interval-single','wait-single','single')
+            $trials = $trials + $trials[7..0]
+          }
           $failed = @()
           foreach ($ratesPair in $rates) {
             $env:VRCAST_WGC_MOTION_SOURCE_FPS, $env:VRCAST_WGC_MOTION_FPS = $ratesPair -split '-'
             foreach ($trial in $trials) {
               Write-Host "WGC_TRIAL selection=$trial rates=$ratesPair"
               $env:VRCAST_SYNTHETIC_WGC_DRAIN = if ($trial -eq 'drain') { '1' } else { '0' }
-              $env:VRCAST_SYNTHETIC_WGC_INTERVAL = if ($trial -eq 'interval') { '1' } else { '0' }
+              $env:VRCAST_SYNTHETIC_WGC_INTERVAL = if ($trial -match 'interval') { '1' } else { '0' }
+              $env:VRCAST_SYNTHETIC_WGC_SINGLE = if ($trial -match 'single') { '1' } else { '0' }
+              $env:VRCAST_WGC_WAITABLE_SOURCE = if ($trial -match 'wait') { '1' } else { '0' }
               cargo test --locked --lib engine::tests::desktop::motion::windows_hls_motion_recovery -- --ignored --exact --nocapture
               if ($LASTEXITCODE) { $failed += "$trial-$ratesPair" }
             }

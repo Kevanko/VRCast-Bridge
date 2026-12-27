@@ -253,15 +253,21 @@ fn run() -> Result<()> {
     let interop: IGraphicsCaptureItemInterop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
     let item: GraphicsCaptureItem = unsafe { interop.CreateForWindow(hwnd)? };
     let item_size = item.Size()?;
-    let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
-        &winrt_device, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, item_size)?;
-    let session = frame_pool.CreateCaptureSession(&item)?;
-    let _ = session.SetIsCursorCaptureEnabled(true);
     #[cfg(feature="motion-trace")]
     let mut motion_trace = (argument("--stats-stage").as_deref() == Some("broadcast"))
         .then(|| synthetic_motion_trace(hwnd, expected_pid)).flatten();
+    let buffers = 2;
+    #[cfg(feature="motion-trace")]
+    let buffers = if motion_trace.is_some() && std::env::var("VRCAST_SYNTHETIC_WGC_SINGLE").as_deref()==Ok("1") {
+        1
+    } else { buffers };
+    let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+        &winrt_device, DirectXPixelFormat::B8G8R8A8UIntNormalized, buffers, item_size)?;
+    let session = frame_pool.CreateCaptureSession(&item)?;
+    let _ = session.SetIsCursorCaptureEnabled(true);
     #[cfg(feature="motion-trace")]
     if motion_trace.is_some() {
+        eprintln!("capture_motion pool_buffers={buffers}");
         motion_trace::measure_interval(&session);
     }
     session.StartCapture()?;
@@ -487,7 +493,7 @@ fn run() -> Result<()> {
             // A live drag can report a different size on every frame. Bound
             // the allocation rate of the capture pool and GPU scaler.
             resize_after = Instant::now() + Duration::from_millis(100);
-            if frame_pool.Recreate(&winrt_device, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, size).is_ok() {
+            if frame_pool.Recreate(&winrt_device, DirectXPixelFormat::B8G8R8A8UIntNormalized, buffers, size).is_ok() {
                 resize = None;
                 cadence.last_output = None;
                 if let Some(stats) = stats.as_mut() { stats.resized += 1; }

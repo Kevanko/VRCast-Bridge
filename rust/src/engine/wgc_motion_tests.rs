@@ -261,6 +261,8 @@ impl Source {
 
 mod dxgi {
     use super::*;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::{Foundation::WAIT_OBJECT_0, System::Threading::WaitForSingleObject};
     use windows::{
         Win32::{
             Foundation::{HMODULE, HWND, S_OK},
@@ -274,7 +276,8 @@ mod dxgi {
                     Common::{DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC},
                     DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_PRESENT, DXGI_SCALING_NONE, DXGI_SWAP_CHAIN_DESC1,
                     DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                    IDXGIAdapter1, IDXGIDevice, IDXGIFactory2, IDXGISwapChain1,
+                    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
+                    IDXGIAdapter1, IDXGIDevice, IDXGIFactory2, IDXGISwapChain1, IDXGISwapChain2,
                 },
             },
         },
@@ -287,6 +290,7 @@ mod dxgi {
 
     struct SwapChain {
         chain: IDXGISwapChain1,
+        frame_ready: Option<OwnedHandle>,
         context: ID3D11DeviceContext,
         width: usize,
         height: usize,
@@ -313,7 +317,8 @@ mod dxgi {
             let mut context = None;
             // SAFETY: this is the synthetic window's client DC on its owning
             // thread. Device, factory and swap chain are used on this thread.
-            let (chain, context) = unsafe {
+            let waitable = std::env::var("VRCAST_WGC_WAITABLE_SOURCE").as_deref()==Ok("1");
+            let (chain, frame_ready, context) = unsafe {
                 let hwnd = HWND(WindowFromDC(dc));
                 ensure!(!hwnd.0.is_null(), "missing synthetic DXGI window");
                 D3D11CreateDevice(
@@ -338,6 +343,7 @@ mod dxgi {
                     Scaling: DXGI_SCALING_NONE,
                     SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                     AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+                    Flags: if waitable { DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32 } else { 0 },
                     ..Default::default()
                 };
                 let chain = factory.CreateSwapChainForHwnd(&device, hwnd, &desc, None, None)
@@ -347,16 +353,31 @@ mod dxgi {
                     && actual.BufferCount == desc.BufferCount && actual.SampleDesc == desc.SampleDesc
                     && actual.Scaling == desc.Scaling && (actual.Width, actual.Height) == (desc.Width, desc.Height),
                     "unexpected DXGI swap chain: {actual:?}");
-                println!("WGC_MOTION DXGI WARP adapter_flags={:#x} effect=flip_discard buffers={} client={}x{} sync_interval=1",
+                let frame_ready = if waitable {
+                    let chain2: IDXGISwapChain2 = chain.cast()?;
+                    chain2.SetMaximumFrameLatency(1)?;
+                    let wait = chain2.GetFrameLatencyWaitableObject();
+                    ensure!(!wait.is_invalid(), "missing frame latency handle");
+                    // This is a new handle owned and closed by this presenter.
+                    Some(OwnedHandle::from_raw_handle(wait.0))
+                } else { None };
+                println!("WGC_MOTION DXGI WARP adapter_flags={:#x} effect=flip_discard buffers={} client={}x{} sync_interval=1 waitable={waitable}",
                     adapter_desc.Flags, actual.BufferCount, actual.Width, actual.Height);
-                (chain, context)
+                (chain, frame_ready, context)
             };
-            Ok(Self { chain, context, width, height, upload: vec![0; width * height] })
+            Ok(Self { chain, frame_ready, context, width, height, upload: vec![0; width * height] })
         }
 
         fn present(&mut self, width: usize, height: usize, pixels: &[u32; COLS * ROWS]) -> Result<Duration> {
             ensure!((width, height) == (self.width, self.height),
                 "synthetic DXGI client size changed to {width}x{height}");
+            // Bound queued source work independently of WGC. Include the
+            // first frame, and fail if the VM cannot service the wait.
+            if let Some(frame_ready) = &self.frame_ready {
+                // SAFETY: OwnedHandle keeps the DXGI event alive for the entire wait.
+                let status = unsafe { WaitForSingleObject(frame_ready.as_raw_handle(), 250) };
+                ensure!(status==WAIT_OBJECT_0, "source frame latency wait returned {status}");
+            }
             for (row, cells) in pixels.chunks_exact(COLS).enumerate() {
                 let top = (row * height).div_ceil(ROWS) * width;
                 let bottom = ((row + 1) * height).div_ceil(ROWS) * width;
@@ -475,6 +496,7 @@ struct Viewer {
     _logs: AbortOnDropHandle<()>,
     pixels: [u8; WIDTH * HEIGHT * 3],
     decoded: usize,
+    frame_errors: usize,
 }
 
 impl Viewer {
@@ -544,6 +566,7 @@ impl Viewer {
             _logs: AbortOnDropHandle::new(logs),
             pixels: [0; WIDTH * HEIGHT * 3],
             decoded: 0,
+            frame_errors: 0,
         })
     }
 
@@ -563,6 +586,7 @@ impl Viewer {
         let mut last_change = 0.0;
         let mut previous = 0;
         let (mut frames, mut unique, mut missing, mut corrupt) = (0, 0, 0, 0);
+        let mut reversals = 0usize;
         let mut missing_ticks = Vec::new();
         let (mut painted_missing, mut decoded_without_paint) = (0, 0);
         let (mut preroll, mut preroll_other_phase) = (0, 0);
@@ -645,8 +669,12 @@ impl Viewer {
                 last_arrival = now;
                 if let Ok(code) = marker {
                     let tick = code & COUNT_MASK;
-                    ensure!(frames == 0 || tick >= previous, "{label}: source counter reversed ({previous} -> {tick})");
-                    if frames == 0 || tick != previous {
+                    if frames > 0 && tick < previous {
+                        if reversals < 4 {
+                            println!("WGC_MOTION {label} source counter reversed ({previous} -> {tick}) pts={pts:.6} frame={frames}");
+                        }
+                        reversals += 1;
+                    } else if frames == 0 || tick > previous {
                         if frames > 0 {
                             max_repeat = max_repeat.max(pts - last_change);
                             missing += tick - previous - 1;
@@ -697,9 +725,9 @@ impl Viewer {
             paints.failed.load(Ordering::Relaxed), paint_age.get(paint_age.len() / 2),
         );
         println!(
-            "WGC_MOTION {label} frames={frames} unique={unique} repeated={} skipped_source_ticks={missing} corrupt={corrupt} \
+            "WGC_MOTION {label} frames={frames} unique={unique} repeated={} skipped_source_ticks={missing} corrupt={corrupt} reversed={reversals} \
              max_motion_gap_ms={:.1} max_pts_gap_ms={:.1} max_arrival_gap_ms={} median_source_age_ms={:.1}",
-            frames - unique - corrupt,
+            frames - unique - corrupt - reversals as u32,
             max_repeat * 1000.,
             max_gap * 1000.,
             max_arrival_gap.as_millis(),
@@ -714,10 +742,9 @@ impl Viewer {
         }
         // Hosted software capture can repeat a paint on adjacent encoded
         // frames. Gate visible progress and gross freezes, not a 1:1 cadence.
-        ensure!(
-            corrupt == 0,
-            "{label}: invalid chroma, orientation or source counter"
-        );
+        // Keep collecting the second phase even if the first was corrupt.
+        // Each bad frame still fails this trial, after both helpers report.
+        self.frame_errors += corrupt as usize + reversals;
         ensure!(
             frames >= min_frames && unique * 2 >= expected_motion
                 && max_repeat < 0.5 && max_gap < 0.25,
@@ -906,6 +933,7 @@ async fn windows_hls_motion_recovery() -> Result<()> {
         viewer.phase(epoch, Some(first), &paints, &case).await?;
         ensure!(engine.status()["localPlaybackUrl"] == url);
         viewer.child.kill().await?;
+        ensure!(viewer.frame_errors==0, "{} invalid or reversed decoded frames",viewer.frame_errors);
         Ok::<_, anyhow::Error>(())
     }
     .await;
