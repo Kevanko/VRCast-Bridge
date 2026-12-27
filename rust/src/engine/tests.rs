@@ -201,7 +201,7 @@ async fn direct_manifest(tools:&Tools,video:bool,audio:bool)->Result<()> {
                 Message::Error(reason,_)=>anyhow::bail!("producer: {reason}"),
                 Message::End=>break,
                 #[cfg(windows)]
-                Message::ReplaceCapture=>anyhow::bail!("unexpected window recovery"),
+                Message::ReplaceCapture|Message::WindowClock(_)=>anyhow::bail!("unexpected window recovery"),
             };
             counts[usize::from(!frame.video)]+=1;
             let time=frame.pts;

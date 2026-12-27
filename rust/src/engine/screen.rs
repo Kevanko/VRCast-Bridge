@@ -185,6 +185,35 @@ impl Rect {
     }
 }
 
+// The first picture of a new window encoder can already be older than
+// the last picture in the old pipe. Both WGC sessions use the same QPC.
+// Retain only a small ring of timestamps during a requested transition.
+#[cfg(windows)]
+#[derive(Default)]
+pub(super) struct WindowClock {
+    pub observe:tokio::sync::Notify,
+    first:std::sync::OnceLock<(i64,std::time::Instant)>,
+    recent:std::sync::Mutex<[(u64,i64);32]>,
+}
+
+#[cfg(windows)]
+impl WindowClock {
+    fn record(&self,index:u64,stamp:i64,now:std::time::Instant) {
+        if stamp<=0 {return;}
+        if index==0 {let _=self.first.set((stamp,now));}
+        self.recent.lock().unwrap()[index as usize%32]=(index,stamp);
+    }
+
+    pub fn hold_until(&self,index:u64,replacement:&Self)->Option<std::time::Instant> {
+        let &(first,arrived)=replacement.first.get()?;
+        let (seq,stamp)=self.recent.lock().unwrap()[index as usize%32];
+        if seq!=index || stamp<first {return None;}
+        // Never stall on a missing encoder. This bound only defers socket
+        // delivery while waiting for the new IDR. Media PTS do not change.
+        Some(arrived+Duration::from_millis(110))
+    }
+}
+
 /// Closing the input allows the capture helper to release WGC and the audio
 /// helper to restore application volume. Forced termination is the last resort.
 pub(super) struct Guards {
@@ -192,7 +221,7 @@ pub(super) struct Guards {
     #[cfg(windows)]
     audio: Option<Arc<windows_audio::Hub>>,
     #[cfg(windows)]
-    window_events: Option<tokio::process::ChildStderr>,
+    window_events: Option<(tokio::process::ChildStderr,tokio::process::ChildStdin)>,
 }
 
 impl Drop for Guards {
@@ -213,8 +242,12 @@ impl Guards {
     #[cfg(windows)]
     pub fn watch_window(&mut self,sender:&tokio::sync::mpsc::Sender<super::producer::Message>)
     {
-        use tokio::io::{AsyncBufReadExt,BufReader};
-        let Some(events)=self.window_events.take() else {return;};
+        use tokio::io::{AsyncBufReadExt,AsyncWriteExt,BufReader};
+        let Some((events,control))=self.window_events.take() else {return;};
+        let clock=Arc::new(WindowClock::default());
+        // Before FFmpeg starts pumping, this producer's channel is empty.
+        if sender.try_send(super::producer::Message::WindowClock(clock.clone())).is_err(){return;}
+        let cancel=self.cancel.clone();
         let mut lines=BufReader::new(events).lines();
         let trace=std::env::var("VRCAST_CAPTURE_STATS").as_deref()==Ok("1");
         // The helper pipe is closed by the child reaper below. A weak
@@ -222,7 +255,23 @@ impl Guards {
         let sender=sender.downgrade();
         tokio::spawn(async move {
             let mut requested=false;
-            while let Ok(Some(line))=lines.next_line().await {
+            let mut input=Some(control);
+            loop {
+                let line=tokio::select!{
+                    _=cancel.cancelled(),if input.is_some()=>{input=None;continue;}
+                    _=clock.observe.notified(),if input.is_some()=>{
+                        if let Some(pipe)=&mut input {let _=pipe.write_all(b"T").await;}
+                        continue;
+                    }
+                    line=lines.next_line()=>match line {Ok(Some(line))=>line,_=>break}
+                };
+                if let Some(values)=line.strip_prefix("capture_time ") {
+                    if let Some((seq,stamp))=values.split_once(' ')
+                        && let (Ok(seq),Ok(stamp))=(seq.parse(),stamp.parse()) {
+                        clock.record(seq,stamp,std::time::Instant::now());
+                    }
+                    continue;
+                }
                 if trace {eprintln!("{line}");}
                 if line=="capture_pool replace" && !requested {
                     requested=true;
@@ -310,7 +359,7 @@ async fn video(_tools: &Tools, settings: &Value, p: Profile, _stage: &str) -> Re
                 Stdio::piped()
             }else{stderr};
             let mut helper = helper.stdin(Stdio::piped()).stderr(stderr).spawn().context("Не найден компонент захвата окна.")?;
-            if handoff {input.guards.window_events=helper.stderr.take();}
+            if handoff {input.guards.window_events=helper.stderr.take().zip(helper.stdin.take());}
             input.stdin = Some(input.guards.pipe(helper)?);
             push(&mut input.args, &["-f", "rawvideo", "-pixel_format", "nv12", "-video_size", &format!("{width}x{height}"),
                 "-framerate", &fps, "-i", "pipe:0"]);
@@ -534,6 +583,29 @@ mod windows_audio;
 mod tests {
     use serde_json::json;
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn window_clock_only_defers_pictures_that_would_overtake_a_replacement() {
+        let old=WindowClock::default();
+        let new=WindowClock::default();
+        let now=std::time::Instant::now();
+        old.record(496,6563593750,now);
+        assert_eq!(old.hold_until(496,&new),None);
+        new.record(0,6563593750,now);
+        old.record(495,6563437500,now);
+        old.record(497,6563750000,now);
+        let limit=Some(now+Duration::from_millis(110));
+        assert_eq!(old.hold_until(495,&new),None);
+        assert_eq!(old.hold_until(496,&new),limit);
+        assert_eq!(old.hold_until(497,&new),limit);
+        // A late duplicate cannot extend the deadline. Never rely on
+        // timestamps from a previous use of the same ring slot.
+        new.record(0,6563437500,now+Duration::from_secs(3));
+        assert_eq!(old.hold_until(497,&new),limit);
+        old.record(528,6563750000,now);
+        assert_eq!(old.hold_until(496,&new),None);
+    }
 
     #[test]
     fn desktop_spans_all_displays_and_missing_display_never_changes_the_selection() {

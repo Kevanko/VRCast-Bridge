@@ -393,6 +393,12 @@ impl Session {
         self.frozen_source = None;
         self.started = None;
         self.last_error.clear();
+        #[cfg(windows)]
+        if let Some(active)=self.playing.as_ref().filter(|old|old.published)
+            && let Some(clock)=&active.window_clock
+            && active.source.capture()==source.capture() {
+            clock.observe.notify_one();
+        }
         let mut incoming = preroll.unwrap_or_else(|| Producer::open(self.setup(), source.clone()));
         incoming.opened = Instant::now();
         self.wanted = Some(source);
@@ -725,9 +731,18 @@ impl Session {
     }
 
     fn arrival(&mut self, message: Message) {
+        #[cfg(all(test,windows))]
+        let held=self.window_hold();
         let Some(mut incoming) = self.pending.take() else { return; };
         match message {
+            #[cfg(windows)]
+            Message::WindowClock(clock)=>{
+                incoming.window_clock=Some(clock);
+                self.pending=Some(incoming);
+            }
             Message::First(frame, control, visibility, encoder) => {
+                #[cfg(windows)]
+                {incoming.first_input_pts=frame.pts;}
                 if encoder!=incoming.requested_encoder {
                     incoming.profile.encoder=encoder;
                     self.quality.concurrent_fallbacks+=1;
@@ -750,6 +765,9 @@ impl Session {
                 };
                 #[cfg(test)]
                 if incoming.source.capture().is_some() && self.playing.is_some() {
+                    #[cfg(windows)]
+                    println!("CAPTURE_GUARD waiting={} remaining_ms={}",
+                        held.is_some(),held.map_or(0,|t|t.saturating_duration_since(Instant::now()).as_millis()));
                     let queued=self.frame.as_ref().map(|(t,f)|(*t,f.video));
                     println!("CAPTURE_CUT previous_v={:?} previous_a={:?} queued={queued:?} target={target} incoming_pts={}",
                         self.mux.video,self.mux.audio,frame.pts);
@@ -1014,6 +1032,20 @@ impl Session {
         }else{None}
     }
 
+    #[cfg(windows)]
+    fn window_hold(&self)->Option<Instant> {
+        let pending=self.pending.as_ref()?;
+        let replacement=pending.window_clock.as_ref()?;
+        let (_,picture)=self.frame.as_ref()?;
+        if !picture.video || self.paused || self.still.is_some() {return None;}
+        let active=self.playing.as_ref()?;
+        let old=active.window_clock.as_ref()?;
+        if !active.published || active.source.capture()!=pending.source.capture(){return None;}
+        let step=active.profile.frame_ticks();
+        let seq=(picture.pts-active.first_input_pts+step/2)/step;
+        old.hold_until(u64::try_from(seq).ok()?,replacement)
+    }
+
     fn due(&self) -> Option<Instant> {
         let origin = self.origin?;
         let time = if let Some((pts, _)) = self.frame {
@@ -1023,7 +1055,10 @@ impl Session {
         } else if self.playing.is_none() || self.quality.freeze.is_some() {
             self.still.as_ref()?.time()
         } else { return None; };
-        origin.checked_add(Duration::from_secs_f64(time.max(0) as f64 / TICKS as f64))
+        let due=origin.checked_add(Duration::from_secs_f64(time.max(0) as f64 / TICKS as f64))?;
+        #[cfg(windows)]
+        if let Some(limit)=self.window_hold(){return Some(due.max(limit));}
+        Some(due)
     }
 
     fn write(&mut self, time: i64, frame: Frame) {
@@ -1135,6 +1170,10 @@ impl Session {
     }
 
     fn emit(&mut self) {
+        // The helper may have signalled the cut while the previous frame
+        // timer was asleep. Recheck before publishing an irreversible PES.
+        #[cfg(windows)]
+        if self.window_hold().is_some_and(|limit|Instant::now()<limit) {return;}
         if let Some((time, frame)) = self.frame.take() {
             if self.cover_picture_gap(time,&frame) { return; }
             if frame.video && self.replace_due(time) {

@@ -401,13 +401,16 @@ fn run() -> Result<()> {
     // выхода из программы. Поэтому слушаем свой ввод: как только тот, кто нас
     // запустил, закрывает канал, выходим сами — и рамка исчезает вместе с нами.
     let stop = Arc::new(AtomicBool::new(false));
+    let trace_cut = Arc::new(AtomicBool::new(false));
     {
         let stop = Arc::clone(&stop);
+        let trace_cut = Arc::clone(&trace_cut);
         thread::spawn(move || {
             let mut probe = [0u8; 1];
             let mut input = io::stdin();
             while let Ok(read) = input.read(&mut probe) {
                 if read == 0 { break; }
+                if probe[0]==b'T' {trace_cut.store(true,Ordering::Relaxed);}
             }
             stop.store(true, Ordering::Relaxed);
         });
@@ -443,6 +446,7 @@ fn run() -> Result<()> {
         eprintln!("capture_motion selection={}", if force_drain { "drain" } else { "cadence" });
     }
     let mut has_frame = false;
+    let (mut output_index,mut record_until)=(0u64,0u64);
     // Every raw frame is flushed immediately. A two-frame BufWriter made
     // an extra full-frame copy even when the pipe could accept it directly.
     let mut stdout = io::stdout().lock();
@@ -674,6 +678,19 @@ fn run() -> Result<()> {
         }
         has_frame |= fresh;
         if has_frame || capture_started.elapsed() >= Duration::from_secs(1) {
+            // Report the first image, and a short series only when the
+            // owner is opening a replacement. No per-frame IPC in steady
+            // state. These are capture timestamps, not pixel samples.
+            if can_handoff {
+                if trace_cut.load(Ordering::Relaxed) {
+                    trace_cut.store(false,Ordering::Relaxed);
+                    record_until=output_index+2*u64::from(fps);
+                }
+                if output_index==0 || output_index<record_until {
+                    if let Some(time)=cadence.last_output {eprintln!("capture_time {output_index} {time}");}
+                }
+                output_index+=1;
+            }
             let write_started = stats.as_ref().map(|_| Instant::now());
             #[cfg(feature="motion-trace")]
             if trace_enabled && stats.as_ref().is_some_and(|s|s.submitted==0) {
