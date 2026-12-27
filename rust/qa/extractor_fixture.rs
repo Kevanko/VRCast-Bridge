@@ -31,7 +31,10 @@ fn main() {
     let download=args.iter().any(|a|a=="-o");
     if id=="cached" || (legacy.is_none() && download) {
         assert!(id=="cached" || matches!(id,"one"|"two") && env::var("VRCAST_LINK_LIBRARY").as_deref()==Ok("1"));
-        assert!(args.iter().any(|a|a=="--max-filesize") && args.iter().any(|a|a=="--limit-rate"));
+        assert!(args.iter().any(|a|a=="--max-filesize"));
+        let live=id=="cached";
+        assert_eq!(args.iter().any(|a|a=="--limit-rate"),live);
+        assert!(args.windows(2).any(|p|p[0]=="--concurrent-fragments" && p[1]==if live {"1"}else{"2"}));
     } else if legacy.is_none() {
         assert!(args.iter().any(|a|a=="--skip-download") && args.iter().any(|a|a=="--dump-single-json"));
     }

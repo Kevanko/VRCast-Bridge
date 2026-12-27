@@ -932,6 +932,11 @@ impl Session {
             }
             break;
         }
+        #[cfg(all(feature="qa",not(test)))]
+        if std::env::var("VRCAST_QA_LINKS").as_deref()==Ok("1") {
+            println!("LINK_DRAIN first={} target={} remaining={} waited_us={} expired={}",
+                slots.start,target,(slots.end-slot)/AUDIO_TICKS,start.elapsed().as_micros(),tokio::time::Instant::now()>=deadline);
+        }
     }
 
     fn arrival(&mut self, message: Message) {
