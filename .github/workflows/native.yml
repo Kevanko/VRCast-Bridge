@@ -5,7 +5,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: native-${{ (contains(github.event.head_commit.message, '(soak)') || contains(github.event.head_commit.message, '(resume)') || contains(github.event.head_commit.message, '(perf)')) && github.sha || github.ref }}
+  group: native-${{ (contains(github.event.head_commit.message, '(soak)') || contains(github.event.head_commit.message, '(resume)') || contains(github.event.head_commit.message, '(perf)') || contains(github.event.head_commit.message, '(first)') || contains(github.event.head_commit.message, '(linger)')) && github.sha || github.ref }}
   cancel-in-progress: false
 env:
   CARGO_TERM_COLOR: never
@@ -102,7 +102,7 @@ jobs:
           VRCAST_TUNNEL_SECONDS: ${{ contains(github.event.head_commit.message, '(short)') && '35' || contains(github.event.head_commit.message, '(extended)') && '600' || '180' }}
         run: cargo test --locked --lib engine::tests::tunnel_pipeline -- --ignored --nocapture
   windows-release:
-    if: contains(github.event.head_commit.message, '(perf)')
+    if: contains(github.event.head_commit.message, '(perf)') || contains(github.event.head_commit.message, '(first)')
     needs: typefaces
     runs-on: windows-2025
     timeout-minutes: 75
@@ -164,7 +164,7 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python -X utf8 -u qa/first_launch.py
       - name: Compare release 0.62.6 and native on the same hosted Windows desktop
-        if: always() && steps.optimized.outcome == 'success'
+        if: always() && steps.optimized.outcome == 'success' && contains(github.event.head_commit.message, '(perf)')
         timeout-minutes: 16
         env:
           VRCAST_PERF_REPEAT: ${{ contains(github.event.head_commit.message, '(repeat)') && '1' || '0' }}
@@ -173,7 +173,7 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python -X utf8 -u qa/windows_perf.py
       - name: Validate publisher rejection and recovery from interrupted staging
-        if: always() && steps.previous.outcome == 'success' && steps.optimized.outcome == 'success'
+        if: always() && steps.previous.outcome == 'success' && steps.optimized.outcome == 'success' && contains(github.event.head_commit.message, '(perf)')
         timeout-minutes: 15
         run: |
           $env:VRCAST_FONTS = (Resolve-Path -LiteralPath target/fonts).Path
@@ -391,13 +391,14 @@ jobs:
           $env:VRCAST_CAPTURE_HELPER = (Resolve-Path -LiteralPath '../capture-helper/target/release/vrcast-window-capture.exe').Path
           $env:VRCAST_NO_GPU = '0'
           $env:VRCAST_CAPTURE_STATS = '1'
-          $cases = @('baseline')
+          $cases = @('480p30')
           if ('${{ contains(github.event.head_commit.message, '(capture)') }}' -eq 'true') {
-            $cases += @('raw-no-probe', 'silence-unpaced', 'shortest-buffer')
+            $cases += @('720p60', '1080p60')
           }
           $failed = @()
           foreach ($case in $cases) {
-            $env:VRCAST_WGC_STARTUP = $case
+            $env:VRCAST_WGC_PROFILE = $case
+            $env:VRCAST_ENCODER_TRACE = if ($case -eq '720p60') { '1' } else { '0' }
             cargo test --locked --lib engine::tests::desktop::windows_ffmpeg_pipeline -- --ignored --exact --nocapture
             if ($LASTEXITCODE) { $failed += $case }
           }
@@ -465,10 +466,11 @@ jobs:
           retention-days: 1
       - name: Verify two independent clients on an ephemeral public marker origin
         if: always() && runner.os == 'Linux' && steps.desktop.outcome == 'success' && contains(github.event.head_commit.message, '(markers)')
-        timeout-minutes: 5
+        timeout-minutes: 38
         env:
           VRCAST_OFFLINE: '0'
           VRCAST_QA_ALLOW_PUBLIC_MARKERS: '1'
+          VRCAST_QA_MARKER_HOLD: ${{ contains(github.event.head_commit.message, '(linger)') && '1860' || '0' }}
           VRCAST_QA_CLOUDFLARED_SHA256: '758796d8fdea3c095a6899865e50a7a80b99d12d63a6e0e881ac14dcb1da51c2'
         run: |
           mkdir -m 700 "$RUNNER_TEMP/vrcast-marker-bin"

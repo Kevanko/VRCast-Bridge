@@ -353,8 +353,16 @@ async fn windows_ffmpeg_pipeline() -> Result<()> {
     config["captureWindowHandle"] = json!(&pattern.hwnd);
     config["audioProcessId"] = json!(std::process::id());
     ensure!(config["audioMode"] == "none" && config["encoderMode"] == "cpu");
-    let experiment = std::env::var("VRCAST_WGC_STARTUP").unwrap_or_else(|_| "baseline".to_owned());
-    ensure!(matches!(experiment.as_str(),"baseline" | "raw-no-probe" | "silence-unpaced" | "shortest-buffer"));
+    let profile = std::env::var("VRCAST_WGC_PROFILE").unwrap_or_else(|_| "480p30".to_owned());
+    let (quality,fps,bitrate) = match profile.as_str() {
+        "480p30" => ("480p",30,1500),
+        "720p60" => ("720p",60,4800),
+        "1080p60" => ("1080p",60,8000),
+        _ => anyhow::bail!("unexpected capture case"),
+    };
+    config["quality"] = json!(quality);
+    config["fps"] = json!(fps);
+    config["videoBitrate"] = json!(bitrate);
     let engine = Engine::new(dir.path().to_path_buf(),tools,config.clone())?;
     sleep(Duration::from_millis(300)).await;
     let image = engine.capture_preview().await?;
@@ -366,15 +374,14 @@ async fn windows_ffmpeg_pipeline() -> Result<()> {
     engine.preview_options(true,false);
     let startup = Instant::now();
     engine.screen().await?;
-    println!("WINDOW_STARTUP variant={experiment} event=accepted elapsed_ms={} profile=480p30 bitrate_kbps=1500 audio=silence",
+    println!("WINDOW_STARTUP profile={profile} event=accepted elapsed_ms={} bitrate_kbps={bitrate} audio=silence",
         startup.elapsed().as_millis());
-    wait_for(&engine,"Windows window broadcast",12,|v| v["running"] == true && v["activeKind"] == "screen"
+    wait_for(&engine,"Windows window broadcast",4,|v| v["running"] == true && v["activeKind"] == "screen"
         && v["playback"]["busy"] == false && v["stream"]["ready"] == true).await?;
-    println!("WINDOW_STARTUP variant={experiment} event=stream_ready elapsed_ms={}",startup.elapsed().as_millis());
+    println!("WINDOW_STARTUP profile={profile} event=stream_ready elapsed_ms={}",startup.elapsed().as_millis());
     let mut changes = 0;
     let mut last = None;
-    let started = Instant::now();
-    while changes < 4 && started.elapsed() < Duration::from_secs(10) {
+    while changes < 4 && startup.elapsed() < Duration::from_secs(6) {
         if let Some((w,h,bytes)) = engine.preview_frame() {
             let offset = (h / 2 * w * 4) as usize;
             let line = &bytes[offset..offset + w as usize * 4];
@@ -388,7 +395,7 @@ async fn windows_ffmpeg_pipeline() -> Result<()> {
         sleep(Duration::from_millis(75)).await;
     }
     ensure!(changes == 4, "No moving test pattern in the decoded GPUI monitor");
-    println!("WINDOW_STARTUP variant={experiment} event=decoded_motion elapsed_ms={} changes={changes}",
+    println!("WINDOW_STARTUP profile={profile} event=decoded_motion elapsed_ms={} changes={changes}",
         startup.elapsed().as_millis());
     let active = engine.status()["playback"]["revision"].clone();
     let red_geometry = |narrow: bool| engine.preview_frame().is_some_and(|(w,h,pixels)| {
@@ -410,11 +417,16 @@ async fn windows_ffmpeg_pipeline() -> Result<()> {
     engine.configure(draft).await?;
     ensure!(engine.status()["captureDirty"] == true && engine.screen().await.is_err());
     ensure!(engine.status()["playback"]["revision"] == active && engine.status()["audio"]["phase"] == "idle");
+    let restart = Instant::now();
     engine.recover_video(active.as_u64().context("missing capture revision")?).await?;
-    let state=wait_for(&engine,"recover the applied window, not draft settings",10,|s|
+    let state=wait_for(&engine,"recover the applied window, not draft settings",4,|s|
         s["playback"]["busy"]==false && s["activeKind"]=="screen" && s["captureDirty"]==true
         && s["performance"]["quality"]["manualRestarts"]==1 && red_geometry(false)).await?;
     ensure!(state["playback"]["revision"]!=active && state["audio"]["phase"]=="idle");
+    // A cached frame from before the command must not satisfy this check.
+    pattern.resize(520,580)?;
+    wait_for(&engine,"fresh picture after recovery",4,|_|red_geometry(true)).await?;
+    println!("WINDOW_STARTUP profile={profile} event=restarted_and_resized elapsed_ms={}",restart.elapsed().as_millis());
     let active=state["playback"]["revision"].clone();
     engine.configure(config.clone()).await?;
     ensure!(engine.status()["captureDirty"] == false && engine.status()["playback"]["revision"] == active);

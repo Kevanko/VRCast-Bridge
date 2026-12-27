@@ -131,7 +131,7 @@ async fn receive(client: &Client, url: &str, viewer: usize, n: usize, expected: 
     Ok(start.elapsed().as_millis())
 }
 
-async fn exchange(pool: &mut Pool, rx: &mut mpsc::Receiver<Event>, state: &Markers) -> Result<()> {
+async fn exchange(pool: &mut Pool, rx: &mut mpsc::Receiver<Event>, state: &Markers, hold: u64) -> Result<()> {
     let started = Instant::now();
     println!("CF-START stage=launch");
     pool.boot();
@@ -163,7 +163,20 @@ async fn exchange(pool: &mut Pool, rx: &mut mpsc::Receiver<Event>, state: &Marke
         slowest = slowest.max(left.max(right));
         skew = skew.max(left.abs_diff(right));
         first.get_or_insert(left.max(right));
-        if n + 1 < ROUNDS { sleep(ms(350)).await; }
+        if n == 0 && hold > 0 {
+            // Hold the original connector and URL. No polling, second registration,
+            // user media or extension of the one-shot request budget.
+            println!("CF-IDLE begin_s={hold}");
+            let idle = Instant::now();
+            tokio::select! {
+                _ = sleep(secs(hold)) => {},
+                _ = state.stop.cancelled() => return Err(anyhow!("marker origin stopped during idle")),
+                _ = rx.recv() => return Err(anyhow!("connector changed during idle")),
+            }
+            println!("CF-IDLE end_ms={}", idle.elapsed().as_millis());
+        } else if n + 1 < ROUNDS {
+            sleep(ms(350)).await;
+        }
     }
     ensure!(state.seen.load(Ordering::Acquire) == (1 << (ROUNDS * 2)) - 1
         && !state.stop.is_cancelled(), "marker budget or sequence mismatch");
@@ -176,6 +189,11 @@ async fn exchange(pool: &mut Pool, rx: &mut mpsc::Receiver<Event>, state: &Marke
 #[ignore = "requires an explicitly authorized hosted VM and pinned cloudflared"]
 async fn cloudflare_two_viewers() -> Result<()> {
     let binary = connector()?;
+    let hold = match env::var("VRCAST_QA_MARKER_HOLD").ok().as_deref() {
+        None | Some("0") => 0,
+        Some("1860") => 1860,
+        _ => return Err(anyhow!("unrecognized marker hold duration")),
+    };
     let home = tempfile::tempdir()?;
     let state = Markers::new();
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -194,7 +212,7 @@ async fn cloudflare_two_viewers() -> Result<()> {
         &Reach::default(), true, &opts.tools);
     let (tx, mut rx) = mpsc::channel(8);
     let mut pool = Pool::new(opts, settings, Air::default(), tx);
-    let result = timeout(secs(105), exchange(&mut pool, &mut rx, &state)).await;
+    let result = timeout(secs(105 + hold), exchange(&mut pool, &mut rx, &state, hold)).await;
     state.stop.cancel();
     println!("CF-ORIGIN requests={} authorized_ping={} blocked={} malformed={} markers={} overall_timeout={}",
         state.requests.load(Ordering::Relaxed), state.probes.load(Ordering::Relaxed),

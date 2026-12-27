@@ -274,10 +274,6 @@ async fn video(_tools: &Tools, settings: &Value, p: Profile, _stage: &str) -> Re
             };
             let helper = helper.stdin(Stdio::piped()).stderr(stderr).spawn().context("Не найден компонент захвата окна.")?;
             input.stdin = Some(input.guards.pipe(helper)?);
-            #[cfg(test)]
-            if _stage == "broadcast" && std::env::var("VRCAST_WGC_STARTUP").as_deref() == Ok("raw-no-probe") {
-                push(&mut input.args, &["-nofind_stream_info"]);
-            }
             push(&mut input.args, &["-f", "rawvideo", "-pixel_format", "nv12", "-video_size", &format!("{width}x{height}"),
                 "-framerate", &fps, "-i", "pipe:0"]);
             input.filter = "setsar=1".to_owned();
@@ -330,40 +326,44 @@ async fn trace_wgc_encoder(args: &mut Vec<String>, cancel: CancellationToken) ->
     use std::time::Instant;
     use tokio::{io::{AsyncBufReadExt,BufReader}, net::TcpListener};
 
-    // Controlled VM diagnostics. FFmpeg sends only stage, stream, index and
-    // presentation time to this one-process loopback socket.
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let target = format!("tcp://{}",listener.local_addr()?);
-    push(args,&["-stats_enc_pre",&target,"-stats_enc_pre_fmt","enc {sidx} {n} {t}",
-        "-stats_mux_pre",&target,"-stats_mux_pre_fmt","mux {sidx} {n} {t}"]);
+    // Controlled VM diagnostics. Each stats writer needs its own AVIO stream.
     let started = Instant::now();
-    tokio::spawn(async move {
-        let report = async {
-            let (socket,_) = listener.accept().await?;
-            let mut rows = BufReader::new(socket).lines();
-            let mut prior = [[None::<(Instant,f64)>;2];2];
-            while let Some(row) = rows.next_line().await? {
-                let mut fields = row.split_ascii_whitespace();
-                let stage = match fields.next() { Some("enc")=>0, Some("mux")=>1, _=>continue };
-                let Some(stream) = fields.next().and_then(|v|v.parse::<usize>().ok()).filter(|v|*v < 2) else { continue };
-                let Some(index) = fields.next().and_then(|v|v.parse::<u64>().ok()) else { continue };
-                let Some(pts) = fields.next().and_then(|v|v.parse::<f64>().ok()).filter(|v|v.is_finite()) else { continue };
-                let now = Instant::now();
-                let before = prior[stage][stream].replace((now,pts));
-                let wall_gap = before.map_or(0,|(time,_)|now.duration_since(time).as_millis());
-                if index < 3 || wall_gap >= 150 {
-                    let pts_gap = before.map_or(0.,|(_,old)|1000.*(pts-old));
-                    eprintln!("WGC_FFMPEG stage={} stream={stream} frame={index} elapsed_ms={} pts_seconds={pts:.6} wall_gap_ms={wall_gap} pts_gap_ms={pts_gap:.3}",
-                        ["encode","mux"][stage],now.duration_since(started).as_millis());
+    for (option, format, stage, stream) in [
+        ("-stats_enc_pre:v","-stats_enc_pre_fmt:v","encode","video"),
+        ("-stats_enc_pre:a","-stats_enc_pre_fmt:a","encode","audio"),
+        ("-stats_mux_pre:v","-stats_mux_pre_fmt:v","mux","video"),
+        ("-stats_mux_pre:a","-stats_mux_pre_fmt:a","mux","audio"),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let target = format!("tcp://{}?tcp_nodelay=1",listener.local_addr()?);
+        push(args,&[option,&target,format,"{n} {t}"]);
+        let cancel = cancel.clone();
+        tokio::spawn(async move {
+            let report = async {
+                let (socket,_) = listener.accept().await?;
+                let mut rows = BufReader::new(socket).lines();
+                let mut prior: Option<(Instant,f64)> = None;
+                while let Some(row) = rows.next_line().await? {
+                    let mut fields = row.split_ascii_whitespace();
+                    let Some(index) = fields.next().and_then(|v|v.parse::<u64>().ok()) else { continue };
+                    let Some(pts) = fields.next().and_then(|v|v.parse::<f64>().ok()).filter(|v|v.is_finite()) else { continue };
+                    let now = Instant::now();
+                    let before = prior.replace((now,pts));
+                    let wall_gap = before.map_or(0,|(time,_)|now.duration_since(time).as_millis());
+                    if index < 3 || wall_gap >= 150 {
+                        let pts_gap = before.map_or(0.,|(_,old)|1000.*(pts-old));
+                        eprintln!("WGC_FFMPEG stage={stage} stream={stream} frame={index} elapsed_ms={} pts_seconds={pts:.6} wall_gap_ms={wall_gap} pts_gap_ms={pts_gap:.3}",
+                            now.duration_since(started).as_millis());
+                    }
                 }
+                Ok::<_,std::io::Error>(())
+            };
+            tokio::select! {
+                _ = cancel.cancelled()=>{},
+                _ = report=>{},
             }
-            Ok::<_,std::io::Error>(())
-        };
-        tokio::select! {
-            _ = cancel.cancelled()=>{},
-            _ = report=>{},
-        }
-    });
+        });
+    }
     Ok(())
 }
 
@@ -371,19 +371,13 @@ pub(super) async fn spawn(tools: &Tools, settings: &Value, p: Profile, features:
     validate(settings)?;
     let mut input = video(tools, settings, p, "broadcast").await?;
     let args = &mut input.args;
-    #[cfg(all(windows,test))]
-    let experiment = if mode(settings) == "window" && input.visibility == Visibility::Visible {
-        std::env::var("VRCAST_WGC_STARTUP").unwrap_or_default()
-    } else { String::new() };
     let mut gain = number(&settings["captureVolume"], 1.5).clamp(0., 6.);
     match audio_mode(settings) {
         "none" => {
             gain = 1.;
-            #[cfg(all(windows,test))]
-            let pace_silence = experiment != "silence-unpaced";
-            #[cfg(not(all(windows,test)))]
-            let pace_silence = true;
-            if pace_silence { push(args, &["-re"]); }
+            // The desktop input (including the hidden-window fallback) already
+            // supplies the clock. A second -re clock here can block both encoders
+            // for the default -shortest buffer on the second WGC picture.
             push(args, &["-f", "lavfi", "-i", ffmpeg::SILENCE]);
         }
         #[cfg(windows)]
@@ -419,8 +413,7 @@ pub(super) async fn spawn(tools: &Tools, settings: &Value, p: Profile, features:
     push(args, &["-map", "0:v:0", "-map", "1:a:0", "-shortest", "-vf", &input.filter, "-af", &audio_filter]);
     #[cfg(all(windows,test))]
     if mode(settings) == "window" && input.visibility == Visibility::Visible {
-        if experiment == "shortest-buffer" { push(args,&["-shortest_buf_duration","0.25"]); }
-        if std::env::var("VRCAST_CAPTURE_STATS").as_deref() == Ok("1") {
+        if std::env::var("VRCAST_ENCODER_TRACE").as_deref() == Ok("1") {
             trace_wgc_encoder(args,input.guards.cancel.clone()).await?;
         }
     }

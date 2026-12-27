@@ -301,6 +301,7 @@ pub(in super::super) async fn run() -> Result<()> {
     let segments=observer.await??;
     segments.detail("resume");
     segments.cadence("resume",fps)?;
+    ensure!(segments.header_changes==0, "SPS or PPS changed across standby, resume or recovery");
     sandbox.close().await?;
     ensure!(failures.is_empty(),"{}",failures.join(" | "));
     Ok(())

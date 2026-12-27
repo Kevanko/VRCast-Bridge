@@ -95,18 +95,9 @@ fn settings(port: u16) -> Value {
 async fn decoder_headers(tools:&Tools, p:profile::Profile, variant:&str) -> Result<(Vec<u8>,Vec<u8>)> {
     let mut args=ffmpeg::base();
     let image=match variant {
-        "standby"|"matched"|"cabac"=>{
+        "standby"=>{
             ffmpeg::push(&mut args,&["-framerate",&p.fps.to_string(),"-f","image2pipe","-i","pipe:0"]);
             args=ffmpeg::still(args,p,ffmpeg::Features::default(),"",None);
-            if variant=="matched" || variant=="cabac" {
-                if variant=="matched" {
-                    let preset=args.iter().position(|v|v=="-preset").context("missing x264 preset")?;
-                    args[preset+1]="veryfast".into();
-                } else {
-                    let params=args.iter().position(|v|v=="-x264-params").context("missing still parameters")?;
-                    args[params+1].push_str(":cabac=1:weightp=1");
-                }
-            }
             Some(ffmpeg::STANDBY)
         }
         _=>{
@@ -135,13 +126,15 @@ async fn decoder_headers(tools:&Tools, p:profile::Profile, variant:&str) -> Resu
 async fn decoder_contract_pipeline() -> Result<()> {
     let dir=tempfile::tempdir()?;
     let tools=Tools{data:dir.path().to_path_buf(),directory:dir.path().join("tools")};
-    for (height,fps) in [(480,30),(720,60),(1080,60)] {
+    for (height,fps) in [(480,30),(480,60),(720,30),(720,60),(1080,30),(1080,60)] {
         let p=profile::Profile{height,fps,bitrate:if height==1080{8000}else{3200},
             encoder:profile::Encoder::Cpu,remote:true,light:false};
         let (s,pic)=decoder_headers(&tools,p,"active").await?;
-        for variant in ["standby","matched","cabac","light"] {
+        ensure!(s[1]==77, "expected H.264 Main profile for {height}p{fps}");
+        for variant in ["standby","light"] {
             let (sps,pps)=decoder_headers(&tools,profile::Profile{light:variant=="light",..p},variant).await?;
             println!("CONTRACT {height}p{fps} {variant} same_sps={} same_pps={}",s==sps,pic==pps);
+            ensure!(s==sps && pic==pps,"{variant} changed decoder parameters for {height}p{fps}");
         }
     }
     Ok(())

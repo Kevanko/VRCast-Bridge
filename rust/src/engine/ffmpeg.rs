@@ -187,7 +187,14 @@ fn encode(args: &mut Vec<String>, p: Profile, still: bool) {
             push(args, &["-preset", if p.light || still { "ultrafast" } else { "veryfast" },
                 "-tune", "zerolatency", "-threads", &if still { 2 } else { threads }.to_string(),
                 "-sc_threshold", "0"]);
-            if still { push(args, &["-x264-params", "subme=0:me=dia:analyse=none"]); }
+            // -profile:v main only limits the features x264 may use. Ultrafast
+            // otherwise emits Constrained Baseline, changing SPS and PPS on
+            // the same viewer URL at every standby or load-shedding transition.
+            if still {
+                push(args, &["-x264-params", "subme=0:me=dia:analyse=none:cabac=1:weightp=1"]);
+            } else if p.light {
+                push(args, &["-x264-params", "cabac=1:weightp=1"]);
+            }
         }
     }
     push(args, &["-profile:v", "main", "-level:v", if p.height > 720 && p.fps > 30 { "4.2" } else { "4.1" },
