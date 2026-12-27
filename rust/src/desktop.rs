@@ -237,7 +237,8 @@ impl Worker {
                         |"/api/servers/speedtest"|"/api/servers"|"/api/servers/attach"|"/api/parsers/check"
                         |"/api/update/check"|"/native/export"|"/native/import"|"/api/report"|"/api/stop"
                         |"/native/highlightSource"|"/native/selectRegion"|"/native/subtitle-badges")
-                        || path.ends_with("/tracks") || path.starts_with("/api/servers/");
+                        || path.ends_with("/tracks")
+                        || (path.starts_with("/api/servers/") && !path.ends_with("/activate"));
                     if free && (pending.len()<8 || path=="/api/stop"){
                         let (ctrl,replies,picture)=(service.clone(),self.replies.clone(),self.images.clone());
                         let updates=updater.clone();

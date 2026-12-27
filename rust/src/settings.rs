@@ -310,6 +310,8 @@ impl Bridge{
         let ui=&self.ui;
         let c=ui.config();
         let servers=c["servers"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let remote_mode=c["outputMode"]=="remote";
+        let remote=&ui.status["rtsp"]["remote"];
         f.text(b.row(y,18.2),"Свой сервер",13.,600.,p.muted);
         y+=32.19;
         let empty="Сервера пока нет.\nОн даёт постоянную ссылку — раздать её можно один раз и больше не менять.";
@@ -325,10 +327,26 @@ impl Bridge{
         for (i,s) in servers.iter().enumerate(){
             let id=string(&s["id"],"");
             let row=list.row(70.28*i as f32,64.);
-            f.hit(&format!("server:{id}"),row,Role::Button,!ui.running() && ui.data["serverActivating"].is_null(),"Выбрать сервер");
-            f.plate(row,10.,p.surface,1.,if c["activeServerId"]==id{p.accent}else{p.edge});
-            f.text(row.skip(12.).trim(92.).row(10.,20.),string(&s["name"],"Сервер"),14.,600.,p.text);
-            f.text(row.skip(12.).trim(92.).row(34.,18.),string(&s["host"],""),12.,400.,p.muted);
+            let selected=remote_mode && c["activeServerId"]==id;
+            let (indicator,status)=match (s["reachable"].as_bool(),selected && remote["live"]==true){
+                (Some(false),_) => (p.live,"Не отвечает"),
+                (_,true) => (p.ok,"Идёт эфир"),
+                (Some(true),false) => (p.ok.opacity(0.6),"На связи"),
+                (None,false) => (p.cue,"Проверяю подключение"),
+            };
+            let tip=format!("Выбрать сервер · {status}");
+            f.hit(&format!("server:{id}"),row,Role::Button,!ui.running() && ui.data["serverActivating"].is_null(),&tip);
+            f.plate(row,10.,if selected{p.accent_soft}else{p.bg},1.,if selected{p.accent}else{p.edge});
+            f.fill(row.col(12.,8.).row(10.,20.).square(8.),4.,indicator);
+            let details=row.skip(30.).trim(92.);
+            let name=details.row(10.,20.);
+            let error_width=f.measure("Не отвечает",12.,400.);
+            let name=if s["reachable"]==false && name.w>error_width+60.{
+                f.text(name.end(error_width),"Не отвечает",12.,400.,p.live_text);
+                name.trim(error_width+10.)
+            }else{name};
+            f.text(name,string(&s["name"],"Сервер"),14.,600.,p.text);
+            f.text(details.row(34.,18.),string(&s["host"],""),12.,400.,p.muted);
             f.button(&format!("editServer:{id}"),row.col(row.w-82.,36.).square(36.),"pencil","",Button::Plain,true,"Изменить");
             f.button(&format!("removeServer:{id}"),row.end(44.).square(36.),"trash","",Button::Plain,!ui.running(),"Удалить");
         }
@@ -366,12 +384,23 @@ impl Bridge{
         let delivery=&ui.status["delivery"];
         let route_change=delivery["routeChange"].as_str().unwrap_or_default();
         let hint=if matches!(route_change,"checking"|"failed"|"ready"){
-            string(&delivery["friendsReason"],"")
-        }else{"Есть свой VPS — подключите его, и ссылка перестанет меняться."};
-        let hint_height=18.*(f.wrapped(hint,b.w,12.,400.).len().max(1) as f32);
-        f.mark("serverHint",b.row(y,hint_height));
-        f.paragraph(b.row(y,hint_height),hint,12.,400.,18.,if route_change=="failed"{p.cue}else{p.muted},false);
-        y+=28.+hint_height;
+            string(&delivery["friendsReason"],"").to_owned()
+        }else if servers.is_empty(){
+            "Есть свой VPS — подключите его, и ссылка перестанет меняться.".into()
+        }else if remote["reachable"]==false{
+            let port=servers.iter().find(|s|s["id"]==c["activeServerId"])
+                .and_then(|s|s["rtspPort"].as_u64()).unwrap_or(8554);
+            format!("Сервер не отвечает. Проверьте, что машина включена и порт {port} открыт.")
+        }else if !remote_mode{
+            "Выберите сервер, чтобы вещать через него.".into()
+        }else{String::new()};
+        if !hint.is_empty(){
+            let hint_height=18.*(f.wrapped(&hint,b.w,12.,400.).len() as f32);
+            let area=b.row(y,hint_height);
+            f.mark("serverHint",area);
+            f.paragraph(area,&hint,12.,400.,18.,if route_change=="failed" || remote["reachable"]==false{p.cue}else{p.muted},false);
+            y+=28.+hint_height;
+        }
         let advanced=ui.expand.contains("serverAdvancedSummary");
         f.summary("serverAdvancedSummary",b.row(y,41.),"Дополнительно",advanced);
         y+=41.;

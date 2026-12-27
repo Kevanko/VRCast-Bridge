@@ -207,6 +207,10 @@ impl Service{
         ensure!(!self.0.shutdown.is_cancelled(),"Программа закрывается.");
         Ok(())
     }
+    fn require_link_ready(&self)->Result<()>{
+        ensure!(self.0.delivery.status()["linkReady"]==true,"Ссылка ещё готовится. Дождитесь готовности канала.");
+        Ok(())
+    }
     pub async fn begin_update(&self)->Result<InstallGuard>{
         let _lock=self.0.transport.lock().await;
         self.may_start()?;
@@ -607,6 +611,7 @@ impl Service{
         self.may_start()?;
         ensure!(generation==self.0.generation.load(Ordering::Acquire),"Выбран другой источник.");
         ensure!(self.library().queue().iter().any(|item|item["id"]==id),"Ролик удалён из очереди.");
+        if self.engine().status()["activeKind"]!="queue"{self.require_link_ready()?;}
         self.engine().play(id.into(),media,position).await?;
         if !self.set_playlist(generation,id){return Ok(());}
         self.library().set_playing(Some(id.to_owned()));
@@ -630,9 +635,7 @@ impl Service{
     async fn play(&self,id:&str,position:f64)->Result<()>{
         self.may_start()?;
         ensure!(self.library().queue().iter().any(|entry|entry["id"]==id),"Трек больше не найден в очереди.");
-        if self.engine().status()["activeKind"]!="queue"{
-            ensure!(self.summary()["linkReady"]==true,"Ссылка ещё готовится. Дождитесь готовности канала.");
-        }
+        if self.engine().status()["activeKind"]!="queue"{self.require_link_ready()?;}
         let generation=self.interrupt();
         self.start_item(id,generation,position).await
     }
@@ -695,6 +698,9 @@ impl Service{
             ("POST","/api/config")=>{
                 ensure!(["servers","pairedPhones","deviceId","remotePushUrl"].iter()
                     .all(|k|body.get(*k).is_none()),"Параметр доступен только внутренней службе.");
+                let _guard=if body.get("outputMode").is_some() || body.get("activeServerId").is_some(){
+                    Some(self.0.transport.lock().await)
+                }else{None};
                 self.configure(body).await?;
                 if !lan_enabled(&self.library().config()){self.0.logs.info("программа","CFG_CHANGE","Настройки сохранены");}
                 None
@@ -708,13 +714,13 @@ impl Service{
             },
             ("POST","/api/start/queue"|"/api/start/screen")=>{
                 self.may_start()?;
-                let status=self.summary();
-                ensure!(status["linkReady"]==true,"Ссылка ещё готовится. Дождитесь готовности канала.");
+                let requested=self.0.generation.load(Ordering::Acquire);
+                let guard=self.0.transport.lock().await;
+                self.may_start()?;
+                ensure!(requested==self.0.generation.load(Ordering::Acquire),"Выбран другой источник.");
+                self.require_link_ready()?;
                 if path.ends_with("screen"){
-                    let generation=self.interrupt();
-                    let _guard=self.0.transport.lock().await;
-                    self.may_start()?;
-                    ensure!(generation==self.0.generation.load(Ordering::Acquire),"Выбран другой источник.");
+                    self.interrupt();
                     self.engine().screen().await?;
                     self.0.logs.info("эфир","AIR_START","Запуск показа экрана");
                 }else{
@@ -723,7 +729,9 @@ impl Service{
                     let selected=if wanted.is_empty(){list.first().context("Очередь пуста.")?}
                         else{list.iter().find(|r|r["id"]==wanted).context("Трек больше не найден в очереди.")?};
                     let id=selected["id"].as_str().context("Выберите ролик.")?;
-                    self.play(id,0.).await?;
+                    let generation=self.interrupt();
+                    drop(guard);
+                    self.start_item(id,generation,0.).await?;
                 }
                 None
             }
@@ -739,6 +747,11 @@ impl Service{
                 return Ok(out);
             },
             _ if path.starts_with("/api/servers")||matches!(path,"/api/link/check"|"/api/tunnels/test"|"/api/delivery/auto")=>{
+                // Server selection and the launch decision share the transport lock,
+                // including a launch sent independently by a paired phone.
+                let _guard=if method=="POST" && path.starts_with("/api/servers/") && path.ends_with("/activate"){
+                    Some(self.0.transport.lock().await)
+                }else{None};
                 let mut reply=self.0.delivery.request(method,path,body).await?;
                 if let Some(fields)=reply.as_object_mut() && let Some(patch)=fields.remove("configPatch"){
                     self.configure(patch).await?;
@@ -925,6 +938,47 @@ mod tests{
         service.begin_update().await?.handoff();
         assert!(service.may_start().is_err());
         service.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn paired_launch_waits_for_desktop_server_selection()->Result<()>{
+        if !offline(){return Ok(());}
+        let dir=tempfile::tempdir()?;
+        let app=setup(dir.path()).await?;
+
+        // Pause the selection before persistence, after it has claimed the launch lock.
+        let configuration=app.0.configuration.lock().await;
+        let selection=app.desktop_command("POST","/api/servers/private/activate",Value::Null);
+        tokio::pin!(selection);
+        tokio::select!{
+            biased;
+            _=&mut selection=>bail!("selection completed before configuration was unlocked"),
+            _=std::future::ready(())=>{},
+        }
+        assert!(app.0.transport.try_lock().is_err());
+
+        let screen=app.request("POST","/api/start/screen",Value::Null);
+        let queue=app.request("POST","/api/start/queue",Value::Null);
+        tokio::pin!(screen,queue);
+        tokio::select!{
+            biased;
+            _=&mut screen=>bail!("screen launch raced server selection"),
+            _=&mut queue=>bail!("queue launch raced server selection"),
+            _=std::future::ready(())=>{},
+        }
+        drop(configuration);
+        let (selected,screen,queue)=tokio::time::timeout(Duration::from_secs(5),async{
+            tokio::join!(&mut selection,&mut screen,&mut queue)
+        }).await?;
+        selected?;
+        assert_eq!(app.summary()["delivery"]["activeServerId"],"private");
+        assert_eq!(app.summary()["config"]["outputMode"],"remote");
+        for result in [screen,queue]{
+            assert!(result.unwrap_err().to_string().contains("Ссылка ещё готовится"));
+        }
+        assert_ne!(app.engine().status()["running"],true);
+        app.shutdown().await;
         Ok(())
     }
 

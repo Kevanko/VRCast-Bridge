@@ -179,13 +179,14 @@ impl Bridge {
             end=stop.x-if other{10.}else{0.};
         }
         if !running || other{
-            let waiting_link=ui.config()["outputMode"]!="local" && state["delivery"]["ready"]!=true;
+            let activating_server=ui.data["serverActivating"].is_string();
+            let waiting_link=activating_server || (ui.config()["outputMode"]!="local" && state["delivery"]["ready"]!=true);
             let label=if other {if screen{"Показать экран"}else{"Показать видео"}}else if waiting_link{"Готовлю ссылку…"}else{"Показать в VRChat"};
             let width=if f.theme=="stage"{70.}else{74.}+f.control_width(label,15.,700.);
             let go=rect(end-width,row.cy()-22.,width,44.);
             let routing=["routeAuto","remoteBindAddress","tunnelProvider","outputMode","deliveryAuto"]
                 .iter().any(|key|ui.pending_config.get(*key).is_some());
-            let enabled=!ui.busy && !routing && (screen || !ui.queue().is_empty()) && (running || ui.ready());
+            let enabled=!ui.busy && !activating_server && !routing && (screen || !ui.queue().is_empty()) && (running || ui.ready());
             f.hit("goLive",go,Role::Button,enabled,if other{"Эфир не прервётся: зрители сразу увидят новый источник"}else{label});
             let b=go;
             let outer=f.press("goLive",b,0.96);
@@ -637,7 +638,7 @@ fn hint_heights(f:&Frame,width:f32)->(f32,f32){
 // or an unverified route must not be hidden behind a generic startup message.
 fn health(state:&serde_json::Value)->Option<(String,bool,bool)>{
     if state["running"]!=true{return None;}
-    let remote=&state["remote"];
+    let remote=&state["rtsp"]["remote"];
     let perf=&state["performance"];
     let profile=&perf["outputProfile"];
     let output=string(&state["config"]["outputMode"],"local");
@@ -671,4 +672,23 @@ fn health(state:&serde_json::Value)->Option<(String,bool,bool)>{
     if state["playback"]["buffering"]==true{return warning("Загружаю видео");}
     if !ready{return warning("Запускаю показ");}
     None
+}
+
+#[test]
+fn health_prioritizes_remote_link_failures_over_buffering(){
+    let mut state=serde_json::json!({
+        "running":true,
+        "config":{"outputMode":"remote"},
+        "stream":{"ready":true},
+        "playback":{"buffering":true},
+        "rtsp":{"remote":{"configured":true,"reachable":false}}
+    });
+    assert_eq!(health(&state),Some(("Сервер не отвечает".to_owned(),true,false)));
+
+    state["rtsp"]["remote"]["reachable"]=true.into();
+    state["rtsp"]["remote"]["channelRejected"]=true.into();
+    assert_eq!(health(&state),Some(("Сервер принимает только постоянную ссылку".to_owned(),true,false)));
+
+    state["stream"]["state"]="stalled".into();
+    assert_eq!(health(&state),Some(("Не успевает — снизьте качество".to_owned(),true,false)));
 }

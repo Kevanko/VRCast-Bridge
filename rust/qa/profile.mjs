@@ -54,7 +54,7 @@ try {
     captureMode: 'window', captureWindowHandle: '80421', captureMonitorId: 'synthetic-monitor',
     audioMode: 'process', audioProcessId: '304', localAppVolume: 0.6, muteLocalApp: true,
     servers: [{ id: 'staging', host: 'server.invalid', name: 'Пробный', publishKey: 'fixture-only',
-      channel: 'studio', permanentLink: false, rtspPort: 8554, owner: 'operator' }],
+      channel: 'studio-'.repeat(45), permanentLink: false, rtspPort: 8554, owner: 'operator' }],
     deviceId: 'test-device', deviceName: 'ПК студии', accessPin: '3210', lanAccess: true,
     pairedPhones: [{ id: 'p1', name: 'Телефон', hash: 'fixture-only', kind: 'phone', at: 1720000000000 }],
     extension: { enabled: true },

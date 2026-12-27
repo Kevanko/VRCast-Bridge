@@ -1387,6 +1387,7 @@ async fn profile_0626_interop() {
     assert_eq!(config["theme"], "minimal-light");
     assert_eq!(config["uiFont"], "rubik");
     assert_eq!(config["activeServerId"], "staging");
+    assert_eq!(config["servers"][0]["channel"], "studio-".repeat(45));
     assert_eq!(config["servers"][0]["publishKey"], "fixture-only");
     assert_eq!(config["pairedPhones"][0]["hash"], "fixture-only");
     assert!(!payload.to_string().contains("fixture-only"));

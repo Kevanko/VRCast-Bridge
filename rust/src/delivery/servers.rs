@@ -49,7 +49,7 @@ fn address(raw: &str) -> Result<(&str, Option<u16>)> {
 }
 
 fn sanitize_channel(value: &str) -> String {
-    let name: String = value.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')).take(64).collect();
+    let name: String = value.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')).collect();
     if name.is_empty() { "live".into() } else { name }
 }
 
@@ -173,6 +173,7 @@ pub(super) async fn attach(opts: &Options, view: &Snapshot, body: &Value, instal
     if body.get("channel").is_some() || item.get("channel").is_none() {
         item["channel"] = if install { requested_channel(body) } else { channel(body) }.into();
     }
+    ensure!(network::valid_channel(&channel(&item)), "Слишком длинный путь канала.");
     let rtsp = parse_port(&body["rtspPort"], if install { port(&item) } else { supplied_port.unwrap_or_else(|| port(&item)) })?;
     item["rtspPort"] = rtsp.into();
     let mut verified = None;
@@ -358,6 +359,11 @@ mod tests {
         assert!(parse_port(&json!("2;\nX"), DEFAULT_PORT).is_err());
         assert_eq!(parse_port(&json!(""), DEFAULT_PORT).unwrap(), DEFAULT_PORT);
         assert_eq!(sanitize_channel("cam/../_À-4"), "cam_-4");
+        let legacy="studio-".repeat(45);
+        let profile=json!({"host":"relay.invalid","channel":legacy,"publishKey":"fixture"});
+        assert_eq!(play_url(&profile),format!("rtspt://relay.invalid:8554/{legacy}"));
+        assert!(push_url(&profile,None).ends_with(&format!("/{legacy}")));
+        assert_eq!(requested_channel(&profile),legacy[..40]);
     }
 
     #[test]

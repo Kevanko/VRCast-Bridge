@@ -76,7 +76,7 @@ impl Endpoint {
         let host = parsed.host_str().context("RTSP host")?;
         let port = parsed.port().unwrap_or(554);
         let channel = parsed.path().trim_start_matches('/');
-        ensure!(!channel.is_empty() && channel.len() < 256 && channel.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')), "RTSP channel");
+        ensure!(crate::delivery::valid_channel(channel), "RTSP channel");
         let uri = format!("rtsp://{host}:{port}/{channel}");
         let user = percent_decode_str(parsed.username()).decode_utf8()?.into_owned();
         let pass = percent_decode_str(parsed.password().unwrap_or_default()).decode_utf8()?.into_owned();
@@ -576,6 +576,9 @@ mod tests {
         assert_eq!(endpoint.uri, "rtsp://127.0.0.1:5848/room_1");
         assert_eq!(endpoint.pass, "fixture#only");
         assert!(Endpoint::parse("rtsp://127.0.0.1:5848/bad%0D%0A").is_err());
+        let path="studio-".repeat(45);
+        assert_eq!(Endpoint::parse(&format!("rtsp://127.0.0.1:5848/{path}")).unwrap().channel,path);
+        assert!(Endpoint::parse(&format!("rtsp://127.0.0.1:5848/{}", "a".repeat(1025))).is_err());
     }
 
     #[test]

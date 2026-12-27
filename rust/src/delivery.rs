@@ -23,7 +23,7 @@ use tokio::sync::{Mutex, broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior};
 
-pub(crate) use network::{connect_peer, probe_channel};
+pub(crate) use network::{connect_peer, probe_channel, valid_channel};
 use network::{Adapter, Reach, Route};
 
 const PLAYER: &str = "LibVLC/3.0 VRCast";

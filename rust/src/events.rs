@@ -500,7 +500,9 @@ impl Bridge{
             if desktop.commands.try_send((method.into(),path.into(),body)).is_err(){
                 if path=="/api/config" && let Some(rev)=revision{self.ui.acknowledge(rev);}
                 if path=="/api/link/check"{self.checks.reset();}
-                if path.ends_with("/activate"){self.ui.data["serverActivating"]=Value::Null;}
+                if path.starts_with("/api/servers/") && path.ends_with("/activate"){
+                    self.ui.data["serverActivating"]=Value::Null;
+                }
                 if path=="/native/tracks"{self.ui.data["trackSaving"]=false.into();}
                 if matches!(path,"/api/queue/inspect"|"/api/queue"){self.ui.data["adding"]=false.into();}
                 self.ui.notice("Пожалуйста, дождитесь завершения предыдущей команды.",true);
@@ -718,6 +720,7 @@ impl Bridge{
                 self.post(&format!("/native/{id}"),json!({"config":self.ui.config()}));
             }
             "goLive"|"applyCapture"=>{
+                if self.ui.busy || !self.ui.data["serverActivating"].is_null(){return;}
                 self.commit_field(cx);self.flush();
                 if self.ui.tab==Tab::Screen{self.post("/api/start/screen",json!({}));}
                 else{self.post("/api/start/queue",json!({"id":self.ui.selected}));}
@@ -871,7 +874,7 @@ impl Bridge{
                     self.configure(json!({"audioMode":key}),cx);
                 }
                 "localAppVolume"=>self.configure(json!({"localAppVolume":key.parse::<f64>().unwrap_or(100.)/100.}),cx),
-                "server" if !self.ui.running() && self.ui.data["serverActivating"].is_null()=>{
+                "server" if !self.ui.running() && !self.ui.busy && self.ui.data["serverActivating"].is_null()=>{
                     if self.ui.config()["activeServerId"]!=key || self.ui.config()["outputMode"]!="remote"{
                         self.ui.data["serverActivating"]=key.into();
                         self.post(&format!("/api/servers/{key}/activate"),json!({}));

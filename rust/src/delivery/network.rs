@@ -314,12 +314,19 @@ pub(crate) async fn connect_peer(host: &str, port: u16, bind: Route) -> Result<T
 
 /// A TCP accept is not proof of RTSP reachability when a VPN intercepts TCP.
 /// OPTIONS confirms the protocol. DESCRIBE additionally confirms a live path.
+// A legacy attach can have a longer shared URL than the 40-character
+// editor. Use the same bounded path for publication and DESCRIBE.
+pub(crate) fn valid_channel(path: &str) -> bool {
+    (1..=1024).contains(&path.len()) &&
+        path.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
 pub(crate) async fn probe_channel(host: &str, port: u16, channel: &str, bind: Route) -> bool {
     checked_path(host, port, channel, bind).await.is_some()
 }
 
 async fn checked_path(host: &str, port: u16, channel: &str, bind: Route) -> Option<SocketPath> {
-    if channel.len() > 128 || !channel.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')) {
+    if !channel.is_empty() && !valid_channel(channel) {
         return None;
     }
     let ms = if channel.is_empty() { 3000 } else { 2500 };
@@ -447,23 +454,23 @@ mod tests {
         assert_eq!(lan_links(&json!({}), &cards, 8554)["lanUrls"], json!([]));
     }
 
-    async fn fixture(channel: &'static str, response: Vec<u8>) -> bool {
+    async fn fixture(channel: &str, response: Vec<u8>) -> bool {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
+        let method = if channel.is_empty() { "OPTIONS" } else { "DESCRIBE" };
+        let expected = format!("{method} rtsp://127.0.0.1:{port}/{channel} RTSP/1.0");
         let peer = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
-            let mut request = [0u8; 256];
-            let bytes = stream.read(&mut request).await.unwrap();
-            let method = if channel.is_empty() { "OPTIONS" } else { "DESCRIBE" };
-            assert!(String::from_utf8_lossy(&request[..bytes])
-                .starts_with(&format!("{method} rtsp://127.0.0.1:{port}/{channel} RTSP/1.0")));
+            let mut request = vec![0u8;expected.len()];
+            stream.read_exact(&mut request).await.unwrap();
+            assert_eq!(request,expected.as_bytes());
             let split = response.len().saturating_sub(1);
             let _ = stream.write_all(&response[..split]).await;
             tokio::task::yield_now().await;
             let _ = stream.write_all(&response[split..]).await;
         });
         let result = probe_channel("127.0.0.1", port, channel, Some(Ipv4Addr::LOCALHOST)).await;
-        peer.await.unwrap();
+        timeout(Duration::from_secs(4),peer).await.unwrap().unwrap();
         result
     }
 
@@ -498,6 +505,9 @@ mod tests {
 
     #[tokio::test]
     async fn requires_complete_rtsp_headers_and_describe_success() {
+        assert!(fixture(&"studio-".repeat(45), b"RTSP/1.0 200 OK\r\n\r\n".to_vec()).await);
+        assert!(!valid_channel(&"a".repeat(1025)));
+        assert!(!valid_channel("channel\r\nheader"));
         assert!(fixture("", b"RTSP/1.0 401 Unauthorized\r\n\r\n".to_vec()).await);
         assert!(fixture("live", b"RTSP/1.0 200 OK\r\n\r\n".to_vec()).await);
         assert!(!fixture("live", b"RTSP/1.0 404 Missing\r\n\r\n".to_vec()).await);
