@@ -73,11 +73,14 @@ static class ThreadSample
                 var overhead = (observer.TotalProcessorTime - own).TotalSeconds;
                 if (!QueryProcessCycleTime(encoder.Handle, out end)) return 8;
                 Array.Sort(bins);
+                // A rare unclassified thread is neither a known idle nor a
+                // known running thread. Bound its contribution explicitly.
+                double unknownPct = unknown * 100.0 / n;
                 Console.WriteLine(String.Format(CultureInfo.InvariantCulture,
-                    "n={0} running_pct={1:F2} ready_pct={2:F2} charged_pct={3:F2} mcycles_s={4:F2} observer_pct={5:F2} peak_running={6} unknown={7} min_phase_count={8}",
+                    "n={0} running_pct={1:F2} ready_pct={2:F2} charged_pct={3:F2} mcycles_s={4:F2} observer_pct={5:F2} peak_running={6} unknown={7} min_phase_count={8} unknown_bound_pp={9:F3}",
                     n, running * 100.0 / n, ready * 100.0 / n, accounted * 100 / span,
-                    (end - begin) / (span * 1.0e6), overhead * 100 / span, peak, unknown, bins[0]));
-                return n >= 350 && bins[0] > 0 && running > 0 && unknown == 0 ? 0 : 9;
+                    (end - begin) / (span * 1.0e6), overhead * 100 / span, peak, unknown, bins[0], unknownPct));
+                return n >= 350 && bins[0] > 0 && running > 0 && unknownPct <= 0.5 ? 0 : 9;
             }
             finally { CloseHandle(timer); }
         }

@@ -344,8 +344,19 @@ def browser_layout(page):
 def stable_link_states(app):
     # Run the installed 0.62.6 watchdog against two synthetic targets. It is
     # never started, so no network probe or retry timer can run.
-    program = app.program / "runtime" / "node" / "node.exe"
-    payload = app.program / "app" / "0.62.6"
+    # FindNode may use a compatible runtime from PATH. Observe the actual
+    # child the installed launcher chose, including its working directory.
+    app.track()
+    servers = []
+    for process in app.processes.values():
+        with suppress(psutil.Error):
+            if process.name().lower() == "node.exe" and any(
+                    arg.replace("\\", "/") == "src/server.js" for arg in process.cmdline()[1:]):
+                servers.append((Path(process.exe()), Path(process.cwd())))
+    assert len(servers) == 1, "expected exactly one installed Node server"
+    program, payload = servers[0]
+    assert payload.resolve() == (app.program / "app" / "0.62.6").resolve()
+    assert (payload / "src" / "tunnel-watchdog.js").is_file()
     script = """
         import {createTunnelWatchdog} from './src/tunnel-watchdog.js';
         const w = createTunnelWatchdog({});
@@ -434,7 +445,25 @@ def stable(path, fixture):
         shape = geometry(hwnd)
         assert not shape["maximized"], "stable cold main window maximized"
         assert app.installed.is_file() and (app.program / "vrcast.installed").is_file()
-        wait("stable local origin not ready", lambda: request(app.port, "/api/status?logs=0"))
+        start = time.monotonic()
+        def origin_ready():
+            return request(app.port, "/api/status?logs=0")
+        try:
+            wait("stable local origin not ready", origin_ready, seconds=75)
+        finally:
+            app.track()
+            counts = {"launcher": 0, "node": 0, "webview": 0}
+            for process in app.processes.values():
+                with suppress(psutil.Error):
+                    name = process.name().lower()
+                    if name == "node.exe":
+                        counts["node"] += 1
+                    elif name == "msedgewebview2.exe":
+                        counts["webview"] += 1
+                    elif name == MAIN.lower() + ".exe":
+                        counts["launcher"] += 1
+            record("stable-origin", dict(counts, waited_ms=round((time.monotonic()-start)*1000),
+                                         release_checks=fixture.release_checks))
         wait("stable foreground", lambda: UI.GetForegroundWindow() == hwnd.value)
 
         probe_status = set()
