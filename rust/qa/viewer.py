@@ -167,6 +167,7 @@ def metrics(page,label,play):
     }""")
     frames=result.pop("frames")
     sound=result.pop("sound")
+    old=[row for row in sound if row[1]<play]
     before=[row for row in frames if row[2]<play]
     frames=[row for row in frames if row[2]>=play]
     sound=[row for row in sound if row[1]>=play]
@@ -179,6 +180,7 @@ def metrics(page,label,play):
     if IDLE and label=="recovered":
         assert len(before)>100 and all(row[0]==0 for row in before)
         assert abs(frames[0][2]-before[-1][2]-IDLE*1000)<2300, "wrong visible standby duration"
+        assert len(old)>400 and abs(sound[0][1]-old[-1][1]-IDLE*1000)<2300, "wrong audible standby duration"
     assert all(len(group)>65 for group in groups) and result["errors"]==0
     assert {720,480}.issubset(result["sizes"])
     assert all(a[0]<=b[0] for a,b in zip(frames,frames[1:]))
@@ -189,7 +191,7 @@ def metrics(page,label,play):
           f"max={max(lag):.0f} first_s={statistics.median(lag[:30]):.0f} last_s={statistics.median(lag[-30:]):.0f}")
     # Validate that the tone, not merely the audio clock, survived. Check
     # the center of each title away from AAC priming at entry and cut.
-    broken=False
+    broken=max(gaps,default=0)>=200
     for k,group in enumerate(groups):
         body=[row for row in sound if group[0][2]+300<row[1]<group[-1][2]-300]
         missing=max([(b[0]-a[0])//48-10 for a,b in zip(body,body[1:])],default=0)
@@ -203,6 +205,35 @@ def metrics(page,label,play):
     print(f"WATCH cues={label} count={len(offsets)} audio_minus_video_ms={[round(x) for x in offsets[:28]]}")
     broken |= len(offsets)<10 or max(map(abs,offsets),default=1000)>=200
     return {(clip,n):at for clip,n,at in frames},broken
+
+
+def standby(first):
+    # Keep servicing intercepts throughout real-time standby and sample
+    # retained media without saving frames or PCM from the idle interval.
+    deadline=time.monotonic()+IDLE+20
+    samples=[]
+    next_check=time.monotonic()+10
+    while not select.select([sys.stdin],[],[],0)[0]:
+        assert time.monotonic()<deadline, "no start signal"
+        first.wait_for_timeout(120)
+        if time.monotonic()>=next_check:
+            wall=time.monotonic()
+            check=first.evaluate("""() => {
+              const v=document.querySelector('#v'), b=v.buffered;
+              const q=v.getVideoPlaybackQuality();
+              return [v.currentTime,b.length?v.currentTime-b.start(0):0,q.totalVideoFrames,q.droppedVideoFrames,
+                      window.sample.errors,window.sample.waits];
+            }""")
+            if samples:
+                previous=samples[-1]
+                assert check[2]>previous[3] and check[0]>previous[1], "standby display froze"
+                assert abs((wall-samples[0][0])-(check[0]-samples[0][1]))<2, "standby latency drift"
+            samples.append([wall]+check)
+            next_check=wall+30
+    if samples:
+        print(f"WATCH standby samples={len(samples)} behind_s={[round(a[2]) for a in samples[::4]]} "
+              f"frames_drops_errors_waits={samples[-1][3:]}")
+    return int(sys.stdin.readline())
 
 
 def run():
@@ -219,12 +250,7 @@ def run():
             original.context.close()
             first=player(browser,fail_first=True)
             print("WATCH_READY",flush=True)
-            # Keep servicing intercepts throughout real-time standby.
-            deadline=time.monotonic()+IDLE+20
-            while not select.select([sys.stdin],[],[],0)[0]:
-                assert time.monotonic()<deadline, "no start signal"
-                first.wait_for_timeout(120)
-            play=int(sys.stdin.readline())
+            play=standby(first)
             first.wait_for_timeout(2100)
             late=player(browser)
             end=time.monotonic()+26

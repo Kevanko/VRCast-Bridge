@@ -49,10 +49,13 @@ fn main() {
     let viewer=fs::read_to_string("../public/watch.html").unwrap();
     let event="hls.on(Hls.Events.ERROR, (_, d) => { if (d.fatal) {";
     let retry="setTimeout(refresh, 4000)";
+    let start="hls.on(Hls.Events.MANIFEST_PARSED, () => video.play().catch(() => {}));";
+    println!("cargo:rerun-if-changed=src/watch_start.js");
+    assert_eq!(viewer.matches(start).count(),1,"review HLS startup");
     assert_eq!(viewer.matches(event).count(),1,"review HLS error handling");
     assert_eq!(viewer.matches(retry).count(),1,"review HLS retry handling");
-    let viewer=viewer.replace(event,
-        "const player = hls; hls.on(Hls.Events.ERROR, (_, d) => { if (d.fatal && hls === player && playing) { playing = false;")
+    let viewer=viewer.replace(start,include_str!("src/watch_start.js")).replace(event,
+        "hls.on(Hls.Events.ERROR, (_, d) => { if (d.fatal && hls === player && playing) { cancelStart(); playing = false;")
         .replace(retry,"setTimeout(() => { if (!playing && hls === player) refresh(); }, 4000)");
     println!("cargo:rerun-if-changed=../public/m/themes.css");
     println!("cargo:rerun-if-changed=../public/m/en.js");

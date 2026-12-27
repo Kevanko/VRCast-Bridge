@@ -33,7 +33,7 @@ def package(work):
     # publisher pin and all caches remain separate from this test.
     source = work / "source"
     crate = source / "rust"
-    inputs = ["rust/build.rs", "public/index.html", "public/standby.png",
+    inputs = ["rust/build.rs", "rust/src/watch_start.js", "public/index.html", "public/standby.png",
               "public/watch.html", "public/vendor/hls.min.js", "server/install.sh",
               "src/diagnostics.js", "launcher/assets/vrcast-icon.ico",
               "launcher/assets/vrcast-icon.png"]
