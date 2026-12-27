@@ -90,7 +90,7 @@ pub(super) async fn collect(mut cmd: Command, input: Option<&[u8]>, seconds: u64
 pub(super) struct Features {
     pub zmq: bool,
     pub priming: bool,
-    pub adelay: bool,
+    pub audio_overlap: bool,
 }
 
 impl Features {
@@ -105,7 +105,7 @@ impl Features {
             zmq: filters.split_whitespace().any(|w| w == "azmq")
                 && filters.split_whitespace().any(|w| w == "zmq"),
             priming: noise.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("-drop ")),
-            adelay: filters.split_whitespace().any(|w|w=="adelay"),
+            audio_overlap: ["adelay","asettb"].iter().all(|name|filters.split_whitespace().any(|w|w==*name)),
         }
     }
 }
@@ -447,8 +447,10 @@ pub(super) fn queue_plan(
     // Reserve half a window for the next clip, and ask for one extra unit
     // of lookahead. EncoderPipe emits the previous PES at each real slot,
     // so the terminal flush packet never reaches the continuous decoder.
-    let audio_overlap=features.priming && features.adelay && real_video && real_audio && media["live"]!=true;
-    af.push_str(if audio_overlap {",adelay=512S:all=1,asetpts=(N-1024)/SR/TB"}else{",asetpts=N/SR/TB"});
+    let audio_overlap=features.priming && features.audio_overlap && real_video && real_audio && media["live"]!=true;
+    // Keep sample numbers integral. (N-1024)/SR/TB can truncate one
+    // sample after a seek, which produces adjacent 1918/1922 PES steps.
+    af.push_str(if audio_overlap {",adelay=512S:all=1,asettb=1/48000,asetpts=N-1024"}else{",asetpts=N/SR/TB"});
     if media["live"] != true {
         // The picture sets the boundary of a finite video. WSOLA can end a
         // packet early, and a file may simply have trailing silent video.
@@ -560,7 +562,7 @@ mod tests {
     fn make(media: Value, mut profile: Profile) -> Vec<String> {
         profile.remote = true;
         queue(&json!({"playbackSpeed":1.25, "mediaVolume":0}), &media,
-            profile, 2.5, Features { zmq:false, priming:true, adelay:true }, None).unwrap()
+            profile, 2.5, Features { zmq:false, priming:true, audio_overlap:true }, None).unwrap()
     }
 
     fn option<'a>(args: &'a [String], key: &str) -> &'a str {
@@ -612,7 +614,7 @@ mod tests {
                 "hasAudio":audio,"hasVideo":video,"live":live}),p);
             assert!(args.iter().any(|a|a=="-shortest"));
             assert_eq!(option(&args,"-af").contains(",apad=packet_size=1024,arealtime"),pad);
-            assert_eq!(option(&args,"-af").contains("adelay=512S:all=1,asetpts=(N-1024)/SR/TB"),pad);
+            assert_eq!(option(&args,"-af").contains("adelay=512S:all=1,asettb=1/48000,asetpts=N-1024"),pad);
             assert_eq!(option(&args,"-bsf:a"),"noise=drop='eq(n,0)'");
         }
     }

@@ -494,7 +494,8 @@ impl Bridge {
             f.paragraph(text.inset(-4.,0.),sub,13.,400.,line_height,p.muted,true);
         }
         if !action.is_empty(){
-            let b=row.row(sub_y+sub_h+14.,32.).centered(if standard{86.}else{22.+f.measure(action,13.,500.)},32.);
+            let button_width=(22.+f.control_width(action,13.,500.)).min((r.w-16.).max(1.));
+            let b=row.row(sub_y+sub_h+14.,32.).centered(button_width,32.);
             f.button("monitorPlaceholderAction",b,"",action,Button::Normal,true,"");
         }
     }

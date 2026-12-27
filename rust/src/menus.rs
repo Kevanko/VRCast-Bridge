@@ -512,10 +512,20 @@ impl Bridge {
         field.paint(f,"collectionNewName",b.at(2.,y+2.,252.,38.),"Новая коллекция",14.);
         f.button("newCollection",b.at(262.,y+2.,36.,36.),"plus","",Button::Normal,true,"Создать коллекцию");
         f.fill(b.row(y+50.,1.),0.,p.edge);
-        f.button("collectionFolder",b.row(y+57.,36.19),"folder-plus","Открыть папку на диске",Button::Plain,true,"");
-        let io=b.row(y+99.19,30.);
-        f.text(io.left(130.),"Экспорт / Импорт",12.,400.,p.muted);
-        f.button("exportQueue",io.col(133.,77.),"","Экспорт",Button::Normal,true,"Сохранить очередь в файл JSON");
-        f.button("importQueue",io.col(218.,72.),"","Импорт",Button::Normal,true,"Добавить ролики из файла JSON в конец очереди");
+        let link=b.row(y+57.,36.19);
+        f.hit("collectionFolder",link,Role::Button,true,"Открыть папку на диске");
+        let outer=f.press("collectionFolder",link,0.985);
+        let heat=f.heat("collectionFolder");
+        if heat>0.{f.fill(link,8.,p.raise.opacity(heat));}
+        let ink=mix(p.soft,p.text,heat);
+        f.icon(link.col(10.,16.),"folder",16.,ink);
+        f.text(link.skip(34.).trim(10.),"Открыть папку на диске",13.,400.,ink);
+        f.transform=outer;
+        let io=b.row(y+99.19,30.).inset(10.,0.);
+        let export=(22.+f.control_width("Экспорт",13.,500.)).min(io.w*0.4);
+        let import=(22.+f.control_width("Импорт",13.,500.)).min(io.w*0.4);
+        f.text(io.trim(import+export+16.),"Экспорт / Импорт",13.,400.,p.soft);
+        f.button("exportQueue",io.trim(import+8.).end(export),"","Экспорт",Button::Normal,true,"Сохранить очередь в файл JSON");
+        f.button("importQueue",io.end(import),"","Импорт",Button::Normal,true,"Добавить ролики из файла JSON в конец очереди");
     }
 }

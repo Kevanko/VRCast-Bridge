@@ -48,19 +48,20 @@ async fn packet_boundaries()->Result<()> {
     println!("AUDIO_SOURCE length={}",samples.len());
     describe("source_end",&samples[samples.len()-1920..]);
     let detected=ffmpeg::Features::detect(&tools).await;
-    println!("AUDIO_FEATURES priming={} adelay={} controls={}",detected.priming,detected.adelay,detected.zmq);
-    ensure!(detected.priming && detected.adelay);
+    println!("AUDIO_FEATURES priming={} overlap={} controls={}",detected.priming,detected.audio_overlap,detected.zmq);
+    ensure!(detected.priming && detected.audio_overlap);
     let config=settings(4717);
     let profile=profile::Profile::from_settings(&config,profile::Encoder::Cpu,profile::Limits::default());
     let mut worst=0;
     let mut phases=[false;32];
     // At 60 fps a picture is 800 samples long. The 32 offsets cover
     // every possible position on the 1024-sample AAC grid (gcd = 32).
-    let scenarios=[("control",false,false,0),("live_controls",true,true,0),("plain",true,false,0)]
+    let mut unexpected_steps=0;
+    let scenarios=[("control",false,false,0),("live_controls",true,true,0),("plain",true,false,0),("fractional",true,true,184)]
         .into_iter().chain((168..200).map(|start|("phase",true,true,start)));
     for (name,overlap,tempo,start) in scenarios {
         let profile=if start>0 {profile::Profile{fps:60,..profile}}else{profile};
-        let options=ffmpeg::Features{adelay:overlap,..detected};
+        let options=ffmpeg::Features{audio_overlap:overlap,..detected};
         let position=f64::from(start)/60.;
         let control=if tempo && options.zmq {Some(control::Control::allocate().await?)}else{None};
         let plan=ffmpeg::queue_plan(&config,&media,profile,position,options,control)?;
@@ -69,6 +70,9 @@ async fn packet_boundaries()->Result<()> {
         for arg in &mut args {
             *arg=arg.replace(",realtime=limit=8","").replace(",arealtime=limit=8","");
             if tempo && control.is_none() {*arg=arg.replace(",volume@media_volume=",",atempo@media_tempo=1,volume@media_volume=");}
+            if name=="fractional" {
+                *arg=arg.replace("asettb=1/48000,asetpts=N-1024","asetpts=(N-1024)/SR/TB");
+            }
         }
         let mut cmd=tools.ffmpeg();
         cmd.args(args);
@@ -82,10 +86,11 @@ async fn packet_boundaries()->Result<()> {
         let mut last=None;
         for unit in frames.iter().filter(|unit|!unit.video) {
             if let Some(prev)=last.replace(unit.pts) && unit.pts-prev!=transport::AUDIO_TICKS {
-                println!("AUDIO_STEP start={start} relative={} step={}",unit.pts-pts,unit.pts-prev);
+                println!("AUDIO_STEP {name} start={start} relative={} step={}",unit.pts-pts,unit.pts-prev);
+                if name=="phase" {unexpected_steps+=1;}
             }
         }
-        if start>0 {
+        if name=="phase" {
             let pictures=frames[first..].iter().filter(|f|f.video).count();
             ensure!(pictures==360-start as usize,"seek at {start} left {pictures} frames");
             phases[(pictures*800%1024)/32]=true;
@@ -120,7 +125,8 @@ async fn packet_boundaries()->Result<()> {
         }
     }
     ensure!(phases.into_iter().all(|v|v),"not all AAC offsets were exercised");
-    println!("AUDIO_PHASES count=32 quiet_max_samples={worst}");
+    println!("AUDIO_PHASES count=32 quiet_max_samples={worst} unexpected_steps={unexpected_steps}");
+    ensure!(unexpected_steps==0,"irregular AAC source clock");
     ensure!(worst<96,"silent AAC window at join: {worst} samples");
     Ok(())
 }

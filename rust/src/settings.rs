@@ -50,6 +50,18 @@ impl Frame{
         y+h
     }
 
+    // The original inline controls use 12 px of padding on each side.
+    // Measure the selected weight too: Windows and X11 differ in how
+    // fractional advances are rounded. Leave room for the description at
+    // large text sizes, including when a translated label is much longer.
+    fn choice_widths<const N:usize>(&self,area:Rect,items:&[(&str,&str);N],selected:&str)->(f32,[f32;N]){
+        let widths=items.map(|(id,label)|24.+self.control_width(label,13.,if id==selected{600.}else{500.}));
+        let extra=8.+N.saturating_sub(1) as f32*2.;
+        let width=widths.iter().sum::<f32>();
+        let factor=(((area.w*0.62)-extra).max(0.)/width.max(1.)).min(1.);
+        (extra+width*factor,widths.map(|w|w*factor))
+    }
+
     fn setting(&mut self,r:Rect,width:f32,title:&str,note:&str,separator:bool)->Rect{
         let p=self.palette;
         if separator{self.fill(r.row(0.,1.),0.,p.edge);}
@@ -181,9 +193,12 @@ impl Bridge{
         let c=ui.config();
         match ui.section.as_str(){
             "setLook"=>{
-                let lang=f.setting(b.row(y,56.),257.,"Язык","«Авто» — как в Windows",false).inset(0.,1.);
+                let languages=[("lang:auto","Авто · Auto"),("lang:ru","Русский"),("lang:en","English")];
+                let selected=format!("lang:{}",ui.prefs.lang);
+                let (width,cells)=f.choice_widths(b,&languages,&selected);
+                let lang=f.setting(b.row(y,56.),width,"Язык","«Авто» — как в Windows",false).inset(0.,1.);
                 f.mark("uiLang",lang);
-                f.segments(lang,&[("lang:auto","Авто · Auto"),("lang:ru","Русский"),("lang:en","English")],&format!("lang:{}",ui.prefs.lang),&[97.,79.,69.]);
+                f.segments(lang,&languages,&selected,&cells);
                 y+=56.;
                 let card_height=96.+18.19*f.scale;
                 f.theme_choices(b.row(y,card_height),&THEMES[..PRIMARY_THEME_COUNT]);
@@ -218,11 +233,15 @@ impl Bridge{
             },
             "setApp"=>{
                 let closes=c["closeToTray"]==false;
-                let row=f.setting(b.row(y,56.),220.,"Крестик окна",if closes{"Программа закроется вместе с эфиром"}else{"Эфир продолжится, значок будет у часов"},false);
-                f.segments(row.inset(0.,1.),&[("closeActiontray","Прячет в трей"),("closeActionexit","Закрывает")],if closes{"closeActionexit"}else{"closeActiontray"},&[116.,94.]);
+                let actions=[("closeActiontray","Прячет в трей"),("closeActionexit","Закрывает")];
+                let selected=if closes{"closeActionexit"}else{"closeActiontray"};
+                let (width,cells)=f.choice_widths(b,&actions,selected);
+                let row=f.setting(b.row(y,56.),width,"Крестик окна",if closes{"Программа закроется вместе с эфиром"}else{"Эфир продолжится, значок будет у часов"},false);
+                f.segments(row.inset(0.,1.),&actions,selected,&cells);
                 y+=56.;
                 let version=string(&ui.status["appVersion"],env!("CARGO_PKG_VERSION"));
-                let row=f.setting(b.row(y,57.),125.,"Обновления",&format!("Установлена {version}"),true);
+                let update=(54.+f.control_width("Проверить",13.,500.)).min(b.w*0.6);
+                let row=f.setting(b.row(y,57.),update,"Обновления",&format!("Установлена {version}"),true);
                 f.button("checkUpdate",row.inset(0.,2.),"refresh","Проверить",Button::Normal,true,"");
                 y+=75.;
                 let more=ui.expand.contains("appAdvancedSummary");
@@ -232,8 +251,11 @@ impl Bridge{
                     y+=4.;
                     let mode=string(&c["encoderMode"],"auto");
                     let gpu=string(&ui.status["performance"]["gpuLabel"],"Видеокарты не нашлось — считает процессор");
-                    let row=f.advanced_setting(b,&mut y,265.,"Кто кодирует видео",if mode=="cpu"{"Процессор: нагрузка выше, видеокарта свободна для игры"}else{gpu},false,38.);
-                    f.segments(row.inset(0.,1.),&[("encoderModeauto","Авто"),("encoderModegpu","Видеокарта"),("encoderModecpu","Процессор")],&format!("encoderMode{mode}"),&[55.,102.,96.]);
+                    let modes=[("encoderModeauto","Авто"),("encoderModegpu","Видеокарта"),("encoderModecpu","Процессор")];
+                    let selected=format!("encoderMode{mode}");
+                    let (width,cells)=f.choice_widths(b,&modes,&selected);
+                    let row=f.advanced_setting(b,&mut y,width,"Кто кодирует видео",if mode=="cpu"{"Процессор: нагрузка выше, видеокарта свободна для игры"}else{gpu},false,38.);
+                    f.segments(row.inset(0.,1.),&modes,&selected,&cells);
                     let target=crate::choices::mute_target(ui);
                     let note=target.map_or_else(||"Подходящего выхода нет — установите VB-CABLE или выберите другой выход".into(),
                         |device|format!("Сейчас: {}. Звук приложения уходит туда и в программу, а не в наушники",string(&device["name"],"")));
@@ -253,7 +275,8 @@ impl Bridge{
                         x+=width+f.measure(" ",12.,400.);
                     }
                     y+=h+8.;
-                    let row=f.advanced_setting(b,&mut y,111.,"Журнал","Поможет разобраться, если что-то пошло не так",false,36.);
+                    let logs=(54.+f.control_width("Открыть",13.,500.)).min(b.w*0.6);
+                    let row=f.advanced_setting(b,&mut y,logs,"Журнал","Поможет разобраться, если что-то пошло не так",false,36.);
                     f.button("showLogs",row.inset(0.,2.),"log","Открыть",Button::Normal,true,"");
                     let port=ui.port();
                     let note=if let Some(chosen)=ui.port_change{
