@@ -57,17 +57,18 @@ async fn packet_boundaries()->Result<()> {
     // At 60 fps a picture is 800 samples long. The 32 offsets cover
     // every possible position on the 1024-sample AAC grid (gcd = 32).
     let scenarios=[("control",false,false,0),("live_controls",true,true,0),("plain",true,false,0)]
-        .into_iter().chain((240..272).map(|start|("phase",true,true,start)));
+        .into_iter().chain((168..200).map(|start|("phase",true,true,start)));
     for (name,overlap,tempo,start) in scenarios {
         let profile=if start>0 {profile::Profile{fps:60,..profile}}else{profile};
         let options=ffmpeg::Features{adelay:overlap,..detected};
         let position=f64::from(start)/60.;
-        let plan=ffmpeg::queue_plan(&config,&media,profile,position,options,None)?;
+        let control=if tempo && options.zmq {Some(control::Control::allocate().await?)}else{None};
+        let plan=ffmpeg::queue_plan(&config,&media,profile,position,options,control)?;
         ensure!(plan.audio_overlap==overlap);
         let mut args=plan.args;
         for arg in &mut args {
             *arg=arg.replace(",realtime=limit=8","").replace(",arealtime=limit=8","");
-            if tempo {*arg=arg.replace(",volume@media_volume=",",atempo@media_tempo=1,volume@media_volume=");}
+            if tempo && control.is_none() {*arg=arg.replace(",volume@media_volume=",",atempo@media_tempo=1,volume@media_volume=");}
         }
         let mut cmd=tools.ffmpeg();
         cmd.args(args);
@@ -78,6 +79,12 @@ async fn packet_boundaries()->Result<()> {
         frames.extend(parser.end()?);
         let first=frames.iter().position(|f|f.key).context("first picture")?;
         let pts=frames[first].pts;
+        let mut last=None;
+        for unit in frames.iter().filter(|unit|!unit.video) {
+            if let Some(prev)=last.replace(unit.pts) && unit.pts-prev!=transport::AUDIO_TICKS {
+                println!("AUDIO_STEP start={start} relative={} step={}",unit.pts-pts,unit.pts-prev);
+            }
+        }
         if start>0 {
             let pictures=frames[first..].iter().filter(|f|f.video).count();
             ensure!(pictures==360-start as usize,"seek at {start} left {pictures} frames");
@@ -90,9 +97,15 @@ async fn packet_boundaries()->Result<()> {
             "expected {want} samples after seek at {start}, received {} AAC units",count);
         println!("AUDIO_PACKETS {name} start={start} total={count} first_pts={} last_pts={} lookahead={}",
             sound[0].0-pts,sound[count-1].0-pts,sound[0].0-sound[0].1.pts);
-        ensure!(sound.iter().enumerate().all(|(i,(due,_))|*due==pts+i as i64*transport::AUDIO_TICKS));
-        let sound=sound.iter().map(|(_,frame)|transport::elementary(frame.as_ref()).context("audio PES"))
-            .collect::<Result<Vec<_>>>()?;
+        let mut mux=transport::Mux::default();
+        let sound=sound.into_iter().enumerate().map(|(i,(due,frame))| {
+            let slot=mux.audio_slot(due).context("duplicate AAC slot")?;
+            let unit=transport::elementary(&mux.emit(frame,slot)).context("audio PES")?;
+            let expected=pts+i as i64*transport::AUDIO_TICKS;
+            ensure!(slot==expected && unit.pts==expected,
+                "AAC start={start}, index={i}, expected={expected} due={due} slot={slot} pes={}",unit.pts);
+            Ok(unit)
+        }).collect::<Result<Vec<_>>>()?;
         // A natural EOF and a scheduled restart inside a title.
         for last in [count,count/2] {
             let mut data=Vec::new();

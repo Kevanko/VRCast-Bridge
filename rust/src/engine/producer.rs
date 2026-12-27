@@ -254,7 +254,15 @@ impl EncoderPipe {
         let due=frame.pts;
         let frame=if self.audio_overlap && !frame.video {
             let previous=self.previous_audio.replace(frame)?;
-            if due-previous.pts!=AUDIO_TICKS {return None;}
+            let step=due-previous.pts;
+            #[cfg(test)]
+            if step!=AUDIO_TICKS {
+                println!("AAC_INTERVAL prev={} due={due} step={step}",previous.pts);
+            }
+            // FFmpeg can quantize a sample timestamp one tick either
+            // side of the ideal 90 kHz slot. Keep adjacent audio on the
+            // same nearest-slot rule as the continuous output clock.
+            if step.abs_diff(AUDIO_TICKS)>=AUDIO_TICKS as u64/2 {return None;}
             previous
         }else{frame};
         if let Some(first)=self.first {
@@ -497,6 +505,22 @@ impl Failures {
 mod tests {
     use serde_json::json;
     use super::*;
+
+    #[test]
+    fn adjacent_aac_keeps_its_payload_across_timestamp_rounding_but_not_real_gaps(){
+        let mut pipe=EncoderPipe{parser:Parser::default(),control:None,visibility:Visibility::Visible,
+            encoder:Encoder::Cpu,first:Some(AUDIO_TICKS),audio_overlap:true,previous_audio:None};
+        let audio=|pts|Frame::emitted_audio(pts,Bytes::new());
+        assert!(pipe.message(audio(0)).is_none());
+        for (prev,now) in [(0,AUDIO_TICKS),(AUDIO_TICKS,AUDIO_TICKS*2+2),
+            (AUDIO_TICKS*2+2,AUDIO_TICKS*3)] {
+            let Some(Message::Unit{frame,due})=pipe.message(audio(now)) else{panic!("adjacent unit dropped");};
+            assert_eq!((frame.pts,due),(prev,now));
+        }
+        assert!(pipe.message(audio(AUDIO_TICKS*5)).is_none());
+        let Some(Message::Unit{frame,due})=pipe.message(audio(AUDIO_TICKS*6)) else{panic!("lost next packet");};
+        assert_eq!((frame.pts,due),(AUDIO_TICKS*5,AUDIO_TICKS*6));
+    }
 
     #[test]
     fn late_track_resolution_only_changes_matching_track_settings() {
