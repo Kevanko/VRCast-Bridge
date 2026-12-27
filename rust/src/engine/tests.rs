@@ -260,7 +260,7 @@ async fn preview_pipeline() -> Result<()> {
     ensure!(ffmpeg::collect(tracks,None,10).await?.status.success(),"dual audio fixture");
     let sidecar = file.with_extension("srt");
     std::fs::write(&sidecar,"1\n00:00:02,100 --> 00:00:03,000\nVRCast subtitle marker\n\n")?;
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let listener = output::fixture_http_listener()?;
     let config = settings(listener.local_addr()?.port());
     let engine = Engine::new(tools.data, tools.directory, config)?;
     let media = json!({"combinedUrl":file,"cached":true,"hasVideo":true,"hasAudio":true,"duration":6.0});
@@ -559,7 +559,7 @@ async fn first_launch_child() -> Result<()> {
     let server_path=tools.path("mediamtx");
     ensure!(encoder_path==tools.directory.join("ffmpeg") && server_path==tools.directory.join("mediamtx")
         && !encoder_path.exists() && !server_path.exists(),"worker discovered unrelated tools");
-    let listener=TcpListener::bind("127.0.0.1:0").await?;
+    let listener=output::fixture_http_listener()?;
     let config=settings(listener.local_addr()?.port());
     let engine=Engine::new(tools.data,tools.directory,config.clone())?;
     engine.configure(config.clone()).await?;
@@ -607,7 +607,7 @@ async fn live_pipeline() -> Result<()> {
     first_launch(&tools).await?;
     let file = dir.path().join("кино sample.mp4");
     synthesize(&tools, &file).await?;
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let listener = output::fixture_http_listener()?;
     let port = listener.local_addr()?.port();
     let mut config = settings(port);
     let engine = Engine::new(tools.data.clone(), tools.directory.clone(), config.clone())?;
@@ -678,5 +678,69 @@ async fn live_pipeline() -> Result<()> {
     check_hls(&base).await?;
     engine.shutdown().await?;
     server.abort();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "Loopback TCP and UDP port conflicts with real MediaMTX and FFmpeg on hosted CI"]
+async fn rtsp_recovers_from_udp_bind_conflict_at_the_same_url() -> Result<()> {
+    use std::net::{Ipv4Addr, UdpSocket};
+    use tokio_util::task::AbortOnDropHandle;
+
+    let dir = tempfile::tempdir()?;
+    let tools = Tools { data: dir.path().to_owned(), directory: dir.path().join("tools") };
+    for name in ["ffmpeg", "mediamtx"] {
+        ensure!(tools.path(name).is_file(), "{name} missing from VM tools");
+    }
+
+    // An unrelated process bound to the TCP RTSP port must receive no SDP.
+    {
+        let http = output::fixture_http_listener()?;
+        let port = http.local_addr()?.port();
+        let rtsp = port + 1;
+        let stranger = TcpListener::bind((Ipv4Addr::LOCALHOST, rtsp)).await?;
+        let engine = Engine::new(tools.data.join("tcp"), tools.directory.clone(), settings(port))?;
+        let state = wait_for(&engine, "RTSP TCP conflict with HLS still ready", 20, |v|
+            v["stream"]["ready"] == true
+                && v["rtsp"]["error"].as_str().is_some_and(|s| s.starts_with("TCP-порт RTSP занят."))
+        ).await?;
+        ensure!(state["rtsp"]["available"] == false && state["rtsp"]["url"] == "");
+        ensure!(tokio::time::timeout(Duration::from_millis(300), stranger.accept()).await.is_err(),
+            "The publisher connected to an unrelated TCP listener");
+        engine.shutdown().await?;
+        println!("RTSP_BIND tcp={rtsp} conflict_detected=true foreign_connections=0 hls_ready=true");
+    }
+
+    let http = output::fixture_http_listener()?;
+    let port = http.local_addr()?.port();
+    let rtsp = port + 1;
+    let reserved_rtp = (rtsp + 2) & !1;
+    let occupied = UdpSocket::bind((Ipv4Addr::LOCALHOST, reserved_rtp))?;
+    let engine = Engine::new(tools.data.join("udp"), tools.directory.clone(), settings(port))?;
+    let routes = engine.routes();
+    let _http = AbortOnDropHandle::new(tokio::spawn(async move { axum::serve(http, routes).await }));
+    let ready = wait_for(&engine, "RTSP and HLS with default RTP held", 20, |v|
+        v["stream"]["ready"] == true && v["rtsp"]["live"] == true
+    ).await?;
+    let url = format!("rtsp://127.0.0.1:{rtsp}/live");
+    ensure!(ready["rtsp"]["url"].as_str() == Some(url.as_str()) && ready["rtsp"]["error"] == "");
+
+    for transport in ["tcp", "udp"] {
+        let mut reader = tools.ffmpeg();
+        reader.args(["-hide_banner", "-loglevel", "error", "-xerror", "-rtsp_transport", transport,
+            "-i", &url, "-t", "2", "-map", "0:v:0", "-map", "0:a:0", "-threads:v", "1",
+            "-f", "framecrc", "pipe:1"]);
+        let decoded = ffmpeg::collect(reader, None, 18).await?;
+        ensure!(decoded.status.success() && decoded.stderr.is_empty(), "{transport} decode: {}",
+            String::from_utf8_lossy(&decoded.stderr));
+        let text = String::from_utf8(decoded.stdout)?;
+        let pictures = text.lines().filter(|line| line.starts_with("0,")).count();
+        let audio = text.lines().filter(|line| line.starts_with("1,")).count();
+        ensure!(pictures > 30 && audio > 50, "{transport} decoded only {pictures} pictures and {audio} audio frames");
+        ensure!(engine.status()["rtsp"]["url"].as_str() == Some(url.as_str()));
+        println!("RTSP_BIND reserved_rtp={reserved_rtp} rtsp={rtsp} transport={transport} pictures={pictures} audio_frames={audio}");
+    }
+    engine.shutdown().await?;
+    drop(occupied);
     Ok(())
 }

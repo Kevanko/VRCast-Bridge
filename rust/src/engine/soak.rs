@@ -574,7 +574,7 @@ impl Sandbox {
     }
 
     async fn with_routes(tools: &Tools, height: u32, fps: u32, extra: axum::Router) -> Result<Self> {
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let listener = output::fixture_http_listener()?;
         let port = listener.local_addr()?.port();
         let mut config = settings(port);
         for key in ["quality", "mediaQuality"] { config[key] = json!(format!("{height}p")); }

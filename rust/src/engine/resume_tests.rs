@@ -158,7 +158,7 @@ async fn viewer(tools:Tools, url:String, label:&'static str, stop:Arc<AtomicBool
     for (tone,flash) in tones.iter().zip(&flashes) {
         offsets.push((tone-flash)*1000.);
     }
-    // An early viewer sees six seconds before idle. Both the returning and
+    // An early viewer sees more than six seconds before idle. Both the returning and
     // late clients must witness the video replacement and the next track.
     ensure!(tones.len()>=if late {14}else{20},"{label} missing decoded audio cues");
     if !late {
@@ -394,7 +394,12 @@ async fn scenario(single:bool) -> Result<()> {
     let pressure=Pressure::new();
     let cold=sample();
     engine.play("initial".into(),a.clone(),0.).await?;
-    wait_for(engine,"initial frames",10,|s|s["progress"]["elapsed"].as_f64().unwrap_or(0.)>6.).await?;
+    // A real stop can fall between the start of an AAC packet and the
+    // corresponding picture (e.g. picture 376 / 60, cue at 6.300 s). Cut
+    // between flashes, after the entire 6.30–6.45 s marker has been sent.
+    // Keep strict one-to-one pairing and rate checks on all three clients.
+    let first=wait_for(engine,"initial frames",10,|s|s["progress"]["elapsed"].as_f64().unwrap_or(0.)>=6.55).await?;
+    println!("RESUME stop_source_s={}",first["progress"]["elapsed"]);
     engine.stop().await?;
     drop(pressure);
     let start = Instant::now();

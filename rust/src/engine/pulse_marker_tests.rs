@@ -260,7 +260,7 @@ async fn x11_pulse_decoded_sync() -> Result<()> {
     ensure!((25..=90).contains(&seconds), "VRCAST_PULSE_MARKER_SECONDS must be between 25 and 90");
     let window = MarkerWindow::new()?;
     let dir = tempfile::tempdir()?;
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let listener = output::fixture_http_listener()?;
     let port = listener.local_addr()?.port();
     let mut config = settings(port);
     config["captureMode"] = json!("window");

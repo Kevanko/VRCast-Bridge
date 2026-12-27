@@ -223,7 +223,7 @@ async fn x11_pulse_audio_pipeline() -> Result<()> {
     connection.flush()?;
 
     let dir = tempfile::tempdir()?;
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let listener = output::fixture_http_listener()?;
     let port = listener.local_addr()?.port();
     let mut config = settings(port);
     config["captureMode"] = json!("window");

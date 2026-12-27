@@ -350,7 +350,7 @@ async fn windows_ffmpeg_pipeline() -> Result<()> {
     let answer = ffmpeg::collect(metadata,None,6).await?;
     ensure!(answer.status.success() && String::from_utf8_lossy(&answer.stdout).trim() == "none");
     let pattern = win::Pattern::new()?;
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let listener = output::fixture_http_listener()?;
     let mut config = settings(listener.local_addr()?.port());
     config["captureMode"] = json!("window");
     config["captureWindowHandle"] = json!(&pattern.hwnd);
@@ -470,7 +470,7 @@ async fn x11_capture_pipeline() -> Result<()> {
     connection.map_window(second)?.check()?;
     connection.flush()?;
     let dir = tempfile::tempdir()?;
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let listener = output::fixture_http_listener()?;
     let mut config = settings(listener.local_addr()?.port());
     config["captureMode"] = json!("window");
     config["captureWindowHandle"] = json!(window.to_string());

@@ -3,7 +3,7 @@
 
 use std::{
     io::Write,
-    net::Ipv4Addr,
+    net::{Ipv4Addr, UdpSocket},
     path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -80,13 +80,56 @@ struct ServerConfig {
     direct: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ListenerFailure {
+    TcpInUse,
+    UdpInUse,
+    TcpBind,
+    UdpBind,
+    Inotify,
+}
+
+impl ListenerFailure {
+    fn classify(line: &str, rtsp: u16, rtp: u16) -> Option<Self> {
+        if line.contains("inotify") { return Some(Self::Inotify); }
+        let (_, listen) = line.split_once("listen ")?;
+        let (endpoint, reason) = listen.split_once(": bind: ")?;
+        let (transport, address) = endpoint.split_once(' ')?;
+        let port: u16 = address.rsplit_once(':')?.1.parse().ok()?;
+        // Go reports OS-specific bind errors. A permission error or a bind
+        // failure on an unrelated listener cannot authorize moving RTP.
+        let occupied = reason.contains("address already in use")
+            || reason.contains("Only one usage of each socket address");
+        match (transport, occupied) {
+            ("tcp" | "tcp4" | "tcp6", true) if port == rtsp => Some(Self::TcpInUse),
+            ("tcp" | "tcp4" | "tcp6", false) if port == rtsp => Some(Self::TcpBind),
+            ("udp" | "udp4" | "udp6", true) if port == rtp || port == rtp + 1 => Some(Self::UdpInUse),
+            ("udp" | "udp4" | "udp6", false) if port == rtp || port == rtp + 1 => Some(Self::UdpBind),
+            _ => None,
+        }
+    }
+
+    fn message(self) -> &'static str {
+        match self {
+            Self::TcpInUse => "TCP-порт RTSP занят. Измените порт приложения.",
+            Self::UdpInUse => "UDP-порты RTP/RTCP заняты.",
+            Self::TcpBind => "Не удалось открыть TCP-порт RTSP.",
+            Self::UdpBind => "Не удалось открыть UDP-порты RTP/RTCP.",
+            Self::Inotify => "В системе исчерпан лимит наблюдений inotify.",
+        }
+    }
+}
+
 async fn listener_status(
     pipe: impl AsyncRead + Unpin,
     status: Arc<Mutex<ServerStatus>>,
     ready: watch::Sender<bool>,
-) {
+    rtsp: u16,
+    rtp: u16,
+) -> Option<ListenerFailure> {
     let mut pipe = BufReader::new(pipe);
     let mut line = Vec::with_capacity(4096);
+    let mut failure = None;
     loop {
         line.clear();
         if !matches!((&mut pipe).take(4096).read_until(b'\n', &mut line).await, Ok(n) if n > 0) { break; }
@@ -98,13 +141,18 @@ async fn listener_status(
         {
             *status.lock().unwrap_or_else(|e| e.into_inner()) = ServerStatus { running: true, error: "" };
             ready.send_replace(true);
-        } else if text.contains("bind:") {
-            status.lock().unwrap_or_else(|e| e.into_inner()).error = "Порт RTSP занят. Измените порт приложения.";
-        } else if text.contains("inotify") {
-            status.lock().unwrap_or_else(|e| e.into_inner()).error = "В системе исчерпан лимит наблюдений inotify.";
+        } else if let Some(reason) = ListenerFailure::classify(&text, rtsp, rtp) {
+            let mut status = status.lock().unwrap_or_else(|e| e.into_inner());
+            if !status.running {
+                status.error = reason.message();
+                failure = Some(reason);
+            }
         }
     }
+    failure
 }
+
+fn default_rtp(rtsp: u16) -> u16 { (rtsp + 2) & !1 }
 
 impl ServerConfig {
     fn new(tools: &Tools, settings: &Value) -> Result<Self> {
@@ -118,10 +166,9 @@ impl ServerConfig {
         })
     }
 
-    fn contents(&self, password: &str) -> String {
+    fn contents(&self, password: &str, rtp: u16) -> String {
         let address = if self.direct { "" } else { "127.0.0.1" };
         let rtsp = self.port;
-        let rtp = (rtsp + 2) & !1;
         format!(
             "logLevel: info\nrtspAddress: {address}:{rtsp}\nrtpAddress: {address}:{rtp}\n\
              rtcpAddress: {address}:{}\nmulticastRTPPort: {}\nmulticastRTCPPort: {}\n\
@@ -134,35 +181,56 @@ impl ServerConfig {
         )
     }
 
+    fn alternate_rtp(&self, current: u16) -> Option<u16> {
+        let address = if self.direct { Ipv4Addr::UNSPECIFIED } else { Ipv4Addr::LOCALHOST };
+        for _ in 0..32 {
+            let socket = UdpSocket::bind((address, 0)).ok()?;
+            let port = socket.local_addr().ok()?.port();
+            let rtp = port & !1;
+            if rtp == current || rtp > 65532 { continue; }
+            // Hold the ephemeral socket while checking its adjacent port.
+            if UdpSocket::bind((address, port ^ 1)).is_ok() { return Some(rtp); }
+        }
+        None
+    }
+
     async fn run(self, password: String, status: Arc<Mutex<ServerStatus>>, gate: watch::Sender<bool>) -> Result<()> {
         tokio::fs::create_dir_all(&self.directory).await?;
-        // Never put credentials on argv. A private, uniquely named config
-        // belongs only to this child and is unlinked when the task ends.
-        let mut file = tempfile::Builder::new().prefix("media-").suffix(".yml").tempfile_in(&self.directory)?;
-        file.write_all(self.contents(&password).as_bytes())?;
-        file.flush()?;
-        let path = file.into_temp_path();
+        let mut rtp = default_rtp(self.port);
         let mut failures = 0;
         loop {
+            // Never put credentials on argv. Each child owns its private
+            // config, which is unlinked when that attempt ends.
+            let mut file = tempfile::Builder::new().prefix("media-").suffix(".yml").tempfile_in(&self.directory)?;
+            file.write_all(self.contents(&password, rtp).as_bytes())?;
+            file.flush()?;
+            let path = file.into_temp_path();
             let start = Instant::now();
             let mut child = command(&self.program).arg(&path).spawn()?;
             let info = child.stdout.take().context("MediaMTX stdout")?;
             let errors = child.stderr.take().context("MediaMTX stderr")?;
             // MediaMTX reports bind conflicts to stdout. Drain both streams
             // without keeping per-viewer diagnostics for the entire session.
-            tokio::join!(
-                listener_status(info, status.clone(), gate.clone()),
-                listener_status(errors, status.clone(), gate.clone()),
+            let (info, errors) = tokio::join!(
+                listener_status(info, status.clone(), gate.clone(), self.port, rtp),
+                listener_status(errors, status.clone(), gate.clone(), self.port, rtp),
             );
             gate.send_replace(false);
-            let _ = child.wait().await;
+            child.wait().await?;
+            let failure = info.or(errors);
             {
                 let mut status = status.lock().unwrap_or_else(|e| e.into_inner());
                 status.running = false;
-                if status.error.is_empty() { status.error = "Компонент RTSP остановился."; }
+                status.error = failure.map_or("Компонент RTSP остановился.", ListenerFailure::message);
             }
             failures = if start.elapsed() >= Duration::from_secs(20) { 1 } else { failures + 1 };
             if failures > 5 { return Ok(()); }
+            if failure == Some(ListenerFailure::UdpInUse) {
+                if let Some(available) = self.alternate_rtp(rtp) {
+                    rtp = available;
+                    continue;
+                }
+            }
             sleep(Duration::from_millis(failures * 1500)).await;
         }
     }
@@ -208,7 +276,8 @@ pub(super) fn http_port(settings: &Value) -> u16 {
 
 #[cfg(all(test, target_os = "linux"))]
 pub(super) async fn isolated_server(tools: &Tools) -> Result<(u16, String, tokio_util::task::AbortOnDropHandle<Result<()>>)> {
-    let port = tokio::net::TcpListener::bind("127.0.0.1:0").await?.local_addr()?.port();
+    let anchor = fixture_http_listener()?;
+    let port = anchor.local_addr()?.port() + 1;
     let credentials = uuid::Uuid::new_v4().simple().to_string();
     let password = credentials.clone();
     let server = ServerConfig {
@@ -219,10 +288,33 @@ pub(super) async fn isolated_server(tools: &Tools) -> Result<(u16, String, tokio
     };
     let (ready, mut gate) = watch::channel(false);
     let task = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+        let _anchor = anchor;
         server.run(password, Arc::default(), ready).await
     }));
     tokio::time::timeout(Duration::from_secs(8), gate.wait_for(|b| *b)).await??;
     Ok((port, credentials, task))
+}
+
+#[cfg(test)]
+pub(super) fn fixture_http_listener() -> Result<tokio::net::TcpListener> {
+    // Keep an OS-owned anchor until each fixture ends. Aligned blocks keep
+    // fixtures in different processes from racing to claim a sibling port.
+    // Stay outside the default Linux and Windows ephemeral ranges.
+    const BLOCKS: u16 = 1250;
+    let start = (uuid::Uuid::new_v4().as_u128() % u128::from(BLOCKS)) as u16;
+    let address = Ipv4Addr::LOCALHOST;
+    for offset in 0..BLOCKS {
+        let port = 20000 + 8 * ((start + offset) % BLOCKS);
+        let Ok(http) = std::net::TcpListener::bind((address, port)) else { continue; };
+        let rtsp = port + 1;
+        let Ok(_rtsp) = std::net::TcpListener::bind((address, rtsp)) else { continue; };
+        let rtp = default_rtp(rtsp);
+        let Ok(_rtp) = UdpSocket::bind((address, rtp)) else { continue; };
+        let Ok(_rtcp) = UdpSocket::bind((address, rtp + 1)) else { continue; };
+        http.set_nonblocking(true)?;
+        return Ok(tokio::net::TcpListener::from_std(http)?);
+    }
+    anyhow::bail!("No free fixture block for HTTP, RTSP/TCP and RTP/RTCP/UDP")
 }
 
 fn local_port(settings: &Value) -> u16 {
@@ -329,15 +421,39 @@ mod tests {
     async fn publisher_waits_for_its_own_listener_and_reports_bind_errors() {
         let (ready, gate) = watch::channel(false);
         let status = Arc::<Mutex<ServerStatus>>::default();
-        listener_status(&b"ERR listen tcp 127.0.0.1:8554: bind: occupied\n"[..],status.clone(),ready.clone()).await;
+        let failure = listener_status(
+            &b"ERR listen tcp 127.0.0.1:8554: bind: address already in use\n"[..],
+            status.clone(), ready.clone(), 8554, 8556,
+        ).await;
         assert!(!*gate.borrow());
-        assert!(status.lock().unwrap().error.contains("Порт"));
-        listener_status(&b"INF [RTSP] started with listeners on 127.0.0.1:8554 (TCP)\n"[..],status.clone(),ready.clone()).await;
+        assert_eq!(failure, Some(ListenerFailure::TcpInUse));
+        assert_eq!(status.lock().unwrap().error, ListenerFailure::TcpInUse.message());
+        assert!(listener_status(
+            &b"INF [RTSP] started with listeners on 127.0.0.1:8554 (TCP)\n"[..],
+            status.clone(), ready.clone(), 8554, 8556,
+        ).await.is_none());
         assert!(*gate.borrow());
         ready.send_replace(false);
-        listener_status(&b"INF [RTSP] listener opened on 127.0.0.1:8554 (TCP)\n"[..],status.clone(),ready).await;
+        assert!(listener_status(
+            &b"INF [RTSP] listener opened on 127.0.0.1:8554 (TCP)\n"[..],
+            status.clone(), ready, 8554, 8556,
+        ).await.is_none());
         assert!(*gate.borrow());
         assert!(status.lock().unwrap().running);
+    }
+
+    #[test]
+    fn only_a_conflict_on_the_current_rtp_or_rtcp_port_moves_udp() {
+        let classify = |line| ListenerFailure::classify(line, 8554, 8556);
+        assert_eq!(classify("ERR listen udp [::]:8556: bind: address already in use"),
+            Some(ListenerFailure::UdpInUse));
+        assert_eq!(classify("ERR listen udp 127.0.0.1:8557: bind: Only one usage of each socket address is normally permitted."),
+            Some(ListenerFailure::UdpInUse));
+        assert_eq!(classify("ERR listen udp 127.0.0.1:8556: bind: permission denied"),
+            Some(ListenerFailure::UdpBind));
+        assert_eq!(classify("ERR listen tcp 127.0.0.1:8554: bind: permission denied"),
+            Some(ListenerFailure::TcpBind));
+        assert!(classify("ERR listen udp 127.0.0.1:8560: bind: address already in use").is_none());
     }
 
     #[test]
@@ -347,13 +463,18 @@ mod tests {
         assert!(!c.direct);
         for port in [4700, 4701] {
             c.port = port;
-            let file = c.contents("test-only");
+            let file = c.contents("test-only", default_rtp(port));
             assert!(file.contains("rtpAddress: 127.0.0.1:4702"));
             assert!(file.contains("rtcpAddress: 127.0.0.1:4703"));
             assert!(file.contains("ips: ['127.0.0.1']"));
             assert!(file.contains("pathDefaults:\n  useAbsoluteTimestamp: true"));
             assert!(file.contains("paths:\n  live: {}"));
         }
+        c.direct = true;
+        let file = c.contents("test-only", 24000);
+        assert!(file.contains("rtspAddress: :4701"));
+        assert!(file.contains("rtpAddress: :24000\nrtcpAddress: :24001"));
+        assert!(file.contains("rtspTransports: [tcp, udp]"));
     }
 
     #[test]

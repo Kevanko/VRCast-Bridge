@@ -385,6 +385,9 @@ jobs:
       - name: HLS and RTSP broadcast with synthetic video
         if: always() && steps.media.outcome == 'success'
         run: cargo test --locked --lib engine::tests::live_pipeline -- --ignored --nocapture
+      - name: Preserve the RTSP URL on an occupied UDP port and protect an occupied TCP port
+        if: always() && steps.media.outcome == 'success'
+        run: cargo test --locked --lib engine::tests::rtsp_recovers_from_udp_bind_conflict_at_the_same_url -- --ignored --exact --nocapture
       - name: Recover actual encoded video loss while the audio keeps playing
         if: always() && steps.media.outcome == 'success'
         run: cargo test --locked --lib engine::tests::picture_loss_pipeline -- --ignored --exact --nocapture
@@ -521,6 +524,14 @@ jobs:
           $env:VRCAST_CAPTURE_HELPER = (Resolve-Path -LiteralPath '../capture-helper/target/release/vrcast-window-capture.exe').Path
           $env:VRCAST_NO_GPU = '0'
           python -X utf8 -u qa/pipeline.py
+      - name: Check both RTSP transports and a busy port on Windows
+        if: always() && runner.os == 'Windows' && steps.windows-media.outcome == 'success'
+        shell: pwsh
+        timeout-minutes: 3
+        run: |
+          $dest = Join-Path $env:RUNNER_TEMP 'native-media'
+          $env:PATH = "$dest;$env:PATH"
+          cargo test --locked --lib engine::tests::rtsp_recovers_from_udp_bind_conflict_at_the_same_url -- --ignored --exact --nocapture
       - name: Compare Direct3D GPUI and published desktop on a Windows VM
         if: always() && runner.os == 'Windows' && steps.desktop.outcome == 'success'
         id: windows-compare
