@@ -396,10 +396,43 @@ def live_encoder_controls(app):
     app.wait('leave encoder settings during playback',lambda f,s:f['panel']=='None' and s['running'])
 
 
+def source_packets(port,stop):
+    """Observe origin PES timestamps, independently of the continuous decoder."""
+    import re
+    opener=build_opener(ProxyHandler({}))
+    origin=f'http://127.0.0.1:{port}/stream/'
+    seen=set()
+    tracks={256:[],257:[]}
+    while True:
+        with opener.open(origin+'live.m3u8',timeout=3) as response:
+            names=re.findall(r'^segment-(\d+)\.ts$',response.read(65536).decode('utf-8'),re.M)
+        assert names
+        if not seen:
+            names=names[-2:]
+        for n in names:
+            if n in seen: continue
+            with opener.open(origin+'segment-'+n+'.ts',timeout=3) as response:
+                data=response.read(4*1024*1024)
+            assert data and len(data)%188==0
+            seen.add(n)
+            for i in range(0,len(data),188):
+                assert data[i]==0x47
+                pid=(data[i+1]&0x1f)*256+data[i+2]
+                if pid not in tracks or not data[i+1]&64 or not data[i+3]&16: continue
+                p=i+4+(1+data[i+4] if data[i+3]&32 else 0)
+                assert data[p:p+3]==b'\0\0\1' and data[p+7]&128
+                a,b,c,d,e=data[p+9:p+14]
+                stamp=((a&14)<<29)|(b<<22)|((c&254)<<14)|(d<<7)|(e>>1)
+                tracks[pid].append(stamp)
+        if stop.wait(.35): break
+    return tracks
+
+
 def live_source_controls(app,port):
     """Keep one local HLS decoder running through Queue > Screen > Queue."""
     import itertools
     import tempfile
+    import threading
     from concurrent.futures import ThreadPoolExecutor
     import numpy as np
     from PIL import Image, ImageGrab, ImageOps
@@ -408,7 +441,7 @@ def live_source_controls(app,port):
         s['running'] and s['sourceKind']=='queue' and not s['replacing'] and s['elapsed']>2)['state']
     assert before['captureAudio']=='none' and before['linkCopied'] and not before['preview']
     assert before['profile']['fps']==30
-    with tempfile.TemporaryDirectory(dir=TMP) as private, ThreadPoolExecutor(max_workers=1) as pool:
+    with tempfile.TemporaryDirectory(dir=TMP) as private, ThreadPoolExecutor(max_workers=2) as pool:
         pcm=Path(private)/'synthetic.pcm'
         vt,at=Path(private)/'video.pts',Path(private)/'audio.pts'
         args=['ffmpeg','-v','error','-nostdin','-xerror','-copyts','-start_at_zero',
@@ -423,6 +456,8 @@ def live_source_controls(app,port):
               '-frames:a','750','-ac','1','-ar','48000','-f','s16le',str(pcm)]
         with sp.Popen(args,stdout=sp.PIPE,stderr=sp.PIPE) as client:
             read=pool.submit(client.communicate,timeout=35)
+            stop=threading.Event()
+            raw_pts=pool.submit(source_packets,port,stop)
             try:
                 time.sleep(2)
                 for tab,kind in [('screenTab','screen'),('queueTab','queue')]:
@@ -451,9 +486,11 @@ def live_source_controls(app,port):
                             print('LIVE_SOURCE running_sec',round(sample['elapsed'],2),'lag_ms',round(sample['edgeLagSec']*1000),flush=True)
                 raw,log=read.result(timeout=30)
             finally:
+                stop.set()
                 if client.poll() is None:
                     client.kill()
                     read.result(timeout=5)
+        tracks=raw_pts.result(timeout=8)
         assert client.returncode==0,(client.returncode,log[-600:])
         samples=np.fromfile(pcm,dtype='<i2').astype(np.int32)
         def timeline(file):
@@ -468,7 +505,11 @@ def live_source_controls(app,port):
     print('LIVE_TIMELINE video',len(video),video[:1],video[-1:],'audio',len(audio),audio[:1],audio[-1:],
           'raw_frames',len(frames),'samples',len(samples),flush=True)
     assert len(video)==len(frames)==480 and len(audio)>=750 and len(samples)>=750*1024
-    assert max(abs(video[i]-audio[i]) for i in [0,-1])<.08
+    for label,seq,tb,step in [('wire_v',tracks[256],90000,3000),('wire_a',tracks[257],90000,1920),
+                              ('decode_v',video,1,1/30),('decode_a',audio,1,1024/48000)]:
+        jumps=[(i,round((t-seq[0])*1000/tb),round((u-t)*1000/tb,2))
+               for i,(t,u) in enumerate(zip(seq,seq[1:])) if abs(u-t-step)>.0001*tb]
+        print('LIVE_TIMELINE',label,'n',len(seq),'jumps',len(jumps),jumps[:6],flush=True)
     gap=[round(max(np.diff(times))*1000,3) for times in (video,audio)]
     # The test movies have a solid red or blue centre patch. The screen
     # must match the captured desktop, not merely a dark standby picture.
@@ -490,6 +531,9 @@ def live_source_controls(app,port):
           'peak_pts_step_ms',gap,'min_screen_mae',round(float(min(diff)),2),flush=True)
     assert min(visible)>40 and min(tone[0],tone[2])>120 and tone[1]==0 and b>a+150
     assert [kind for kind,_ in runs]==['video','screen','video'], runs[:12]
+    assert max(abs(video[i]-audio[i]) for i in [0,-1])<.08
+    for pid,step in [(256,3000),(257,1920)]:
+        assert len(tracks[pid])>400 and all(b-a==step for a,b in zip(tracks[pid],tracks[pid][1:]))
     assert all(min(np.diff(t))>0 for t in (video,audio)) and gap[0]<50 and gap[1]<25
 
 

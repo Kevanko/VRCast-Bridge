@@ -716,6 +716,15 @@ jobs:
             $env:VRCAST_WGC_MOTION_PRESSURE='1'
             $env:VRCAST_WGC_MOTION_SECONDS='14'
           }
+          if ($env:VRCAST_SYNTHETIC_WGC_TRACE -eq '1' -and '${{ contains(github.event.head_commit.message, '(capture-primary)') }}' -eq 'true') {
+            # Keep presentation on the primary display every time, and
+            # verify all source bytes before Present on both capture paths.
+            $rates=@('60-60')
+            $pair=@('cadence-primary-verify','cadence-primary-warp-verify')
+            $trials=@($pair[0],$pair[1],$pair[1],$pair[0],$pair[1],$pair[0])
+            $env:VRCAST_WGC_MOTION_PRESSURE='1'
+            $env:VRCAST_WGC_MOTION_SECONDS='19'
+          }
           if ('${{ contains(github.event.head_commit.message, '(capture-reference)') }}' -eq 'true') {
             # Only the capture executable changes. Use the same guest, source,
             # FFmpeg command, broadcast route, restart and decoded client.
