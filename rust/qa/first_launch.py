@@ -125,7 +125,7 @@ class Session:
     def __init__(self, path, executable, *, instrumented=False, **settings):
         self.path = path
         self.data = path / "profile"
-        self.program = path / "program"
+        self.program = executable.parent if instrumented else path / "program"
         self.port = free_port()
         if instrumented:
             self.endpoint = free_port()
@@ -139,11 +139,15 @@ class Session:
         self.processes = {}
         self.observed = []
         self.path.mkdir()
-        assert not self.data.exists() and not self.program.exists()
+        assert not self.data.exists()
+        if instrumented:
+            assert executable == self.installed and (self.program/"vrcast.installed").is_file()
+        else:
+            assert not self.program.exists()
         env = dict(os.environ, VRCAST_DATA_DIR=str(self.data), VRCAST_PROGRAM_DIR=str(self.program),
                    VRCAST_TOOLS_DIR=str(path / "empty-tools"), VRCAST_PORT=str(self.port),
                    VRCAST_RTSP_PORT=str(self.port+1), VRCAST_NO_UPDATE="1", **settings)
-        self.launched = subprocess.Popen([str(executable)], cwd=path, env=env,
+        self.launched = subprocess.Popen([str(executable)], cwd=self.program if instrumented else path, env=env,
                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.processes[self.launched.pid] = psutil.Process(self.launched.pid)
 
@@ -456,7 +460,7 @@ def stable_browser_probe(app, shape):
 
 
 def installed_renderer(app, shape, hwnd, endpoint):
-    # An additional installation in a separate disposable profile, never
+    # A direct relaunch in a separate disposable profile, never
     # the unaided startup case or any existing browser on the machine.
     # Require the loopback listener to belong to this launcher's WebView.
     last_observation = None
@@ -464,13 +468,18 @@ def installed_renderer(app, shape, hwnd, endpoint):
         nonlocal last_observation
         app.track()
         stats = {"children":0,"test_port_flag":0,"test_profile":0,"unreadable_args":0,
-                 "unreadable_sockets":0,"listeners":0}
+                 "unreadable_sockets":0,"listeners":0,
+                 "test_data":(app.path/"WebView2-probe").is_dir(),
+                 "regular_data":(app.data/"WebView2").is_dir(),"broker":0}
         verified = False
         for child in list(app.processes.values()):
             try:
                 if child.name().lower() != "msedgewebview2.exe":
                     continue
-                stats["children"] += 1
+            except psutil.Error:
+                continue
+            stats["children"] += 1
+            try:
                 # The browser broker and sandboxed renderers have different
                 # access rules. Command line diagnostics are optional. Never
                 # skip the PID/loopback check on their account.
@@ -483,7 +492,6 @@ def installed_renderer(app, shape, hwnd, endpoint):
                         verified = True
             except psutil.Error:
                 stats["unreadable_sockets"] += 1
-                continue
             try:
                 args = child.cmdline()
             except psutil.Error:
@@ -491,6 +499,7 @@ def installed_renderer(app, shape, hwnd, endpoint):
             else:
                 stats["test_port_flag"] += int(f"--remote-debugging-port={endpoint}" in args)
                 stats["test_profile"] += int(any("WebView2-probe" in a for a in args))
+                stats["broker"] += int(not any(arg.startswith("--type=") for arg in args))
         if stats != last_observation:
             record("stable-owned-renderer",stats)
             last_observation = stats
@@ -524,14 +533,20 @@ def installed_renderer(app, shape, hwnd, endpoint):
 
 
 def stable(path, fixture, instrumented=False):
-    source = path.parent / "0.62.6.exe"
-    shutil.copyfile(STABLE, source)
+    if instrumented:
+        # Use the exact installed binary with a new data directory. This
+        # removes incidental changes to the environment by ShellExecute.
+        source = path.parent / "stable" / "program" / (MAIN+".exe")
+    else:
+        source = path.parent / "0.62.6.exe"
+        shutil.copyfile(STABLE, source)
     with source.open("rb") as binary:
         assert hashlib.file_digest(binary, "sha256").hexdigest() == STABLE_SHA
     app = Session(path, source, instrumented=instrumented,
                   VRCAST_UPDATE_API=f"http://127.0.0.1:{fixture.server_port}/release")
     try:
-        install(app)
+        if not instrumented:
+            install(app)
         hwnd = wait("installed main window", lambda: app.find(MAIN), seconds=75)
         shape = geometry(hwnd)
         assert not shape["maximized"], "stable cold main window maximized"
