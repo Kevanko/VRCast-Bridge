@@ -102,11 +102,18 @@ struct Quality {
 }
 
 impl Quality {
+    fn remember_local_miss(&mut self, lead:Duration) {
+        // The lifetime retry counter includes network sources. Only a
+        // second nearby local miss justifies a longer cut or less CPU.
+        let repeat=self.local_lead.is_some_and(|(at,_)|at.elapsed()<Duration::from_secs(45));
+        let cap=Duration::from_millis(if repeat {950}else{650});
+        self.local_lead=Some((Instant::now(),lead.min(cap)));
+    }
+
     fn handoff_lead(&self, local:bool) -> Duration {
         let base=Duration::from_millis(300);
         match self.local_lead {
-            Some((at,lead)) if local && at.elapsed()<Duration::from_secs(45)=>
-                lead.clamp(base,Duration::from_millis(if self.handoff_retries>=2 {950}else{650})),
+            Some((at,lead)) if local && at.elapsed()<Duration::from_secs(45)=>lead.max(base),
             _=>base,
         }
     }
@@ -118,7 +125,7 @@ impl Quality {
         // cold open of at least 650 ms (plus the 130 ms safety margin).
         automatic && profile.encoder==Encoder::Cpu && !profile.light
             && profile.height>=1080 && profile.fps>=60
-            && self.handoff_retries>=2 && self.handoff_lead(local)>=Duration::from_millis(780)
+            && self.handoff_lead(local)>=Duration::from_millis(780)
     }
 
     fn note(&mut self, kind: &str, detail: &str) {
@@ -601,7 +608,7 @@ impl Session {
         // producer on air and request a later frame with a measured lead.
         let lead=(pending.opened.elapsed()+Duration::from_millis(130)).min(Duration::from_secs(3));
         if pending.source.local_clip() {
-            self.quality.local_lead=Some((Instant::now(),lead));
+            self.quality.remember_local_miss(lead);
         }
         self.pending=None;
         self.quality.handoff_retries+=1;
@@ -1626,14 +1633,16 @@ fn warmed_local_lead_excludes_slow_origins_and_expires() {
     assert!(!clip(json!({"combinedUrl":r"\\example\share\clip.mp4"})));
     let mut q=Quality::default();
     assert_eq!(q.handoff_lead(true).as_millis(),300);
-    q.local_lead=Some((Instant::now(),Duration::from_millis(504)));
+    q.remember_local_miss(Duration::from_millis(504));
     assert_eq!(q.handoff_lead(true).as_millis(),504);
     assert_eq!(q.handoff_lead(false).as_millis(),300);
-    q.local_lead=Some((Instant::now(),Duration::from_secs(3)));
+    q.local_lead=None;
+    q.handoff_retries=12; // unrelated network timeouts
+    q.remember_local_miss(Duration::from_secs(3));
     assert_eq!(q.handoff_lead(true).as_millis(),650);
     let high=Profile{height:1080,fps:60,encoder:Encoder::Cpu,remote:false,bitrate:4200,light:false};
     assert!(!q.prepare_light(true,high,true));
-    q.handoff_retries=2;
+    q.remember_local_miss(Duration::from_secs(3));
     assert!(q.prepare_light(true,high,true));
     assert_eq!(q.handoff_lead(true).as_millis(),950);
     assert!(!q.prepare_light(true,high,false));
@@ -1642,5 +1651,8 @@ fn warmed_local_lead_excludes_slow_origins_and_expires() {
     assert!(!q.prepare_light(true,Profile{encoder:Encoder::Nvenc,..high},true));
     q.local_lead=Some((Instant::now()-Duration::from_secs(46),Duration::from_secs(3)));
     assert_eq!(q.handoff_lead(true).as_millis(),300);
+    assert!(!q.prepare_light(true,high,true));
+    q.remember_local_miss(Duration::from_secs(3));
+    assert_eq!(q.handoff_lead(true).as_millis(),650);
     assert!(!q.prepare_light(true,high,true));
 }

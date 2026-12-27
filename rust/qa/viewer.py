@@ -153,9 +153,9 @@ def player(browser, *, reference=False, fail_first=False):
             return route.fulfill(path=REFERENCE,content_type="text/html; charset=utf-8")
         if url.split("?")[0]==ORIGIN+"/stream/live.m3u8":
             manifests+=1
-            # Only the page's redundant fetch(). Leave the XHR media
-            # loader and every segment request on the real shaped link.
-            if observe and route.request.resource_type=="fetch":
+            # HLS may use either XHR or fetch. Drop only the page's
+            # redundant status probe, never the active media playlist.
+            if observe and route.request.headers.get("x-vrcast-test-probe")=="1":
                 probes+=1
                 if probes==1:
                     return route.fulfill(status=503,body="temporary probe failure")
@@ -167,6 +167,18 @@ def player(browser, *, reference=False, fail_first=False):
         return route.continue_()
 
     page.add_init_script("("+TRACE+")()")
+    if PROBE_DROP and fail_first:
+        page.add_init_script("""(() => {
+          const fetch=window.fetch.bind(window);
+          window.fetch=(input,init) => {
+            if (typeof input==="string" && init?.cache==="no-store") {
+              const headers=new Headers(init.headers);
+              headers.set("X-VRCast-Test-Probe","1");
+              init={...init, headers};
+            }
+            return fetch(input,init);
+          };
+        })()""")
     page.route("**/*",serve)
     page.goto(ORIGIN+"/watch",wait_until="domcontentloaded",timeout=12000)
     assert page.evaluate("() => window.Hls && Hls.isSupported()"), "AVC playback unavailable"
