@@ -408,9 +408,9 @@ fn pace_finite(chain:&mut String, media:&str, pacing:Pacing) {
         Pacing::Normal=>None,
         Pacing::CatchUp=>Some("trunc(min(N/6,0.300/TB))"),
         // The inverse for an early local preload. Spread the first
-        // 200 ms of work over 1 s so a second x264 cannot starve the
+        // 150 ms of work over 1.35 s so a second x264 cannot starve the
         // outgoing clip. This path has at least 1.5 s of advance notice.
-        Pacing::Preload=>Some("(-trunc(min(4*N,0.800/TB)))"),
+        Pacing::Preload=>Some("(-trunc(min(8*N,1.200/TB)))"),
     };
     if let Some(shift)=advance { chain.push_str(&format!(",{media}setpts='PTS-{shift}'")); }
     chain.push_str(&format!(",{media}realtime=limit=8"));
@@ -632,7 +632,7 @@ mod tests {
             for (option_name,kind) in [("-vf",""),("-af","a")] {
                 let filter=option(&args,option_name);
                 assert_eq!(filter.contains("realtime=limit=8"),!live);
-                let advance=if pacing==Pacing::Preload{"(-trunc(min(4*N,0.800/TB)))"}else{"trunc(min(N/6,0.300/TB))"};
+                let advance=if pacing==Pacing::Preload{"(-trunc(min(8*N,1.200/TB)))"}else{"trunc(min(N/6,0.300/TB))"};
                 let gate=format!("{kind}setpts='PTS-{advance}',{kind}realtime=limit=8,{kind}setpts='PTS+{advance}'");
                 assert_eq!(filter.contains(&gate),pacing!=Pacing::Normal && !live);
             }
