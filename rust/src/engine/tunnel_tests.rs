@@ -227,7 +227,7 @@ fn detectors(cmd: &mut tokio::process::Command) {
         "-af","silencedetect=n=0.03:d=0.1,ametadata=mode=print:key=lavfi.silence_end","-f","null","-"]);
 }
 
-fn markers(log:&[u8]) -> (Vec<f64>,Vec<f64>) {
+pub(super) fn markers(log:&[u8]) -> (Vec<f64>,Vec<f64>) {
     let log = String::from_utf8_lossy(log);
     let parse = |key:&str|log.lines().filter_map(|line|line.split_once(key)?.1
         .split_ascii_whitespace().next()?.parse::<f64>().ok()).collect::<Vec<_>>();
@@ -307,7 +307,7 @@ async fn decoded(tools:&Tools,label:&str,ts:&[u8]) -> Result<()> {
     check_offsets(label,&differences)
 }
 
-fn check_offsets(label:&str,differences:&[f64]) -> Result<()> {
+pub(super) fn check_offsets(label:&str,differences:&[f64]) -> Result<()> {
     ensure!(differences.len() >= 8, "too few markers in {label}: {differences:.2?}");
     let early = percentile(&differences[..4],0.5);
     let late = percentile(&differences[differences.len()-4..],0.5);

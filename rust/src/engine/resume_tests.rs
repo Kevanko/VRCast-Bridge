@@ -11,10 +11,15 @@ async fn fixture(tools: &Tools, second: bool) -> Result<Value> {
     let clip = tools.data.join(format!("resume-{hz}.mp4"));
     let image = with_counter(&format!("testsrc2=size=854x480:rate=60,\
         drawbox=x=0:y=48:w=128:h=96:color={left}:t=fill,\
-        drawbox=x=726:y=48:w=128:h=96:color={right}:t=fill"));
+        drawbox=x=726:y=48:w=128:h=96:color={right}:t=fill,\
+        drawbox=x=350:y=48:w=154:h=96:color=black:t=fill,\
+        drawbox=x=350:y=48:w=154:h=96:color=white:t=fill:enable='between(mod(n,60),18,26)'"));
+    // Keep a continuous, identifiable tone (including through recovery)
+    // with an amplitude marker at the exact sample of each white flash.
+    let audio=format!("aevalsrc='(0.10+0.38*between(mod(n,48000),14400,21599))*sin(2*PI*{hz}*t)':s=48000");
     let mut cmd = tools.ffmpeg();
     cmd.args(["-hide_banner","-loglevel","error","-f","lavfi","-i",&image,
-        "-f","lavfi","-i",&format!("sine=frequency={hz}:sample_rate=48000"),"-t","12",
+        "-f","lavfi","-i",&audio,"-t","12",
         "-c:v","libx264","-preset","ultrafast","-threads","2","-c:a","aac","-ac","2","-y"]).arg(&clip);
     let output = ffmpeg::collect(cmd,None,40).await?;
     ensure!(output.status.success(),"fixture encoding: {}",String::from_utf8_lossy(&output.stderr));
@@ -130,7 +135,26 @@ impl Decoded {
 async fn viewer(tools:Tools, url:String, label:&'static str, stop:Arc<AtomicBool>,
     fps:usize, idle:u64, late:bool) -> Result<()> {
     let pcm=tools.data.join(format!("{label}.pcm"));
-    decode(tools,url,label,stop).await?.inspect(label,&pcm,fps,idle,late)
+    let seen=decode(tools,url,label,stop).await?;
+    seen.inspect(label,&pcm,fps,idle,late)?;
+    let mut cues=fs::read(tools.data.join(format!("{label}.video")))?;
+    cues.extend(fs::read(tools.data.join(format!("{label}.audio")))?);
+    let (flashes,tones)=tunnel::markers(&cues);
+    let mut offsets=Vec::new();
+    for &tone in &tones {
+        let nearest=flashes.iter().min_by(|a,b|(**a-tone).abs().total_cmp(&(**b-tone).abs()))
+            .context("missing decoded video cues")?;
+        offsets.push((tone-nearest)*1000.);
+    }
+    println!("RESUME sync {label} flashes={} tones={} times={tones:.3?}",flashes.len(),tones.len());
+    // An early viewer sees six seconds before idle. Both the returning and
+    // late clients must witness the video replacement and the next track.
+    ensure!(tones.len()>=if late {14}else{20},"{label} missing decoded audio cues");
+    if !late {
+        ensure!(tones.windows(2).any(|p|p[1]-p[0]>=idle as f64-1.),
+            "{label} no matching standby interval in sound");
+    }
+    tunnel::check_offsets(&format!("resume-{label}"),&offsets)
 }
 
 async fn decode(tools:Tools, url:String, label:&'static str, stop:Arc<AtomicBool>) -> Result<Decoded> {
@@ -142,10 +166,18 @@ async fn decode(tools:Tools, url:String, label:&'static str, stop:Arc<AtomicBool
     } else {
         cmd.args(["-live_start_index","-2"]);
     }
+    // Record sparse events on the demuxer's presentation clock. Do not
+    // infer a lip-sync offset from the independent raw output pipe lengths.
+    let video=format!("split[raw][patch];[patch]crop=32:32:iw/2-16:ih/5-16,\
+        blackdetect=d=0.1:pix_th=0.6,metadata=mode=print:key=lavfi.black_end:file={label}.video:direct=1,nullsink;\
+        [raw]scale=72:40:flags=area,format=rgb24");
+    let audio=format!("silencedetect=n=0.155:d=0.1,\
+        ametadata=mode=print:key=lavfi.silence_end:file={label}.audio:direct=1");
+    cmd.current_dir(&tools.data);
     cmd.args(["-analyzeduration","1000000","-probesize","1500000","-i",&url,
-        "-map","0:v:0","-vf","scale=72:40:flags=area,format=rgb24","-threads:v","1",
+        "-map","0:v:0","-vf",&video,"-threads:v","1",
         "-fps_mode","passthrough","-f","rawvideo","pipe:1",
-        "-map","0:a:0","-ac","1","-ar","8000","-flush_packets","1","-f","s16le","-y"]).arg(&pcm);
+        "-map","0:a:0","-af",&audio,"-ac","1","-ar","8000","-flush_packets","1","-f","s16le","-y"]).arg(&pcm);
     let mut child = cmd.spawn()?;
     let mut pipe = child.stdout.take().context("missing decoder stdout")?;
     let mut picture = [0;W*H*3];

@@ -103,7 +103,7 @@ impl Bridge{
         if let Some(setup)=self.setup.as_ref(){
             if setup.busy(){return;}
             if key=="escape"{w.remove_window();return;}
-            if key=="enter"{
+            if key=="enter" && self.ui.focus!="installBrowse"{
                 self.setup_action("installNow",cx);
                 cx.stop_propagation();
                 return;

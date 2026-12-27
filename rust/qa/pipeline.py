@@ -28,7 +28,6 @@ def check_environment():
 
 
 def prepare():
-    PROFILE.mkdir(mode=0o700)
     for name, pattern, freq in [('clip.mp4', 'testsrc2', 440), ('next.mp4', 'smptebars', 712)]:
         sp.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', f'{pattern}=size=320x180:rate=30',
                 '-f', 'lavfi', '-i', f'sine=frequency={freq}:sample_rate=48000',
@@ -71,7 +70,7 @@ class Live(Desktop):
         return self.send(str(self.n), w, h, 250, keep=True, **kw)
 
     def window(self):
-        hwnd = wt.HWND(UI.FindWindowW(None, 'VRCast Bridge'))
+        hwnd = wt.HWND(UI.FindWindowW(None, self.title))
         pid = wt.DWORD()
         UI.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
         assert pid.value == self.p.pid and UI.IsWindowVisible(hwnd)
@@ -132,7 +131,7 @@ class Live(Desktop):
         if WINDOWS:
             self.window()
             code = ord(key) if len(key)==1 and key.isdigit() else {
-                'Escape':0x1B, 'Home':0x24, 'End':0x23, 'Return':0x0D,
+                'Escape':0x1B, 'Home':0x24, 'End':0x23, 'Return':0x0D, 'space':0x20,
                 'Up':0x26, 'Down':0x28, 'Left':0x25, 'Right':0x27, 'Tab':0x09,
             }[key]
             flags = int(0x23 <= code <= 0x28)
@@ -203,6 +202,55 @@ class Live(Desktop):
               'updates',end['updates']-begin['updates'],'fps',round(n/seconds,2),flush=True)
 
 
+class SetupWindow(Live):
+    title = 'Установка VRCast Bridge'
+
+    def __init__(self):
+        Desktop.__init__(self, '--setup-probe', env=dict(os.environ, VRCAST_DATA_DIR=str(PROFILE)))
+        self.n = 0
+
+    def frame(self):
+        self.n += 1
+        return self.send(str(self.n),520,270,250,keep=True)
+
+
+def setup_navigation():
+    # Real opening and keyboard/mouse handling. The offline, untrusted
+    # build must reject Install and leave the empty destination untouched.
+    app = SetupWindow()
+    try:
+        first = app.frame()
+        assert first['state']['viewport'] == [520,270] and not first['state']['trayAttached']
+        assert first['state']['setup'] == dict(desktop=True,menu=True,busy=False,failed=False)
+        assert not first['state']['startup'] and not list(PROFILE.iterdir())
+        assert app.bounds()[2:] == (520,270)
+        expected = {'installFolder':[20,76,380,26], 'installBrowse':[408,75,92,28],
+                    'installDesktop':[20,118,480,24], 'installMenu':[20,144,480,24],
+                    'installNow':[380,216,120,34]}
+        for key, rect in expected.items():
+            assert first['rects'][key]==rect,(key,first['rects'][key])
+        before = app.grab(520,270)
+        for key in expected:
+            app.key('Tab')
+            app.wait('installer focus '+key,lambda f,s:f['focus']==key)
+            if key=='installDesktop':
+                app.key('space')
+                app.wait('installer keyboard checkbox',lambda f,s:not s['setup']['desktop'])
+        app.click('installMenu',.02)
+        app.wait('installer mouse checkbox',lambda f,s:not s['setup']['menu'] and not s['setup']['desktop'])
+        after = app.grab(520,270)
+        for top in (118,144):
+            assert (before[top:top+24,20:34]!=after[top:top+24,20:34]).any(axis=2).sum()>35
+        app.click('installNow')
+        app.wait('untrusted setup rejected',lambda f,s:s['setup']['failed'] and not s['setup']['busy'])
+        assert not list(PROFILE.iterdir()) and not app.process.children(recursive=True)
+        app.escape()
+        assert app.p.wait(8)==0
+        print('SETUP native_offline window=520x270 shortcuts=off untrusted_rejected=true profile_empty=true',flush=True)
+    finally:
+        app.stop()
+
+
 def collections(app):
     app.click('collectionButton')
     app.wait('original collection', lambda f,s: f['panel']=='Collections' and s['collectionCount']==1)
@@ -249,6 +297,9 @@ def collections(app):
 
 def run():
     check_environment()
+    PROFILE.mkdir(mode=0o700)
+    if WINDOWS:
+        setup_navigation()
     port = prepare()
     with socket.socket() as blocker:
         if WINDOWS:

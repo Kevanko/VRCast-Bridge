@@ -25,6 +25,11 @@ impl Setup{
         Self{update:info.installed,desktop:true,menu:true,text,progress:None,failed:false}
     }
     pub fn busy(&self)->bool{self.progress.is_some()}
+
+    #[cfg(feature="qa")]
+    pub fn probe(&self)->serde_json::Value{
+        serde_json::json!({"desktop":self.desktop,"menu":self.menu,"busy":self.busy(),"failed":self.failed})
+    }
 }
 
 impl Bridge{
@@ -60,6 +65,11 @@ impl Bridge{
         f.edit(field.offset(3.-input.offset,0.),line);
         if !active{f.edit_line=None;}
         f.clip=prev;
+        // The folder and its Browse button are adjacent in WinForms' tab
+        // order. Register both before the optional shortcut checkboxes.
+        let browse=rect(408.,75.,92.,28.);
+        let submit=rect(380.,216.,120.,34.);
+        f.hit("installBrowse",browse,Role::Button,enabled,"");
         for (id,label,y,selected) in [("installDesktop","Создать ярлык на рабочем столе",118.,state.desktop),
             ("installMenu","Добавить в меню «Пуск»",144.,state.menu)]{
             let row=rect(20.,y,480.,24.);
@@ -75,11 +85,11 @@ impl Bridge{
             f.fill(bar,0.,rgb(0xededed));
             f.fill(bar.left(bar.w*(bytes as f32/total.max(1) as f32).clamp(0.,1.)),0.,rgb(0x06b025));
         }
+        f.hit("installNow",submit,Role::Button,enabled,"");
         for (id,area,label) in [
-            ("installBrowse",rect(408.,75.,92.,28.),"Обзор…"),
-            ("installNow",rect(380.,216.,120.,34.),if state.update{"Обновить"}else{"Установить"}),
+            ("installBrowse",browse,"Обзор…"),
+            ("installNow",submit,if state.update{"Обновить"}else{"Установить"}),
         ]{
-            f.hit(id,area,Role::Button,enabled,"");
             let hot=enabled && (f.hover==id||f.focus==id);
             f.plate(area,2.,if hot{rgb(0xe5f1fb)}else{rgb(0xe1e1e1)},1.,
                 if hot||id=="installNow"{rgb(0x0078d7)}else{rgb(0xadadad)});
@@ -103,6 +113,7 @@ impl Bridge{
                     let Some(parent)=paths.first()else{return};
                     let path=parent.join("VRCast Bridge");
                     let _=weak.update(cx,|v,cx|{
+                        if v.setup.as_ref().is_none_or(Setup::busy){return;}
                         v.inputs.insert("installFolder".into(),Edit::from(path.to_string_lossy().into_owned()));
                         cx.notify();
                     });

@@ -78,6 +78,8 @@ REQUIRED = {
 
 
 class Desktop:
+    title = 'VRCast Bridge'
+
     def __init__(self, mode='--visual-probe', env=None):
         exe = HERE.parent / 'target/debug' / ('vrcast-bridge.exe' if WINDOWS else 'vrcast-bridge')
         self.p = sp.Popen([str(exe), mode], stdin=sp.PIPE, stdout=sp.PIPE, env=env,
@@ -112,7 +114,7 @@ class Desktop:
             user = ctypes.windll.user32
             user.SetProcessDPIAware()
             user.FindWindowW.restype = wintypes.HWND
-            hwnd = wintypes.HWND(user.FindWindowW(None, 'VRCast Bridge'))
+            hwnd = wintypes.HWND(user.FindWindowW(None, self.title))
             pid = wintypes.DWORD()
             user.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
             assert pid.value == self.p.pid, 'Only the disposable GPUI window is allowed'

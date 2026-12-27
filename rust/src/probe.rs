@@ -48,7 +48,7 @@ impl Bridge{
                     let height=cmd["h"].as_u64().unwrap_or(760) as u32;
                     let stem=cmd["stem"].as_str().unwrap_or("idle").to_owned();
                     let desired=size(px(width as f32),px(height as f32));
-                    if w.viewport_size()!=desired {w.resize(desired);}
+                    if v.setup.is_none() && w.viewport_size()!=desired {w.resize(desired);}
                     if v.desktop.is_some(){
                         if cmd["import_test_clip"]==true{
                             let dir=vrcast_bridge::library::default_data_dir();
@@ -133,6 +133,10 @@ impl Bridge{
             "active":w.is_window_active(),"visible":w.is_visible(),"pending":!self.ui.pending_config.is_null(),
             "error":self.ui.notification.as_ref().is_some_and(|n|n.1),"startup":s["appVersion"].is_string()});
         info["trayAttached"]=json!(self.tray.is_some());
+        if let Some(setup)=self.setup.as_ref(){
+            info["setup"]=setup.probe();
+            info["viewport"]=json!([frame.window.w,frame.window.h]);
+        }
         info["ambient"]=json!(self.ui.prefs.ambient);
         info["reduced"]=json!(cx.reduce_motion());
         info["meter"]=json!(self.desktop.as_ref().is_some_and(|d|d.view.borrow().meter));

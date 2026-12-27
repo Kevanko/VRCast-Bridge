@@ -103,7 +103,7 @@ impl Bridge {
         }
         bridge.listen(window,cx);
         #[cfg(feature="qa")]
-        if std::env::args().any(|arg|matches!(arg.as_str(),"--visual-probe"|"--pipeline-probe")){
+        if std::env::args().any(|arg|matches!(arg.as_str(),"--visual-probe"|"--pipeline-probe"|"--setup-probe")){
             bridge.probe=Some(probe::Probe::new());
             bridge.next_case(window,cx);
         }
@@ -177,12 +177,22 @@ impl Render for Bridge {
 fn main() -> anyhow::Result<()> {
     if vrcast_bridge::update::startup()?{return Ok(());}
     #[cfg(feature="qa")]
-    if std::env::args().any(|arg|arg=="--pipeline-probe"){probe::require_disposable_profile()?;}
+    if std::env::args().any(|arg|matches!(arg.as_str(),"--pipeline-probe"|"--setup-probe")){
+        probe::require_disposable_profile()?;
+    }
     #[cfg(feature="qa")]
     let probe=std::env::args().any(|arg|arg=="--visual-probe");
     #[cfg(not(feature="qa"))]
     let probe=false;
     let install=if probe{None}else{vrcast_bridge::update::setup()?};
+    // Exercise the real installation window in offline QA. The installer
+    // itself remains disabled and must reject any attempt to write files.
+    #[cfg(feature="qa")]
+    let install=if std::env::args().any(|arg|arg=="--setup-probe"){
+        Some(vrcast_bridge::update::Setup{
+            folder:vrcast_bridge::library::default_data_dir().join("VRCast Bridge"),installed:false,
+        })
+    }else{install};
     let _instance=if !probe && install.is_none(){
         let Some(guard)=tray::instance()? else{return Ok(());};
         Some(guard)
