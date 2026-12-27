@@ -112,23 +112,27 @@ fn nal_units(data: &[u8]) -> impl Iterator<Item=&[u8]> {
     })
 }
 
-pub(super) fn independent(data: &[u8]) -> bool {
-    let mut sps = false;
-    let mut pps = false;
+pub(super) fn parameter_sets(data:&[u8]) -> Option<(&[u8],&[u8])> {
+    let mut sps = None;
+    let mut pps = None;
     for nal in nal_units(data) {
         match nal[0] & 31 {
-            7 => sps = nal.len() >= 4,
-            8 => pps = nal.len() >= 2,
-            5 => return sps && pps,
+            7 if nal.len()>=4 => { sps=Some(nal); pps=None; }
+            8 if nal.len()>=2 && sps.is_some() => pps=Some(nal),
+            5 if nal.len()>=2 => return sps.zip(pps),
+            1..=5 => return None,
             _ => {}
         }
     }
-    false
+    None
+}
+
+pub(super) fn independent(data: &[u8]) -> bool {
+    parameter_sets(data).is_some()
 }
 
 fn sdp(frame: &Frame) -> Result<String> {
-    let sps = nal_units(frame.as_ref()).find(|nal| nal.len() >= 4 && nal[0] & 31 == 7).context("Нет SPS.")?;
-    let pps = nal_units(frame.as_ref()).find(|nal| nal[0] & 31 == 8).context("Нет PPS.")?;
+    let (sps,pps)=parameter_sets(frame.as_ref()).context("Нет независимого кадра H.264.")?;
     let profile = format!("{:02X}{:02X}{:02X}", sps[1], sps[2], sps[3]);
     let params = format!("{},{}", STANDARD.encode(sps), STANDARD.encode(pps));
     let id = rand::random::<u32>();
@@ -319,7 +323,7 @@ async fn wait_for_idr(input: &mut Receiver<Bytes>) -> Result<Frame> {
     loop {
         match input.recv().await {
             Ok(chunk) => {
-                if let Some(frame) = transport::elementary(&chunk) && frame.key {
+                if let Some(frame) = transport::elementary(&chunk) && frame.key && independent(frame.as_ref()) {
                     return Ok(frame);
                 }
             }
@@ -548,6 +552,9 @@ mod tests {
         assert!(independent(&frame));
         assert!(!independent(&frame[7..]));
         assert!(!independent(&frame[..12]));
+        assert!(!independent(&[&frame[7..12],&frame[..7],&frame[12..]].concat()));
+        assert!(!independent(&[&frame[..12],&[0,0,1,0x41,0x55],&frame[12..]].concat()));
+        assert!(!independent(&frame[..frame.len()-1]));
     }
 
     #[test]

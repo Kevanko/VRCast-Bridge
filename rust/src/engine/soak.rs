@@ -440,6 +440,9 @@ struct Observer {
     segments: usize,
     bytes: usize,
     packets: usize,
+    previous_headers: Option<(Vec<u8>,Vec<u8>)>,
+    header_changes: usize,
+    independent_pictures: usize,
 }
 
 impl Observer {
@@ -466,6 +469,21 @@ impl Observer {
         frames.extend(parser.end()?);
         ensure!(frames.first().is_some_and(|f| f.key), "HLS begins mid-GOP");
         for frame in frames {
+            if frame.key {
+                let picture=transport::elementary(frame.as_ref()).context("incomplete H.264 PES")?;
+                let (sps,pps)=rtsp::parameter_sets(picture.as_ref()).context("not an independent IDR")?;
+                self.independent_pictures+=1;
+                let before=self.previous_headers.as_ref();
+                if before.is_none_or(|(s,p)|s.as_slice()!=sps || p.as_slice()!=pps) {
+                    if before.is_some(){ self.header_changes+=1; }
+                    if self.header_changes<6 {
+                        println!("H264 seq={} profile={} flags={:02x} level={} sps_change={} pps_change={}",
+                            self.independent_pictures,sps[1],sps[2],sps[3],
+                            before.is_some_and(|(s,_)|s.as_slice()!=sps),before.is_some_and(|(_,p)|p.as_slice()!=pps));
+                    }
+                    self.previous_headers=Some((sps.to_vec(),pps.to_vec()));
+                }
+            }
             let pts = if frame.video { &mut self.video } else { &mut self.audio };
             if let Some(last) = pts.last() { ensure!(frame.pts > *last, "non-monotonic HLS timestamps"); }
             pts.push(frame.pts);
@@ -507,6 +525,7 @@ impl Observer {
     }
 
     fn detail(&self, tag: &str) {
+        println!("H264 {tag} independent_pictures={} parameter_changes={}",self.independent_pictures,self.header_changes);
         let max_gap = |samples: &[i64]| samples.windows(2).map(|x|x[1]-x[0]).max().unwrap_or_default() as f64 / 90.;
         println!("SOAK {tag} hls_segments={} ts_packets={} bytes={} edge_age_p99_ms={:.1} gap_video_ms={:.1} gap_audio_ms={:.1}",
             self.segments,self.packets,self.bytes,percentile(&self.ages,0.99)*1000.,max_gap(&self.video),max_gap(&self.audio));

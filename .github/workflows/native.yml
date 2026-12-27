@@ -332,6 +332,9 @@ jobs:
       - name: Recover actual encoded video loss while the audio keeps playing
         if: always() && steps.media.outcome == 'success'
         run: cargo test --locked --lib engine::tests::picture_loss_pipeline -- --ignored --exact --nocapture
+      - name: Compare standby and live H264 decoder parameters
+        if: always() && steps.media.outcome == 'success'
+        run: cargo test --locked --lib engine::tests::decoder_contract_pipeline -- --ignored --exact --nocapture
       - name: Collection switch and missing source while broadcasting
         if: always() && steps.media.outcome == 'success'
         run: cargo test --locked --lib service::tests::collection_playback_pipeline -- --ignored --exact --nocapture
@@ -399,6 +402,9 @@ jobs:
             if ($LASTEXITCODE) { $failed += $case }
           }
           if ($failed.Count) { throw "Windows capture regressions in $($failed -join ', ')" }
+      - name: Compare standby and live H264 decoder parameters on Windows
+        if: always() && runner.os == 'Windows' && steps.windows-media.outcome == 'success'
+        run: cargo test --locked --lib engine::tests::decoder_contract_pipeline -- --ignored --exact --nocapture
       - name: Windows region selection and highlight lifecycle
         if: always() && runner.os == 'Windows' && steps.desktop.outcome == 'success'
         run: cargo test --locked --lib region::tests::native_overlay_lifecycle -- --ignored --exact --nocapture

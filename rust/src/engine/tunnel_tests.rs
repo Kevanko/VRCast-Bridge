@@ -71,14 +71,16 @@ fn client() -> Result<reqwest::Client> {
     Ok(reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(8)).build()?)
 }
 
-struct Edge {
+pub(super) struct Edge {
     base: String,
     kbps:u32,
     _task: AbortOnDropHandle<()>,
 }
 
 impl Edge {
-    async fn new(origin:&str,kbps:u32,delay_ms:u64) -> Result<Self> {
+    pub(super) fn playlist(&self) -> String { format!("{}/live.m3u8",self.base) }
+
+    pub(super) async fn new(origin:&str,kbps:u32,delay_ms:u64) -> Result<Self> {
         ensure!(origin.starts_with("http://127.0.0.1:") && kbps > 0);
         let shape = Shape { origin:origin.to_owned(),client:client()?,kbps,delay_ms };
         let listener = TcpListener::bind("127.0.0.1:0").await?;

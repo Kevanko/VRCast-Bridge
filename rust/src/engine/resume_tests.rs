@@ -244,10 +244,17 @@ pub(in super::super) async fn run() -> Result<()> {
     let tools = Tools { data:dir.path().to_path_buf(),directory:dir.path().join("tools") };
     let a = fixture(&tools,false).await?;
     let b = fixture(&tools,true).await?;
-    let sandbox = Sandbox::start(&tools,720,fps).await?;
+    let mut sandbox = Sandbox::start(&tools,720,fps).await?;
+    sandbox.config["outputMode"]=json!("tunnel");
+    sandbox.config["tunnelBudgetKbps"]=json!(6000);
+    sandbox.config["tunnelStartOffset"]=json!(2.5);
     let engine = &sandbox.engine;
+    engine.configure(sandbox.config.clone()).await?;
     let stop = Arc::new(AtomicBool::new(false));
-    let playlist = format!("{}/live.m3u8",sandbox.base);
+    // Both FFmpeg processes keep the same public-facing address, including
+    // the late join. Only the local relay injects jitter and body pacing.
+    let edge=tunnel::Edge::new(&sandbox.base,9600,45).await?;
+    let playlist=edge.playlist();
     let connect = |label,url,late|AbortOnDropHandle::new(tokio::spawn(viewer(
         tools.clone(),url,label,stop.clone(),fps as usize,idle,late)));
     let hls = connect("hls",playlist.clone(),false);
@@ -259,7 +266,7 @@ pub(in super::super) async fn run() -> Result<()> {
     wait_for(engine,"initial frames",10,|s|s["progress"]["elapsed"].as_f64().unwrap_or(0.)>6.).await?;
     engine.stop().await?;
     let start = Instant::now();
-    println!("RESUME idle_s={idle} profile=720p{fps} same URLs, continuous TCP, HLS and segment observer");
+    println!("RESUME idle_s={idle} profile=720p{fps} same URLs, continuous TCP, simulated HLS 9600kbps delay=45..255ms, direct segment observer");
     while start.elapsed().as_secs()<idle {
         sleep(Duration::from_secs(1)).await;
         if observer.is_finished() || hls.is_finished() || rtsp.is_finished() {

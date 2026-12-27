@@ -90,6 +90,63 @@ fn settings(port: u16) -> Value {
     })
 }
 
+// Compare the actual encoded parameter sets. Matching width and height in
+// the command line does not guarantee a matching H.264 decoder configuration.
+async fn decoder_headers(tools:&Tools, p:profile::Profile, variant:&str) -> Result<(Vec<u8>,Vec<u8>)> {
+    let mut args=ffmpeg::base();
+    let image=match variant {
+        "standby"|"matched"|"cabac"=>{
+            ffmpeg::push(&mut args,&["-framerate",&p.fps.to_string(),"-f","image2pipe","-i","pipe:0"]);
+            args=ffmpeg::still(args,p,ffmpeg::Features::default(),("",None));
+            if variant=="matched" || variant=="cabac" {
+                if variant=="matched" {
+                    let preset=args.iter().position(|v|v=="-preset").context("missing x264 preset")?;
+                    args[preset+1]="veryfast".into();
+                } else {
+                    let params=args.iter().position(|v|v=="-x264-params").context("missing still parameters")?;
+                    args[params+1].push_str(":cabac=1:weightp=1");
+                }
+            }
+            Some(ffmpeg::STANDBY)
+        }
+        _=>{
+            ffmpeg::push(&mut args,&["-f","lavfi","-i",&format!("testsrc2=size=854x480:rate={}",p.fps),
+                "-f","lavfi","-i",ffmpeg::SILENCE,"-map","0:v:0","-map","1:a:0","-t","0.15","-vf",&p.scale()]);
+            ffmpeg::output(&mut args,p,false,ffmpeg::Features::default());
+            None
+        }
+    };
+    let mut cmd=tools.ffmpeg();
+    cmd.args(args);
+    let start=Instant::now();
+    let output=ffmpeg::collect(cmd,image,15).await?;
+    ensure!(output.status.success(),"encoder {variant}: {}",String::from_utf8_lossy(&output.stderr));
+    let mut parser=transport::Parser::default();
+    let frame=parser.read(&output.stdout)?.into_iter().chain(parser.end()?).find(|f|f.key).context("no key")?;
+    let picture=transport::elementary(frame.as_ref()).context("incomplete picture")?;
+    let (sps,pps)=rtsp::parameter_sets(picture.as_ref()).context("not an independent IDR")?;
+    println!("CONTRACT {variant} {}p{} idc={} flags={:02x} level={} setup_ms={} bytes={}",p.height,p.fps,
+        sps[1],sps[2],sps[3],start.elapsed().as_millis(),output.stdout.len());
+    Ok((sps.to_owned(),pps.to_owned()))
+}
+
+#[tokio::test]
+#[ignore = "Hosted FFmpeg comparison of the actual standby, active and fallback encoders"]
+async fn decoder_contract_pipeline() -> Result<()> {
+    let dir=tempfile::tempdir()?;
+    let tools=Tools{data:dir.path().to_path_buf(),directory:dir.path().join("tools")};
+    for (height,fps) in [(480,30),(720,60),(1080,60)] {
+        let p=profile::Profile{height,fps,bitrate:if height==1080{8000}else{3200},
+            encoder:profile::Encoder::Cpu,remote:true,light:false};
+        let (s,pic)=decoder_headers(&tools,p,"active").await?;
+        for variant in ["standby","matched","cabac","light"] {
+            let (sps,pps)=decoder_headers(&tools,profile::Profile{light:variant=="light",..p},variant).await?;
+            println!("CONTRACT {height}p{fps} {variant} same_sps={} same_pps={}",s==sps,pic==pps);
+        }
+    }
+    Ok(())
+}
+
 async fn synthesize(tools: &Tools, path: &Path) -> Result<()> {
     let mut cmd = tools.ffmpeg();
     cmd.args(["-hide_banner","-loglevel","error","-f","lavfi","-i","testsrc2=size=854x480:rate=30",
