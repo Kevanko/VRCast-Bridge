@@ -44,6 +44,11 @@ UI.WindowFromPoint.restype = w.HWND
 UI.SendMessageW.argtypes = (w.HWND, w.UINT, w.WPARAM, w.LPARAM)
 UI.SendMessageW.restype = w.LPARAM
 ENUM = c.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
+UI.EnumChildWindows.argtypes = (w.HWND, ENUM, w.LPARAM)
+UI.EnumWindows.argtypes = (ENUM, w.LPARAM)
+UI.GetWindowTextW.argtypes = (w.HWND, w.LPWSTR, c.c_int)
+UI.GetClassNameW.argtypes = (w.HWND, w.LPWSTR, c.c_int)
+UI.IsWindowVisible.argtypes = (w.HWND,)
 
 
 def wait(label, check, seconds=35):
@@ -90,7 +95,7 @@ def windows(parent=None):
         return True
 
     if parent:
-        UI.EnumChildWindows(w.HWND(parent), collect, 0)
+        UI.EnumChildWindows(parent, collect, 0)
     else:
         UI.EnumWindows(collect, 0)
     return found
@@ -98,7 +103,7 @@ def windows(parent=None):
 
 def text(hwnd, read=UI.GetWindowTextW):
     value = c.create_unicode_buffer(256)
-    read(w.HWND(hwnd), value, len(value))
+    read(hwnd, value, len(value))
     return value.value
 
 
@@ -174,6 +179,7 @@ class Session:
         return target
 
     def close(self):
+        record("observed-windows", self.observed)
         self.track()
         for process in reversed(self.processes.values()):
             with suppress(psutil.Error):
@@ -213,7 +219,7 @@ def release_fixture():
 
 def install(app):
     hwnd = wait("stable setup window", lambda: app.find(SETUP))
-    controls = windows(hwnd)
+    controls = wait("setup controls", lambda: (items if len(items := windows(hwnd)) >= 8 else None))
     fields = [control for control in controls if ".edit." in text(control, UI.GetClassNameW).lower()]
     assert len(fields) == 1, "stable setup destination field"
     destination = c.create_unicode_buffer(str(app.program))

@@ -2,14 +2,18 @@
 
 Only local sample video, temporary profiles, loopback and the two owned process
 trees are used. No screenshots, executables, or application logs are uploaded.
+VRCAST_PERF_REPEAT=1 adds a warm ABBA comparison and one loopback HLS viewer.
 """
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, ExitStack, nullcontext
 import ctypes as c
 from ctypes import wintypes as wt
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import socket
 import statistics
@@ -48,6 +52,9 @@ KERNEL.CloseHandle.argtypes = (wt.HANDLE,)
 KERNEL.QueryProcessCycleTime.argtypes = (wt.HANDLE, c.POINTER(c.c_ulonglong))
 KERNEL.GetProcessTimes.argtypes = (wt.HANDLE, *(c.POINTER(c.c_ulonglong),)*4)
 MIB = 1024 * 1024
+CPU_TICKS_PER_SECOND = 10_000_000  # GetProcessTimes returns 100 ns units.
+FRAME_BYTES = 32 * 18 * 3
+PERF_FIELDS = ("tree_uss_mib", "tree_private_mib", "single_core_pct", "mcycles_s")
 ENCODERS = {}
 
 
@@ -207,85 +214,104 @@ def tree(root):
     return [root, *root.children(recursive=True)]
 
 
-def cycles(pid):
-    # Independent of the VM's timing granularity. Compare only on the same VM.
-    handle = KERNEL.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
-    if not handle:
+def cpu_accounting(handle):
+    ticks = c.c_ulonglong()
+    times = [c.c_ulonglong() for _ in range(4)]
+    if not KERNEL.GetProcessTimes(handle, *(c.byref(t) for t in times)):
         return None
-    try:
-        value = c.c_ulonglong()
-        if KERNEL.QueryProcessCycleTime(handle, c.byref(value)):
-            return value.value
-    finally:
-        KERNEL.CloseHandle(handle)
+    if not KERNEL.QueryProcessCycleTime(handle, c.byref(ticks)):
+        return None
+    return times[2].value + times[3].value, ticks.value
 
 
 def measure(proc, mode, seconds, title):
     def stats():
-        cpu = private = rss = uss = 0
+        private = rss = uss = 0
         names = Counter()
         for p in tree(proc):
             try:
-                cpu_times = p.cpu_times()
                 memory = p.memory_full_info()
                 private += memory.private
                 rss += memory.rss
                 uss += memory.uss
-                cpu += cpu_times.user + cpu_times.system
                 names[p.name().lower()] += 1
             except (psutil.NoSuchProcess, psutil.AccessDenied):
                 continue
-        return cpu, private/MIB, rss/MIB, uss/MIB, names
-    # Compare CPU from the same surviving process set and expose churn.
+        return private/MIB, rss/MIB, uss/MIB, names
+
+    # Read both counters from the same handles. Keep handles open to get the
+    # final counters of children that exit during the measurement.
     samples = []
-    cores = {}
-    ticks = {}
-    roles = {}
+    processes = {}
+    previous = {}
+    first = None
+    inaccessible = set()
     cycle_costs = Counter()
     costs = Counter()
-    totals = 0
+    charged_updates = Counter()
+    default_tick_updates = Counter()
     start = time.perf_counter()
-    while True:
-        for p in tree(proc):
-            try:
-                key = (p.pid, p.create_time())
-                t = p.cpu_times()
-                now = t.user+t.system
-                tick = cycles(p.pid)
-                if key not in roles:
+    deadline = start + seconds
+    with ExitStack() as handles:
+        while True:
+            current = set()
+            for p in tree(proc):
+                try:
+                    key = (p.pid, p.create_time())
+                    current.add(key)
+                    if key in processes:
+                        continue
                     name = p.name().lower()
                     if name == "ffmpeg.exe":
                         args = p.cmdline()
                         name += "/encode" if "libx264" in args else "/copy" if "copy" in args else "/aux"
-                    roles[key] = name
-                name = roles[key]
-                if tick is not None:
-                    cycle_costs[name] += max(0, tick-ticks.get(key, tick))
-                    ticks[key] = tick
-                if key in cores:
-                    used = max(0, now-cores[key])
-                    totals += used
-                    costs[name] += used
-                cores[key] = now
-            except (psutil.NoSuchProcess, psutil.AccessDenied):
-                pass
-        if not samples or time.perf_counter()-start >= len(samples)*seconds/4:
-            samples.append(stats())
-        if time.perf_counter()-start >= seconds:
-            break
-        time.sleep(.5)
-    elapsed = time.perf_counter()-start
+                    handle = KERNEL.OpenProcess(0x1000, False, p.pid)  # QUERY_LIMITED_INFORMATION
+                    if handle:
+                        handles.callback(KERNEL.CloseHandle, handle)
+                        processes[key] = name, handle
+                    else:
+                        inaccessible.add(p.pid)
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    inaccessible.add(p.pid)
+            if first is None:
+                first = current
+            for key, (name, handle) in processes.items():
+                counters = cpu_accounting(handle)
+                if counters is None:
+                    inaccessible.add(key[0])
+                    continue
+                old_cpu, old_cycles = previous.get(key, counters)
+                cpu_ticks, process_cycles = counters
+                assert cpu_ticks >= old_cpu and process_cycles >= old_cycles, name
+                used = cpu_ticks - old_cpu
+                costs[name] += used
+                cycle_costs[name] += process_cycles - old_cycles
+                previous[key] = counters
+                if used:
+                    charged_updates[name] += 1
+                    default_tick_updates[name] += used % 156_250 == 0  # 15.625 ms
+            now = time.perf_counter()
+            if not samples or now-start >= len(samples)*seconds/4:
+                samples.append(stats())
+            if now >= deadline:
+                break
+            time.sleep(max(0, min(.5, deadline - time.perf_counter())))
+    elapsed = now-start
     sample = samples[-1]
     result = dict(phase=mode, label=title, seconds=round(elapsed, 2),
-                  tree_private_mib=round(statistics.median(v[1] for v in samples), 2),
-                  tree_rss_mib=round(statistics.median(v[2] for v in samples), 2),
-                  tree_uss_mib=round(statistics.median(v[3] for v in samples), 2),
-                  single_core_pct=round(100*totals/elapsed, 2),
+                  tree_private_mib=round(statistics.median(v[0] for v in samples), 2),
+                  tree_rss_mib=round(statistics.median(v[1] for v in samples), 2),
+                  tree_uss_mib=round(statistics.median(v[2] for v in samples), 2),
+                  single_core_pct=round(100*sum(costs.values())/(elapsed*CPU_TICKS_PER_SECOND), 2),
+                  cpu_seconds=round(sum(costs.values())/CPU_TICKS_PER_SECOND, 4),
                   mcycles_s=round(sum(cycle_costs.values())/(elapsed*1e6), 2),
                   mcycles_s_by_name={n: round(v/(elapsed*1e6), 2) for n,v in cycle_costs.items()},
-                  sampled_cycle_pids=len(ticks),
-                  by_name={name: round(100*used/elapsed, 2) for name, used in costs.items() if used>.001},
-                  processes=dict(sample[-1]), unique_pids=len(cores))
+                  sampled_cycle_pids=len(previous), unreadable_pids=len(inaccessible),
+                  by_name={name: round(100*used/(elapsed*CPU_TICKS_PER_SECOND), 2) for name, used in costs.items()},
+                  charged_15_625ms_multiple_samples={name: [default_tick_updates[name], count]
+                                                      for name, count in charged_updates.items()},
+                  processes=dict(sample[-1]), unique_pids=len(processes),
+                  started_pids=len(processes.keys()-first), exited_pids=len(processes.keys()-current))
     print("PERF", json.dumps(result, sort_keys=True))
     assert sample[-1]["mediamtx.exe"] >= 1
     if title.startswith("gpui"):
@@ -297,16 +323,140 @@ def measure(proc, mode, seconds, title):
     return result
 
 
-def stream_profile(url, title, root):
-    with NETWORK.open(url+"live.m3u8", timeout=5) as response:
+def hls_playlist(url, timeout):
+    with NETWORK.open(url+"live.m3u8", timeout=timeout) as response:
         manifest = response.read(65000).decode()
-    chunks = [urljoin(url, row.strip()) for row in manifest.splitlines() if row.strip() and not row.startswith("#")]
-    assert chunks and all(href.startswith(url) for href in chunks)
     segments = []
-    for href in chunks[-2:]:
-        with NETWORK.open(href, timeout=4) as response:
-            segments.append(response.read(5*MIB))
-    payload = b"".join(segments)
+    sequence = None
+    duration = None
+    for line in manifest.splitlines():
+        line = line.strip()
+        if line.startswith("#EXT-X-MEDIA-SEQUENCE:"):
+            sequence = int(line.partition(":")[2])
+        elif line.startswith("#EXTINF:"):
+            duration = float(line.partition(":")[2].partition(",")[0])
+        elif line and not line.startswith("#"):
+            href = urljoin(url, line)
+            assert href.startswith(url) and sequence is not None and duration and duration > 0
+            segments.append((sequence + len(segments), duration, href))
+    assert segments
+    return segments
+
+
+def hls_segment(href, timeout):
+    with NETWORK.open(href, timeout=timeout) as response:
+        body = response.read(5*MIB+1)
+    assert 0 < len(body) <= 5*MIB
+    return body
+
+
+@contextmanager
+def capture_viewer(url):
+    stop = Event()
+
+    def poll():
+        received = []
+        seen = None
+        arrival_errors = Counter()
+        payload = bytearray()
+        while not stop.is_set():
+            try:
+                listing = hls_playlist(url, timeout=2)
+                if seen is None:
+                    seen = listing[-1][0] - 1
+                assert listing[-1][0] >= seen, "HLS media sequence went backwards"
+                for sequence, duration, href in listing:
+                    if sequence <= seen:
+                        continue
+                    body = hls_segment(href, timeout=2)
+                    received.append((sequence, duration, time.perf_counter()))
+                    payload.extend(body)
+                    assert len(payload) <= 32*MIB, "Unexpected volume from the HLS viewer"
+                    seen = sequence
+            except OSError as error:
+                arrival_errors[str(getattr(error, "code", type(error).__name__))] += 1
+            stop.wait(.35)
+        return received, payload, arrival_errors
+
+    # Poll as a local HLS viewer on the same cadence for both builds. Decode
+    # the received bytes only after both timed live phases have ended.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        result = pool.submit(poll)
+        try:
+            yield result
+        finally:
+            stop.set()
+
+
+def reference_colors():
+    cmd = ["-threads", "2", "-i", str(ROOT / "sample.mp4"), "-map", "0:v:0",
+           "-vf", "fps=1,scale=32:18:flags=area,format=rgb24", "-threads:v", "1",
+           "-f", "rawvideo", "pipe:1"]
+    reference = sp.run([str(ROOT / "ffmpeg.exe"), "-v", "error", "-filter_threads", "1", *cmd],
+                       capture_output=True, timeout=30, check=True).stdout
+    assert len(reference) == 75*FRAME_BYTES
+    frames = [reference[p:p+FRAME_BYTES] for p in range(0, len(reference), FRAME_BYTES)]
+    return [(min(channel), max(channel)) for channel in zip(*frames)]
+
+
+def decoded_delivery(title, capture, colors, wall):
+    received, payload, arrival_errors = capture.result()
+    assert len(received) >= 20, (title, len(received), arrival_errors)
+    sequence, durations, arrivals = zip(*received)
+    assert sequence[-1] - sequence[0] + 1 == len(received), (title, "missing HLS segments", sequence)
+    cmd = ["-v", "info", "-hide_banner", "-nostats", "-xerror", "-copyts", "-filter_threads", "1",
+           "-threads", "2", "-f", "mpegts", "-i", "pipe:0",
+           "-map", "0:v:0", "-vf", "scale=32:18:flags=area,format=rgb24,settb=AVTB,showinfo",
+           "-fps_mode", "passthrough", "-threads:v", "1", "-f", "rawvideo", "pipe:1",
+           "-map", "0:a:0", "-af", "asettb=AVTB,ashowinfo", "-f", "null", "NUL"]
+    decoded = sp.run([str(ROOT / "ffmpeg.exe"), *cmd], input=payload, capture_output=True, timeout=50)
+    assert decoded.returncode == 0, (title, decoded.stderr[-1200:].decode(errors="replace"))
+    video = [int(pts)/1e6 for pts in re.findall(
+        rb"\[Parsed_showinfo_[^\]]+\]\s+n:\s*\d+\s+pts:\s*(-?\d+)\b", decoded.stderr)]
+    audio = [(int(pts)/1e6, int(samples)/int(rate)) for pts, rate, samples in re.findall(
+        rb"\[Parsed_ashowinfo_[^\]]+\]\s+n:\s*\d+\s+pts:\s*(-?\d+)\b.*?\brate:(\d+)\b.*?\bnb_samples:(\d+)",
+        decoded.stderr)]
+    assert len(decoded.stdout) == len(video)*FRAME_BYTES and len(video) > 2 and len(audio) > 2
+    video_gaps = [b-a for a, b in zip(video, video[1:])]
+    audio_gaps = [b-a-duration for (a, duration), (b, _) in zip(audio, audio[1:])]
+    if min(video_gaps) <= 0:
+        raise AssertionError((title, "decoded video PTS reversed or duplicated", min(video_gaps)))
+    fps = (len(video)-1)/(video[-1]-video[0])
+    av_drift = audio[-1][0] - audio[0][0] - (video[-1]-video[0])
+    repeated = longest = 0
+    previous = None
+    outside = []
+    for frame_index, offset in enumerate(range(0, len(decoded.stdout), FRAME_BYTES)):
+        frame = decoded.stdout[offset:offset+FRAME_BYTES]
+        repeated = repeated + 1 if frame == previous else 0
+        longest = max(longest, repeated)
+        previous = frame
+        if frame_index % 15 == 0:
+            outside.append(sum(max(lo-value, value-hi, 0)
+                               for value, (lo, hi) in zip(frame, colors))/FRAME_BYTES)
+    assert outside
+    result = dict(segments=len(received), bytes=len(payload), video_frames=len(video), audio_frames=len(audio),
+                  video_s=round(video[-1]-video[0]+1/fps, 3), decoded_fps=round(fps, 3),
+                  video_p95_gap_ms=round(1000*statistics.quantiles(video_gaps, n=20, method="inclusive")[-1], 2),
+                  video_max_gap_ms=round(1000*max(video_gaps), 2),
+                  audio_max_gap_ms=round(1000*max(map(abs, audio_gaps)), 2),
+                  av_drift_ms=round(1000*av_drift, 2),
+                  manifest_s=round(sum(durations), 3), delivery_max_gap_ms=round(
+                      1000*max(b-a for a, b in zip(arrivals, arrivals[1:])), 2),
+                  repeated_frames=longest, source_color_error=round(max(outside), 2),
+                  request_errors=dict(arrival_errors))
+    print("DECODE", title, json.dumps(result, sort_keys=True))
+    assert abs(result["video_s"] - wall) < 3 and abs(result["video_s"] - sum(durations)) < .5, result
+    assert 29.5 <= fps <= 30.5 and result["video_p95_gap_ms"] < 36 and max(video_gaps) < .12, result
+    assert result["audio_max_gap_ms"] < 100 and abs(av_drift) < .15, result
+    assert result["delivery_max_gap_ms"] < 2500 and longest < 8 and max(outside) < 24, result
+    return result
+
+
+def stream_profile(url, title, root):
+    chunks = hls_playlist(url, timeout=5)
+    payload = b"".join(hls_segment(href, timeout=4) for _, _, href in chunks[-2:])
+    sampled = time.perf_counter()
     fields = "stream=codec_name,width,height,avg_frame_rate,r_frame_rate:packet=pts_time,size,flags"
     probe = sp.run([str(ROOT / "ffprobe.exe"), "-loglevel", "error", "-f", "mpegts", "-select_streams", "v:0",
                     "-show_entries", fields, "-of", "json", "-i", "pipe:0"], input=payload, capture_output=True,
@@ -333,18 +483,21 @@ def stream_profile(url, title, root):
                              pacing=[tag for tag in ("realtime", "arealtime", "fps=", "aresample", "scale=")
                                      if any(tag in arg for arg in args)])
                 settings.append(props)
-                if props["pinned"] and props.get("-c:v") == "libx264" and title.endswith("-warm"):
+                if props["pinned"] and props.get("-c:v") == "libx264" and "-warm" in title:
                     ENCODERS.setdefault(title.split("-")[0], args[1:])
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             pass
     print("PROFILE", title, track, "fps", round(fps,2), "video_kbps", round(rate,1),
           "keyframes", sum("K" in pkt["flags"] for pkt in frames), "encoder", settings)
-    assert track["codec_name"]=="h264" and track["height"]>0 and fps>0
+    assert track["codec_name"] == "h264" and (track["width"], track["height"]) == (1280, 720)
+    assert 29.5 <= fps <= 30.5
     assert settings and all(s["pinned"] for s in settings)
-    return pts[-1],time.perf_counter()
+    encoders = [s for s in settings if s.get("-c:v") == "libx264"]
+    assert len(encoders) == 1 and encoders[0].get("-b:v") == "2500k", settings
+    return pts[-1], sampled
 
 
-def session(executable, title, env):
+def session(executable, title, env, colors=None):
     url = f'http://127.0.0.1:{env["VRCAST_PORT"]}/stream/'
     start = time.perf_counter()
     app = sp.Popen([str(executable), "--run"], env=env, cwd=env["VRCAST_PROGRAM_DIR"],
@@ -394,14 +547,16 @@ def session(executable, title, env):
         time.sleep(6)
         assert button(hwnd) < 30, "Broadcast did not start"
         p0,t0 = stream_profile(url, title, proc)
-        samples["live"] = measure(proc, "live", 18, title)
-        assert samples["live"]["processes"].get("ffmpeg.exe")
-        p1,t1 = stream_profile(url, title, proc)
-        UI.ShowWindow(hwnd, 6)
-        time.sleep(2)
-        assert UI.IsIconic(hwnd)
-        samples["minimized"] = measure(proc, "minimized", 12, title)
-        p2,t2 = stream_profile(url, title, proc)
+        viewer = capture_viewer(url) if colors is not None else nullcontext()
+        with viewer as capture:
+            samples["live"] = measure(proc, "live", 18, title)
+            assert samples["live"]["processes"].get("ffmpeg.exe")
+            p1,t1 = stream_profile(url, title, proc)
+            UI.ShowWindow(hwnd, 6)
+            time.sleep(2)
+            assert UI.IsIconic(hwnd)
+            samples["minimized"] = measure(proc, "minimized", 12, title)
+            p2,t2 = stream_profile(url, title, proc)
         print("PACE",title,"wall_s",round(t2-t0,2),"video_s",round(p2-p0,2),
               "visible",round((p1-p0)/(t1-t0),3),"minimized",round((p2-p1)/(t2-t1),3))
         assert max(abs((p1-p0)-(t1-t0)),abs((p2-p1)-(t2-t1)))<2.5
@@ -411,6 +566,8 @@ def session(executable, title, env):
         time.sleep(6)
         assert button(hwnd) >= 30, "Broadcast did not stop"
         samples["returned"] = measure(proc, "returned", 8, title)
+        if capture is not None:
+            samples["decoded"] = decoded_delivery(title, capture, colors, t2-t0)
         return samples
     finally:
         stop_polling.set()
@@ -476,16 +633,15 @@ def isolated_encoder_trials():
                 assert child.returncode == 0, child.returncode
                 frames = [int(line[6:]) for line in progress.splitlines() if line.startswith(b"frame=")]
                 assert frames[-1] == count, frames[-1:]
-                ticks = c.c_ulonglong()
-                times = [c.c_ulonglong() for _ in range(4)]
-                assert KERNEL.QueryProcessCycleTime(handle, c.byref(ticks))
-                assert KERNEL.GetProcessTimes(handle, *(c.byref(t) for t in times))
-                cpu = (times[2].value+times[3].value)/10_000_000
+                counters = cpu_accounting(handle)
+                assert counters is not None
+                cpu_ticks, process_cycles = counters
+                cpu = cpu_ticks/CPU_TICKS_PER_SECOND
             finally:
                 KERNEL.CloseHandle(handle)
         print("ENCODE", source, "paced", paced, "filter_threads", threads, "below_normal", below_normal,
               "frames", count, "seconds", round(elapsed, 2), "cpu_ms_frame", round(cpu*1000/count, 3),
-              "mcycles_frame", round(ticks.value/(1e6*count), 3))
+              "mcycles_frame", round(process_cycles/(1e6*count), 3))
 
     variants = [("published", 0, False), ("gpui", 1, True), ("gpui", 1, False), ("gpui", 0, False)]
     for paced, order in [(False, variants), (False, reversed(variants)), (True, variants)]:
@@ -493,26 +649,65 @@ def isolated_encoder_trials():
             replay(*variant, paced)
 
 
+def print_repeat_summary(pairs):
+    def spread(values):
+        return dict(median=round(statistics.median(values), 3), min=min(values), max=max(values))
+
+    def fields_for(runs, fields):
+        return {field: spread([run[field] for run in runs]) for field in fields}
+
+    for phase in ("idle", "live", "minimized", "returned", "decoded"):
+        evidence = {}
+        for build in ("published", "gpui"):
+            runs = [pair[build][phase] for pair in pairs]
+            if phase == "decoded":
+                evidence[build] = fields_for(runs, ("decoded_fps", "video_p95_gap_ms", "video_max_gap_ms",
+                                                     "audio_max_gap_ms", "av_drift_ms", "delivery_max_gap_ms"))
+                continue
+            rollup = fields_for(runs, PERF_FIELDS)
+            for field in ("by_name", "mcycles_s_by_name", "processes"):
+                names = set().union(*(run[field] for run in runs))
+                rollup[field] = {name: spread([run[field].get(name, 0) for run in runs]) for name in names}
+            rollup.update(fields_for(runs, ("started_pids", "exited_pids", "unreadable_pids", "sampled_cycle_pids")))
+            evidence[build] = rollup
+        print("ABBA", phase, json.dumps(evidence, sort_keys=True))
+
+
 def main():
     prerequisites()
     profiles = {key: profile(key) for key in ["published", "gpui"]}
     builds = {"published": STABLE, "gpui": BRANCH}
+    repeat = os.environ.get("VRCAST_PERF_REPEAT") == "1"
+    colors = reference_colors() if repeat else None
+    order_ab = "published", "gpui"
+    order_ba = order_ab[::-1]
+    schedule = [(order_ab, "cold")]
+    if repeat:
+        schedule.extend([(order_ab, "warm-1"), (order_ba, "warm-2")])
+    else:
+        schedule.append((order_ba, "warm"))
+    pairs = []
     errors = []
-    for order, tag in [(("published", "gpui"), "cold"), (("gpui", "published"), "warm")]:
+    print("SCHEDULE", "ABBA warm" if repeat else "cold and warm", schedule)
+    for order, tag in schedule:
         results = {}
         for key in order:
             try:
-                results[key] = session(builds[key], key+"-"+tag, profiles[key])
+                results[key] = session(builds[key], key+"-"+tag, profiles[key], colors if tag != "cold" else None)
             except Exception as error:
                 import traceback
                 traceback.print_exc()
                 errors.append(f"{key} {tag}: {type(error).__name__}")
         if len(results) != 2:
             break
+        if tag != "cold":
+            pairs.append(results)
         for phase in ["idle", "live", "minimized", "returned"]:
             print("CHANGE", tag, phase, {field: round(results["gpui"][phase][field]-results["published"][phase][field], 2)
-                  for field in ("tree_uss_mib", "tree_private_mib", "single_core_pct", "mcycles_s")})
+                  for field in PERF_FIELDS})
     assert not errors, errors
+    if repeat:
+        print_repeat_summary(pairs)
     isolated_encoder_trials()
 
 
