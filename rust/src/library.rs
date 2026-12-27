@@ -28,6 +28,7 @@ use anyhow::{Context, Result, bail, ensure};
 use collections::Collections;
 use reqwest::Client;
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock, atomic::{AtomicBool, AtomicU64, Ordering}};
 use std::time::Duration;
@@ -792,25 +793,28 @@ impl Library {
     /// Automatic progression is cancellable by dropping this future. No probe
     /// is detached, and a manual selection can still retry a failed source.
     pub async fn resolve_next(&self, current: &str) -> Result<Option<(String, Value)>> {
-        self.while_open(self.next_inner(current, None)).await
+        self.resolve_next_excluding(current,&HashSet::new()).await
     }
 
-    pub(crate) async fn resolve_next_after_failure(&self, current: &str, failed: &str) -> Result<Option<(String, Value)>> {
-        self.while_open(self.next_inner(current, Some(failed))).await
+    pub(crate) async fn resolve_next_excluding(&self, current: &str, failed: &HashSet<String>) -> Result<Option<(String, Value)>> {
+        self.while_open(self.next_inner(current, failed)).await
     }
 
-    async fn next_inner(&self, current: &str, failed: Option<&str>) -> Result<Option<(String, Value)>> {
+    async fn next_inner(&self, current: &str, failed: &HashSet<String>) -> Result<Option<(String, Value)>> {
         let generation = {
             let mut slot = self.0.next_watch.lock().unwrap();
             slot.take();
             self.0.next_generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
         };
         let snap = self.snapshot();
-        let mut attempted = std::collections::HashSet::new();
-        if let Some(source) = failed.and_then(|id| snap.queue.iter().find(|row| row["id"] == id))
-            .and_then(|row| row["sourceUrl"].as_str())
-        {
-            attempted.insert(source);
+        let mut attempted = HashSet::new();
+        if !failed.is_empty() {
+            for item in snap.queue.iter() {
+                if item["id"].as_str().is_some_and(|id|failed.contains(id))
+                    && let Some(source)=item["sourceUrl"].as_str() {
+                    attempted.insert(source);
+                }
+            }
         }
         let mut offline = std::collections::HashSet::new();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
@@ -818,7 +822,7 @@ impl Library {
             if index % 32 == 31 { tokio::task::yield_now().await; }
             if generation != self.0.next_generation.load(Ordering::Acquire) { return Ok(None); }
             let Some(id) = item["id"].as_str() else { continue };
-            if Some(id) == failed { continue; }
+            if failed.contains(id) { continue; }
             let Some(source) = item["sourceUrl"].as_str() else { continue };
             if item["unavailable"] == true && item["missing"] != true { continue; }
             if !attempted.insert(source) { continue; }

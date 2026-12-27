@@ -814,12 +814,12 @@ impl Session {
         Ok(())
     }
 
-    fn start(&mut self, source: Source) -> Result<()> {
+    fn start(&mut self, source: Source, advanced:bool) -> Result<()> {
         ensure!(self.state.tools.path("ffmpeg").is_file(), "FFmpeg ещё не установлен.");
         self.next = None;
         self.source_failures = Failures::default();
         if self.wanted.is_none() { self.quality = Quality::default(); self.prepare(); }
-        self.open(source, false, None);
+        self.open(source, advanced, None);
         Ok(())
     }
 
@@ -845,10 +845,14 @@ impl Session {
 
     fn action(&mut self, action: Action) -> Result<()> {
         match action {
-            Action::Play(source) => self.start(source)?,
+            Action::Play(source) => self.start(source,false)?,
+            Action::Advance(source) => {
+                ensure!(self.wanted.is_none(),"Выбран другой источник.");
+                self.start(source,true)?;
+            }
             Action::Screen => {
                 screen::validate(&self.settings)?;
-                self.start(Source::Screen(screen::selection(&self.settings)))?;
+                self.start(Source::Screen(screen::selection(&self.settings)),false)?;
             }
             Action::Next(next) => {
                 self.next = next;
@@ -868,7 +872,7 @@ impl Session {
             }
             Action::Pause if !self.paused => self.pause(self.elapsed(), false)?,
             Action::Resume if self.paused => {
-                if let Some(source) = self.wanted.clone() { self.open(source, false, None); }
+                if let Some(source) = self.wanted.clone() { self.open(source, self.advanced, None); }
             }
             Action::Pause | Action::Resume => {}
             Action::RecoverVideo(revision) => self.recover_video(revision)?,
@@ -876,7 +880,7 @@ impl Session {
                 let mut source = self.wanted.clone().context("Нет активного видео.")?;
                 ensure!(source.duration().is_some(), "У прямого эфира нет перемотки.");
                 source.seek(position);
-                if self.paused { self.pause(position, true)?; } else { self.open(source, false, None); }
+                if self.paused { self.pause(position, true)?; } else { self.open(source, self.advanced, None); }
             }
             Action::Stop => self.stop(),
             Action::Configure(config) => self.configure(config)?,

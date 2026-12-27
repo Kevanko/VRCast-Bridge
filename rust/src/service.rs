@@ -52,6 +52,9 @@ struct Playlist{
     generation:u64,
     current:String,
     prepared:Option<String>,
+    // Kept only until the first decoded candidate is confirmed. Never
+    // change the persisted list or prevent a later explicit retry.
+    failed:Arc<std::collections::HashSet<String>>,
 }
 
 struct Selection{
@@ -61,7 +64,7 @@ struct Selection{
 
 impl Playlist{
     fn new(generation:u64,current:String)->Self{
-        Self{generation,current,prepared:None}
+        Self{generation,current,prepared:None,failed:Arc::default()}
     }
 
     fn matches(&self,generation:u64,current:&str)->bool{
@@ -457,7 +460,12 @@ impl Service{
     fn resolve_successor(&self,current:&str,ended:bool,failed:Option<String>){
         let mut job=self.0.prefetch.lock().unwrap();
         let token=self.0.generation.load(Ordering::Acquire);
-        if !self.0.playlist.lock().unwrap().as_ref().is_some_and(|intent|intent.matches(token,current)){return;}
+        let excluded={
+            let mut playlist=self.0.playlist.lock().unwrap();
+            let Some(intent)=playlist.as_mut().filter(|intent|intent.matches(token,current)) else{return;};
+            if let Some(id)=failed {Arc::make_mut(&mut intent.failed).insert(id);}
+            intent.failed.clone()
+        };
         if let Some(old)=job.take(){old.cancel();}
         let stop=self.0.shutdown.child_token();
         *job=Some(stop.clone());
@@ -478,15 +486,9 @@ impl Service{
             let (candidate,_lock)=loop{
                 if stop.is_cancelled() || token!=app.0.generation.load(Ordering::Acquire){return;}
                 let revision=app.library().selection_revision();
-                let resolve=async{
-                    match failed.as_deref(){
-                        Some(id)=>app.library().resolve_next_after_failure(&current,id).await,
-                        None=>app.library().resolve_next(&current).await,
-                    }
-                };
                 let candidate=tokio::select!{
                     _=stop.cancelled()=>return,
-                    result=resolve=>result,
+                    result=app.library().resolve_next_excluding(&current,&excluded)=>result,
                 };
                 let lock=app.0.transport.lock().await;
                 if stop.is_cancelled() || token!=app.0.generation.load(Ordering::Acquire) || app.may_start().is_err(){return;}
@@ -500,14 +502,15 @@ impl Service{
             };
             let state=app.engine().status();
             if ended && state["running"]!=true{
-                if app.engine().play(id.clone(),media,0.).await.is_err(){
+                if app.engine().advance(id.clone(),media).await.is_err(){
                     app.0.logs.warn("источник","SRC_FAILED","Следующий ролик не запустился","");
                     return;
                 }
-                if !app.set_playlist(token,&id){return;}
-                app.library().set_playing(Some(id.clone()));
-                app.0.logs.info("источник","SRC_PLAY","Следующий ролик в эфире");
-                app.schedule_next(&id);
+                // An accepted open can still fail in FFmpeg. Keep the
+                // original playlist cursor until Event::Advanced, just
+                // like the normal preloaded path. Events take this same
+                // transport lock before inspecting the prepared id.
+                app.remember_successor(token,&current,Some(id));
             }else if !ended && state["currentId"]==current{
                 let ready=media["cached"]==true;
                 if app.engine().queue_next(id.clone(),media).await.is_err(){return;}

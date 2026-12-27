@@ -70,6 +70,7 @@ struct Shared {
 
 enum Action {
     Play(Source),
+    Advance(Source),
     Screen,
     Next(Option<Source>),
     Tracks(String,Value),
@@ -146,6 +147,12 @@ impl Engine {
 
     pub async fn play(&self, id: String, media: Value, position: f64) -> Result<()> {
         self.dispatch(Action::Play(Source::from_media(id, media, position)?)).await
+    }
+
+    /// A fallback after EOF is still an automatic selection. Confirm it
+    /// to the scheduler only when the replacement supplies a keyframe.
+    pub(crate) async fn advance(&self,id:String,media:Value)->Result<()> {
+        self.dispatch(Action::Advance(Source::from_media(id,media,0.)?)).await
     }
 
     /// Pre-open the successor near EOF, keeping only a short bounded pre-roll.
