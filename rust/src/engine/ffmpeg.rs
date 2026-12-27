@@ -315,9 +315,12 @@ fn subtitles(media: &Value, source: &str) -> Option<String> {
     Some(format!("subtitles=filename={}{selection}{fonts}:force_style={}", escaped(path), escaped(&style)))
 }
 
-fn headers(media: &Value) -> String {
+fn headers(media: &Value, path:&str) -> String {
     let mut out = String::new();
-    if let Some(fields) = media["headers"].as_object() {
+    let selected=if media["audioUrl"]==path {
+        media.get("audioHeaders").unwrap_or(&media["headers"])
+    }else{&media["headers"]};
+    if let Some(fields) = selected.as_object() {
         for (name, value) in fields {
             if matches!(name.to_ascii_lowercase().as_str(), "referer" | "user-agent" | "origin" | "cookie")
                 && let Some(text) = value.as_str()
@@ -352,7 +355,7 @@ pub(super) fn input(args: &mut Vec<String>, media: &Value, path: &str, position:
         push(args, &["-ss", &format!("{position:.6}")]);
     }
     if remote {
-        let fields = headers(media);
+        let fields = headers(media,path);
         if !fields.is_empty() { push(args, &["-headers", &fields]); }
         push(args, &["-protocol_whitelist", "http,https,tcp,tls,crypto,data,httpproxy",
             "-probesize", "2000000", "-analyzeduration", "1200000",
@@ -644,6 +647,19 @@ mod tests {
                 assert_eq!(filter.contains(&gate),pacing!=Pacing::Normal && !live);
             }
         }
+    }
+
+    #[test]
+    fn split_requests_keep_distinct_video_and_audio_headers() {
+        let profile=Profile::from_settings(&Value::Null,Encoder::Cpu,Limits::default());
+        let mut media=json!({"videoUrl":"https://v.example.test/v","audioUrl":"https://a.example.test/a",
+            "headers":{"Origin":"https://video.invalid"},"audioHeaders":{"Origin":"https://audio.invalid"}});
+        let args=make(media.clone(),profile);
+        let inputs=args.iter().enumerate().filter(|(_,v)|v.as_str()=="-i").map(|(i,_)|i).collect::<Vec<_>>();
+        assert_eq!(option(&args[..inputs[0]],"-headers"),"Origin: https://video.invalid\r\n");
+        assert_eq!(option(&args[inputs[0]+2..inputs[1]],"-headers"),"Origin: https://audio.invalid\r\n");
+        media["audioHeaders"]=Value::Null;
+        assert_eq!(make(media,profile).iter().filter(|s|s.as_str()=="-headers").count(),1);
     }
 
     #[test]

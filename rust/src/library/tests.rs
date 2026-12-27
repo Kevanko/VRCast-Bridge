@@ -1069,6 +1069,7 @@ fn extracted_headers_are_limited_to_public_request_metadata() {
     assert_eq!(media["hasVideo"], true);
     assert_eq!(media["hasAudio"], true);
     assert_eq!(media["headers"], json!({"Referer":"https://example.invalid/"}));
+    assert_eq!(media.get("audioHeaders"),Some(&Value::Null));
     assert_eq!(media["videoCodec"], "h264");
     assert_eq!(media["width"], 1920);
     assert_eq!(media["fps"], 59.94);
@@ -1098,6 +1099,25 @@ async fn cached_track_picker_does_not_wait_for_an_unrelated_folder_import() {
     fs::write(&movie, b"replacement fixture, different size").unwrap();
     let updated = media::file_stamp(&movie).await.unwrap().unwrap();
     assert!(app.0.cache.lock().unwrap().inspection(&movie, updated).is_none());
+}
+
+#[test]
+fn retry_after_profile_clear_requires_the_original_queue_identity() {
+    let dir=fixture();
+    let source="https://example.invalid/watch?id=synthetic";
+    profile(&dir,"queue.json",json!([{"id":"first","sourceUrl":source},
+        {"id":"second","sourceUrl":"https://example.invalid/watch?id=other"}]));
+    let app=open(&dir);
+    let media=json!({"videoUrl":"https://v.example.invalid/video.mp4",
+        "audioUrl":"https://a.example.invalid/audio.mp4","resolvedFor":{"key":cache::key(source)}});
+    assert!(app.retry_failed_resolution("first",&media));
+    assert!(!app.retry_failed_resolution("second",&media));
+    assert!(!app.retry_failed_resolution("unknown",&media));
+    for field in ["cached","live"] {
+        let mut protected=media.clone();
+        protected[field]=json!(true);
+        assert!(!app.retry_failed_resolution("first",&protected));
+    }
 }
 
 #[test]

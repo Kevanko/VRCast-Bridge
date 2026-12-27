@@ -851,10 +851,48 @@ impl Library {
         self.resolve_item(&snap, item).await
     }
 
+    // Keep an on-air source tied to the same permanent queue entry across
+    // edits. Do not follow a reused id into a different page or collection.
+    fn extracted_item(&self,id:&str,media:&Value)->Option<(Arc<Snapshot>,Value)> {
+        let expected=media["resolvedFor"]["key"].as_str()?;
+        if media["cached"]==true || media["live"]==true {return None;}
+        let snap=self.snapshot();
+        let item=snap.item(id).ok().or_else(||self.0.cache.lock().unwrap().playing_item.as_ref()
+            .filter(|entry|entry["id"]==id).cloned())?;
+        if item["local"]==true || item["direct"]==true || item["live"]==true
+            || cache::key(item["sourceUrl"].as_str()?)!=expected {return None;}
+        Some((snap,item))
+    }
+
+    pub(crate) async fn reselect_for_edit(&self,id:&str,media:&Value)->Option<Value> {
+        let target=&media["resolvedFor"];
+        if !target.is_object() || media["hasVideo"]!=true {return None;}
+        let snap=self.snapshot();
+        let height=sources::height(&snap.config);
+        let fps=if snap.config["mediaFps"]==30 {30}else{60};
+        if target["height"]==height && target["fps"]==fps {return None;}
+        let (snap,item)=self.extracted_item(id,media)?;
+        let fresh=tokio::time::timeout(Duration::from_millis(1850),self.resolve_item(&snap,item)).await.ok()?.ok()?;
+        // A disappearing format must never turn a playing video into just
+        // audio, switch movies, or drop an existing audio track on an edit.
+        if fresh["hasVideo"]!=true || (media["hasAudio"]==true && fresh["hasAudio"]!=true)
+            || fresh["live"]==true || (fresh["cached"]!=true && fresh["resolvedFor"]["key"]!=target["key"])
+            || matches!((media["duration"].as_f64(),fresh["duration"].as_f64()),
+                (Some(a),Some(b)) if (a-b).abs()>2.0_f64.max(a*0.02)) {return None;}
+        Some(fresh)
+    }
+
+    pub(crate) fn retry_failed_resolution(&self,id:&str,failed:&Value)->bool {
+        // An FPS/quality change clears the lookup cache. The encoder may
+        // still hold the previous rendition. A verified source identity is
+        // sufficient to re-resolve it without deleting a newer entry.
+        self.invalidate_failed_resolution(id,failed) || self.extracted_item(id,failed).is_some()
+    }
+
     /// Discard just the network inputs that failed to start. Another caller
     /// may have refreshed them since the engine received its copy.
     pub(crate) fn invalidate_failed_resolution(&self, id: &str, failed: &Value) -> bool {
-        const INPUTS: [&str; 4] = ["combinedUrl", "videoUrl", "audioUrl", "headers"];
+        const INPUTS: [&str; 5] = ["combinedUrl", "videoUrl", "audioUrl", "headers","audioHeaders"];
         if failed["cached"] == true || failed["live"] == true
             || !INPUTS[..3].iter().any(|field| failed[*field].as_str().and_then(queue::web_url).is_some())
         {

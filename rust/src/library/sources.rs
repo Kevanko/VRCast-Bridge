@@ -410,7 +410,7 @@ pub(super) fn format_media(data: &Value, item: &Value) -> Result<Value> {
     let has_video = video.is_some() || (combined.is_some() && codec("vcodec", "hasVideo"));
     let has_audio = audio.is_some() || (combined.is_some() && codec("acodec", "hasAudio"));
     ensure!(has_audio || has_video, "В потоке нет видео или звука.");
-    let headers = video.and_then(|v| v.get("http_headers")).or_else(|| audio.and_then(|a| a.get("http_headers")))
+    let headers = video.or(audio).and_then(|v| v.get("http_headers"))
         .unwrap_or(&data["http_headers"]);
     let rendition = video.unwrap_or(data);
     let codec = rendition["vcodec"].as_str().unwrap_or("").split('.').next().unwrap_or("");
@@ -427,6 +427,12 @@ pub(super) fn format_media(data: &Value, item: &Value) -> Result<Value> {
         "videoCodec": if has_video && avc { "h264" } else { "" },
         "headers": safe_headers(headers), "cached": false, "live": data["is_live"] == true
     });
+    if media["videoUrl"].is_string() && media["audioUrl"].is_string() {
+        // Different CDNs can expect different request metadata. Do not send
+        // video-only headers to the audio host, even if its own set is empty.
+        let fields=safe_headers(audio.and_then(|a|a.get("http_headers")).unwrap_or(&data["http_headers"]));
+        if fields!=media["headers"] {media["audioHeaders"]=fields;}
+    }
     media::controls(item, &mut media);
     Ok(media)
 }
@@ -468,7 +474,13 @@ pub(super) async fn resolve(layout: &Layout, client: &Client, item: &Value, conf
     let fps = if config["mediaFps"] == 30 { 30 } else { 60 };
     let pref = playback_formats(h, fps);
     let data = extractor(layout, &["--no-playlist", "-f", &pref], &source).await?;
-    playback_media(&data, item, h, fps)
+    let mut media=playback_media(&data, item, h, fps)?;
+    if media["live"]!=true && let Some(page)=item["sourceUrl"].as_str() {
+        let target=json!({"height":h,"fps":fps,"key":super::cache::key(page)});
+        if media["combinedFallback"].is_object(){media["combinedFallback"]["resolvedFor"]=target.clone();}
+        media["resolvedFor"]=target;
+    }
+    Ok(media)
 }
 
 // Keep at most one independent, progressive rendition in memory. A page

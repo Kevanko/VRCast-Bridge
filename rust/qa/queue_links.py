@@ -52,6 +52,11 @@ class Origin(BaseHTTPRequestHandler):
     def do_GET(self, head=False):
         if self.path=='/higher.mp4':
             Origin.higher+=1
+        if self.path in ('/two.m4a','/two.mp4'):
+            expected='sound' if self.path.endswith('.m4a') else 'picture'
+            if self.headers.get('Referer')!=f'http://127.0.0.1:{self.server.server_port}/{expected}':
+                self.send_error(403)
+                return
         if self.path=='/one.mp4' and Origin.require_auth:
             Origin.auth_requests+=1
             self.send_error(401)
@@ -121,6 +126,8 @@ def fixtures(port):
             url=base+asset
             cmd=['ffmpeg','-v','error']
             spec={'format_id':kind,'url':url,'ext':asset.split('.')[-1],'vcodec':'none','acodec':'none'}
+            if tag=='two' and kind in ('video','audio'):
+                spec['http_headers']={'Referer':base+('sound' if kind=='audio' else 'picture')}
             if kind!='audio':
                 color='%02x%02x%02x'%COLORS[i]
                 # With equal dimensions yt-dlp's bv* may prefer the muxed

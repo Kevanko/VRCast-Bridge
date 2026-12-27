@@ -92,6 +92,7 @@ impl Source {
 
 #[derive(Clone)]
 pub(super) struct Setup {
+    pub planned_cut:bool,
     pub pacing: ffmpeg::Pacing,
     pub library:Option<crate::library::Library>,
     pub tools: Tools,
@@ -256,13 +257,28 @@ async fn classify(mut stderr: impl AsyncRead + Unpin) -> (String, bool, Option<A
 
 enum Run { Done, ParallelRejected, Missing(Absent), InputUnavailable(String) }
 
+fn refreshed_media(previous:&Value,mut fresh:Value)->Value {
+    for key in ["audioTrack","subtitle","subStyle"] {
+        fresh[key]=previous[key].clone();
+    }
+    if fresh["duration"].is_null() {fresh["duration"]=previous["duration"].clone();}
+    fresh
+}
+
 async fn process(mut setup: Setup, mut source: Source, sender: &mpsc::Sender<Message>) -> Result<()> {
     if let Source::Screen(selected)=&source {
         screen::apply_selection(&mut setup.settings,selected);
     }
+    let mut changed=false;
+    if setup.planned_cut && let Some(library)=&setup.library
+        && let Source::Queue{id,media,..}=&mut source
+        && let Some(new)=library.reselect_for_edit(id,media).await {
+        *media=refreshed_media(media,new);
+        changed=true;
+    }
     let mut renewed=false;
     while !sender.is_closed() {
-        match encode(&setup,&source,sender,renewed).await? {
+        match encode(&setup,&source,sender,renewed || changed).await? {
             Run::Done=>break,
             Run::ParallelRejected=>{
                 // A working GPU may only have room for one encoder. Prepare
@@ -282,15 +298,15 @@ async fn process(mut setup: Setup, mut source: Source, sender: &mpsc::Sender<Mes
                 // producer also cancels the lookup and any resulting FFmpeg.
                 let Source::Queue{id,media,..}=&mut source else{anyhow::bail!(reason)};
                 let Some(library)=&setup.library else{anyhow::bail!(reason)};
-                let invalidated=library.invalidate_failed_resolution(id,media);
-                ensure!(invalidated && !renewed && !sender.is_closed(),"{reason}");
+                let retry=library.retry_failed_resolution(id,media);
+                ensure!(retry && !renewed && !sender.is_closed(),"{reason}");
                 let next=timeout(Duration::from_secs(12),library.resolve(id)).await
                     .context("Не удалось вовремя обновить ссылку на ролик.")??;
-                if ["combinedUrl","videoUrl","audioUrl","headers"].iter().all(|key|next[*key]==media[*key]) {
+                if ["combinedUrl","videoUrl","audioUrl","headers","audioHeaders"].iter().all(|key|next[*key]==media[*key]) {
                     library.invalidate_failed_resolution(id,&next);
                     anyhow::bail!(reason);
                 }
-                *media=next;
+                *media=refreshed_media(media,next);
                 renewed=true;
             }
         }
@@ -329,7 +345,7 @@ async fn encode(setup:&Setup, source:&Source, sender:&mpsc::Sender<Message>,rene
     // first keyframe. A Windows pipe reader may outlive this future, so the
     // deadline and first IDR must claim the same gate before either wins.
     let gate=match source {
-        Source::Queue{media,..} if !renewed && setup.library.is_some()
+        Source::Queue{media,..} if setup.library.is_some()
             && (media["combinedFallback"].is_object() || media["higherQuality"]==true)
             =>Some(Arc::new(AtomicBool::new(false))),
         _=>None,
@@ -346,7 +362,8 @@ async fn encode(setup:&Setup, source:&Source, sender:&mpsc::Sender<Message>,rene
         audio_overlap,previous_audio:None };
     let mut pump=std::pin::pin!(pipe.pump(stdout,sender));
     let result=if let Some(gate)=gate {
-        match timeout(Duration::from_secs(4),&mut pump).await {
+        let budget=if setup.planned_cut {2}else{4};
+        match timeout(Duration::from_secs(budget),&mut pump).await {
             Ok(result)=>result,
             Err(_) if !gate.swap(true,Ordering::AcqRel)=>{
                 diagnostic.abort();

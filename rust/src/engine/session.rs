@@ -287,6 +287,7 @@ impl Session {
     fn setup(&self) -> Setup {
         let profile=self.profile();
         Setup {
+            planned_cut:false,
             pacing:ffmpeg::Pacing::Normal,
             library:self.state.library.clone(),
             tools: self.state.tools.clone(),
@@ -584,7 +585,9 @@ impl Session {
         source.seek(position);
         self.invalidate();
         self.last_error.clear();
-        let mut incoming=Producer::open(self.setup(),source);
+        let mut setup=self.setup();
+        setup.planned_cut=true;
+        let mut incoming=Producer::open(setup,source);
         incoming.handoff=Some(Handoff{
             target,attempt,
             #[cfg(test)]
@@ -640,6 +643,14 @@ impl Session {
         // A slow origin or a cold subtitle/font cache made this IDR
         // obsolete. Publishing it would replay both tracks. Keep the old
         // producer on air and request a later frame with a measured lead.
+        // A newly selected origin may already have returned a usable IDR.
+        // Keep that resolution for the retry, but keep the original position
+        // and clock. Otherwise every retry fetches the same URL again.
+        if let Message::First(_,_,_,_,Some(fresh))=message
+            && let Some(Source::Queue{id,media,..})=&mut self.wanted
+            && id.as_str()==pending.source.id() {
+            *media=*fresh;
+        }
         let lead=(pending.opened.elapsed()+Duration::from_millis(130)).min(Duration::from_secs(3));
         if pending.source.local_clip() {
             self.quality.remember_local_miss(lead);
