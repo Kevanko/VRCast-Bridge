@@ -67,6 +67,32 @@ fn plain_watch_routes(routes: axum::Router) -> axum::Router {
         }).layer(DefaultBodyLimit::max(2048)))
 }
 
+// Constrain only this sandbox's file transcoders. The host, browser,
+// publisher, network emulator and application options are unchanged.
+fn limit_file_encoders(tools:&Tools)->Result<()> {
+    use std::os::unix::fs::{PermissionsExt,symlink};
+    let status=std::fs::read_to_string("/proc/self/status")?;
+    let core=status.lines().find_map(|line|line.strip_prefix("Cpus_allowed_list:"))
+        .and_then(|list|list.trim().split(['-',',']).next()).context("no guest CPU")?.parse::<u32>()?;
+    let program=tools.path("ffmpeg");
+    ensure!(program.is_absolute() && program.is_file() && std::path::Path::new("/usr/bin/taskset").is_file());
+    std::fs::create_dir_all(&tools.directory)?;
+    symlink(program,tools.directory.join("original-ffmpeg"))?;
+    let wrapper=tools.directory.join("ffmpeg");
+    std::fs::write(&wrapper,format!(r#"#!/bin/sh
+exe="$(dirname "$0")/original-ffmpeg"
+for arg in "$@"; do
+    case "$arg" in
+        */resume-617.mp4|*/resume-883.mp4) exec /usr/bin/taskset --cpu-list {core} "$exe" "$@" ;;
+    esac
+done
+exec "$exe" "$@"
+"#))?;
+    std::fs::set_permissions(&wrapper,std::fs::Permissions::from_mode(0o700))?;
+    println!("WATCH restricted_file_encoders=1 logical_cpu={core}");
+    Ok(())
+}
+
 #[tokio::test(flavor="multi_thread",worker_threads=2)]
 #[ignore="GitHub Linux guest with Chrome and Playwright"]
 async fn browser_playout() -> Result<()> {
@@ -84,6 +110,10 @@ async fn browser_playout() -> Result<()> {
     ensure!(matches!(titles,2|10|30|302));
     let edits=std::env::var("VRCAST_WATCH_SWITCH").as_deref()==Ok("1");
     ensure!(!edits || titles>=10);
+    if std::env::var("VRCAST_WATCH_TIGHT").as_deref()==Ok("1"){
+        ensure!(edits && titles==10 && idle<=12);
+        limit_file_encoders(&tools)?;
+    }
     let mut sandbox=Sandbox::start(&tools,720,30).await?;
     let result=async {
         let direct=std::env::var("VRCAST_WATCH_PATH").as_deref()==Ok("direct");
