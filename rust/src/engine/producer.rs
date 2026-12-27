@@ -87,7 +87,7 @@ pub(super) struct Setup {
 
 pub(super) enum Message {
     First(Frame, Option<Control>, Visibility, Encoder),
-    Unit(Frame),
+    Unit {frame:Frame, due:i64},
     End,
     Error(String, bool),
 }
@@ -189,22 +189,23 @@ async fn encode(setup:&Setup, source:&Source, sender:&mpsc::Sender<Message>) -> 
     let features=setup.features;
     let tools=&setup.tools;
     let settings=&setup.settings;
-    let (mut child, control, _guards, visibility) = match source {
+    let (mut child, control, _guards, visibility, audio_overlap) = match source {
         Source::Screen(_) => {
             let (child, guards, visibility) = screen::spawn(tools, settings, profile, features, &setup.audio).await?;
-            (child, None, Some(guards), visibility)
+            (child, None, Some(guards), visibility, false)
         }
         Source::Queue { media, position, .. } => {
             let control = if features.zmq { Control::allocate().await.ok() } else { None };
-            let args = ffmpeg::queue(settings, media, profile, *position, features, control)?;
-            let child = tools.ffmpeg().args(args).spawn().context("FFmpeg не запустился.")?;
-            (child, control, None, Visibility::Visible)
+            let plan = ffmpeg::queue_plan(settings, media, profile, *position, features, control)?;
+            let child = tools.ffmpeg().args(plan.args).spawn().context("FFmpeg не запустился.")?;
+            (child, control, None, Visibility::Visible, plan.audio_overlap)
         }
     };
     let stdout = child.stdout.take().context("FFmpeg не открыл выход.")?;
     let stderr = child.stderr.take().context("FFmpeg не открыл диагностику.")?;
     let diagnostic = tokio::spawn(classify(stderr));
-    let pipe=EncoderPipe { parser:Parser::default(),control,visibility,first:None,encoder:profile.encoder };
+    let pipe=EncoderPipe { parser:Parser::default(),control,visibility,first:None,encoder:profile.encoder,
+        audio_overlap,previous_audio:None };
     let started=match pipe.pump(stdout,sender).await {
         Err(e) if e.is::<MissingHeaders>()=>{
             let _=sender.send(Message::Error(e.to_string(),profile.encoder!=Encoder::Cpu)).await;
@@ -235,22 +236,42 @@ impl std::fmt::Display for MissingHeaders {
 }
 impl std::error::Error for MissingHeaders {}
 
-struct EncoderPipe {
+pub(super) struct EncoderPipe {
     parser: Parser,
     control: Option<Control>,
     visibility: Visibility,
     encoder: Encoder,
     first: Option<i64>,
+    audio_overlap: bool,
+    previous_audio: Option<Frame>,
 }
 
 impl EncoderPipe {
     fn message(&mut self, frame:Frame) -> Option<Message> {
+        // The shifted encoder supplies one real unit before the first IDR.
+        // Only retain one PES. Its original PTS is needed by Mux::emit to
+        // rebase the in-band clock. Scheduling uses the *current* slot.
+        let due=frame.pts;
+        let frame=if self.audio_overlap && !frame.video {
+            let previous=self.previous_audio.replace(frame)?;
+            if due-previous.pts!=AUDIO_TICKS {return None;}
+            previous
+        }else{frame};
         if let Some(first)=self.first {
-            return (frame.pts>=first).then_some(Message::Unit(frame));
+            return (due>=first).then_some(Message::Unit{frame,due});
         }
         if !frame.key { return None; }
         self.first=Some(frame.pts);
         Some(Message::First(frame,self.control,self.visibility,self.encoder))
+    }
+
+    #[cfg(test)]
+    pub(super) fn collect_audio(frames:Vec<Frame>,audio_overlap:bool)->Vec<(i64,Frame)> {
+        let mut pipe=Self{parser:Parser::default(),control:None,visibility:Visibility::Visible,
+            encoder:Encoder::Cpu,first:None,audio_overlap,previous_audio:None};
+        frames.into_iter().filter_map(|unit|match pipe.message(unit)?{
+            Message::Unit{frame,due} if !frame.video=>Some((due,frame)),_=>None,
+        }).collect()
     }
 
     fn units(&mut self, data:&[u8]) -> Result<Vec<Frame>> {

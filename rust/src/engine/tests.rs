@@ -169,7 +169,7 @@ async fn rejected_parallel_encoder(tools:&Tools) -> Result<()> {
                 let mut count=[1,0];
                 loop {
                     match producer.receiver.recv().await {
-                        Some(Message::Unit(frame))=>count[usize::from(!frame.video)]+=1,
+                        Some(Message::Unit{frame,..})=>count[usize::from(!frame.video)]+=1,
                         Some(Message::End)=>break,
                         _=>anyhow::bail!("unexpected second IDR handoff or early EOF"),
                     }

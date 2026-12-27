@@ -11,7 +11,7 @@ async fn pcm(tools:&Tools,encoded:&[u8])->Result<Vec<i16>> {
     Ok(out.stdout.chunks_exact(2).map(|p|i16::from_le_bytes([p[0],p[1]])).collect())
 }
 
-fn describe(label:&str,tail:&[i16]) {
+fn describe(label:&str,tail:&[i16])->usize {
     let energy:Vec<_>=tail.chunks_exact(96).map(|block|{
         let mean=block.iter().map(|&s|f64::from(s).powi(2)).sum::<f64>()/block.len() as f64;
         mean.sqrt() as u32
@@ -29,6 +29,7 @@ fn describe(label:&str,tail:&[i16]) {
     }
     println!("AUDIO_EDGE {label} quiet_samples={longest} start_sample={} rising={crossings} rms_2ms={energy:?}",
         start as i32-tail.len() as i32/2);
+    longest
 }
 
 #[tokio::test]
@@ -47,23 +48,19 @@ async fn packet_boundaries()->Result<()> {
     println!("AUDIO_SOURCE length={}",samples.len());
     describe("source_end",&samples[samples.len()-1920..]);
     let detected=ffmpeg::Features::detect(&tools).await;
-    println!("AUDIO_FEATURES priming={} aloop={} controls={}",detected.priming,detected.aloop,detected.zmq);
+    println!("AUDIO_FEATURES priming={} adelay={} controls={}",detected.priming,detected.adelay,detected.zmq);
+    ensure!(detected.priming && detected.adelay);
     let config=settings(4717);
     let profile=profile::Profile::from_settings(&config,profile::Encoder::Cpu,profile::Limits::default());
-    for (name,lead,delay,tempo) in [
-        ("cold",0,0,false),("first_half",512,0,false),("aligned",512,512,false),
-        ("half",1024,512,false),("half_hot",1024,512,true),("short_hot",512,512,true),
-        ("less",1024,384,false),("more",1024,768,false),("full",1024,1024,false)
-    ] {
-        let options=ffmpeg::Features{aloop:false,..detected};
-        let mut args=ffmpeg::queue(&config,&media,profile,0.,options,None)?;
+    let mut worst=0;
+    for (name,overlap,tempo) in [("control",false,false),("live_controls",true,true),("plain",true,false)] {
+        let options=ffmpeg::Features{adelay:overlap,..detected};
+        let plan=ffmpeg::queue_plan(&config,&media,profile,0.,options,None)?;
+        ensure!(plan.audio_overlap==overlap);
+        let mut args=plan.args;
         for arg in &mut args {
             *arg=arg.replace(",realtime=limit=8","").replace(",arealtime=limit=8","");
             if tempo {*arg=arg.replace(",volume@media_volume=",",atempo@media_tempo=1,volume@media_volume=");}
-            if lead!=0 {
-                *arg=arg.replace("asetpts=N/SR/TB",&format!("adelay={delay}S:all=1,asetpts=(N-{lead})/SR/TB"))
-                    .replace("noise=drop='eq(n,0)'",&format!("noise=drop='eq(n,0)',setts=ts=TS+{lead}"));
-            }
         }
         let mut cmd=tools.ffmpeg();
         cmd.args(args);
@@ -74,22 +71,26 @@ async fn packet_boundaries()->Result<()> {
         frames.extend(parser.end()?);
         let first=frames.iter().position(|f|f.key).context("first picture")?;
         let pts=frames[first].pts;
-        let sound=frames[first..].iter().filter(|f|!f.video && f.pts>=pts)
-            .map(|frame|transport::elementary(frame.as_ref()).context("audio PES")).collect::<Result<Vec<_>>>()?;
+        let sound=producer::EncoderPipe::collect_audio(frames,overlap);
         let count=sound.len();
-        ensure!(count>270);
-        println!("AUDIO_PACKETS {name} total={count} first_pts={} last_pts={}",sound[0].pts-pts,sound[count-1].pts-pts);
-        let clip_end=count.min(281);
-        for last in [clip_end,count] {
+        ensure!(count>270,"missing audio, only {count} units");
+        println!("AUDIO_PACKETS {name} total={count} first_pts={} last_pts={} lookahead={}",
+            sound[0].0-pts,sound[count-1].0-pts,sound[0].0-sound[0].1.pts);
+        ensure!(sound.iter().enumerate().all(|(i,(due,_))|*due==pts+i as i64*transport::AUDIO_TICKS));
+        let sound=sound.iter().map(|(_,frame)|transport::elementary(frame.as_ref()).context("audio PES"))
+            .collect::<Result<Vec<_>>>()?;
+        // A natural EOF and a scheduled restart inside a title.
+        for last in [count,count/2] {
             let mut data=Vec::new();
             for frame in &sound[last-12..last] {data.extend_from_slice(frame.as_ref());}
             let boundary=12*1024;
             for frame in &sound[..12] {data.extend_from_slice(frame.as_ref());}
             let samples=pcm(&tools,&data).await?;
             ensure!(samples.len()==boundary+12*1024,"unexpected AAC frame size");
-            describe(&format!("{name} last={last}"),&samples[boundary-960..boundary+960]);
-            if count==clip_end {break;}
+            let silence=describe(&format!("{name} last={last}"),&samples[boundary-960..boundary+960]);
+            if overlap {worst=worst.max(silence);}
         }
     }
+    ensure!(worst<96,"silent AAC window at join: {worst} samples");
     Ok(())
 }

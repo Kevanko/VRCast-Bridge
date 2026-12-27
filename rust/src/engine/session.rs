@@ -776,7 +776,7 @@ impl Session {
     }
 
     fn next_frame(&mut self, message: Message) {
-        if let Message::Unit(unit) = message {
+        if let Message::Unit{frame:unit,due} = message {
             if self.quality.freeze.is_some() {
                 if !unit.key { return; }
                 let target = self.target(self.profile());
@@ -788,7 +788,7 @@ impl Session {
                 self.publish_status(true);
             }
             if let Some(source) = &self.playing {
-                let time = source.delta + unit.pts;
+                let time = source.delta + due;
                 let last = if unit.video { self.mux.video } else { self.mux.audio };
                 if last.is_none_or(|last| time > last) {
                     self.frame = Some((time, unit));

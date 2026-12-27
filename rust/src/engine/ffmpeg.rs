@@ -90,7 +90,7 @@ pub(super) async fn collect(mut cmd: Command, input: Option<&[u8]>, seconds: u64
 pub(super) struct Features {
     pub zmq: bool,
     pub priming: bool,
-    pub aloop: bool,
+    pub adelay: bool,
 }
 
 impl Features {
@@ -105,7 +105,7 @@ impl Features {
             zmq: filters.split_whitespace().any(|w| w == "azmq")
                 && filters.split_whitespace().any(|w| w == "zmq"),
             priming: noise.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("-drop ")),
-            aloop: filters.split_whitespace().any(|w|w=="aloop"),
+            adelay: filters.split_whitespace().any(|w|w=="adelay"),
         }
     }
 }
@@ -214,16 +214,12 @@ fn encode(args: &mut Vec<String>, p: Profile, kind:Video) {
 }
 
 pub(super) fn output(args: &mut Vec<String>, p: Profile, kind: Video, features: Features) {
-    mux_output(args,p,kind,features,false);
-}
-
-fn mux_output(args: &mut Vec<String>, p: Profile, kind: Video, features: Features, warm:bool) {
     push(args, &["-sn", "-dn", "-map_chapters", "-1", "-map_metadata", "-1",
         "-r", &p.fps.to_string(), "-fps_mode", "cfr"]);
     encode(args, p, kind);
     push(args, &["-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2"]);
     if features.priming {
-        push(args, &["-bsf:a", if warm{"noise=drop='lt(n,3)'"}else{"noise=drop='eq(n,0)'"}]);
+        push(args, &["-bsf:a", "noise=drop='eq(n,0)'"]);
     }
     push(args, &["-max_muxing_queue_size", "4096", "-max_interleave_delta", "150000",
         "-mpegts_start_pid", "256", "-mpegts_pmt_start_pid", "4096",
@@ -380,14 +376,26 @@ pub(super) fn pts_expression(speed: f64, fps:u32) -> String {
     format!("if(isnan(PREV_OUTPTS),PTS/{speed},PREV_OUTPTS+(PTS-PREV_INPTS)/{speed})")
 }
 
+#[cfg(test)]
 pub(super) fn queue(
+    settings:&Value, media:&Value, p:Profile, position:f64, features:Features, control:Option<Control>,
+)->Result<Vec<String>> {
+    Ok(queue_plan(settings,media,p,position,features,control)?.args)
+}
+
+pub(super) struct QueuePlan {
+    pub args:Vec<String>,
+    pub audio_overlap:bool,
+}
+
+pub(super) fn queue_plan(
     settings: &Value,
     media: &Value,
     p: Profile,
     position: f64,
     features: Features,
     control: Option<Control>,
-) -> Result<Vec<String>> {
+) -> Result<QueuePlan> {
     let mut args = base();
     push(&mut args, &["-fflags", "+genpts"]);
     let video = source(media, "videoUrl");
@@ -434,7 +442,13 @@ pub(super) fn queue(
     if tempo!=1. || control.is_some() {
         af.push_str(&format!(",atempo@media_tempo={tempo}"));
     }
-    af.push_str(&format!(",volume@media_volume={volume:.3},alimiter=limit=0.97:level=disabled:latency=1,asetpts=N/SR/TB"));
+    af.push_str(&format!(",volume@media_volume={volume:.3},alimiter=limit=0.97:level=disabled:latency=1"));
+    // At -shortest the AAC encoder flushes with an empty overlap window.
+    // Reserve half a window for the next clip, and ask for one extra unit
+    // of lookahead. EncoderPipe emits the previous PES at each real slot,
+    // so the terminal flush packet never reaches the continuous decoder.
+    let audio_overlap=features.priming && features.adelay && real_video && real_audio && media["live"]!=true;
+    af.push_str(if audio_overlap {",adelay=512S:all=1,asetpts=(N-1024)/SR/TB"}else{",asetpts=N/SR/TB"});
     if media["live"] != true {
         // The picture sets the boundary of a finite video. WSOLA can end a
         // packet early, and a file may simply have trailing silent video.
@@ -451,11 +465,6 @@ pub(super) fn queue(
         tail.push_str(&control.video_filter());
         af.push_str(&control.audio_filter());
     }
-    // Prime the encoder with two real AAC windows before a finite clip.
-    // Keep both copies before time zero and discard them with the codec's
-    // priming packet. The published source still starts at sample zero.
-    let warm=features.priming && features.aloop && real_video && real_audio && media["live"]!=true;
-    if warm {af.push_str(",aloop=loop=1:size=2048:start=0,asetpts=(N-2048)/SR/TB");}
     let sub = &media["subtitle"];
     let use_sub = !split && real_video;
     if use_sub && sub["kind"] == "embedded" && sub["bitmap"] == true {
@@ -496,13 +505,13 @@ pub(super) fn queue(
     let reject=media["fixtureNoSecondEncoder"]==true && p.encoder!=Encoder::Cpu;
     #[cfg(test)]
     let p=if reject{Profile{encoder:Encoder::Cpu,..p}}else{p};
-    mux_output(&mut args, p, Video::Motion, features, warm);
+    output(&mut args, p, Video::Motion, features);
     #[cfg(test)]
     if reject {
         let codec=args.iter_mut().find(|arg|arg.as_str()==p.encoder.codec()).expect("video encoder");
         *codec="h264_nvenc_fixture_unavailable".into();
     }
-    Ok(args)
+    Ok(QueuePlan {args,audio_overlap})
 }
 
 #[cfg(test)]
@@ -551,7 +560,7 @@ mod tests {
     fn make(media: Value, mut profile: Profile) -> Vec<String> {
         profile.remote = true;
         queue(&json!({"playbackSpeed":1.25, "mediaVolume":0}), &media,
-            profile, 2.5, Features { zmq:false, priming:true, aloop:true }, None).unwrap()
+            profile, 2.5, Features { zmq:false, priming:true, adelay:true }, None).unwrap()
     }
 
     fn option<'a>(args: &'a [String], key: &str) -> &'a str {
@@ -603,8 +612,8 @@ mod tests {
                 "hasAudio":audio,"hasVideo":video,"live":live}),p);
             assert!(args.iter().any(|a|a=="-shortest"));
             assert_eq!(option(&args,"-af").contains(",apad=packet_size=1024,arealtime"),pad);
-            assert_eq!(option(&args,"-af").contains("aloop=loop=1:size=2048"),pad);
-            assert_eq!(option(&args,"-bsf:a").contains("lt(n,3)"),pad);
+            assert_eq!(option(&args,"-af").contains("adelay=512S:all=1,asetpts=(N-1024)/SR/TB"),pad);
+            assert_eq!(option(&args,"-bsf:a"),"noise=drop='eq(n,0)'");
         }
     }
 
@@ -620,7 +629,7 @@ mod tests {
             assert_eq!(option(&args, "-level:v"), "4.2");
             assert_eq!(option(&args, "-g"), "30");
             assert_eq!(option(&args, "-bf"), "0");
-            assert_eq!(option(&args, "-bsf:a"), "noise=drop='lt(n,3)'");
+            assert_eq!(option(&args, "-bsf:a"), "noise=drop='eq(n,0)'");
             assert_eq!(option(&args, "-pix_fmt"), if encoder == Encoder::Qsv { "nv12" } else { "yuv420p" });
             assert!(option(&args, "-af").contains("volume@media_volume=0.000"));
         }
@@ -648,7 +657,7 @@ mod tests {
         if cfg!(windows){assert!(!filter.contains(":fontsdir="));}
         assert!(filter.contains("settb=expr=1/3600000,setpts@media_pts"));
         assert!(filter.contains("fps=fps=60:round=near,realtime=limit=8"));
-        assert!(option(&args,"-af").ends_with(",arealtime=limit=8,aloop=loop=1:size=2048:start=0,asetpts=(N-2048)/SR/TB"));
+        assert!(option(&args,"-af").ends_with(",arealtime=limit=8"));
         assert!(filter.contains(r"C\\:/Tom\\\'s \[v1\]\, file.srt"));
         assert!(filter.contains("setpts=PTS+9000000,"));
         assert!(filter.contains("setpts=PTS-9000000,"));
