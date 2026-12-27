@@ -71,6 +71,9 @@ jobs:
                 (contains(github.event.head_commit.message, '(aac)') && '["idle-12","aac"]' || '["idle-12"]') ||
                 '["idle-600","idle-1200","idle-1860","idle-3600"]') ||
             contains(github.event.head_commit.message, '(soak)') &&
+            contains(github.event.head_commit.message, '(decode)') &&
+            contains(github.event.head_commit.message, '(watch-idle)') && '["rtsp","relay","aac","watch"]' ||
+            contains(github.event.head_commit.message, '(soak)') &&
               (contains(github.event.head_commit.message, '(decode)') && '["rtsp","relay","aac"]' || '["rtsp","relay"]') || '["watch"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -556,12 +559,19 @@ jobs:
             $env:VRCAST_WGC_MOTION_PRESSURE = '1'
             if ($trials.Count -eq 1) { $env:VRCAST_WGC_MOTION_SECONDS = '12' }
           }
+          if ($env:VRCAST_SYNTHETIC_WGC_TRACE -eq '1' -and '${{ contains(github.event.head_commit.message, '(capture-interval)') }}' -eq 'true') {
+            $rates = @('60-30','60-60')
+            $env:VRCAST_WGC_MOTION_PRESSURE = '1'
+            $env:VRCAST_WGC_MOTION_SECONDS = '6'
+            $trials = @('cadence','interval','interval','cadence')
+          }
           $failed = @()
           foreach ($ratesPair in $rates) {
             $env:VRCAST_WGC_MOTION_SOURCE_FPS, $env:VRCAST_WGC_MOTION_FPS = $ratesPair -split '-'
             foreach ($trial in $trials) {
               Write-Host "WGC_TRIAL selection=$trial rates=$ratesPair"
               $env:VRCAST_SYNTHETIC_WGC_DRAIN = if ($trial -eq 'drain') { '1' } else { '0' }
+              $env:VRCAST_SYNTHETIC_WGC_INTERVAL = if ($trial -eq 'interval') { '1' } else { '0' }
               cargo test --locked --lib engine::tests::desktop::motion::windows_hls_motion_recovery -- --ignored --exact --nocapture
               if ($LASTEXITCODE) { $failed += "$trial-$ratesPair" }
             }

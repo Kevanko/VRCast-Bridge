@@ -257,6 +257,13 @@ fn run() -> Result<()> {
         &winrt_device, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, item_size)?;
     let session = frame_pool.CreateCaptureSession(&item)?;
     let _ = session.SetIsCursorCaptureEnabled(true);
+    #[cfg(feature="motion-trace")]
+    let mut motion_trace = (argument("--stats-stage").as_deref() == Some("broadcast"))
+        .then(|| synthetic_motion_trace(hwnd, expected_pid)).flatten();
+    #[cfg(feature="motion-trace")]
+    if motion_trace.is_some() {
+        motion_trace::measure_interval(&session);
+    }
     session.StartCapture()?;
 
     let mut staging: Option<(u32, u32, ID3D11Texture2D)> = None;
@@ -317,8 +324,6 @@ fn run() -> Result<()> {
         Some("private") => "private",
         _ => "direct",
     };
-    #[cfg(feature="motion-trace")]
-    let mut motion_trace = (stats_stage == "broadcast").then(|| synthetic_motion_trace(hwnd, expected_pid)).flatten();
     #[cfg(feature="motion-trace")]
     let force_drain = motion_trace.is_some()
         && std::env::var("VRCAST_SYNTHETIC_WGC_DRAIN").as_deref() == Ok("1");

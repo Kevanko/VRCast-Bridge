@@ -701,15 +701,6 @@ impl Session {
                 let target=if let Some(plan)=handoff && self.playing.is_some() {
                     plan.target
                 } else { self.target(incoming.profile) };
-                #[cfg(test)]
-                if std::env::var("VRCAST_FULL_DECODE").as_deref()==Ok("1") && target<=40*TICKS {
-                    if let Some(last)=self.mux.audio {
-                        println!("AAC_CUT target_ms={:.3} gap_after_previous_ms={:.3} next_slot_ms={:?} handoff={}",
-                            target as f64*1000./TICKS as f64,
-                            (target-last-AUDIO_TICKS) as f64*1000./TICKS as f64,
-                            self.mux.audio_slot(target).map(|t|t as f64*1000./TICKS as f64),handoff.is_some());
-                    }
-                }
                 if handoff.is_some() {
                     self.quality.handoff_applied+=1;
                     self.wanted=Some(incoming.source.clone());
@@ -978,10 +969,6 @@ impl Session {
             } else {None};
             let fill=tail.or_else(||self.standby.as_ref().and_then(Still::silence));
             let mut next = last + AUDIO_TICKS;
-            #[cfg(test)]
-            if std::env::var("VRCAST_FULL_DECODE").as_deref()==Ok("1") && next<=40*TICKS {
-                println!("AAC_FILL at_ms={:.3} packets={}",next as f64*1000./TICKS as f64,(slot-next)/AUDIO_TICKS);
-            }
             if let Some(fill)=fill {
                 while next < slot {
                     self.commit(next, fill.clone());

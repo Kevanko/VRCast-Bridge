@@ -120,17 +120,18 @@ PLAYING = """() => {
 
 def player(browser, *, reference=False, fail_first=False):
     page=browser.new_page(viewport={"width":960, "height":760})
-    manifests=[]
+    manifests=0
 
     def serve(route):
+        nonlocal manifests
         url=route.request.url
         if not url.startswith(ORIGIN+"/"):
             return route.abort()
         if reference and url==ORIGIN+"/watch":
             return route.fulfill(path=REFERENCE,content_type="text/html; charset=utf-8")
         if url.split("?")[0]==ORIGIN+"/stream/live.m3u8":
-            manifests.append(route.request.resource_type)
-            if fail_first and len(manifests)==2:
+            manifests+=1
+            if fail_first and manifests==2:
                 # The page's initial probe succeeds. Only the player's first
                 # manifest is malformed. All subsequent requests are real.
                 return route.fulfill(status=200,content_type="application/vnd.apple.mpegurl",
@@ -148,11 +149,11 @@ def player(browser, *, reference=False, fail_first=False):
         page.wait_for_timeout(700)
         stopped=not page.evaluate(PLAYING)
         state=page.evaluate("() => document.querySelector('#v').readyState")
-        print(f"WATCH reference=0.62.6 failed_manifest=true reports_ok=true stopped={stopped} ready_state={state} requests={len(manifests)}")
-        assert stopped and state==0 and len(manifests)==3
+        print(f"WATCH reference=0.62.6 failed_manifest=true reports_ok=true stopped={stopped} ready_state={state} requests={manifests}")
+        assert stopped and state==0 and manifests==3
         page.locator("#retry").click()
     page.wait_for_function(PLAYING,timeout=12000)
-    print(f"WATCH playing=true release={reference} failed_manifest={fail_first} manifests={len(manifests)}")
+    print(f"WATCH playing=true release={reference} failed_manifest={fail_first} manifests={manifests}")
     if not reference:
         page.evaluate(COLLECT.replace("%WORKLET%",json.dumps(WORKLET)).replace("%TITLES%",str(TITLES)))
     return page
@@ -250,14 +251,14 @@ def metrics(page,label,play,samples):
     return {(clip,n):at for clip,n,at in frames},broken
 
 
-def browser_pss():
+def browser_pss(groups=None):
     # Playwright launches the browser through a child driver. Sum the
     # proportional resident memory of this worker's descendants only.
-    waiting=[os.getpid()]
+    waiting=[(os.getpid(),0)]
     seen=set()
     total=0
     while waiting:
-        pid=waiting.pop()
+        pid,depth=waiting.pop()
         if pid in seen:
             continue
         seen.add(pid)
@@ -265,17 +266,40 @@ def browser_pss():
         try:
             for entry in (proc/"task").glob("*/children"):
                 try:
-                    waiting.extend(map(int,entry.read_text().split()))
+                    waiting.extend((int(child),depth+1) for child in entry.read_text().split())
                 except OSError:
                     pass
             if pid!=os.getpid():
                 for line in (proc/"smaps_rollup").read_text().splitlines():
                     if line.startswith("Pss:"):
-                        total+=int(line.split()[1])
+                        kb=int(line.split()[1])
+                        total+=kb
+                        if groups is not None:
+                            kind="driver" if depth==1 else "browser"
+                            if depth>1:
+                                for arg in (proc/"cmdline").read_bytes().split(b"\0"):
+                                    if arg.startswith(b"--type="):
+                                        role=arg[7:].decode("ascii","replace")
+                                        kind=role if role in ("renderer","utility","gpu-process","zygote") else "other"
+                                        break
+                            groups[kind]=groups.get(kind,0)+kb
                         break
         except OSError:
             pass
     return round(total/1024,1)
+
+def memory_sample(page,phase,elapsed):
+    groups={}
+    total=browser_pss(groups)
+    stats=page.evaluate("""() => ({
+        heap_mib:Math.round((performance.memory?.usedJSHeapSize||0)/1048576),
+        dom:document.getElementsByTagName("*").length,
+        resource_entries:performance.getEntriesByType("resource").length,
+        frames:window.sample.frames.length, sound:window.sample.sound.length
+    })""")
+    breakdown={k:round(v/1024,1) for k,v in sorted(groups.items())}
+    print(f"WATCH_MEMORY {phase} elapsed_s={elapsed:.0f} pss_mib={total} components={breakdown} page={stats}",flush=True)
+    return total
 
 
 def standby(first):
@@ -301,7 +325,10 @@ def standby(first):
                 assert check[2]>previous[3] and check[0]>previous[1], "standby display froze"
                 assert abs((wall-samples[0][0])-(check[0]-samples[0][1]))<2, "standby latency drift"
             samples.append([wall]+check)
-            memory.append(browser_pss())
+            if len(samples)%4==1:
+                memory.append(memory_sample(first,"standby",wall-samples[0][0]))
+            else:
+                memory.append(browser_pss())
             next_check=wall+30
     if samples:
         print(f"WATCH standby samples={len(samples)} behind_s={[round(a[2]) for a in samples[::4]]} "
@@ -343,8 +370,9 @@ def run():
                     assert all(not row["overflow"] and row["history"]<36 for row in summary), summary
                     elapsed=time.monotonic()-started
                     if elapsed<32 or elapsed%120<24:
+                        total=memory_sample(first,"active",elapsed)
                         print(f"WATCH active_s={elapsed:.0f} history_s={[round(r['history'],1) for r in summary]} "
-                              f"titles={[r['title'] for r in summary]} pss_mib={browser_pss()}",flush=True)
+                              f"titles={[r['title'] for r in summary]} pss_mib={total}",flush=True)
                     next_batch+=24
                 first.wait_for_timeout(200)
             a,x=metrics(first,"recovered",play,samples[0])

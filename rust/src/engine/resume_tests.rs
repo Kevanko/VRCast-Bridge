@@ -82,7 +82,7 @@ struct Decoded {
 
 // Read actual 100 ms PCM windows with bounded memory. A valid AAC cadence
 // alone cannot prove that a continuous, audible source made it through.
-fn tone_blocks(audio:&mut fs::File,first:usize,end:usize,fps:usize,tone:i32)->Result<(usize,usize)>{
+fn tone_blocks(audio:&mut fs::File,first:usize,end:usize,fps:usize,tone:i32)->Result<(usize,usize,usize)>{
     use std::io::{Read,Seek,SeekFrom};
     let mut bad = 0;
     let mut block = [0;RATE/5];
@@ -117,7 +117,7 @@ fn tone_blocks(audio:&mut fs::File,first:usize,end:usize,fps:usize,tone:i32)->Re
     }
     println!("PCM_TONE quiet_max_ms={:.3} start_ms={:.3} windows={blocks} bad={bad}",
         longest as f64*1000./RATE as f64,mark as f64*1000./RATE as f64);
-    Ok((bad,blocks))
+    Ok((bad,blocks,longest))
 }
 
 impl Decoded {
@@ -159,7 +159,7 @@ impl Decoded {
             let min = steps.iter().copied().min().unwrap_or_default();
             let irregular = steps.iter().filter(|&&n|n!=expected).count();
             let tone = if second {883} else {617};
-            let (bad,blocks)=tone_blocks(&mut audio,first,end,fps,tone)?;
+            let (bad,blocks,_)=tone_blocks(&mut audio,first,end,fps,tone)?;
             println!("RESUME {label} run={i} tone_hz={tone} bad_blocks={bad}/{blocks} \
                 frame_step={expected} min={min} max={peak} irregular={irregular}/{}",steps.len());
             ensure!(bad==0,"{label} broken or missing audio during source {i}");
@@ -203,9 +203,12 @@ pub(super) async fn relay(tools:Tools,edge:tunnel::Edge,tag:String,stop:Arc<Atom
                 steps+=1;
             }
         }
-        let (bad,blocks)=tone_blocks(&mut audio,start,finish,fps,617)?;
+        let (bad,blocks,quiet)=tone_blocks(&mut audio,start,finish,fps,617)?;
         println!("RELAY_DECODE {tag} {name} frames={} bad_audio={bad}/{blocks} steps={steps} wraps={wraps} irregular={irregular:?}",finish-start);
         ensure!(irregular.is_empty(),"{tag} {name} motion discontinuity");
+        // A terminal AAC half-window is only ~10 ms. A coarse 100 ms
+        // tone check can miss it at the boundary between two blocks.
+        ensure!(quiet*1000 < 8*RATE,"{tag} {name} audio gap of {quiet} samples at {RATE} Hz");
         dropouts+=bad;
     }
     // Both streams are measured on the demuxer's presentation clock. Use
