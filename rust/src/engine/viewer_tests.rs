@@ -112,7 +112,10 @@ async fn browser_playout() -> Result<()> {
     ensure!(!edits || titles>=10);
     let restricted=std::env::var("VRCAST_WATCH_TIGHT").unwrap_or_default();
     let restricted_core=if matches!(restricted.as_str(),"1"|"2"|"3") {
-        ensure!(edits && titles==10 && idle<=12);
+        // Contention starts after standby. Exercise the same ten-title
+        // sequence after the long idle interval without burning a core
+        // or changing the memory baseline during the idle measurement.
+        ensure!(edits && titles==10);
         Some(limit_file_encoders(&tools)?)
     }else{None};
     let mut sandbox=Sandbox::start(&tools,720,30).await?;
