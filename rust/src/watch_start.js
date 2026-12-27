@@ -18,7 +18,7 @@ player.once(Hls.Events.LEVEL_LOADED, (_, { stats, details, networkDetails }) => 
   if (!(stamp > 0 && rtt >= 0 && rtt < 1500 && offset >= 1000 && offset <= 4000)) return;
   clock = {
     delta: stamp - (start + first) / 2,
-    target: Math.max(offset + 750, rtt < 25 ? 2200 : 2600),
+    target: Math.max(offset + 750, rtt < 25 ? 2200 : 2800),
   };
 });
 function cancelStart() {
@@ -46,15 +46,15 @@ function checkStart() {
     const lag = clock && now + clock.delta - player.playingDate?.getTime();
     if (lag > 0 && lag < 8000) {
       // Align once, before the first play. Never correct a running player
-      // with periodic jumps or pitch/rate changes. Leave a full segment of
+      // with periodic jumps or pitch/rate changes. Leave about a segment of
       // reserve and bound extra startup time even if a request is stalled.
       if (deadline === undefined) {
-        deadline = now + 1200;
-        fallback = setTimeout(() => { checkStart(); begin(); }, 1200);
+        deadline = now + 1600;
+        fallback = setTimeout(() => { checkStart(); begin(); }, 1600);
       }
       const error = lag - clock.target;
-      const skip = Math.min(error, Math.max(0, ahead - 1000));
-      if (now >= deadline || (error >= -25 && ahead - error >= 970)) return begin(skip);
+      const skip = Math.min(error, Math.max(0, ahead - 940));
+      if (now >= deadline || (error >= -25 && ahead - error >= 910)) return begin(skip);
       clearTimeout(timer);
       timer = error < -25 ? setTimeout(checkStart, -error) : undefined;
       return;

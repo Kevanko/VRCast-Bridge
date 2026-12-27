@@ -166,6 +166,10 @@ def metrics(page,label,play):
     sound=[row for row in sound if row[1]>=play]
     trace=page.evaluate("window.trace")
     print(f"WATCH start={label} events_name_ms_position_ahead={trace['events']} segments_id_start_end_bytes={trace['segments']}")
+    first_play=next(event for event in trace["events"] if event[0]=="playing")
+    stalled=[ms for event,ms,*_ in trace["events"] if event=="waiting" and ms>first_play[1]]
+    print(f"WATCH startup={label} first_play_ms={first_play[1]} ahead_ms={first_play[3]} "
+          f"waits_after_start={stalled}")
     groups=[[row for row in frames if row[0]==k] for k in (0,1)]
     gaps=[right[2]-left[2] for left,right in zip(frames,frames[1:])]
     print(f"WATCH client={label} before={len(before)} shown={[len(g) for g in groups]} peak_ms={max(gaps,default=0)} stats={result}")

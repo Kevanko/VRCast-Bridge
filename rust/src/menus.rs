@@ -1,6 +1,6 @@
 use crate::{
     Bridge, geometry::{Layout,Rect,ease,rect}, model::{Panel,decimal,string},
-    painting::{Button,Frame,Role,Transition,gradient},
+    painting::{Button,Frame,Role,Transition,gradient,mix},
 };
 use gpui::{rgb,rgba};
 
@@ -410,15 +410,40 @@ impl Bridge {
                 ("remote","server","Свой сервер","VPS с белым IP. Постоянный адрес и минимальная задержка",195.98,86.)
             ]{
                 let b=body.row(top,height);
-                f.hit(id,b,Role::Button,!ui.running()&&!ui.busy,label);
+                let enabled=!ui.running()&&!ui.busy;
+                f.hit(id,b,Role::Button,enabled,label);
+                let outer=f.press(id,b,0.985);
+                if !enabled {f.transform.alpha*=0.55;}
                 let on=ui.config()["outputMode"]==id;
-                if on || f.hover==id{f.fill(b,10.,if on{p.accent_soft}else{p.raise});}
-                f.icon(b.col(12.,20.),icon,20.,if on{p.accent_strong}else{p.soft});
-                f.text(b.skip(44.).row(12.,20.),label,14.,600.,p.text);
-                f.paragraph(b.skip(44.).trim(26.).row(37.,36.),sub,12.,400.,18.,p.muted,false);
-                if on{f.icon(b.end(36.),"check",16.,p.accent_strong);}
+                if on{f.plate(b,10.,p.accent_soft,1.,p.accent_line);}
+                else if f.hover==id{f.fill(b,10.,p.raise);}
+                f.icon(b.col(13.,16.).row(15.,16.),icon,16.,if on{p.accent_strong}else{p.muted});
+                let text=b.skip(41.).trim(13.);
+                let header=text.row(13.,if id=="remote"{20.}else{19.59});
+                f.text(header,label,14.,600.,p.text);
+                if id=="remote" {
+                    let start=f.measure(label,14.,600.)+8.;
+                    let width=f.measure("лучше всего",11.,600.)+12.;
+                    if start+width<=header.w {
+                        let tag=header.col(start,width);
+                        f.fill(tag,5.,p.ok.opacity(0.14));
+                        f.center(tag,"лучше всего",11.,600.,p.ok);
+                    }
+                }
+                f.paragraph(text.row(17.+header.h,36.),sub,12.,400.,18.,
+                    if on{mix(p.text,p.accent_strong,0.7)}else{p.muted},false);
+                f.transform=outer;
             }
-            f.button("manageServers",body.row(289.98,39.19),"gear","Серверы и ссылки",Button::Plain,true,"");
+            let link=body.row(289.98,39.19);
+            f.hit("manageServers",link,Role::Button,true,"Серверы и ссылки");
+            let outer=f.press("manageServers",link,0.985);
+            let heat=f.heat("manageServers");
+            if heat>0.{f.fill(link,8.,p.raise.opacity(heat));}
+            f.fill(link.row(0.,1.),0.,p.edge);
+            let ink=mix(p.soft,p.text,heat);
+            f.icon(link.col(12.,16.),"gear",16.,ink);
+            f.text(link.skip(36.).trim(12.),"Серверы и ссылки",13.,400.,ink);
+            f.transform=outer;
         }
     }
 
