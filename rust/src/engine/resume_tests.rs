@@ -364,6 +364,70 @@ async fn decode(tools:Tools, url:String, label:&'static str, stop:Arc<AtomicBool
     Ok(seen)
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "Paced FFmpeg on the isolated Linux runner"]
+async fn pause_under_encoder_pressure() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let tools = Tools { data:dir.path().to_path_buf(),directory:dir.path().join("tools") };
+    let mut media=fixture(&tools,false).await?;
+    media["fixtureSlowPlayout"]=json!(true);
+    let mut sandbox=Sandbox::start(&tools,480,30).await?;
+    let engine=&sandbox.engine;
+    sandbox.config["autoQuality"]=json!(false);
+    engine.configure(sandbox.config.clone()).await?;
+    let mut packets=engine.subscribe_transport();
+    engine.play("slow".into(),media,0.).await?;
+    let mut raw=Vec::new();
+    let mut pts=Vec::new();
+    let mut pause_at=None;
+    let mut resume_at=None;
+    let start=Instant::now();
+    while start.elapsed()<Duration::from_secs(14) {
+        let bytes=timeout(Duration::from_secs(3),packets.recv()).await??;
+        let unit=transport::elementary(&bytes).context("invalid TS while pausing")?;
+        let status=engine.status();
+        if raw.is_empty() && (!unit.key || status["playback"]["busy"]!=false) { continue; }
+        raw.extend_from_slice(&bytes);
+        if !unit.video {continue;}
+        pts.push(unit.pts);
+        if let Some(after)=resume_at {
+            if pts.len()>=after+55 {break;}
+        }else if let Some((before,_,_))=pause_at {
+            if status["playback"]["stillReady"]==true && pts.len()>=before+18
+                && status["performance"]["edgeLagSec"].as_f64().unwrap_or(1.)<0.1 {
+                resume_at=Some(pts.len());
+                engine.resume().await?;
+            }
+        }else if pts.len()>=75 {
+            let lag=status["performance"]["edgeLagSec"].as_f64().context("missing encoder lag")?;
+            let elapsed=status["progress"]["elapsed"].as_f64().context("missing position")?;
+            pause_at=Some((pts.len(),lag,elapsed));
+            engine.pause().await?;
+        }
+    }
+    sandbox.close().await?;
+    let (before,lag,progress)=pause_at.context("never reached pause")?;
+    let after=resume_at.context("never reached resume")?;
+    ensure!(lag>0.8 && pts.len()>=after+55,"missing encoder pressure or resumed frames");
+    let mut cmd=tools.ffmpeg();
+    cmd.args(ffmpeg::base()).args(["-threads","1","-f","mpegts","-i","pipe:0","-an","-vf",COUNTER_FILTER,
+        "-fps_mode","passthrough","-threads","1","-pix_fmt","gray","-f","rawvideo","pipe:1"]);
+    let decoded=ffmpeg::collect(cmd,Some(&raw),12).await?;
+    ensure!(decoded.status.success() && decoded.stdout.len()==pts.len()*24,"pause decoder failed");
+    let numbers=decoded.stdout.chunks_exact(24).map(source_number).collect::<Option<Vec<_>>>()
+        .context("missing picture number during pause")?;
+    let largest=numbers.windows(2).map(|p|p[1]-p[0]).max().unwrap_or(0);
+    let unexpected=pts.windows(2).filter(|p|p[1]-p[0]!=transport::TICKS/30).count();
+    let last=numbers[before-1];
+    println!("SLOW_PAUSE lag_s={lag:.3} progress={progress:.3} last_tick={last} held_tick={} max_jump_ticks={largest} bad_pts={unexpected} frames={} end_tick={}",
+        numbers[after-1],pts.len(),numbers.last().unwrap());
+    ensure!(numbers[after-1].abs_diff(last)<=3 && numbers.last().unwrap()-last>=60,
+        "pause lost the last picture or did not resume");
+    ensure!(unexpected==0 && largest<=4 && numbers.windows(2).all(|p|p[1]>=p[0]-1),
+        "pause skipped or replayed source pictures under pressure");
+    Ok(())
+}
+
 pub(in super::super) async fn picture_loss() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let tools = Tools { data:dir.path().to_path_buf(),directory:dir.path().join("tools") };

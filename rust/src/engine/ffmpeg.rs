@@ -501,6 +501,13 @@ pub(super) fn queue_plan(
         // The limit is the stall recovery window, not additional buffering.
         pace_finite(&mut tail,"",pacing);
         pace_finite(&mut af,"a",pacing);
+        #[cfg(test)]
+        if position==0. && media["fixtureSlowPlayout"]==true {
+            // Delay both tracks without changing PTS, as a saturated
+            // encoder would. A seek or resume runs at full speed.
+            tail=tail.replace("realtime=limit=8","realtime=limit=8:speed=0.65");
+            af=af.replace("realtime=limit=8","realtime=limit=8:speed=0.65");
+        }
     }
     if let Some(control) = control {
         tail.push_str(&control.video_filter());

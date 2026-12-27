@@ -424,6 +424,9 @@ jobs:
       - name: Recover actual encoded video loss while the audio keeps playing
         if: always() && steps.media.outcome == 'success'
         run: cargo test --locked --lib engine::tests::picture_loss_pipeline -- --ignored --exact --nocapture
+      - name: Keep the same picture and playhead when pausing a slow encoder
+        if: always() && steps.media.outcome == 'success'
+        run: cargo test --locked --lib engine::tests::soak::resume::pause_under_encoder_pressure -- --ignored --exact --nocapture
       - name: Compare standby and live H264 decoder parameters
         if: always() && steps.media.outcome == 'success'
         run: cargo test --locked --lib engine::tests::decoder_contract_pipeline -- --ignored --exact --nocapture
