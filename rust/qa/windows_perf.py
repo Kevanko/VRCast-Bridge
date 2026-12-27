@@ -57,6 +57,8 @@ CPU_TICKS_PER_SECOND = 10_000_000  # GetProcessTimes returns 100 ns units.
 FRAME_BYTES = 32 * 18 * 3
 PERF_FIELDS = ("tree_uss_mib", "tree_private_mib", "single_core_pct", "mcycles_s")
 ENCODERS = {}
+ACTIVITY = os.environ.get("VRCAST_THREAD_SAMPLE") == "1"
+SAMPLER = ROOT / "thread_sample.exe"
 
 
 def fetch(url, name, sha256):
@@ -526,6 +528,21 @@ def stream_profile(url, title, root):
     return pts[-1], sampled
 
 
+def sample_running_threads(root, title, mode):
+    # Separate from normal measurements: observing thread states costs CPU.
+    # Use only the encoder belonging to the current synthetic broadcast.
+    if not ACTIVITY or "-warm" not in title:
+        return
+    children = [p for p in tree(root) if p.name().lower()=="ffmpeg.exe"
+                and os.path.samefile(ROOT / "ffmpeg.exe", p.exe()) and "libx264" in p.cmdline()]
+    assert len(children)==1
+    child, = children
+    sample = sp.run([str(SAMPLER), str(child.pid)], stdout=sp.PIPE, text=True, timeout=16)
+    print("THREAD_ACTIVITY",title,mode,sample.stdout.strip(),flush=True)
+    sample.check_returncode()
+    assert child.is_running()
+
+
 def session(executable, title, env, collect_viewer=False):
     url = f'http://127.0.0.1:{env["VRCAST_PORT"]}/stream/'
     start = time.perf_counter()
@@ -580,11 +597,13 @@ def session(executable, title, env, collect_viewer=False):
         with viewer as capture:
             samples["live"] = measure(proc, "live", 18, title)
             assert samples["live"]["processes"].get("ffmpeg.exe")
+            sample_running_threads(proc, title, "live")
             p1,t1 = stream_profile(url, title, proc)
             UI.ShowWindow(hwnd, 6)
             time.sleep(2)
             assert UI.IsIconic(hwnd)
             samples["minimized"] = measure(proc, "minimized", 12, title)
+            sample_running_threads(proc, title, "minimized")
             p2,t2 = stream_profile(url, title, proc)
         print("PACE",title,"wall_s",round(t2-t0,2),"video_s",round(p2-p0,2),
               "visible",round((p1-p0)/(t1-t0),3),"minimized",round((p2-p1)/(t2-t1),3))
@@ -707,6 +726,10 @@ def print_repeat_summary(pairs):
 
 def main():
     prerequisites()
+    if ACTIVITY:
+        compiler = Path(os.environ["SystemRoot"])/"Microsoft.NET"/"Framework64"/"v4.0.30319"/"csc.exe"
+        sp.run([str(compiler),"/nologo","/optimize+",f"/out:{SAMPLER}",
+                str(Path(__file__).with_name("thread_sample.cs"))],check=True,timeout=30)
     profiles = {key: profile(key) for key in ["published", "gpui"]}
     builds = {"published": STABLE, "gpui": BRANCH}
     repeat = os.environ.get("VRCAST_PERF_REPEAT") == "1"
