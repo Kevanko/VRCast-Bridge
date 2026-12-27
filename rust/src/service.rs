@@ -99,8 +99,28 @@ impl Listener{
     }
     async fn stop(mut self){
         self.cancel.cancel();
-        if tokio::time::timeout(Duration::from_secs(2),&mut self.handle).await.is_err(){self.handle.abort();}
+        if tokio::time::timeout(Duration::from_secs(2),&mut self.handle).await.is_err(){
+            self.handle.abort();
+            // Aborting only schedules cancellation. Wait until the old
+            // accept loop has actually dropped its socket before rebinding.
+            let _=self.handle.await;
+        }
     }
+}
+
+async fn bind_replacement(address: SocketAddr) -> std::io::Result<TcpListener> {
+    // A listener can still be releasing this address during a port change.
+    // Retry only that specific error. Never choose a different port or
+    // relax the requested interface if the address stays occupied.
+    for delay in [10,30,80] {
+        match TcpListener::bind(address).await {
+            Err(error) if error.kind()==std::io::ErrorKind::AddrInUse => {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+            }
+            result=>return result,
+        }
+    }
+    TcpListener::bind(address).await
 }
 
 fn merge(dest:&mut Value,other:Value){
@@ -552,11 +572,11 @@ impl Service{
         if previous==Some(address){return Ok(());}
         let reuse=previous.is_some_and(|old|old.port()==address.port());
         if reuse && let Some(old)=local.take(){self.0.phone.disconnect();old.stop().await;}
-        let tcp=match TcpListener::bind(address).await{
+        let tcp=match bind_replacement(address).await{
             Ok(listener)=>listener,
             Err(error)=>{
                 if reuse && let Some(old)=previous{
-                    let tcp=TcpListener::bind(old).await.context("Не удалось восстановить прежний порт")?;
+                    let tcp=bind_replacement(old).await.context("Не удалось восстановить прежний порт")?;
                     *local=Some(Listener::start(tcp,self.local_routes(old.ip().is_unspecified()),&self.0.shutdown)?);
                 }
                 return Err(error).context("Не удалось открыть выбранный порт");
@@ -1024,6 +1044,36 @@ mod tests{
         let service=open().await?;
         assert_eq!(service.port(),port);
         assert!(path.join("collections/index.json").is_file());
+        service.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn port_change_keeps_serving_while_a_transient_conflict_clears()->Result<()>{
+        if !offline(){return Ok(());}
+        let dir=tempfile::tempdir()?;
+        let service=setup(dir.path()).await?;
+        let conflict=test_listener().await?;
+        let before=service.port();
+        let target=conflict.local_addr()?.port();
+        let change=service.request("POST","/api/config",json!({"port":target}));
+        tokio::pin!(change);
+        // Poll while the competing listener is still alive. Do not rely
+        // on a timing race to exercise the first failed bind.
+        tokio::select!{
+            biased;
+            _=&mut change=>bail!("port change completed before release"),
+            _=std::future::ready(())=>{},
+        }
+        assert_eq!(service.port(),before);
+        assert_eq!(port_of(&service.library().config()),before);
+        let previous=tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST,before)).await?;
+        drop(previous);
+        drop(conflict);
+        change.await?;
+        assert_eq!(service.port(),target);
+        assert_eq!(port_of(&service.library().config()),target);
+        drop(tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST,target)).await?);
         service.shutdown().await;
         Ok(())
     }
