@@ -353,6 +353,8 @@ async fn windows_ffmpeg_pipeline() -> Result<()> {
     config["captureWindowHandle"] = json!(&pattern.hwnd);
     config["audioProcessId"] = json!(std::process::id());
     ensure!(config["audioMode"] == "none" && config["encoderMode"] == "cpu");
+    let experiment = std::env::var("VRCAST_WGC_STARTUP").unwrap_or_else(|_| "baseline".to_owned());
+    ensure!(matches!(experiment.as_str(),"baseline" | "raw-no-probe" | "silence-unpaced" | "shortest-buffer"));
     let engine = Engine::new(dir.path().to_path_buf(),tools,config.clone())?;
     sleep(Duration::from_millis(300)).await;
     let image = engine.capture_preview().await?;
@@ -362,9 +364,13 @@ async fn windows_ffmpeg_pipeline() -> Result<()> {
         "Expected synthetic black/white capture preview");
     private_source(&engine,&config).await?;
     engine.preview_options(true,false);
+    let startup = Instant::now();
     engine.screen().await?;
+    println!("WINDOW_STARTUP variant={experiment} event=accepted elapsed_ms={} profile=480p30 bitrate_kbps=1500 audio=silence",
+        startup.elapsed().as_millis());
     wait_for(&engine,"Windows window broadcast",12,|v| v["running"] == true && v["activeKind"] == "screen"
         && v["playback"]["busy"] == false && v["stream"]["ready"] == true).await?;
+    println!("WINDOW_STARTUP variant={experiment} event=stream_ready elapsed_ms={}",startup.elapsed().as_millis());
     let mut changes = 0;
     let mut last = None;
     let started = Instant::now();
@@ -382,6 +388,8 @@ async fn windows_ffmpeg_pipeline() -> Result<()> {
         sleep(Duration::from_millis(75)).await;
     }
     ensure!(changes == 4, "No moving test pattern in the decoded GPUI monitor");
+    println!("WINDOW_STARTUP variant={experiment} event=decoded_motion elapsed_ms={} changes={changes}",
+        startup.elapsed().as_millis());
     let active = engine.status()["playback"]["revision"].clone();
     let red_geometry = |narrow: bool| engine.preview_frame().is_some_and(|(w,h,pixels)| {
         let red = |x: u32| {

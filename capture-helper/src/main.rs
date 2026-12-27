@@ -63,9 +63,9 @@ struct CaptureStats {
 }
 
 impl CaptureStats {
-    fn report(&self, elapsed: Duration) {
+    fn report(&self, stage: &str, elapsed: Duration) {
         eprintln!(
-            "capture_stats elapsed_ms={} first_ms={} submitted={} repeated={} queue_replaced={} incomplete={} resized={} late={} max_capture_us={} max_write_us={}",
+            "capture_stats stage={stage} elapsed_ms={} first_ms={} submitted={} repeated={} queue_replaced={} incomplete={} resized={} late={} max_capture_us={} max_write_us={}",
             elapsed.as_millis(), self.first_ms.map_or_else(|| "-".to_owned(), |value| value.to_string()),
             self.submitted, self.repeated, self.queue_replaced, self.incomplete, self.resized, self.late,
             self.max_capture.as_micros(), self.max_write.as_micros()
@@ -256,6 +256,12 @@ fn run() -> Result<()> {
     let mut resize = None;
     let mut last_report = capture_started;
     let mut stats = std::env::args().any(|value| value == "--stats").then(CaptureStats::default);
+    let stats_stage = match argument("--stats-stage").as_deref() {
+        Some("broadcast") => "broadcast",
+        Some("snapshot") => "snapshot",
+        Some("private") => "private",
+        _ => "direct",
+    };
     let mut has_frame = false;
     let mut stdout = io::BufWriter::with_capacity(latest.len() * 2, io::stdout().lock());
     loop {
@@ -386,23 +392,32 @@ fn run() -> Result<()> {
         has_frame |= fresh;
         if has_frame || capture_started.elapsed() >= Duration::from_secs(1) {
             let write_started = stats.as_ref().map(|_| Instant::now());
-            if stdout.write_all(&latest).is_err() || stdout.flush().is_err() { break; }
+            let written = stdout.write_all(&latest).and_then(|_| stdout.flush());
             if let (Some(stats), Some(frame), Some(write)) = (stats.as_mut(), frame_started, write_started) {
-                stats.submitted += 1;
-                stats.repeated += (!fresh) as u64;
-                if fresh && stats.first_ms.is_none() {
-                    stats.first_ms = Some(write.duration_since(capture_started).as_millis());
+                let elapsed = write.elapsed();
+                stats.max_write = stats.max_write.max(elapsed);
+                if elapsed >= Duration::from_millis(100) {
+                    eprintln!("capture_pipe_wait stage={stats_stage} start_ms={} duration_us={} next_frame={} fresh={fresh} ok={}",
+                        write.duration_since(capture_started).as_millis(), elapsed.as_micros(), stats.submitted,
+                        written.is_ok());
+                }
+                if written.is_ok() {
+                    stats.submitted += 1;
+                    stats.repeated += (!fresh) as u64;
+                    if fresh && stats.first_ms.is_none() {
+                        stats.first_ms = Some(write.duration_since(capture_started).as_millis());
+                    }
                 }
                 stats.max_capture = stats.max_capture.max(write.duration_since(frame));
-                stats.max_write = stats.max_write.max(write.elapsed());
             }
+            if written.is_err() { break; }
         }
         // Пока нет первого кадра, также соблюдаем частоту эфира.
         let now = Instant::now();
         if let Some(stats) = stats.as_mut() {
             stats.late += (now > next_frame + frame_duration) as u64;
             if now.duration_since(last_report) >= Duration::from_secs(10) {
-                stats.report(now.duration_since(capture_started));
+                stats.report(stats_stage, now.duration_since(capture_started));
                 last_report = now;
             }
         }
@@ -414,7 +429,7 @@ fn run() -> Result<()> {
     let _ = session.Close();
     let _ = frame_pool.Close();
     if let Some(stats) = stats {
-        stats.report(capture_started.elapsed());
+        stats.report(stats_stage, capture_started.elapsed());
     }
     Ok(())
 }

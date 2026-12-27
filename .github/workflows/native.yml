@@ -386,7 +386,17 @@ jobs:
           $env:VRCAST_CAPTURE_HELPER = (Resolve-Path -LiteralPath '../capture-helper/target/release/vrcast-window-capture.exe').Path
           $env:VRCAST_NO_GPU = '0'
           $env:VRCAST_CAPTURE_STATS = '1'
-          cargo test --locked --lib engine::tests::desktop::windows_ffmpeg_pipeline -- --ignored --nocapture
+          $cases = @('baseline')
+          if ('${{ contains(github.event.head_commit.message, '(capture)') }}' -eq 'true') {
+            $cases += @('raw-no-probe', 'silence-unpaced', 'shortest-buffer')
+          }
+          $failed = @()
+          foreach ($case in $cases) {
+            $env:VRCAST_WGC_STARTUP = $case
+            cargo test --locked --lib engine::tests::desktop::windows_ffmpeg_pipeline -- --ignored --exact --nocapture
+            if ($LASTEXITCODE) { $failed += $case }
+          }
+          if ($failed.Count) { throw "Windows capture regressions in $($failed -join ', ')" }
       - name: Windows region selection and highlight lifecycle
         if: always() && runner.os == 'Windows' && steps.desktop.outcome == 'success'
         run: cargo test --locked --lib region::tests::native_overlay_lifecycle -- --ignored --exact --nocapture
