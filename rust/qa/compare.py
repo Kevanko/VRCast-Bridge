@@ -41,6 +41,8 @@ ACTIONS = {
 }
 for _case in reference.CASES:
     ACTIONS.setdefault(_case, [])
+if reference.EXTENDED:
+    ACTIONS['exitSettings']=['openSettings', 'setNet']
 REQUIRED = {
     'pressEco':['playerMenu','eco'], 'hoverTile':['tileFile'], 'pressSettings':['openSettings'],
     'idle': ['brand-mark', 'linkbar', 'copyUrl', 'openSettings', 'screenTab', 'queueTab',
@@ -52,6 +54,7 @@ REQUIRED = {
     'delivery': ['deliveryMenu', 'deliveryFix'], 'routes': ['local', 'tunnel', 'remote'],
     'collections': ['collectionMenu', 'collectionNewName'],
     'logs': ['logDialog', 'closeLogs'],
+    'exitSettings':['settingsDialog','settingsBody','closeSettings'],
     'populated': ['mediaUrl','queueList','item:clip1','item:clip2','item:clip3'],
     'current': ['stopLive','togglePause','trackAudio','trackSubtitle','seekBar'],
     'paused': ['stopLive','togglePause','trackAudio','trackSubtitle','seekBar'],
@@ -225,6 +228,7 @@ def run():
     reference.capture(folder, True)
     driver = Desktop()
     results = {}
+    regressions = []
     try:
         for w,h in reference.SIZES:
             for name in ACTIONS:
@@ -239,6 +243,18 @@ def run():
                                             if name.startswith('set') else REQUIRED['idle'])
                     results[key] = compare(original, native, metrics, frame['rects'], required, ms == 250)
                     result = results[key]
+                    # Fixed public release as ground truth. These are regression
+                    # ceilings, not a declaration of pixel-identical rendering.
+                    # Preserve raw scores for the broken rows as well and verify
+                    # the repaired controls geometrically below.
+                    overflow = (name in ('downloading','diskLow','update')
+                                and metrics['statusbar']['r'][2] > w + 0.1)
+                    if name != 'newLink' and not overflow:
+                        custom = name.startswith(('font-', 'palette-')) or name == 'larger'
+                        ceilings = (11,10,40) if custom else (7,7.5,6)
+                        scores = (result['mae'],result['over24'],result['max_geometry_delta'])
+                        if any(actual > limit for actual,limit in zip(scores,ceilings)):
+                            regressions.append((key,scores))
                     if 'stopLive' in frame['rects']:
                         r = frame['rects']
                         x,y,rw,rh = r['recoverVideo']
@@ -273,6 +289,8 @@ def run():
         print('VM idle probe (debug, display included) RSS MiB',round(driver.process.memory_info().rss / 1048576, 2),
               'single-core percent',driver.process.cpu_percent(), flush=True)
         print('compared frames', len(results))
+        assert len(results) == sum(len(reference.frame_times(name)) for name in ACTIONS)*len(reference.SIZES)
+        assert not regressions, (len(regressions), 'visual regressions', regressions[:16])
     finally:
         (TMP/'comparison.json').write_text(json.dumps(results), 'utf-8')
         driver.stop()

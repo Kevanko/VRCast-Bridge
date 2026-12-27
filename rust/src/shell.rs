@@ -4,6 +4,7 @@ use crate::{
 };
 use gpui::{Context,TextAlign,Window,rgb,rgba};
 
+const HINT_TITLE:&str="В VRChat включите Untrusted URLs";
 const HINT:&str="Без этого плеер в мире не откроет ссылку. Настройка своя у каждого аккаунта";
 
 impl Bridge {
@@ -44,8 +45,8 @@ impl Bridge {
         let deck_height=if ui.first() && !ui.prefs.hide_hint{
             let pad=if f.theme=="stage"{10.}else if l.short{34.}else{42.};
             let width=l.toolbar.w-124.-pad-help_width(&f);
-            let lines=f.wrapped(HINT,width,12.,400.).len() as f32;
-            (24.+lines*16.).max(44.)+if l.short{26.}else{34.}
+            let (title,body)=hint_heights(&f,width);
+            (title+4.+body).max(44.)+if l.short{26.}else{34.}
         }else if ui.tab==Tab::Screen{
             let pad=if f.theme=="stage"{10.}else if l.short{34.}else{42.};
             let (sub,_,highlight,refresh)=self.screen_description(&f);
@@ -511,7 +512,7 @@ impl Bridge {
         let (_,audio)=self.capture_labels();
         let sub=if window{format!("{audio} · чужие окна поверх него в кадр не попадут")}else{audio.to_string()};
         let label=if window{"Подсветить окно"}else{"Подсветить"};
-        let default=!f.english && f.font=="Golos Text" && f.scale==1.;
+        let default=!cfg!(windows) && !f.english && f.font=="Golos Text" && f.scale==1.;
         let highlight=if default{if window{166.}else{131.}}else{54.+f.measure(label,13.,500.)};
         let refresh=if default{151.}else{54.+f.measure("Обновить кадр",13.,500.)};
         (sub,label,highlight,refresh)
@@ -542,11 +543,11 @@ impl Bridge {
             f.button("refreshPreview",r.end(refresh).centered(refresh,36.),"refresh","Обновить кадр",Button::Normal,true,"");
         }else{
             let copy=r.skip(60.).trim(help+64.);
-            let lines=f.wrapped(HINT,copy.w,12.,400.).len() as f32;
-            let text=copy.centered(copy.w,24.+16.*lines);
+            let (title,body)=hint_heights(f,copy.w);
+            let text=copy.centered(copy.w,title+4.+body);
             f.mark("deck-copy",text);
-            f.text(text.row(0.,20.),"В VRChat включите Untrusted URLs",15.,600.,p.text);
-            f.paragraph(text.row(24.,16.*lines),HINT,12.,400.,16.,p.muted,false);
+            f.paragraph(text.row(0.,title),HINT_TITLE,15.,600.,20.,p.text,false);
+            f.paragraph(text.row(title+4.,body),HINT,12.,400.,16.,p.muted,false);
             f.button("untrustedHelp",r.col(r.w-48.-help,help).centered(help,36.),"","Как включить",Button::Normal,true,"");
             f.button("untrustedClose",r.end(32.).square(32.),"close","",Button::Plain,true,"Больше не показывать");
         }
@@ -609,8 +610,13 @@ impl Bridge {
 }
 
 fn help_width(f:&Frame)->f32{
-    if !f.english && f.font=="Golos Text" && f.scale==1.{119.}
-    else{30.+f.measure("Как включить",13.,500.)}
+    if !cfg!(windows) && !f.english && f.font=="Golos Text" && f.scale==1.{119.}
+    else{30.+f.control_width("Как включить",13.,500.)}
+}
+
+fn hint_heights(f:&Frame,width:f32)->(f32,f32){
+    let rows=|s,size,weight|f.wrapped(s,width,size,weight).len() as f32;
+    (20.*rows(HINT_TITLE,15.,600.),16.*rows(HINT,12.,400.))
 }
 
 // Show one actionable diagnosis, preserving the release's order. A backlog

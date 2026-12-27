@@ -36,7 +36,7 @@ def fetch(family):
                 if attempt == 5:
                     raise
                 time.sleep(2 ** attempt)
-    if family in ('Golos Text', 'JetBrains Mono'):
+    if family != 'VT323':
         from fontTools.ttLib import TTFont
         from fontTools.varLib.instancer import instantiateVariableFont
         # Some backends only select a variable font's default face. Supply

@@ -48,6 +48,11 @@ CASES = {
     **{section: ['#openSettings', f'[data-section="{section}"]']
        for section in ('setNet', 'setLook', 'setPhone', 'setDisk', 'setApp', 'setHelp')},
 }
+EXTENDED = os.environ.get('VRCAST_QA_FRAMES') == '1'
+if EXTENDED:
+    CASES.update({f'font-{face}': [] for face in (
+        'golos', 'unbounded', 'exo', 'rubik', 'comfortaa', 'serif', 'lora', 'mono', 'pixel')})
+    CASES['exitSettings'] = ['#openSettings', '[data-section="setNet"]']
 ORIGINS = ('http://127.0.0.1:4717',)
 SIZES = [(1180, 760), (980, 640), (1440, 900)]
 IDLE = json.loads((HERE / 'idle.json').read_text('utf-8'))
@@ -77,6 +82,8 @@ def scenario(name):
         state['config']['audioMode']='device' if name=='deviceSource' else 'none'
     if name.startswith('palette-'):
         state['config']['theme'] = name[len('palette-'):]
+    if name.startswith('font-'):
+        state['config']['uiFont'] = name[len('font-'):]
     if name == 'larger':
         state['config']['uiScale'] = 1.2
         state['config']['uiFont'] = 'rubik'
@@ -113,6 +120,7 @@ def scenario(name):
         state['captureDirty'] = name == 'screenDirty'
     pointer, _, press = POINTER.get(name, ('', '', False))
     return {'status':state,'lang':'en' if name=='english' else 'ru','ambient':name=='ambient',
+            'closing':name=='exitSettings',
             'pointer':pointer, 'press':press, 'sources':SOURCES,
             'pairing':PAIRING if name=='phoneReady' else None,
             'tracks':TRACKS if name in ('current','paused','linkError') else None,
@@ -191,11 +199,13 @@ MEASURE = """() => {
 
 
 def frame_times(name):
+    if name == 'exitSettings':
+        return [0,17,33,50,67,83,100,117,133,139]
     if name in POINTER:
         return [0,17,33,50,67,83,100,117,120,133,150,250]
     if name in ('quality', 'delivery', 'collections'):
         return [0, 17, 33, 50, 67, 83, 100, 117, 133, 140, 250]
-    if name == 'setNet':
+    if name == 'setNet' or (EXTENDED and name in ('logs','setLook','setPhone','setDisk','setApp','setHelp')):
         return [0, 17, 33, 50, 67, 83, 100, 117, 133, 150, 167, 180, 250]
     return [250]
 
@@ -241,6 +251,14 @@ def capture(folder, full):
                     page.wait_for_function("() => document.querySelector('#phoneLinkCopy').dataset.url.endsWith('/m')",timeout=5000)
                 page.wait_for_timeout(30)
                 page.evaluate('() => document.fonts.ready')
+                if name == 'exitSettings':
+                    # Preserve the stylesheet's actual exit animation. The live
+                    # click / timeout / focus path is covered in pipeline.py.
+                    page.evaluate(FREEZE, 500)
+                    page.locator('#settingsDialog[open]').evaluate("""node => {
+                        node.classList.add('closing');
+                        node.getAnimations().forEach(a => a.pause());
+                    }""")
                 if ACTIVE['queue']:
                     # The release defers off-screen rows via content-visibility:auto.
                     # Let Chromium compute visible tracks before measuring layout.

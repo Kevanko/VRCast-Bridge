@@ -77,6 +77,11 @@ impl Bridge{
                         for action in cmd["actions"].as_array().into_iter().flatten().filter_map(Value::as_str){
                             v.activate(action,w,cx);
                         }
+                        if fixture["closing"]==true {
+                            v.ui.animation_ms=None;
+                            v.ui.close();
+                            v.ui.animation_ms=Some(time);
+                        }
                         v.ui.hover=pointer.to_owned();
                         if fixture["press"]==true {v.ui.pressed=pointer.to_owned();}
                     }
