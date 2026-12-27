@@ -1101,6 +1101,28 @@ async fn cached_track_picker_does_not_wait_for_an_unrelated_folder_import() {
 }
 
 #[test]
+fn rejected_split_promotes_only_its_own_combined_input_once() {
+    let dir=fixture();
+    let source="https://example.invalid/watch?id=synthetic";
+    profile(&dir,"queue.json",json!([{"id":"first","sourceUrl":source}]));
+    let app=open(&dir);
+    let key=cache::key(source);
+    let combined=json!({"combinedUrl":"https://v.example.invalid/full.mp4","hasAudio":true,
+        "hasVideo":true,"headers":{"Origin":"https://example.invalid"}});
+    let split=json!({"videoUrl":"https://v.example.invalid/part.mp4",
+        "audioUrl":"https://v.example.invalid/part.m4a","combinedFallback":combined});
+    app.0.cache.lock().unwrap().remember(key.clone(),split.clone());
+    let mut altered=split.clone();
+    altered["combinedFallback"]["combinedUrl"]=json!("https://example.invalid/unrelated");
+    assert!(app.invalidate_failed_resolution("first",&altered));
+    assert!(!app.invalidate_failed_resolution("first",&split));
+    assert_eq!(app.0.cache.lock().unwrap().resolved[&key].1,combined);
+    assert!(app.invalidate_failed_resolution("first",&combined));
+    assert!(!app.0.cache.lock().unwrap().resolved.contains_key(&key));
+    assert!(!serde_json::to_string(&app.queue()).unwrap().contains("v.example.invalid"));
+}
+
+#[test]
 fn failed_resolution_invalidates_only_the_matching_remote_inputs() {
     let dir = fixture();
     let source = "https://example.invalid/watch?id=synthetic";

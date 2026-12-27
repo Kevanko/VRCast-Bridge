@@ -468,7 +468,35 @@ pub(super) async fn resolve(layout: &Layout, client: &Client, item: &Value, conf
     let fps = if config["mediaFps"] == 30 { 30 } else { 60 };
     let pref = playback_formats(h, fps);
     let data = extractor(layout, &["--no-playlist", "-f", &pref], &source).await?;
-    format_media(&data, item)
+    playback_media(&data, item, h, fps)
+}
+
+// Keep at most one independent, progressive rendition in memory. A page
+// and its split audio/video CDN can have different availability. This uses
+// only formats already returned for this item, without a second extraction
+// or a network probe on the successful playback path.
+fn playback_media(data:&Value,item:&Value,height:u16,fps:u16)->Result<Value> {
+    let mut media=format_media(data,item)?;
+    if media["live"]==true || !media["videoUrl"].is_string() || !media["audioUrl"].is_string() {
+        return Ok(media);
+    }
+    let best=data["formats"].as_array().into_iter().flatten().filter(|f| {
+        active_codec(&f["vcodec"]) && active_codec(&f["acodec"])
+            && (f["has_drm"].is_null() || f["has_drm"]==false)
+            && matches!(f["protocol"].as_str(),Some("https"|"http"))
+            && !f["fragments"].is_array()
+            && f["url"]!=media["videoUrl"] && f["url"]!=media["audioUrl"]
+            && f["url"].as_str().and_then(web_url).is_some()
+            && number(&f["height"]).is_some_and(|h|h>0. && h<=f64::from(height))
+            && number(&f["fps"]).is_none_or(|rate|rate<=f64::from(fps))
+    }).max_by_key(|f| (f["height"].as_u64().unwrap_or(0),
+        f["vcodec"].as_str().is_some_and(|c|c.starts_with("avc1"))));
+    if let Some(format)=best && let Ok(mut fallback)=format_media(format,item) {
+        for field in ["title","duration","thumbnail"] {fallback[field]=media[field].clone();}
+        if fallback["headers"].is_null(){fallback["headers"]=safe_headers(&data["http_headers"]);}
+        media["combinedFallback"]=fallback;
+    }
+    Ok(media)
 }
 
 fn playback_formats(h: u16, fps: u16) -> String {
@@ -495,6 +523,32 @@ fn playback_formats(h: u16, fps: u16) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_startup_keeps_only_an_independent_compatible_combined_rendition() {
+        let split=json!([{"url":"https://v.invalid/main","vcodec":"avc1","acodec":"none"},
+            {"url":"https://v.invalid/sound","vcodec":"none","acodec":"aac"}]);
+        let av=json!({"url":"https://v.invalid/full","protocol":"https","height":360,
+            "fps":30,"vcodec":"avc1","acodec":"aac","http_headers":{"Origin":"https://v.invalid","Cookie":"private"}});
+        let mut data=json!({"duration":48,"requested_formats":split,"formats":[av]});
+        let item=json!({"title":"Synthetic"});
+        let resolved=playback_media(&data,&item,480,30).unwrap();
+        let fallback=&resolved["combinedFallback"];
+        assert_eq!(fallback["combinedUrl"],av["url"]);
+        assert_eq!(fallback["duration"],48.);
+        assert_eq!(fallback["headers"],json!({"Origin":"https://v.invalid"}));
+        assert!(fallback["combinedFallback"].is_null());
+        for (key,value) in [("fps",json!(60)),("height",json!(720)),("has_drm",json!(true)),
+            ("url",json!("file:///private")),("protocol",json!("m3u8_native")),("acodec",json!("none")),
+            ("url",split[0]["url"].clone())] {
+            data["formats"][0]=av.clone();
+            data["formats"][0][key]=value;
+            assert!(playback_media(&data,&item,480,30).unwrap()["combinedFallback"].is_null());
+        }
+        data["formats"][0]=av;
+        data["is_live"]=json!(true);
+        assert!(playback_media(&data,&item,480,30).unwrap()["combinedFallback"].is_null());
+    }
 
     #[test]
     fn playback_format_order_preserves_av_and_keeps_standalone_tracks_playable() {

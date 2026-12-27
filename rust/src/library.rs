@@ -872,10 +872,17 @@ impl Library {
         }) {
             return false;
         }
-        state.resolved.remove(&key);
+        let previous=state.resolved.remove(&key);
         if failed["higherQuality"] == true {
             // The original file is still usable. Give it priority on retry.
             state.defer_upgrade(key, std::time::Duration::from_secs(45));
+        } else if let Some((until,mut previous))=previous && until>std::time::Instant::now()
+            && previous["combinedFallback"].is_object() {
+            // Use only the fallback of the exact cache entry that failed.
+            // remember() rechecks the combined URL's own expiry. Resolution
+            // will still prefer any file completed in the meantime.
+            let alternate=previous["combinedFallback"].take();
+            state.remember(key,alternate);
         }
         true
     }

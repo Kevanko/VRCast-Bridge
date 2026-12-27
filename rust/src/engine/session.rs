@@ -635,6 +635,12 @@ impl Session {
         let lead=(pending.opened.elapsed()+Duration::from_millis(130)).min(Duration::from_secs(3));
         if pending.source.local_clip() {
             self.quality.remember_local_miss(lead);
+            // Reuse the fresh measurement for the retry that already needs
+            // a new process. Waiting for in-flight pressure would require
+            // another encoder to overlap the expensive rendition.
+            if plan.attempt<2 && self.quality.prepare_light(true,pending.profile,self.settings["autoQuality"]!=false) {
+                self.reduce_encoder_effort();
+            }
         }
         self.pending=None;
         self.quality.handoff_retries+=1;
@@ -1691,6 +1697,17 @@ fn warmed_local_lead_excludes_slow_origins_and_expires() {
     assert!(!q.prepare_light(false,high,true));
     assert!(!q.prepare_light(true,Profile{fps:30,..high},true));
     assert!(!q.prepare_light(true,Profile{encoder:Encoder::Nvenc,..high},true));
+
+    // The loaded browser run arrived late at the 1080p60 edit. Its prior
+    // local sample was too short to qualify until the missed cut itself.
+    let mut retry=Quality::default();
+    retry.remember_local_miss(Duration::from_millis(650));
+    retry.remember_local_miss(Duration::from_millis(613+130));
+    assert!(!retry.prepare_light(true,high,true));
+    retry.remember_local_miss(Duration::from_millis(781+130));
+    assert!(retry.prepare_light(true,high,true));
+    assert!(!retry.prepare_light(true,high,false));
+
     q.local_lead=Some((Instant::now()-Duration::from_secs(46),Duration::from_secs(3)));
     assert_eq!(q.handoff_lead(true).as_millis(),300);
     assert!(!q.prepare_light(true,high,true));

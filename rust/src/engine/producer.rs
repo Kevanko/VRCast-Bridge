@@ -2,6 +2,7 @@
 //! one. The actor commits a source switch only after the new IDR has arrived.
 
 use std::{collections::VecDeque, path::Path, process::Stdio, sync::Arc, time::{Duration,Instant}};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
@@ -194,6 +195,7 @@ impl Absent {
 async fn classify(mut stderr: impl AsyncRead + Unpin) -> (String, bool, Option<Absent>,bool) {
     let mut gpu = false;
     let mut stale=false;
+    let mut unreachable=false;
     let mut missing=None;
     let mut empty_map=false;
     let mut reason = "FFmpeg не смог открыть или обработать источник.";
@@ -209,6 +211,10 @@ async fn classify(mut stderr: impl AsyncRead + Unpin) -> (String, bool, Option<A
         buffer.copy_within(len-kept..len,0);
         stale|=["403 forbidden","http error 403","server returned 403",
             "410 gone","http error 410","server returned 410"].iter().any(|key|line.contains(key));
+        // FFmpeg with Windows Schannel reports a read timeout as -138
+        // (MinGW ETIMEDOUT). This is separate from signed URL expiry.
+        unreachable|=["timed out","failed to read handshake response","error number -138 occurred",
+            "connection reset by peer","connection refused"].iter().any(|key|line.contains(key));
         if line.contains("stream map '0:v:0' matches no streams.") {missing=Some(Absent::Video);}
         if line.contains("stream map '0:a:0' matches no streams.") {missing=Some(Absent::Audio);}
         // Recent FFmpeg prints the unconsumed suffix of the map (empty)
@@ -236,11 +242,12 @@ async fn classify(mut stderr: impl AsyncRead + Unpin) -> (String, bool, Option<A
             reason = "В этой сборке FFmpeg отсутствует нужный фильтр.";
         }
     }
-    if stale && !gpu {reason="Ссылка на поток больше не действует. Попробуйте открыть ролик заново.";}
-    (reason.to_owned(),gpu,missing,stale)
+    if unreachable && !gpu {reason="Сервер видео не ответил при подключении. Проверьте соединение.";}
+    if stale && !gpu {reason="Сервер отклонил ссылку на поток. Попробуйте открыть ролик заново.";}
+    (reason.to_owned(),gpu,missing,stale || unreachable)
 }
 
-enum Run { Done, ParallelRejected, Missing(Absent), Expired(String) }
+enum Run { Done, ParallelRejected, Missing(Absent), InputUnavailable(String) }
 
 async fn process(mut setup: Setup, mut source: Source, sender: &mpsc::Sender<Message>) -> Result<()> {
     if let Source::Screen(selected)=&source {
@@ -262,7 +269,7 @@ async fn process(mut setup: Setup, mut source: Source, sender: &mpsc::Sender<Mes
                 let Source::Queue{media,..}=&mut source else{unreachable!()};
                 media[track.field()]=Value::Bool(false);
             }
-            Run::Expired(reason)=>{
+            Run::InputUnavailable(reason)=>{
                 // Refresh a temporary rendition once, inside this producer.
                 // The old publisher stays on air. Replacing/stopping this
                 // producer also cancels the lookup and any resulting FFmpeg.
@@ -310,7 +317,18 @@ async fn encode(setup:&Setup, source:&Source, sender:&mpsc::Sender<Message>,rene
     };
     let stderr = child.stderr.take().context("FFmpeg не открыл диагностику.")?;
     let diagnostic = tokio::spawn(classify(stderr));
+    // Bound the attempt only if we can immediately switch to an independent
+    // rendition or a known local file. Keep normal read timeouts after the
+    // first keyframe. A Windows pipe reader may outlive this future, so the
+    // deadline and first IDR must claim the same gate before either wins.
+    let gate=match source {
+        Source::Queue{media,..} if !renewed && setup.library.is_some()
+            && (media["combinedFallback"].is_object() || media["higherQuality"]==true)
+            =>Some(Arc::new(AtomicBool::new(false))),
+        _=>None,
+    };
     let pipe=EncoderPipe { parser:Parser::default(),control,visibility,first:None,encoder:profile.encoder,
+        startup_gate:gate.clone(),
         replacement:match source {
             Source::Queue{media,..} if renewed=>Some(Box::new(media.clone())),
             _=>None,
@@ -319,7 +337,19 @@ async fn encode(setup:&Setup, source:&Source, sender:&mpsc::Sender<Message>,rene
         startup:(source.capture().is_some() && std::env::var("VRCAST_QA_LIVE_SOURCES").as_deref()==Ok("1"))
             .then_some((0,None,None)),
         audio_overlap,previous_audio:None };
-    let started=match pipe.pump(stdout,sender).await {
+    let mut pump=std::pin::pin!(pipe.pump(stdout,sender));
+    let result=if let Some(gate)=gate {
+        match timeout(Duration::from_secs(4),&mut pump).await {
+            Ok(result)=>result,
+            Err(_) if !gate.swap(true,Ordering::AcqRel)=>{
+                diagnostic.abort();
+                // The kill-on-drop child cannot publish any more packets.
+                return Ok(Run::InputUnavailable("Сервер видео не ответил вовремя.".into()));
+            }
+            Err(_)=>pump.await,
+        }
+    }else{pump.await};
+    let started=match result {
         Err(e) if e.is::<MissingHeaders>()=>{
             let _=sender.send(Message::Error(e.to_string(),profile.encoder!=Encoder::Cpu)).await;
             return Ok(Run::Done);
@@ -330,9 +360,9 @@ async fn encode(setup:&Setup, source:&Source, sender:&mpsc::Sender<Message>,rene
     if status.success() && started {
         let _ = sender.send(Message::End).await;
     } else {
-        let (reason, gpu, missing, stale) = diagnostic.await?;
-        if !started && !gpu && stale && setup.library.is_some() && matches!(source,Source::Queue{..}) {
-            return Ok(Run::Expired(reason));
+        let (reason, gpu, missing, retry) = diagnostic.await?;
+        if !started && !gpu && retry && setup.library.is_some() && matches!(source,Source::Queue{..}) {
+            return Ok(Run::InputUnavailable(reason));
         }
         if !started && !gpu && let Some(track)=missing && Absent::retry_source(source) {
             return Ok(Run::Missing(track));
@@ -356,6 +386,7 @@ impl std::fmt::Display for MissingHeaders {
 impl std::error::Error for MissingHeaders {}
 
 pub(super) struct EncoderPipe {
+    startup_gate: Option<Arc<AtomicBool>>,
     #[cfg(all(feature="qa",not(test)))]
     startup:Option<(usize,Option<i64>,Option<i64>)>,
     parser: Parser,
@@ -405,13 +436,14 @@ impl EncoderPipe {
             return (due>=first).then_some(Message::Unit{frame,due});
         }
         if !frame.key { return None; }
+        if self.startup_gate.as_ref().is_some_and(|gate|gate.swap(true,Ordering::AcqRel)) {return None;}
         self.first=Some(frame.pts);
         Some(Message::First(frame,self.control,self.visibility,self.encoder,self.replacement.take()))
     }
 
     #[cfg(test)]
     pub(super) fn collect_audio(frames:Vec<Frame>,audio_overlap:bool)->Vec<(i64,Frame)> {
-        let mut pipe=Self{parser:Parser::default(),control:None,visibility:Visibility::Visible,
+        let mut pipe=Self{parser:Parser::default(),control:None,visibility:Visibility::Visible,startup_gate:None,
             encoder:Encoder::Cpu,first:None,audio_overlap,previous_audio:None,replacement:None};
         frames.into_iter().filter_map(|unit|match pipe.message(unit)?{
             Message::Unit{frame,due} if !frame.video=>Some((due,frame)),_=>None,
@@ -657,6 +689,11 @@ mod tests {
         let (reason,gpu,missing,expired)=classify(bytes.as_slice()).await;
         assert!(expired && !gpu && missing.is_none() && !reason.contains("example.invalid"));
         assert!(classify(&b"HTTP error 410 Gone"[..]).await.3);
+        for error in ["Failed to read handshake response","Error opening input: Error number -138 occurred",
+            "Connection timed out","Connection reset by peer"] {
+            let (reason,gpu,missing,retry)=classify(error.as_bytes()).await;
+            assert!(retry && !gpu && missing.is_none() && reason.contains("не ответил"));
+        }
         for error in ["401 Unauthorized","HTTP error 429","503 Service Unavailable","no such file"] {
             assert!(!classify(error.as_bytes()).await.3);
         }
@@ -691,7 +728,7 @@ mod tests {
 
     #[test]
     fn adjacent_aac_keeps_its_payload_across_timestamp_rounding_but_not_real_gaps(){
-        let mut pipe=EncoderPipe{parser:Parser::default(),control:None,visibility:Visibility::Visible,
+        let mut pipe=EncoderPipe{parser:Parser::default(),control:None,visibility:Visibility::Visible,startup_gate:None,
             encoder:Encoder::Cpu,first:Some(AUDIO_TICKS),audio_overlap:true,previous_audio:None,replacement:None};
         let audio=|pts|Frame::emitted_audio(pts,Bytes::new());
         assert!(pipe.message(audio(0)).is_none());
