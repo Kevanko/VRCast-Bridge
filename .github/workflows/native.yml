@@ -440,7 +440,7 @@ jobs:
         run: VRCAST_NO_GPU=0 xvfb-run -a -s '-screen 0 1280x720x24' cargo test --locked --lib engine::tests::desktop::x11_capture_pipeline -- --ignored --nocapture
       - name: Decode private synthetic system, output and process audio on X11
         if: always() && runner.os == 'Linux' && steps.media.outcome == 'success'
-        timeout-minutes: 4
+        timeout-minutes: 5
         env:
           VRCAST_TRACE_PULSE: ${{ contains(github.event.head_commit.message, '(audio)') && '1' || '0' }}
           VRCAST_PULSE_MARKER_SECONDS: ${{ contains(github.event.head_commit.message, '(extended)') && '90' || '27' }}
@@ -468,6 +468,7 @@ jobs:
           test "$(pactl get-default-sink)" = vrcast_ci_default
           VRCAST_PULSE_FIXTURE=1 VRCAST_NO_GPU=0 xvfb-run -a -s '-screen 0 1280x720x24' cargo test --locked --lib engine::tests::desktop::pulse::x11_pulse_audio_pipeline -- --ignored --exact --nocapture
           if [[ "$VRCAST_TRACE_PULSE" == 1 ]]; then
+            VRCAST_PULSE_FIXTURE=1 VRCAST_NO_GPU=0 xvfb-run -a -s '-screen 0 1280x720x24' cargo test --locked --lib engine::tests::desktop::pulse::markers::x11_pulse_hls_video_recovery -- --ignored --exact --nocapture
             VRCAST_PULSE_FIXTURE=1 VRCAST_NO_GPU=0 xvfb-run -a -s '-screen 0 1280x720x24' cargo test --locked --lib engine::tests::desktop::pulse::markers::x11_pulse_decoded_sync -- --ignored --exact --nocapture
           fi
       - name: Region selection and highlight on isolated X11

@@ -254,11 +254,20 @@ impl PendingName {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum NameWait {
+    // Let Auto use an already verified alternative without stopping this connector.
+    Delayed,
+    // The full initial verification window has expired.
+    Grace,
+}
+
 pub(super) async fn verify(opts: &Options, viewer: &reqwest::Client, session: &mut Session,
-                           mut waiting: impl FnMut()) -> Result<(), Error> {
+                           mut waiting: impl FnMut(NameWait)) -> Result<(), Error> {
     let standard = tokio::time::Instant::now() + Duration::from_secs(40);
     let mut name = PendingName::default();
     let mut notified = false;
+    let mut delayed = false;
     #[cfg(all(test, target_os = "linux"))]
     let mut attempt = 0u8;
     loop {
@@ -269,7 +278,7 @@ pub(super) async fn verify(opts: &Options, viewer: &reqwest::Client, session: &m
         let now = tokio::time::Instant::now();
         if now >= standard && now < until && !notified {
             notified = true;
-            waiting();
+            waiting(NameWait::Grace);
             #[cfg(all(test, target_os = "linux"))]
             if opts.marker_stop.is_some() { println!("CF-PING dns_grace_seconds=50"); }
         }
@@ -307,6 +316,10 @@ pub(super) async fn verify(opts: &Options, viewer: &reqwest::Client, session: &m
             }
         }
         name.observed(ready, dns);
+        if !delayed && !name.extra().is_zero() {
+            delayed=true;
+            waiting(NameWait::Delayed);
+        }
         let now = tokio::time::Instant::now();
         let interval = if now >= standard { 4 } else { 2 };
         let wake = if notified { standard + name.extra() } else { standard };
@@ -407,7 +420,7 @@ mod tests {
             child, base:format!("http://{addr}"), metrics_port:None, _streams:streams, _bridge:None,
         };
         let worker = Task(tokio::spawn(async move {
-            let _ = verify(&opts, &opts.client, &mut session, || {}).await;
+            let _ = verify(&opts, &opts.client, &mut session, |_| {}).await;
         }));
         let (mut socket, _) = timeout(Duration::from_secs(2),listener.accept()).await??;
         let mut request = vec![];

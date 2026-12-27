@@ -167,6 +167,7 @@ impl Stage {
 
 struct Slot {
     owner: Option<u32>,
+    slow_dns: bool,
     serial: u64,
     stage: Stage,
     bind: Route,
@@ -191,7 +192,7 @@ struct Slot {
 impl Slot {
     fn new(serial: u64, bind: Route) -> Self {
         Self {
-            serial, stage: Stage::Starting, bind, owner:None, viewer:None, base:String::new(), started:Instant::now(),
+            serial, stage: Stage::Starting, bind, owner:None, slow_dns:false, viewer:None, base:String::new(), started:Instant::now(),
             metrics_port:None, error:String::new(), speed:Speed::default(),
             process:None, ping:None, ping_at:None, ping_fails:0, measurement:None, measured:false,
             retry:None, crashes:0, bad_protocol:0, quic:false,
@@ -202,7 +203,7 @@ impl Slot {
 enum Event {
     Verifying(Provider, u64, Option<u32>),
     Source(u64, Route),
-    AwaitingDns(Provider, u64),
+    AwaitingDns(Provider, u64, provider::NameWait),
     Ready(Provider, u64, String, Option<u16>),
     RouteReady(Provider, u64, String, Option<u16>, Air, Sample),
     Failed(Provider, u64, provider::Error),
@@ -281,7 +282,7 @@ impl Pool {
                     message:"Не удалось проверить ссылку с выбранной карты", retry:true, startup:true })?;
                 let mut session = provider::launch(&opts, p, bind, quic, fallback).await?;
                 let _ = tx.send(Event::Verifying(p, serial, session.owner())).await;
-                let waiting = || { let _ = tx.try_send(Event::AwaitingDns(p, serial)); };
+                let waiting = |state| { let _ = tx.try_send(Event::AwaitingDns(p, serial, state)); };
                 #[cfg(all(test, target_os = "linux"))]
                 let verification = if let Some(stop) = &opts.marker_stop {
                     tokio::select! {
@@ -487,7 +488,12 @@ impl Pool {
             }
             return;
         };
-        let pending = self.slots.values().any(|s| matches!(s.stage, Stage::Starting | Stage::Verifying));
+        // The resolver can cache a fresh tunnel's negative reply for tens
+        // of seconds. Auto needn't hold a verified link for the remaining
+        // election window. Keep verifying the slow name in the background,
+        // honour manual choices and never switch a published URL on success.
+        let pending = self.slots.values().any(|s| s.stage == Stage::Starting ||
+            (s.stage == Stage::Verifying && (!s.slow_dns || self.settings.preferred.is_some())));
         if pending && self.previous.is_none() && now < *self.deadline.get_or_insert(now + secs(10)) { return; }
         self.activate(p);
     }
@@ -735,7 +741,7 @@ impl Pool {
                 if let Some((_,slot))=&mut self.trial {slot.owner=*pid;}
                 return;
             }
-            Event::Verifying(p, serial, _) | Event::AwaitingDns(p, serial)
+            Event::Verifying(p, serial, _) | Event::AwaitingDns(p, serial, _)
             | Event::Ready(p, serial, ..) | Event::Failed(p, serial, _)
             | Event::Speed(p, serial, _) | Event::Ping(p, serial, _) => {
                 if self.slots.get(p).is_none_or(|s| s.serial != *serial || s.stage == Stage::Failed) { return; }
@@ -757,9 +763,12 @@ impl Pool {
                 self.path_job=None;
                 self.status.path.source=source;
             }
-            Event::AwaitingDns(p, _) => {
+            Event::AwaitingDns(p, _, state) => {
                 if let Some(slot) = self.slots.get_mut(&p) && slot.stage == Stage::Verifying {
-                    slot.stage = Stage::AwaitingDns;
+                    match state {
+                        provider::NameWait::Delayed => slot.slow_dns=true,
+                        provider::NameWait::Grace => slot.stage=Stage::AwaitingDns,
+                    }
                 }
             }
             Event::Ready(p, _, base, port) => {
@@ -978,7 +987,7 @@ async fn test_one(opts: Options, p: Provider, routes: Vec<Route>) -> (Provider, 
     for bind in routes.into_iter().take(limit) {
         let Ok(viewer) = opts.viewer(bind) else { continue };
         let Ok(mut session) = provider::launch(&opts, p, bind, false, limit == 2).await else { continue };
-        if provider::verify(&opts, &viewer, &mut session, || {}).await.is_err() { continue; }
+        if provider::verify(&opts, &viewer, &mut session, |_| {}).await.is_err() { continue; }
         let mut measured = opts.clone();
         measured.client = viewer;
         if let Ok(speed) = speed::measure(&measured, &session.base).await && speed.kbps > 50 {
@@ -1060,6 +1069,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn two_dns_misses_only_release_a_verified_auto_backup() {
+        let primary=Provider::Cloudflare;
+        let alternate=Provider::Serveo;
+        for preference in [None, Some(primary)] {
+            let mut candidates=pool();
+            candidates.deactivate("selected");
+            candidates.previous=None;
+            candidates.settings.preferred=preference;
+            let slot=candidates.slots.get_mut(&primary).unwrap();
+            slot.stage=Stage::Verifying;
+            let serial=slot.serial;
+            candidates.handle(Event::AwaitingDns(primary,serial+1,provider::NameWait::Delayed));
+            candidates.choose();
+            assert_eq!(candidates.status.provider,None);
+            candidates.handle(Event::AwaitingDns(primary,serial,provider::NameWait::Delayed));
+            candidates.choose();
+            if preference.is_none() {
+                assert_eq!(candidates.status.provider,Some(alternate));
+                assert!(candidates.deadline.is_none());
+            } else {
+                assert_eq!(candidates.status.provider,None);
+            }
+            candidates.handle(Event::Ready(primary,serial,"https://ready.invalid".into(),None));
+            candidates.choose();
+            assert_eq!(candidates.status.provider,preference.or(Some(alternate)));
+        }
+    }
+
+    #[tokio::test]
     async fn pending_dns_cannot_defer_a_ready_backup_or_outlive_the_pool() {
         let mut pool = pool();
         pool.deactivate("selected");
@@ -1079,7 +1117,7 @@ mod tests {
         pool.hold = Some((primary, Instant::now()+secs(45)));
         pool.choose();
         assert!(pool.status.provider.is_none());
-        pool.handle(Event::AwaitingDns(primary, serial));
+        pool.handle(Event::AwaitingDns(primary, serial, provider::NameWait::Grace));
         pool.choose();
         assert_eq!(pool.status.provider, Some(Provider::Serveo));
         assert!(pool.hold.is_none());
