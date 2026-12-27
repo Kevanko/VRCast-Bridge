@@ -376,10 +376,15 @@ fn run() -> Result<()> {
         let frames = Direct3D11CaptureFramePool::CreateFreeThreaded(
             &winrt_device, DirectXPixelFormat::B8G8R8A8UIntNormalized, buffers, size)?;
         let session = frames.CreateCaptureSession(&item)?;
-        let _ = session.SetIsCursorCaptureEnabled(true);
+        let cursor=true;
+        #[cfg(feature="motion-trace")]
+        let cursor=cursor && !(trace_enabled &&
+            std::env::var("VRCAST_SYNTHETIC_WGC_NO_CURSOR").as_deref()==Ok("1"));
+        let _ = session.SetIsCursorCaptureEnabled(cursor);
         #[cfg(feature="motion-trace")]
         if trace_enabled {
-            eprintln!("capture_motion pool_buffers={buffers}");
+            eprintln!("capture_motion pool_buffers={buffers} cursor={:?} region_mode={:?}",
+                session.IsCursorCaptureEnabled().ok(),session.DirtyRegionMode().ok().map(|m|m.0));
             motion_trace::measure_interval(&session, fps);
         } else {
             tune_capture(&session, fps);
@@ -558,7 +563,7 @@ fn run() -> Result<()> {
             let now = counter_frequency.and_then(frame_time_now);
             #[cfg(feature="motion-trace")]
             let mut trace_frame = motion_trace.as_mut()
-                .map(|trace| trace.frame(timestamp, capture_started.elapsed(), frame_duration));
+                .map(|trace| trace.frame(&frame,timestamp,now,capture_started.elapsed(),frame_duration));
             let newer = if force_drain || cadence.wants_newer(timestamp, now) {
                 match capture_result(pool.frames.TryGetNextFrame()) {
                     // Finish the valid frame. A closed queue will be
@@ -583,7 +588,8 @@ fn run() -> Result<()> {
                     timestamp = frame_time(&newer);
                     #[cfg(feature="motion-trace")]
                     if let (Some(trace), Some(dequeued)) = (&mut motion_trace, newer_dequeue) {
-                        trace_frame = Some(trace.frame(timestamp, dequeued, frame_duration));
+                        trace_frame = Some(trace.frame(&newer,timestamp,counter_frequency.and_then(frame_time_now),
+                            dequeued,frame_duration));
                     }
                     newer
                 }

@@ -748,6 +748,15 @@ jobs:
             $env:VRCAST_WGC_MOTION_PRESSURE='1'
             $env:VRCAST_WGC_MOTION_SECONDS='19'
           }
+          if ($env:VRCAST_SYNTHETIC_WGC_TRACE -eq '1' -and '${{ contains(github.event.head_commit.message, '(capture-regions)') }}' -eq 'true') {
+            # Compare cursor composition on the same display and measure
+            # WGC region metadata on a frame-by-frame verified source.
+            $rates=@('60-60')
+            $pair=@('cadence-primary-verify','cadence-primary-verify-nocursor')
+            $trials=@($pair[0],$pair[1],$pair[1],$pair[0],$pair[1],$pair[0])
+            $env:VRCAST_WGC_MOTION_PRESSURE='1'
+            $env:VRCAST_WGC_MOTION_SECONDS='19'
+          }
           if ('${{ contains(github.event.head_commit.message, '(capture-reference)') }}' -eq 'true') {
             # Only the capture executable changes. Use the same guest, source,
             # FFmpeg command, broadcast route, restart and decoded client.
@@ -779,6 +788,7 @@ jobs:
               $env:VRCAST_SYNTHETIC_WGC_ORIGINAL = if ($trial -match '-original') { '1' } else { '0' }
               $env:VRCAST_WGC_SOURCE_FLUSH = if ($trial -match '-flush') { '1' } else { '0' }
               $env:VRCAST_SYNTHETIC_WGC_ARRIVAL = if ($trial -match '-event') { '1' } else { '0' }
+              $env:VRCAST_SYNTHETIC_WGC_NO_CURSOR = if ($trial -match '-nocursor') { '1' } else { '0' }
               $env:VRCAST_SYNTHETIC_WGC_SLOTS = if ($trial -match 'single') { '1' } elseif ($trial -match '^(?:near|cadence)-([34])$') { $Matches[1] } else { '2' }
               $env:VRCAST_WGC_WAITABLE_SOURCE = if ($trial -match 'wait') { '1' } else { '0' }
               cargo test --locked --lib engine::tests::desktop::motion::windows_hls_motion_recovery -- --ignored --exact --nocapture

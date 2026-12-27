@@ -155,6 +155,8 @@ pub(super) struct TraceFrame {
     number: u64,
     timestamp: Option<i64>,
     dequeue_us: u128,
+    age_us: Option<i64>,
+    dirty: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -190,9 +192,10 @@ impl MarkerTimeline {
             let timestamp = sample.frame.and_then(|frame| frame.timestamp);
             let delta = timestamp.zip(previous_qpc).map(|(now, last)| now.saturating_sub(last) / 10);
             previous_qpc = timestamp;
-            let _ = write!(points, " {}[tick={},frame={:?},qpc_delta_us={delta:?},dequeue_us={:?},observed_us={}]",
+            let _ = write!(points, " {}[tick={},frame={:?},qpc_delta_us={delta:?},dequeue_us={:?},observed_us={},age_us={:?},dirty={:?}]",
                 sample.stage, sample.tick, sample.frame.map(|frame| frame.number),
-                sample.frame.map(|frame| frame.dequeue_us), sample.observed_us);
+                sample.frame.map(|frame| frame.dequeue_us), sample.observed_us,
+                sample.frame.and_then(|frame| frame.age_us),sample.frame.map(|frame|frame.dirty));
         }
         let phase = if phase == 0 { "initial" } else { "recovered" };
         eprintln!("capture_motion reverse stage={stage} phase={phase} history={points}");
@@ -286,10 +289,12 @@ pub(super) struct MotionTrace {
     frame_count: u64,
     timestamp_gaps: u64,
     max_gap: i64,
+    dirty: [u64;4],
 }
 
 impl MotionTrace {
-    pub(super) fn frame(&mut self, timestamp: Option<i64>, dequeued: Duration, period: Duration) -> TraceFrame {
+    pub(super) fn frame(&mut self, frame:&Direct3D11CaptureFrame, timestamp: Option<i64>, now:Option<i64>,
+                        dequeued: Duration, period: Duration) -> TraceFrame {
         self.frame_count += 1;
         if let Some(timestamp) = timestamp {
             if let Some(previous) = self.last_timestamp.replace(timestamp) {
@@ -298,7 +303,19 @@ impl MotionTrace {
                 self.timestamp_gaps += (gap > (period.as_nanos() / 100) as i64 * 3 / 2) as u64;
             }
         }
-        TraceFrame { number: self.frame_count, timestamp, dequeue_us: dequeued.as_micros() }
+        // Only on synthetic test windows. Compare region metadata and age
+        // before conversion to see if bad frames can be identified without
+        // ever examining a marker in production.
+        let dirty=(|| -> Result<usize> {
+            let areas=frame.DirtyRegions()?;
+            if areas.Size()?==0 {return Ok(1);}
+            let rect=areas.GetAt(0)?;
+            let size=frame.ContentSize()?;
+            Ok(if rect.X==0 && rect.Y==0 && rect.Width==size.Width && rect.Height==size.Height {3}else{2})
+        })().unwrap_or(0);
+        self.dirty[dirty]+=1;
+        let age_us=now.zip(timestamp).map(|(n,t)|n.saturating_sub(t)/10);
+        TraceFrame { number: self.frame_count, timestamp, dequeue_us: dequeued.as_micros(),age_us,dirty }
     }
 
     pub(super) fn dropped(&mut self, cadence: &FrameCadence, first: Option<i64>, now: Option<i64>, forced: bool) {
@@ -399,6 +416,7 @@ impl MotionTrace {
     }
 
     pub(super) fn report(&self) {
+        eprintln!("capture_motion dirty unavailable_empty_partial_full={:?}",self.dirty);
         eprintln!("capture_motion wgc_frames={} gaps_over_1_5_periods={} max_gap_us={}",
             self.frame_count, self.timestamp_gaps, self.max_gap / 10);
         let reasons = &self.drop_reasons;
