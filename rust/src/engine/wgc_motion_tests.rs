@@ -503,11 +503,13 @@ impl Viewer {
     ) -> Result<(u32, f64)> {
         let recovered = previous_phase.is_some();
         let label = if recovered { "recovered" } else { "initial" };
+        let trace = std::env::var("VRCAST_SYNTHETIC_WGC_TRACE").as_deref() == Ok("1");
         let mut first_pts = None;
         let mut last_pts = 0.0;
         let mut last_change = 0.0;
         let mut previous = 0;
         let (mut frames, mut unique, mut missing, mut corrupt) = (0, 0, 0, 0);
+        let mut missing_ticks = Vec::new();
         let (mut painted_missing, mut decoded_without_paint) = (0, 0);
         let (mut preroll, mut preroll_other_phase) = (0, 0);
         let (mut preroll_first, mut preroll_last) = (None, None);
@@ -590,6 +592,9 @@ impl Viewer {
                         if frames > 0 {
                             max_repeat = max_repeat.max(pts - last_change);
                             missing += tick - previous - 1;
+                            if trace {
+                                missing_ticks.extend(previous + 1..tick);
+                            }
                             let phase = code & PHASE_BIT;
                             painted_missing += (previous + 1..tick)
                                 .filter(|t| paints.time(*t | phase).is_some()).count();
@@ -638,6 +643,13 @@ impl Viewer {
             max_arrival_gap.as_millis(),
             latency[latency.len() / 2] * 1000.,
         );
+        if trace {
+            let phase = if recovered { PHASE_BIT } else { 0 };
+            let (painted, unpainted): (Vec<_>, Vec<_>) = missing_ticks
+                .into_iter()
+                .partition(|tick| paints.time(*tick | phase).is_some());
+            println!("WGC_MOTION_TRACE phase={label} unseen_painted={painted:?} unseen_unpainted={unpainted:?}");
+        }
         // Hosted software capture can repeat a paint on adjacent encoded
         // frames. Gate visible progress and gross freezes, not a 1:1 cadence.
         ensure!(
@@ -707,6 +719,17 @@ async fn windows_hls_motion_recovery() -> Result<()> {
             async move { axum::serve(listener, routes).await },
         ));
     let url = format!("http://127.0.0.1:{port}/stream/live.m3u8");
+    // The helper accepts marker sampling only from this explicitly marked,
+    // disposable CI window and verifies its class and owner PID as well.
+    let trace_window = if std::env::var("VRCAST_SYNTHETIC_WGC_TRACE").as_deref() == Ok("1") {
+        let hwnd = pattern.hwnd.parse::<usize>()? as windows_sys::Win32::Foundation::HWND;
+        let key = windows_sys::w!("VRCast.Test.MotionTrace");
+        ensure!(unsafe { windows_sys::Win32::UI::WindowsAndMessaging::SetPropW(hwnd, key, hwnd) } != 0,
+            "mark synthetic WGC trace window: {}", std::io::Error::last_os_error());
+        Some((hwnd, key))
+    } else {
+        None
+    };
     let result = async {
         engine.screen().await?;
         wait_for(&engine, "first HLS segment", 8, |s| {
@@ -745,6 +768,9 @@ async fn windows_hls_motion_recovery() -> Result<()> {
     }
     .await;
     let shutdown = engine.shutdown().await;
+    if let Some((hwnd, key)) = trace_window {
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::RemovePropW(hwnd, key) };
+    }
     result?;
     shutdown?;
     Ok(())

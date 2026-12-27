@@ -536,6 +536,11 @@ jobs:
         shell: pwsh
         timeout-minutes: 3
         run: |
+          if ('${{ contains(github.event.head_commit.message, '(trace)') }}' -eq 'true') {
+            cargo build --locked --release --features motion-trace --manifest-path ../capture-helper/Cargo.toml
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            $env:VRCAST_SYNTHETIC_WGC_TRACE = '1'
+          }
           $env:VRCAST_CAPTURE_HELPER = (Resolve-Path -LiteralPath '../capture-helper/target/release/vrcast-window-capture.exe').Path
           $env:VRCAST_NO_GPU = '0'
           $env:VRCAST_CAPTURE_STATS = '1'

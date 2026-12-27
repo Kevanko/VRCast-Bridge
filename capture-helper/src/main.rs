@@ -1,4 +1,8 @@
 mod scaler;
+#[cfg(feature="motion-trace")]
+mod motion_trace;
+#[cfg(feature="motion-trace")]
+use motion_trace::{motion_marker,motion_marker_bgra,synthetic_motion_trace};
 
 use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -263,6 +267,8 @@ fn run() -> Result<()> {
         Some("private") => "private",
         _ => "direct",
     };
+    #[cfg(feature="motion-trace")]
+    let mut motion_trace = (stats_stage == "broadcast").then(|| synthetic_motion_trace(hwnd, expected_pid)).flatten();
     let mut has_frame = false;
     // Every raw frame is flushed immediately. A two-frame BufWriter made
     // an extra full-frame copy even when the pipe could accept it directly.
@@ -293,12 +299,23 @@ fn run() -> Result<()> {
             // только самый свежий, иначе очередь добавляет задержку.
             let frame = match frame_pool.TryGetNextFrame() {
                 Ok(newer) => {
+                    #[cfg(feature="motion-trace")]
+                    if let Some(trace) = &mut motion_trace {
+                        trace.timestamp(&frame, frame_duration);
+                        if trace.discard(&frame, &device, &context).is_err() {
+                            trace.discarded.invalid += 1;
+                        }
+                    }
                     drop(frame);
                     if let Some(stats) = stats.as_mut() { stats.queue_replaced += 1; }
                     newer
                 }
                 Err(_) => frame,
             };
+            #[cfg(feature="motion-trace")]
+            if let Some(trace) = &mut motion_trace {
+                trace.timestamp(&frame, frame_duration);
+            }
             let surface = frame.Surface()?;
             let access: IDirect3DDxgiInterfaceAccess = surface.cast()?;
             let source: ID3D11Texture2D = unsafe { access.GetInterface()? };
@@ -356,6 +373,10 @@ fn run() -> Result<()> {
                         let source_height = content.Height as usize;
                         // Держим ресурс открытым только на время копирования в память процесса.
                         let copied = unsafe {
+                            #[cfg(feature="motion-trace")]
+                            if let Some(trace) = &mut motion_trace {
+                                trace.chosen.observe(motion_marker_bgra(&mapped, source_width, source_height));
+                            }
                             let copied = copy_bgra(&mapped, source_width, source_height, output_width, output_height, &mut bgra, &mut sampling);
                             context.Unmap(readback, 0);
                             copied
@@ -416,6 +437,11 @@ fn run() -> Result<()> {
                 stats.max_capture = stats.max_capture.max(write.duration_since(frame));
             }
             if written.is_err() { break; }
+            #[cfg(feature="motion-trace")]
+            if let Some(trace) = &mut motion_trace {
+                let width = output_width as usize;
+                trace.pipe.observe(motion_marker(width, output_height as usize, |x, y| latest[y * width + x]));
+            }
         }
         // Пока нет первого кадра, также соблюдаем частоту эфира.
         let now = Instant::now();
@@ -435,6 +461,10 @@ fn run() -> Result<()> {
     let _ = frame_pool.Close();
     if let Some(stats) = stats {
         stats.report(stats_stage, capture_started.elapsed());
+    }
+    #[cfg(feature="motion-trace")]
+    if let Some(trace) = motion_trace {
+        trace.report();
     }
     Ok(())
 }

@@ -3,6 +3,9 @@ name = "vrcast-window-capture"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+motion-trace = []
+
 [dependencies]
 windows = { version = "0.61.3", features = [
   "Foundation",

@@ -50,10 +50,10 @@ async fn packet_boundaries()->Result<()> {
     println!("AUDIO_FEATURES priming={} aloop={} controls={}",detected.priming,detected.aloop,detected.zmq);
     let config=settings(4717);
     let profile=profile::Profile::from_settings(&config,profile::Encoder::Cpu,profile::Limits::default());
-    for (name,lead,tempo) in [
-        ("cold",0,false),("hot_controls",0,true),("delayed_end",0,false),
-        ("one",1024,false),("two",2048,false),("two_hot",2048,true),
-        ("three",3072,false),("no_pad",0,false),("coder",0,false)
+    for (name,lead,delay,tempo) in [
+        ("cold",0,0,false),("first_half",512,0,false),("aligned",512,512,false),
+        ("half",1024,512,false),("half_hot",1024,512,true),("short_hot",512,512,true),
+        ("less",1024,384,false),("more",1024,768,false),("full",1024,1024,false)
     ] {
         let options=ffmpeg::Features{aloop:false,..detected};
         let mut args=ffmpeg::queue(&config,&media,profile,0.,options,None)?;
@@ -61,18 +61,9 @@ async fn packet_boundaries()->Result<()> {
             *arg=arg.replace(",realtime=limit=8","").replace(",arealtime=limit=8","");
             if tempo {*arg=arg.replace(",volume@media_volume=",",atempo@media_tempo=1,volume@media_volume=");}
             if lead!=0 {
-                *arg=arg.replace("asetpts=N/SR/TB",&format!("asetpts=(N-{lead})/SR/TB"))
+                *arg=arg.replace("asetpts=N/SR/TB",&format!("adelay={delay}S:all=1,asetpts=(N-{lead})/SR/TB"))
                     .replace("noise=drop='eq(n,0)'",&format!("noise=drop='eq(n,0)',setts=ts=TS+{lead}"));
             }
-            if name=="no_pad" {*arg=arg.replace(",apad=packet_size=1024","");}
-        }
-        if name=="delayed_end" {
-            let i=args.iter().position(|v|v=="-shortest").unwrap();
-            args.splice(i..i+1,["-t".to_string(),"6.15".to_string()]);
-        }
-        if name=="coder" {
-            let i=args.iter().position(|v|v=="-c:a").unwrap();
-            args.splice(i..i,["-aac_coder".to_string(),"fast".to_string()]);
         }
         let mut cmd=tools.ffmpeg();
         cmd.args(args);
@@ -89,15 +80,15 @@ async fn packet_boundaries()->Result<()> {
         ensure!(count>270);
         println!("AUDIO_PACKETS {name} total={count} first_pts={} last_pts={}",sound[0].pts-pts,sound[count-1].pts-pts);
         let clip_end=count.min(281);
-        for end_skip in [0,1] {
+        for last in [clip_end,count] {
             let mut data=Vec::new();
-            let last=clip_end-end_skip;
             for frame in &sound[last-12..last] {data.extend_from_slice(frame.as_ref());}
             let boundary=12*1024;
             for frame in &sound[..12] {data.extend_from_slice(frame.as_ref());}
             let samples=pcm(&tools,&data).await?;
             ensure!(samples.len()==boundary+12*1024,"unexpected AAC frame size");
-            describe(&format!("{name} skipped={end_skip}"),&samples[boundary-960..boundary+960]);
+            describe(&format!("{name} last={last}"),&samples[boundary-960..boundary+960]);
+            if count==clip_end {break;}
         }
     }
     Ok(())
