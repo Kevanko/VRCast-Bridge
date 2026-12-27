@@ -376,6 +376,12 @@ pub(super) async fn spawn(tools: &Tools, settings: &Value, p: Profile, features:
     let mut input = video(tools, settings, p, "broadcast").await?;
     let args = &mut input.args;
     let mut gain = number(&settings["captureVolume"], 1.5).clamp(0., 6.);
+    // Both Pulse and the per-process raw pipe have known audio formats.
+    // A long second-input probe stalls X11 after its first timestamp.
+    #[cfg(target_os = "linux")]
+    if audio_mode(settings)!="none" && !(cfg!(test) && settings["fixtureLongProbe"]==true) {
+        push(args, &["-probesize", "32"]);
+    }
     match audio_mode(settings) {
         "none" => {
             gain = 1.;

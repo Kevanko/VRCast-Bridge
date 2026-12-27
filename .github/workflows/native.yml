@@ -380,6 +380,8 @@ jobs:
       - name: Decode private synthetic system, output and process audio on X11
         if: always() && runner.os == 'Linux' && steps.media.outcome == 'success'
         timeout-minutes: 3
+        env:
+          VRCAST_TRACE_PULSE: ${{ contains(github.event.head_commit.message, '(audio)') && '1' || '0' }}
         shell: bash
         run: |
           set -euo pipefail

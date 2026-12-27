@@ -2,7 +2,7 @@
 
 use super::*;
 use std::{f64::consts::TAU, os::unix::fs::FileTypeExt, process::Stdio};
-use tokio::{io::AsyncWriteExt, process::Child};
+use tokio::{io::{AsyncReadExt,AsyncWriteExt}, process::Child};
 use tokio_util::task::AbortOnDropHandle;
 use x11rb::{
     COPY_FROM_PARENT, connection::Connection,
@@ -147,6 +147,48 @@ fn check_tones(mode: &str, samples: &[i16], expected: [bool; 3]) -> Result<()> {
     Ok(())
 }
 
+// Inspect the FFmpeg stream before the session's clock and automatic
+// recovery. The control uses the former default audio probe on the same VM.
+async fn encoder_trace(tools:&Tools, config:&Value, mode:&str, control:bool) -> Result<()> {
+    let mut settings=config.clone();
+    settings["audioMode"]=json!(mode);
+    settings["fixtureLongProbe"]=json!(control);
+    let profile=profile::Profile::from_settings(&settings,profile::Encoder::Cpu,Default::default());
+    let features=ffmpeg::Features::detect(tools).await;
+    let start=Instant::now();
+    let (mut child,_guards,_) = screen::spawn(tools,&settings,profile,features,&screen::Audio::default()).await?;
+    let mut output=child.stdout.take().context("missing encoder output")?;
+    let mut parser=transport::Parser::default();
+    let mut data=vec![0;64*1024];
+    let mut first=[None;2];
+    let mut last:[Option<i64>;2]=[None;2];
+    let mut steps=[0_i64;2];
+    let mut count=[0;2];
+    let mut lead=[0_i64;2];
+    let mut first_pts=[None;2];
+    loop {
+        let n=output.read(&mut data).await?;
+        ensure!(n>0,"{mode}: early capture EOF");
+        for frame in parser.read(&data[..n])? {
+            let i=usize::from(!frame.video);
+            first[i].get_or_insert(start.elapsed().as_millis());
+            first_pts[i].get_or_insert(frame.pts);
+            if let Some(t)=last[i] {steps[i]=steps[i].max(frame.pts-t);}
+            if let Some(t)=last[1-i] {lead[i]=lead[i].max(frame.pts-t);}
+            count[i]+=1;
+            last[i]=Some(frame.pts);
+        }
+        if last[0].zip(first_pts[0]).is_some_and(|(at,base)|at-base>=2*transport::TICKS) {break;}
+    }
+    let _=child.kill().await;
+    println!("PULSE_ENCODER mode={mode} control={control} first_ms={first:?} first_pts={first_pts:?} count={count:?} max_step_ticks={steps:?} lead_ms={:?}",lead.map(|t|t/90));
+    if !control {
+        ensure!(steps==[profile.frame_ticks(),transport::AUDIO_TICKS] && lead[1]<transport::TICKS*2/5,
+            "{mode}: invalid initial capture timing");
+    }
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "GitHub-hosted Linux with a private PulseAudio server and Xvfb"]
 async fn x11_pulse_audio_pipeline() -> Result<()> {
@@ -190,6 +232,14 @@ async fn x11_pulse_audio_pipeline() -> Result<()> {
     let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(3)).build()?;
     let base = format!("http://127.0.0.1:{port}/stream");
     let result = async {
+        if std::env::var("VRCAST_TRACE_PULSE").as_deref()==Ok("1") {
+            for mode in ["system","process"] {
+                for control in [true,false] {
+                    tokio::time::timeout(Duration::from_secs(12),
+                        encoder_trace(&engine.state.tools,&config,mode,control)).await??;
+                }
+            }
+        }
         for (mode, expected) in [
             ("system", [true, false, false]),
             ("output", [false, true, true]),
@@ -209,6 +259,8 @@ async fn x11_pulse_audio_pipeline() -> Result<()> {
             println!("PULSE_PATH {mode} setup_ms={setup} elapsed_ms={} delivery={}",start.elapsed().as_millis(),
                 state["performance"]["quality"]);
             check_tones(mode, &samples, expected)?;
+            ensure!(state["performance"]["quality"]["videoGaps"]==0,
+                "{mode}: healthy capture triggered a recovery");
         }
         Ok(())
     }.await;
