@@ -458,7 +458,10 @@ mod tests {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let method = if channel.is_empty() { "OPTIONS" } else { "DESCRIBE" };
-        let expected = format!("{method} rtsp://127.0.0.1:{port}/{channel} RTSP/1.0");
+        let accept = if channel.is_empty() { "" } else { "Accept: application/sdp\r\n" };
+        // Consume headers as well as the request line. Closing a Windows
+        // socket with unread bytes can reset it before the last reply byte.
+        let expected = format!("{method} rtsp://127.0.0.1:{port}/{channel} RTSP/1.0\r\nCSeq: 1\r\n{accept}\r\n");
         let peer = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut request = vec![0u8;expected.len()];

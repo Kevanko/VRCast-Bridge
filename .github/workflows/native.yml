@@ -69,7 +69,8 @@ jobs:
             contains(github.event.head_commit.message, '(resume)') &&
               (contains(github.event.head_commit.message, '(short)') &&
                 '["idle-12"]' || '["idle-600","idle-1200","idle-1860","idle-3600"]') ||
-            contains(github.event.head_commit.message, '(soak)') && '["rtsp","relay"]' || '["watch"]') }}
+            contains(github.event.head_commit.message, '(soak)') &&
+              (contains(github.event.head_commit.message, '(decode)') && '["rtsp","relay","aac"]' || '["rtsp","relay"]') || '["watch"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -128,6 +129,10 @@ jobs:
           export VRCAST_IDLE_SECONDS="$seconds"
           if [[ -n "$height" ]]; then export VRCAST_IDLE_HEIGHT="$height"; fi
           cargo test --locked --lib engine::tests::resume_pipeline -- --ignored --exact --nocapture
+      - name: Isolate decoded AAC packet boundaries from delivery
+        if: matrix.path == 'aac'
+        working-directory: rust
+        run: cargo test --locked --lib engine::tests::soak::resume::clip_audio::packet_boundaries -- --ignored --exact --nocapture
       - name: Stall recovery
         if: matrix.path == 'rtsp'
         working-directory: rust

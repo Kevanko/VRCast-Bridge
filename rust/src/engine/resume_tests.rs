@@ -8,6 +8,9 @@ mod adaptive;
 #[path = "viewer_tests.rs"]
 mod viewer;
 
+#[path = "clip_audio_tests.rs"]
+mod clip_audio;
+
 const W: usize = 72;
 const H: usize = 40;
 const RATE: usize = 8000;

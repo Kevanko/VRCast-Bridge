@@ -648,7 +648,7 @@ mod tests {
         if cfg!(windows){assert!(!filter.contains(":fontsdir="));}
         assert!(filter.contains("settb=expr=1/3600000,setpts@media_pts"));
         assert!(filter.contains("fps=fps=60:round=near,realtime=limit=8"));
-        assert!(option(&args,"-af").ends_with(",arealtime=limit=8"));
+        assert!(option(&args,"-af").ends_with(",arealtime=limit=8,aloop=loop=1:size=2048:start=0,asetpts=(N-2048)/SR/TB"));
         assert!(filter.contains(r"C\\:/Tom\\\'s \[v1\]\, file.srt"));
         assert!(filter.contains("setpts=PTS+9000000,"));
         assert!(filter.contains("setpts=PTS-9000000,"));
