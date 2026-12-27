@@ -262,7 +262,7 @@ impl Bridge {
                 let choice=ui.playback_choice();
                 let h=rows.len() as f32*38.+12.;
                 let width=rows.iter().map(|&(key,label,_)|{
-                    f.measure(label,14.,if key==choice{600.}else{400.})+if speed{62.}else{90.}
+                    f.control_width(label,14.,if key==choice{600.}else{400.})+if speed{62.}else{90.}
                 }).fold(190_f32,f32::max).min(l.window.w-16.);
                 // The original measures getBoundingClientRect on the first
                 // frame of .menu:not([hidden]), at 98% of the final size.

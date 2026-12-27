@@ -426,7 +426,7 @@ impl Bridge{
         if self.ui.running(){
         let tempo=self.ui.playback_speed();
         let label=format!("{tempo}×");
-        let speed_width=(f.measure_face(&label,"JetBrains Mono",13.,500.,0.)+22.).max(44.);
+        let speed_width=(f.control_face_width(&label,"JetBrains Mono",13.,500.)+22.).max(44.);
         let chips=row.trim(width).end(speed_width+44.).inset(0.,4.);
         let speed=chips.left(speed_width);
         let repeat=chips.end(36.);

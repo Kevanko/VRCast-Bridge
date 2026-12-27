@@ -272,10 +272,10 @@ impl Bridge {
         let waiting=recovering || !ready && ((delivery["mode"]!="local" && matches!(delivery["phase"].as_str(),Some("preparing"|"verifying"))) ||
             string(&delivery["friendsReason"],"").starts_with("Проверяю") || string(&delivery["friendsReason"],"").starts_with("Поднимаю"));
         let (label,color,dot,bg,width)=if recovering {("Восстанавливаю ссылку…",p.soft,p.faint,rgba(0x9eacff0a),168.)}
-            else if ready{("Друзья видят",p.ok_text,p.ok,p.ok.opacity(0.11),90.)}
+            else if ready{("Друзья видят",p.ok_text,p.ok,p.ok.opacity(0.11),89.)}
             else if waiting{("Готовлю ссылку…",p.soft,p.faint,rgba(0x9eacff0a),117.)}
             else{("Только вы — исправить",p.cue,p.cue,p.cue.opacity(0.12),147.)};
-        let width=if f.english || f.scale!=1. || f.font!="Golos Text" || cfg!(windows){f.control_width(label,13.,600.)}else{width};
+        let width=f.button_width(label,13.,600.,0.,width);
         let pill=bar.inset(4.,4.).end((width+60.).min((bar.w-84.).max(32.)));
         f.hit("deliveryButton",pill,Role::Button,true,"Кто видит ссылку");
         f.plate(pill,8.,bg,1.,if f.midnight(){rgba(0)}else{p.edge});

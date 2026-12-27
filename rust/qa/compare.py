@@ -280,6 +280,9 @@ def run():
                             'logs': ['openLogFolder','saveReport','logLevel'],
                             'phoneReady': ['phonePinNew'],
                             'screen': ['monitorPlaceholderAction'],
+                            'tempoOpen': ['speedSelect','speedMenu','nowNext'],
+                            'repeatOpen': ['loopSelect','loopMenu','loop:all'],
+                            'tunnel': ['deliveryButton','deliveryLabel','copyUrl'],
                         }
                         for control in controls.get(name,[]):
                             delta = result['positions'].get(control)
