@@ -270,13 +270,14 @@ mod dxgi {
                 Direct3D::{D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0},
                 Direct3D11::{
                     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice,
-                    ID3D11DeviceContext, ID3D11Texture2D,
+                    D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
+                    D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, ID3D11DeviceContext, ID3D11Texture2D,
                 },
                 Dxgi::{
                     Common::{DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC},
                     DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_PRESENT, DXGI_SCALING_NONE, DXGI_SWAP_CHAIN_DESC1,
                     DXGI_SCALING_STRETCH, DXGI_SWAP_EFFECT_DISCARD, DXGI_SWAP_EFFECT_FLIP_DISCARD,
-                    DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                    DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
                     DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
                     IDXGIAdapter1, IDXGIDevice, IDXGIFactory2, IDXGISwapChain1, IDXGISwapChain2,
                 },
@@ -292,11 +293,48 @@ mod dxgi {
     struct SwapChain {
         chain: IDXGISwapChain1,
         audit: Option<PresentAudit>,
+        verify: Option<SourceReadback>,
         frame_ready: Option<OwnedHandle>,
         context: ID3D11DeviceContext,
         width: usize,
         height: usize,
         upload: Vec<u32>,
+    }
+
+    struct SourceReadback {
+        staging: ID3D11Texture2D,
+        checked: u32,
+    }
+
+    impl SourceReadback {
+        fn check(&mut self, ctx:&ID3D11DeviceContext, buffer:&ID3D11Texture2D,
+            width:usize, image:&[u32], tick:u32) -> Result<()> {
+            // SAFETY: exactly matching single-sample BGRA textures, confined
+            // to the synthetic window thread. Never include mapped padding.
+            let mut mapped=D3D11_MAPPED_SUBRESOURCE::default();
+            let valid=unsafe {
+                ctx.CopyResource(&self.staging,buffer);
+                ctx.Map(&self.staging,0,D3D11_MAP_READ,0,Some(&mut mapped))?;
+                let pitch=mapped.RowPitch as usize;
+                let valid=!mapped.pData.is_null() && pitch>=width*4 &&
+                    image.chunks_exact(width).enumerate().all(|(y,row)| {
+                        let source=mapped.pData.cast::<u8>().add(pitch*y);
+                        std::slice::from_raw_parts(source,width*4)==
+                            std::slice::from_raw_parts(row.as_ptr().cast::<u8>(),width*4)
+                    });
+                ctx.Unmap(&self.staging,0);
+                valid
+            };
+            ensure!(valid,"unexpected DXGI back buffer before Present at tick {tick}");
+            self.checked+=1;
+            Ok(())
+        }
+    }
+
+    impl Drop for SourceReadback {
+        fn drop(&mut self) {
+            println!("WGC_SOURCE_PIXELS verified_before_present={}",self.checked);
+        }
     }
 
     // Present(1) acknowledges submission, not display. Associate the
@@ -366,8 +404,10 @@ mod dxgi {
             let waitable = std::env::var("VRCAST_WGC_WAITABLE_SOURCE").as_deref()==Ok("1");
             let blt = std::env::var("VRCAST_WGC_SWAP").as_deref()==Ok("blt");
             let triple = std::env::var("VRCAST_WGC_SWAP").as_deref()==Ok("triple");
+            let sequential = std::env::var("VRCAST_WGC_SWAP").as_deref()==Ok("sequential");
+            let verify_pixels=std::env::var("VRCAST_WGC_SOURCE_PIXELS").as_deref()==Ok("1");
             ensure!(!blt || !waitable, "a waitable swap chain requires flip presentation");
-            let (chain, frame_ready, context) = unsafe {
+            let (chain, frame_ready, context, verify) = unsafe {
                 let hwnd = HWND(WindowFromDC(dc));
                 ensure!(!hwnd.0.is_null(), "missing synthetic DXGI window");
                 D3D11CreateDevice(
@@ -390,7 +430,8 @@ mod dxgi {
                     BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
                     BufferCount: if blt {1} else if triple {3} else {2},
                     Scaling: if blt {DXGI_SCALING_STRETCH} else {DXGI_SCALING_NONE},
-                    SwapEffect: if blt {DXGI_SWAP_EFFECT_DISCARD} else {DXGI_SWAP_EFFECT_FLIP_DISCARD},
+                    SwapEffect: if blt {DXGI_SWAP_EFFECT_DISCARD} else if sequential {DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL}
+                        else {DXGI_SWAP_EFFECT_FLIP_DISCARD},
                     AlphaMode: DXGI_ALPHA_MODE_IGNORE,
                     Flags: if waitable { DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32 } else { 0 },
                     ..Default::default()
@@ -410,12 +451,23 @@ mod dxgi {
                     // This is a new handle owned and closed by this presenter.
                     Some(OwnedHandle::from_raw_handle(wait.0))
                 } else { None };
-                println!("WGC_MOTION DXGI WARP adapter_flags={:#x} effect={} buffers={} client={}x{} sync_interval=1 waitable={waitable}",
-                    adapter_desc.Flags, if blt {"blt"}else{"flip_discard"}, actual.BufferCount, actual.Width, actual.Height);
-                (chain, frame_ready, context)
+                let verify=if verify_pixels {
+                    let staging_desc=D3D11_TEXTURE2D_DESC {
+                        Width:actual.Width, Height:actual.Height, MipLevels:1, ArraySize:1,
+                        Format:actual.Format, SampleDesc:actual.SampleDesc, Usage:D3D11_USAGE_STAGING,
+                        CPUAccessFlags:D3D11_CPU_ACCESS_READ.0 as u32, ..Default::default()
+                    };
+                    let mut staging=None;
+                    device.CreateTexture2D(&staging_desc,None,Some(&mut staging))?;
+                    Some(SourceReadback{staging:staging.context("DXGI source staging texture")?,checked:0})
+                }else{None};
+                let effect=if blt {"blt"} else if sequential {"flip_sequential"} else {"flip_discard"};
+                println!("WGC_MOTION DXGI WARP adapter_flags={:#x} effect={effect} buffers={} client={}x{} sync_interval=1 waitable={waitable} readback={verify_pixels}",
+                    adapter_desc.Flags, actual.BufferCount, actual.Width, actual.Height);
+                (chain, frame_ready, context, verify)
             };
-            let audit=(std::env::var("VRCAST_SYNTHETIC_WGC_HELD").as_deref()==Ok("1")).then(PresentAudit::default);
-            Ok(Self { chain, audit, frame_ready, context, width, height, upload: vec![0; width * height] })
+            let audit=(verify_pixels || std::env::var("VRCAST_SYNTHETIC_WGC_HELD").as_deref()==Ok("1")).then(PresentAudit::default);
+            Ok(Self { chain, audit, verify, frame_ready, context, width, height, upload: vec![0; width * height] })
         }
 
         fn present(&mut self, width: usize, height: usize, pixels: &[u32; COLS * ROWS], tick:u32) -> Result<Duration> {
@@ -449,6 +501,9 @@ mod dxgi {
                 self.context.UpdateSubresource(
                     &back_buffer, 0, None, self.upload.as_ptr().cast(), (width * 4) as u32, 0,
                 );
+                if let Some(verify)=&mut self.verify {
+                    verify.check(&self.context,&back_buffer,width,&self.upload,tick)?;
+                }
                 let present_started = Instant::now();
                 let status = self.chain.Present(1, DXGI_PRESENT(0));
                 let elapsed = present_started.elapsed();
@@ -1167,6 +1222,7 @@ async fn windows_hls_motion_recovery() -> Result<()> {
         unsafe { windows_sys::Win32::UI::WindowsAndMessaging::RemovePropW(hwnd, key) };
     }
     ensure!(!paints.overflow.load(Ordering::Relaxed), "synthetic source marker counter exhausted before teardown");
+    ensure!(paints.failed.load(Ordering::Relaxed)==0,"a source paint failed before capture");
     result?;
     stopped?;
     shutdown?;

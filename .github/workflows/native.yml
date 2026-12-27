@@ -676,6 +676,12 @@ jobs:
             $trials = @('cadence','cadence-triple','cadence-blt','cadence-gdi','cadence-gdi','cadence-blt','cadence-triple','cadence')
           }
           $currentHelper=$env:VRCAST_CAPTURE_HELPER
+          if ('${{ contains(github.event.head_commit.message, '(capture-present)') }}' -eq 'true') {
+            $rates=@('60-60')
+            $trials=@('cadence','cadence-verify','cadence-seq-verify','cadence-seq','cadence-seq','cadence-seq-verify','cadence-verify','cadence')
+            $env:VRCAST_WGC_MOTION_PRESSURE='1'
+            $env:VRCAST_WGC_MOTION_SECONDS='16'
+          }
           if ('${{ contains(github.event.head_commit.message, '(capture-reference)') }}' -eq 'true') {
             # Only the capture executable changes. Use the same guest, source,
             # FFmpeg command, broadcast route, restart and decoded client.
@@ -699,7 +705,8 @@ jobs:
               $env:VRCAST_SYNTHETIC_WGC_DRAIN = if ($trial -eq 'drain') { '1' } else { '0' }
               $env:VRCAST_SYNTHETIC_WGC_LOSS = if ($trial -eq 'closed') { '1' } elseif ($trial -eq 'closed-again') { '2' } elseif ($trial -eq 'closed-limit') { '3' } else { '0' }
               $env:VRCAST_SYNTHETIC_WGC_INTERVAL = if ($trial -match 'interval') { '1' } elseif ($trial -match 'paced') { '12' } elseif ($trial -match '^near') { '15' } elseif ($trial -match '^(cadence|closed|drain)') { 'production' } else { 'default' }
-              $env:VRCAST_WGC_SWAP = if ($trial -match 'blt') { 'blt' } elseif ($trial -match 'triple') { 'triple' } else { 'flip' }
+              $env:VRCAST_WGC_SWAP = if ($trial -match 'blt') { 'blt' } elseif ($trial -match 'triple') { 'triple' } elseif ($trial -match '-seq') { 'sequential' } else { 'flip' }
+              $env:VRCAST_WGC_SOURCE_PIXELS = if ($trial -match '-verify') { '1' } else { '0' }
               $env:VRCAST_SYNTHETIC_WGC_SLOTS = if ($trial -match 'single') { '1' } elseif ($trial -match '^(?:near|cadence)-([34])$') { $Matches[1] } else { '2' }
               $env:VRCAST_WGC_WAITABLE_SOURCE = if ($trial -match 'wait') { '1' } else { '0' }
               cargo test --locked --lib engine::tests::desktop::motion::windows_hls_motion_recovery -- --ignored --exact --nocapture
