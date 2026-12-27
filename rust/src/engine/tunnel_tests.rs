@@ -2,6 +2,7 @@
 //! No public tunnel, credentials, DNS, interface changes or live media needed.
 
 use std::{collections::BTreeMap, convert::Infallible, hash::{DefaultHasher, Hasher}};
+use std::sync::atomic::AtomicU64;
 
 use axum::{
     Router,
@@ -30,6 +31,7 @@ struct Shape {
     client: reqwest::Client,
     kbps: u32,
     delay_ms: u64,
+    requests: Arc<[AtomicU64;2]>,
 }
 
 fn index(name: &str) -> Option<u64> {
@@ -39,6 +41,7 @@ fn index(name: &str) -> Option<u64> {
 async fn forward(State(link):State<Shape>,Route(name):Route<String>,headers:HeaderMap) -> Response {
     let n = index(&name);
     if name != "live.m3u8" && n.is_none() { return StatusCode::NOT_FOUND.into_response(); }
+    link.requests[usize::from(n.is_some())].fetch_add(1,Ordering::Relaxed);
     let Ok(result) = link.client.get(format!("{}/{}",link.origin,name)).send().await else {
         return StatusCode::BAD_GATEWAY.into_response();
     };
@@ -74,22 +77,28 @@ fn client() -> Result<reqwest::Client> {
 pub(super) struct Edge {
     base: String,
     kbps:u32,
+    requests:Arc<[AtomicU64;2]>,
     _task: AbortOnDropHandle<()>,
 }
 
 impl Edge {
     pub(super) fn playlist(&self) -> String { format!("{}/live.m3u8",self.base) }
 
+    pub(super) fn requests(&self) -> [u64;2] {
+        std::array::from_fn(|i|self.requests[i].load(Ordering::Relaxed))
+    }
+
     pub(super) async fn new(origin:&str,kbps:u32,delay_ms:u64) -> Result<Self> {
         ensure!(origin.starts_with("http://127.0.0.1:") && kbps > 0);
-        let shape = Shape { origin:origin.to_owned(),client:client()?,kbps,delay_ms };
+        let requests=Arc::new([AtomicU64::new(0),AtomicU64::new(0)]);
+        let shape = Shape { origin:origin.to_owned(),client:client()?,kbps,delay_ms,requests:requests.clone() };
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let base = format!("http://{}/stream",listener.local_addr()?);
         let router = Router::new().route("/stream/{name}",get(forward)).with_state(shape);
         let task = tokio::spawn(async move {
             let _ = axum::serve(listener,router).await;
         });
-        Ok(Self { base, kbps, _task:AbortOnDropHandle::new(task) })
+        Ok(Self { base, kbps, requests, _task:AbortOnDropHandle::new(task) })
     }
 
     async fn receive(self, duration:u64, capture:bool, bursts:bool) -> Result<Playback> {

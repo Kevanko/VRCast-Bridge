@@ -45,6 +45,8 @@ struct Ring {
     total: usize,
     next: u64,
     tunnel_offset: Option<f64>,
+    #[cfg(all(test,target_os="linux"))]
+    single_gop: bool,
 }
 
 fn epoch() -> Duration {
@@ -58,6 +60,8 @@ impl Default for Ring {
             total: 0,
             next: epoch().as_micros() as u64,
             tunnel_offset: None,
+            #[cfg(all(test,target_os="linux"))]
+            single_gop: false,
         }
     }
 }
@@ -145,8 +149,11 @@ impl Segmenter {
             // At a seek or a queue cut the previous GOP can be shorter.
             // Waiting for 750 ms there would join e.g. 700 + 500 ms and
             // consume an extra 200 ms of a tunnel viewer's playout budget.
+            let threshold=TICKS/2;
+            #[cfg(all(test,target_os="linux"))]
+            let threshold=if self.hls.0.read().unwrap().single_gop {TICKS/4}else{threshold};
             if let Some(start) = self.first
-                && pts - start > TICKS / 2
+                && pts - start > threshold
             {
                 let data = self.buffer.split().freeze();
                 let seconds = (pts - start) as f64 / TICKS as f64;
@@ -188,6 +195,13 @@ impl Health {
 }
 
 impl Hls {
+    // Benchmark an alternate segment boundary in isolated test builds
+    // before changing latency or request rates for real tunnel viewers.
+    #[cfg(all(test,target_os="linux"))]
+    pub(super) fn trial_single_gop(&self) {
+        self.0.write().unwrap().single_gop=true;
+    }
+
     pub fn configure(&self, config: &Value) {
         self.0.write().unwrap_or_else(|e| e.into_inner()).tunnel_offset =
             (config["outputMode"] == "tunnel")

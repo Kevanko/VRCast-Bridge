@@ -139,9 +139,9 @@ impl Decoded {
 }
 
 async fn viewer(tools:Tools, url:String, label:&'static str, stop:Arc<AtomicBool>,
-    fps:usize, idle:u64, late:bool) -> Result<Arrivals> {
+    fps:usize, idle:u64, late:bool, single:bool) -> Result<Arrivals> {
     let pcm=tools.data.join(format!("{label}.pcm"));
-    let seen=decode(tools,url,label,stop).await?;
+    let seen=decode(tools,url,label,stop,single).await?;
     seen.inspect(label,&pcm,fps,idle,late)?;
     let mut cues=fs::read(pcm.with_extension("video"))?;
     cues.extend(fs::read(pcm.with_extension("audio"))?);
@@ -189,14 +189,15 @@ fn delivery_delta(label:&str, first:&Arrivals, other:&Arrivals, fps:u32) -> Resu
     Ok(())
 }
 
-async fn decode(tools:Tools, url:String, label:&'static str, stop:Arc<AtomicBool>) -> Result<Decoded> {
+async fn decode(tools:Tools, url:String, label:&'static str, stop:Arc<AtomicBool>,single:bool) -> Result<Decoded> {
     let pcm = tools.data.join(format!("{label}.pcm"));
     let mut cmd = tools.ffmpeg();
     cmd.args(["-nostdin","-hide_banner","-loglevel","error","-xerror","-threads","2","-filter_threads","1"]);
     if url.starts_with("rtsp:") {
         cmd.args(["-rtsp_transport","tcp"]);
     } else {
-        cmd.args(["-live_start_index","-2"]);
+        // Keep the requested start the same number of seconds from the edge.
+        cmd.args(["-live_start_index",if single{"-4"}else{"-2"}]);
     }
     // Record sparse events on the demuxer's presentation clock. Do not
     // infer a lip-sync offset from the independent raw output pipe lengths.
@@ -263,7 +264,7 @@ pub(in super::super) async fn picture_loss() -> Result<()> {
     let engine=&sandbox.engine;
     let stop=Arc::new(AtomicBool::new(false));
     let viewer=AbortOnDropHandle::new(tokio::spawn(decode(tools.clone(),
-        format!("{}/live.m3u8",sandbox.base),"fault",stop.clone())));
+        format!("{}/live.m3u8",sandbox.base),"fault",stop.clone(),false)));
     let segments=AbortOnDropHandle::new(tokio::spawn(Observer::watch_until(sandbox.base.clone(),25,Some(stop.clone()))));
     sleep(Duration::from_secs(2)).await;
     engine.play("fault".into(),media,0.).await?;
@@ -303,6 +304,19 @@ pub(in super::super) async fn picture_loss() -> Result<()> {
 }
 
 pub(in super::super) async fn run() -> Result<()> {
+    if std::env::var("VRCAST_SEGMENT_TRIAL").as_deref()!=Ok("1") {
+        return scenario(false).await;
+    }
+    let mut failures=Vec::new();
+    for (index,single) in [false,true,true,false].into_iter().enumerate(){
+        println!("SEGMENT_AB trial={index} single_gop={single}");
+        if let Err(e)=scenario(single).await{failures.push(format!("trial {index}: {e:#}"));}
+    }
+    ensure!(failures.is_empty(),"{}",failures.join(" | "));
+    Ok(())
+}
+
+async fn scenario(single:bool) -> Result<()> {
     let idle = std::env::var("VRCAST_IDLE_SECONDS").ok()
         .and_then(|s|s.parse::<u64>().ok()).unwrap_or(12).clamp(10,4200);
     let height = match std::env::var("VRCAST_IDLE_HEIGHT").as_deref() {
@@ -320,6 +334,7 @@ pub(in super::super) async fn run() -> Result<()> {
     sandbox.config["tunnelBudgetKbps"]=json!(rate.max(4500));
     sandbox.config["tunnelStartOffset"]=json!(2.5);
     let engine = &sandbox.engine;
+    if single { engine.state.hls.trial_single_gop(); }
     engine.configure(sandbox.config.clone()).await?;
     let stop = Arc::new(AtomicBool::new(false));
     // Both FFmpeg processes keep the same public-facing address, including
@@ -327,7 +342,7 @@ pub(in super::super) async fn run() -> Result<()> {
     let edge=tunnel::Edge::new(&sandbox.base,link,45).await?;
     let playlist=edge.playlist();
     let connect = |label,url,late|AbortOnDropHandle::new(tokio::spawn(viewer(
-        tools.clone(),url,label,stop.clone(),fps as usize,idle,late)));
+        tools.clone(),url,label,stop.clone(),fps as usize,idle,late,single)));
     let hls = connect("hls",playlist.clone(),false);
     let rtsp = connect("tcp",sandbox.rtsp.clone(),false);
     let observer = AbortOnDropHandle::new(tokio::spawn(Observer::watch_until(
@@ -392,6 +407,8 @@ pub(in super::super) async fn run() -> Result<()> {
         if picture.peak.0>=0.65 || sound.peak.0>=0.65 { failures.push(format!("{name} producer stalled")); }
     }
     let segments=observer.await??;
+    let [lists,chunks]=edge.requests();
+    println!("SEGMENT_AB single_gop={single} playlist_requests={lists} segment_requests={chunks} total={}",lists+chunks);
     segments.detail("resume");
     segments.cadence("resume",fps)?;
     ensure!(segments.header_changes==0, "SPS or PPS changed across standby, resume or recovery");
