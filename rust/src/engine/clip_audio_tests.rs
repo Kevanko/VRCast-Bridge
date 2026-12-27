@@ -32,6 +32,71 @@ fn describe(label:&str,tail:&[i16])->usize {
     longest
 }
 
+#[tokio::test(flavor="multi_thread",worker_threads=3)]
+#[ignore="Synthetic on-air switches on a disposable Linux runner"]
+async fn manual_queue_seams()->Result<()> {
+    let dir=tempfile::tempdir()?;
+    let tools=Tools{data:dir.path().to_path_buf(),directory:dir.path().join("tools")};
+    let clips=[timed_clip(&tools,false,5).await?,timed_clip(&tools,true,5).await?];
+    let sandbox=Sandbox::start(&tools,480,30).await?;
+    let engine=&sandbox.engine;
+    let mut packets=engine.subscribe_transport();
+    let mut data=Vec::new();
+    let mut pts=Vec::new();
+    let mut starts=Vec::new();
+    let mut frames=0;
+    let mut waiting=true;
+    const CUTS:usize=16;
+    engine.play("first".into(),clips[0].clone(),0.).await?;
+    timeout(Duration::from_secs(42),async{
+        loop {
+            let bytes=packets.recv().await?;
+            let unit=transport::elementary(&bytes).context("invalid TS at a queue choice")?;
+            if unit.video {
+                if waiting && unit.key && engine.status()["playback"]["busy"]==false {
+                    starts.push(unit.pts);
+                    frames=0;
+                    waiting=false;
+                }
+                frames+=1;
+                if !waiting && frames>=22+starts.len()%11 {
+                    if starts.len()>CUTS {break;}
+                    let index=starts.len()%2;
+                    engine.play(["first","second"][index].into(),clips[index].clone(),0.).await?;
+                    waiting=true;
+                }
+            }else if !starts.is_empty(){
+                pts.push(unit.pts);
+                data.extend_from_slice(unit.as_ref());
+            }
+        }
+        Ok::<(),anyhow::Error>(())
+    }).await??;
+    sandbox.close().await?;
+    let pcm=pcm(&tools,&data).await?;
+    ensure!(pcm.len()==pts.len()*1024 && starts.len()==CUTS+1);
+    let steps=pts.windows(2).filter(|pair|pair[1]-pair[0]!=transport::AUDIO_TICKS).count();
+    let mut gaps=Vec::new();
+    for (index,cut) in starts[1..].iter().enumerate() {
+        let boundary=pts.partition_point(|p|*p<*cut)*1024;
+        let block=&pcm[boundary-4096..boundary+4096];
+        let mut run=0;
+        let mut peak=0;
+        for &sample in block{
+            if sample.unsigned_abs()<100 {run+=1;} else {run=0;}
+            peak=peak.max(run);
+        }
+        let crossings=|slice:&[i16]|slice.windows(2).filter(|w|w[0]<0 && w[1]>=0).count();
+        let (before,after)=(crossings(&block[..2400]),crossings(&block[5792..]));
+        ensure!(if index%2==0{before<37 && after>37}else{before>37 && after<37},
+            "expected tone change at {index}, got {before} -> {after}");
+        gaps.push(peak);
+    }
+    println!("MANUAL_AUDIO cuts={CUTS} packets={} irregular={steps} quiet_samples={gaps:?}",pts.len());
+    ensure!(steps==0 && gaps.iter().all(|n|*n<240),"manual queue audio discontinuity");
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore="Synthetic Linux AAC joins on a disposable runner"]
 async fn packet_boundaries()->Result<()> {
