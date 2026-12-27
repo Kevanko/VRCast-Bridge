@@ -302,6 +302,19 @@ fn run() -> Result<()> {
 
     let (device, context, software) = capture_device(std::env::args().any(|value| value == "--warp"))?;
     if software { eprintln!("Windows software rendering (WARP)"); }
+    #[cfg(feature="motion-trace")]
+    let mut motion_trace = (argument("--stats-stage").as_deref() == Some("broadcast"))
+        .then(|| synthetic_motion_trace(hwnd, expected_pid)).flatten();
+    #[cfg(feature="motion-trace")]
+    let threading = if motion_trace.is_some() {
+        let control: ID3D11Multithread = context.cast()?;
+        let before = unsafe { control.GetMultithreadProtected().as_bool() };
+        let request = std::env::var("VRCAST_SYNTHETIC_WGC_PROTECT").as_deref() == Ok("1");
+        if request { unsafe { let _ = control.SetMultithreadProtected(true); } }
+        eprintln!("capture_motion threading before={before} request={request} applied={}",
+            unsafe { control.GetMultithreadProtected().as_bool() });
+        Some(control)
+    } else { None };
     let dxgi_device: IDXGIDevice = device.cast()?;
     let inspectable = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi_device)? };
     let winrt_device: IDirect3DDevice = inspectable.cast()?;
@@ -309,9 +322,6 @@ fn run() -> Result<()> {
     let interop: IGraphicsCaptureItemInterop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
     let item: GraphicsCaptureItem = unsafe { interop.CreateForWindow(hwnd)? };
     let item_size = item.Size()?;
-    #[cfg(feature="motion-trace")]
-    let mut motion_trace = (argument("--stats-stage").as_deref() == Some("broadcast"))
-        .then(|| synthetic_motion_trace(hwnd, expected_pid)).flatten();
     let buffers = 2;
     #[cfg(feature="motion-trace")]
     let buffers = if motion_trace.is_some() {
@@ -339,6 +349,10 @@ fn run() -> Result<()> {
         Ok(pool)
     };
     let mut pool = start_pool(item_size)?;
+    #[cfg(feature="motion-trace")]
+    if let Some(control) = threading {
+        eprintln!("capture_motion threading after_start={}",unsafe { control.GetMultithreadProtected().as_bool() });
+    }
     let mut reopen_budget = ReopenBudget::default();
     let mut reopened: Option<Instant> = None;
 
