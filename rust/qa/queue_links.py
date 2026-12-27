@@ -25,11 +25,23 @@ COLORS = ((255,0,0), (0,0,255), (255,255,0), (255,0,255), (8,6,17), (0,255,255))
 class Origin(BaseHTTPRequestHandler):
     assets = {}
     denied = 0
+    stalls = 0
+    alternate = 0
+    block_video = False
+    released = threading.Event()
 
     def log_message(self, *_):
         pass
 
     def do_GET(self, head=False):
+        if self.path=='/two.mp4' and Origin.block_video:
+            # Accept a connection but never provide an HTTP response. This
+            # exercises a real FFmpeg read timeout, not an expired URL.
+            Origin.stalls += 1
+            Origin.released.wait(24)
+            return
+        if self.path=='/combined.mp4':
+            Origin.alternate += 1
         if self.path == '/expired.mp4':
             Origin.denied += 1
             self.send_error(403)
@@ -75,8 +87,9 @@ def fixtures(port):
     base=f'http://127.0.0.1:{port}/'
     for i,tag in enumerate(TAGS[2:],2):
         formats=[]
-        for kind in (['video','audio'] if tag=='two' else ['audio'] if tag=='audio' else ['av']):
-            asset=('renewed' if tag=='expired' else tag)+('.m4a' if kind=='audio' else '.mp4')
+        for kind in (['video','audio','av'] if tag=='two' else ['audio'] if tag=='audio' else ['av']):
+            name='renewed' if tag=='expired' else 'combined' if tag=='two' and kind=='av' else tag
+            asset=name+('.m4a' if kind=='audio' else '.mp4')
             url=base+asset
             cmd=['ffmpeg','-v','error']
             spec={'format_id':kind,'url':url,'ext':asset.split('.')[-1],'vcodec':'none','acodec':'none'}
@@ -168,12 +181,14 @@ def exercise(app,port):
             print('LINK_ADD',TAGS[index],len(order),flush=True)
         append(2)
         append(3)
-        for index in (2,3,0,4,5,1):
+        for index in (2,3,0,3,4,5,1):
+            retry=index==3 and Origin.block_video
             if index==4:
                 append(4)
                 append(5)
             frame=app.frame()
             assert frame['state']['queueOrder']==order and frame['state']['running']
+            started=time.monotonic()
             app.click('item:'+order[index],fraction=.44)
             until=time.monotonic()+8
             while time.monotonic()<until:
@@ -188,6 +203,14 @@ def exercise(app,port):
                 continue
             if not observe(viewer,index):
                 failed.append(TAGS[index])
+            if index==3:
+                print('LINK_ROUTE second_attempt',retry,'stalls',Origin.stalls,
+                      'alternate_requests',Origin.alternate,'viewer_ms',round((time.monotonic()-started)*1000),flush=True)
+                if retry:
+                    assert Origin.stalls>0 and Origin.alternate>0
+                else:
+                    assert Origin.alternate==0
+                    Origin.block_video=True
         attempts={name:int(p.read_text()) if (p:=TOOLS/(name+'.resolve')).exists() else 0 for name in TAGS[2:]}
         print('LINK_SUMMARY attempts',attempts,'denied',Origin.denied,'missing',failed,flush=True)
         assert Origin.denied>0 and attempts['expired']==2 and not failed
@@ -220,6 +243,7 @@ def main():
             finally:
                 app.stop()
         finally:
+            Origin.released.set()
             server.shutdown()
 
 
