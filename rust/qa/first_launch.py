@@ -463,16 +463,17 @@ def installed_renderer(app, shape, hwnd, endpoint):
     def owned_listener():
         nonlocal last_observation
         app.track()
-        stats = {"children":0,"test_port_flag":0,"test_profile":0,"unreadable":0,"listeners":0}
+        stats = {"children":0,"test_port_flag":0,"test_profile":0,"unreadable_args":0,
+                 "unreadable_sockets":0,"listeners":0}
         verified = False
         for child in list(app.processes.values()):
             try:
                 if child.name().lower() != "msedgewebview2.exe":
                     continue
                 stats["children"] += 1
-                args = child.cmdline()
-                stats["test_port_flag"] += int(f"--remote-debugging-port={endpoint}" in args)
-                stats["test_profile"] += int(any("WebView2-probe" in a for a in args))
+                # The browser broker and sandboxed renderers have different
+                # access rules. Command line diagnostics are optional. Never
+                # skip the PID/loopback check on their account.
                 for conn in child.net_connections(kind="tcp"):
                     if conn.status != psutil.CONN_LISTEN:
                         continue
@@ -481,7 +482,15 @@ def installed_renderer(app, shape, hwnd, endpoint):
                         assert conn.laddr.ip == "127.0.0.1"
                         verified = True
             except psutil.Error:
-                stats["unreadable"] += 1
+                stats["unreadable_sockets"] += 1
+                continue
+            try:
+                args = child.cmdline()
+            except psutil.Error:
+                stats["unreadable_args"] += 1
+            else:
+                stats["test_port_flag"] += int(f"--remote-debugging-port={endpoint}" in args)
+                stats["test_profile"] += int(any("WebView2-probe" in a for a in args))
         if stats != last_observation:
             record("stable-owned-renderer",stats)
             last_observation = stats
