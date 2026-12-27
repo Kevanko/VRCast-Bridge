@@ -65,6 +65,7 @@ impl Bridge{
                             Some("words")=>Some(EDIT_WORDS.to_owned()),
                             Some("link-one")=>Some("https://www.youtube.com/watch?v=vrcTest001a".to_owned()),
                             Some("link-two")=>Some("https://music.youtube.com/watch?v=vrcTest002b".to_owned()),
+                            Some("link-list")=>Some("https://www.youtube.com/watch?v=vrcTest002b&list=PLvrcSynthetic".to_owned()),
                             Some("link-audio")=>Some("https://youtu.be/vrcTest003c".to_owned()),
                             Some("link-expired")=>Some("https://www.youtube.com/watch?v=vrcTest004d".to_owned()),
                             Some("long")=>Some(format!("{EDIT_LONG_PREFIX}{EDIT_LONG_WORD}")),

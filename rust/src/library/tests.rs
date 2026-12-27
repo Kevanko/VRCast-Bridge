@@ -1191,6 +1191,54 @@ fn failed_resolution_invalidates_only_the_matching_remote_inputs() {
 }
 
 #[tokio::test]
+#[ignore = "Disposable desktop profile and loopback yt-dlp fixtures only"]
+async fn prefetch_two_new_desktop_rows_while_the_viewer_is_offline() -> Result<()> {
+    for (name,value) in [("GITHUB_ACTIONS","true"),("RUNNER_ENVIRONMENT","github-hosted"),
+        ("VRCAST_OFFLINE","1"),("VRCAST_QA_LINKS","1"),("VRCAST_LINK_LIBRARY","1")] {
+        assert_eq!(std::env::var(name).as_deref(),Ok(value));
+    }
+    let data=std::path::PathBuf::from(std::env::var("RUNNER_TEMP")?).canonicalize()?
+        .join("vrcast-video-links").join("vrcast-ui-profile");
+    let tools=data.join("tools");
+    assert!(tools.join("cached.json").is_file() && tools.join("one.json").is_file());
+    let lib=Library::open(data.clone(),tools.clone())?;
+    let snap=lib.snapshot();
+    assert_eq!(lib.0.layout.tool("yt-dlp")?.parent(),Some(tools.as_path()));
+    assert_eq!(lib.0.layout.cache(&snap.config),data.join("media-cache"));
+    let queue=lib.queue();
+    assert_eq!(queue.len(),3);
+    assert_eq!(queue[0]["local"],true);
+    assert_eq!(queue[1]["sourceUrl"],"https://www.youtube.com/watch?v=vrcTest001a");
+    assert_eq!(queue[2]["sourceUrl"],"https://www.youtube.com/watch?v=vrcTest002b");
+    let keys=queue[1..].iter().map(|row|cache::key(row["sourceUrl"].as_str().unwrap())).collect::<Vec<_>>();
+    // The test executable calls the real worker after validating every
+    // address. The app itself retains its offline/no-prefetch guards.
+    lib.schedule_prefetch(&queue[1..]);
+    let mut previous=0;
+    for _ in 0..200 {
+        let (ready,failed,active)={
+            let state=lib.0.cache.lock().unwrap();
+            (keys.iter().filter(|key|state.disk.ready.contains(*key)).count(),
+                state.backoff.len(),state.downloading.len())
+        };
+        assert!(active<=1 && failed==0,"prefetch active={active} failed={failed} ready={ready}");
+        if ready!=previous {
+            println!("LINK_PREFETCH ready={ready} active={active}");
+            previous=ready;
+        }
+        if ready==2 {break;}
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    }
+    assert_eq!(previous,2);
+    for row in &queue[1..] {
+        let media=lib.resolve(row["id"].as_str().unwrap()).await?;
+        assert!(media["cached"]==true && media["hasVideo"]==true && media["hasAudio"]==true);
+    }
+    lib.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
 #[ignore = "Hosted loopback yt-dlp media fixtures only"]
 async fn cache_recovers_a_denied_split_media_file_without_publishing_a_partial() -> Result<()> {
     for (name,value) in [("GITHUB_ACTIONS","true"),("RUNNER_ENVIRONMENT","github-hosted"),

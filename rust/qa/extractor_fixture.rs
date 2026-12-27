@@ -19,6 +19,8 @@ fn main() {
     let id=match page.as_str() {
         "https://www.youtube.com/watch?v=vrcTest001a"=>"one",
         "https://music.youtube.com/watch?v=vrcTest002b"=>"two",
+        "https://www.youtube.com/watch?v=vrcTest002b"=>"two",
+        "https://www.youtube.com/watch?v=vrcTest002b&list=PLvrcSynthetic"=>"list",
         "https://youtu.be/vrcTest003c"=>"audio",
         "https://www.youtube.com/watch?v=vrcTest004d"=>"expired",
         "https://www.youtube.com/watch?v=vrcTest005e"=>"cached",
@@ -27,7 +29,8 @@ fn main() {
         _=>panic!("only synthetic fixture handles are accepted"),
     };
     let download=args.iter().any(|a|a=="-o");
-    if id=="cached" {
+    if id=="cached" || (legacy.is_none() && download) {
+        assert!(id=="cached" || matches!(id,"one"|"two") && env::var("VRCAST_LINK_LIBRARY").as_deref()==Ok("1"));
         assert!(args.iter().any(|a|a=="--max-filesize") && args.iter().any(|a|a=="--limit-rate"));
     } else if legacy.is_none() {
         assert!(args.iter().any(|a|a=="--skip-download") && args.iter().any(|a|a=="--dump-single-json"));
@@ -37,6 +40,15 @@ fn main() {
     let log=dir.join(format!("{id}.{phase}"));
     let mark=|path|fs::OpenOptions::new().create(true).append(true).open(path).unwrap().write_all(b"1\n").unwrap();
     mark(log);
+    if id=="list" {
+        assert!(flat);
+        let rows=(0..12).map(|i|{
+            let key=if i==3 {"vrcTest002b".to_owned()}else{format!("vrcList{i:03}a")};
+            format!(r#"{{"id":"{key}","title":"Synthetic list {i}","duration":36}}"#)
+        }).collect::<Vec<_>>().join(",");
+        println!(r#"{{"_type":"playlist","title":"Twelve generated items","entries":[{rows}]}}"#);
+        return;
+    }
     if flat {
         // This is the external site's only simulated response. Keep
         // sourceUrl on the incoming permanent page.
@@ -53,7 +65,7 @@ fn main() {
     // A speculative resolution can be cancelled by an immediate click
     // before FFmpeg has opened anything. Count a renewal only after the
     // origin actually rejected the first input.
-    let media=if legacy.is_some() && download && id=="two" {
+    let media=if download && id=="two" {
         "cached"
     } else if id=="expired" && dir.join("expired.denied").is_file() {
         mark(dir.join("expired.refresh"));

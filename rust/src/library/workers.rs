@@ -260,6 +260,10 @@ impl Library {
         {
             return;
         }
+        self.schedule_prefetch(added);
+    }
+
+    pub(super) fn schedule_prefetch(&self, added:&[Value]) {
         let generation = self.0.warm_generation.clone();
         let state = self.0.cache.clone();
         let (snap, candidates, user_action, stop) = {

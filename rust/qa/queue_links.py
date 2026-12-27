@@ -37,6 +37,8 @@ class SilentEndpoint(BaseRequestHandler):
 
 class Origin(BaseHTTPRequestHandler):
     assets = {}
+    offline = False
+    missed_cache = 0
     refused_cache = 0
     require_auth = False
     auth_requests = 0
@@ -51,6 +53,10 @@ class Origin(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self, head=False):
+        if Origin.offline:
+            Origin.missed_cache+=1
+            self.send_error(503)
+            return
         if self.path=='/higher.mp4':
             Origin.higher+=1
         if self.path in ('/two.m4a','/two.mp4'):
@@ -555,6 +561,76 @@ def missing_local_controls(port,order):
         absent.rename(ROOT/'next.mp4')
 
 
+def open_list(app):
+    app.click('mediaUrl')
+    app.key('ctrl+a')
+    app.frame(edit_fixture='link-list')
+    app.key('ctrl+v')
+    app.key('Return')
+    app.wait('confirm a twelve-item list',lambda f,s:f['panel']=='Add' and
+             all(k in f['rects'] for k in ('addDialogClose','addSingle','addConfirm')))
+
+
+def cached_controls(port,order):
+    # Keep one local title and the first remote one. Select the second
+    # from the middle of a list, never the first entry by accident.
+    app=ui.Live()
+    try:
+        app.ready()
+        app.wait('old queue persisted after removal',lambda f,s:s['queueOrder']==order[1:])
+        for i in (5,4,3):
+            app.click('remove:'+order[i])
+            app.wait('remove fixture '+str(i),lambda f,s:s['queueOrder']==order[1:i])
+        open_list(app)
+        app.click('addDialogClose')
+        app.wait('cancel list',lambda f,s:f['panel']=='None' and not s['adding'] and s['queueOrder']==order[1:3])
+        open_list(app)
+        app.click('addSingle')
+        final=app.wait('add only requested fourth entry',lambda f,s:f['panel']=='None' and not s['adding']
+                       and s['queue']==3 and s['queueOrder'][:2]==order[1:3])['state']['queueOrder']
+    finally:
+        app.stop()
+    prior,refused=Origin.alternate,Origin.refused_cache
+    sp.run(['cargo','test','--offline','--locked','--lib',
+            'library::tests::prefetch_two_new_desktop_rows_while_the_viewer_is_offline',
+            '--','--ignored','--exact','--nocapture'],check=True,timeout=72)
+    assert Origin.refused_cache>refused and Origin.alternate>prior
+    home=ROOT.parent/'cached-control'
+    home.mkdir(mode=0o700)
+    viewer=app=None
+    Origin.offline=True
+    try:
+        app=ui.Live()
+        app.ready()
+        app.wait('cold queue after download',lambda f,s:s['queueOrder']==final and not s['running'])
+        app.click('item:'+final[0],fraction=.44)
+        app.click('goLive')
+        app.wait('local from disk',lambda f,s:s['running'] and s['current']==0 and (s['elapsed'] or 0)>.5)
+        viewer=subscribe(port,home)
+        assert observe(viewer,1,12,home)
+        for i in (1,2,1,0):
+            app.click('item:'+final[i],fraction=.44)
+            app.wait('offline switch '+str(i),lambda f,s:s['running'] and s['current']==i and not s['opening'])
+            assert observe(viewer,i+1,12,home)
+        assert Origin.missed_cache==0
+        print('LINK_DISK same_decoder=true movies=2 old_restored=true media_requests=0',flush=True)
+        app.click('stopLive')
+        app.wait('stopped after offline queue',lambda f,s:not s['running'])
+        open_list(app)
+        app.click('addConfirm')
+        added=app.wait('add whole list',lambda f,s:f['panel']=='None' and not s['adding']
+                       and s['queue']==15 and s['queueOrder'][:3]==final)['state']['queueOrder']
+        assert len(set(added))==15
+        print('LINK_LIST cancel=true single=4 all=12 unique=15',flush=True)
+    finally:
+        Origin.offline=False
+        if viewer is not None:
+            viewer.terminate()
+            viewer.wait(timeout=6)
+        if app is not None:
+            app.stop()
+
+
 def main():
     ui.check_environment()
     assert os.environ['VRCAST_QA_LINKS']=='1'
@@ -586,6 +662,8 @@ def main():
             finally:
                 app.stop()
             missing_local_controls(app_port,order)
+            if os.environ.get('VRCAST_LINK_LIBRARY')=='1':
+                cached_controls(app_port,order)
             # Evaluate the unmodified baseline last. A failure during
             # reference startup must not skip the candidate's controls.
             if os.environ.get('VRCAST_LINK_REFERENCE')=='1':

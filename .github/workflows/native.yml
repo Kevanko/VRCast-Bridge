@@ -18,6 +18,7 @@ env:
   VRCAST_QA_LIVE_SOURCES: ${{ contains(github.event.head_commit.message, '(sources)') && '1' || '0' }}
   VRCAST_QA_REPEAT_SOURCES: ${{ contains(github.event.head_commit.message, '(sources-repeat)') && '1' || '0' }}
   VRCAST_LINK_QUALITY: ${{ contains(github.event.head_commit.message, '(links-quality)') && '1' || '0' }}
+  VRCAST_LINK_LIBRARY: ${{ contains(github.event.head_commit.message, '(links-library)') && '1' || '0' }}
 jobs:
   device-helpers:
     strategy:
