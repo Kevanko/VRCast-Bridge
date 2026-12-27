@@ -159,7 +159,8 @@ jobs:
       - name: Isolate decoded AAC packet boundaries from delivery
         if: matrix.path == 'aac'
         working-directory: rust
-        run: cargo test --locked --lib engine::tests::soak::resume::clip_audio:: -- --ignored --nocapture --test-threads=1
+        run: |
+          cargo test --locked --lib engine::tests::soak::resume::clip_audio:: -- --ignored --nocapture --test-threads=1
       - name: Stall recovery
         if: matrix.path == 'rtsp'
         working-directory: rust
