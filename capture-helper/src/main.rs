@@ -209,6 +209,28 @@ fn capture_device(software_only: bool) -> Result<(ID3D11Device, ID3D11DeviceCont
     create(D3D_DRIVER_TYPE_WARP)
 }
 
+fn basic_renderer(vendor:u32, device:u32) -> bool {
+    vendor==0x1414 && device==0x008c
+}
+
+fn window_device(software_only:bool, prefer_isolation:bool) -> Result<(ID3D11Device,ID3D11DeviceContext,bool)> {
+    let primary=capture_device(software_only)?;
+    if !primary.2 && prefer_isolation {
+        // A Basic Display Adapter can present as HARDWARE without the
+        // DXGI software flag. Sharing its render path with a busy window
+        // can return mixed or out-of-order pixels even before scaling.
+        // Keep output enumeration on the display adapter. Only isolate
+        // the WGC consumer, and keep the original device if WARP fails.
+        let desc=primary.0.cast::<IDXGIDevice>().and_then(|dxgi|unsafe{
+            dxgi.GetAdapter()?.GetDesc()
+        });
+        if desc.is_ok_and(|d|basic_renderer(d.VendorId,d.DeviceId)) {
+            if let Ok(isolated)=capture_device(true) { return Ok(isolated); }
+        }
+    }
+    Ok(primary)
+}
+
 // Match the exact desktop coordinates on the default D3D11 adapter used by
 // ddagrab. This query never duplicates an output or reads a desktop texture.
 fn monitor_index() -> Result<Option<u32>> {
@@ -307,11 +329,15 @@ fn run() -> Result<()> {
     let output_height = output_dimension(argument("--height").and_then(|v| v.parse().ok()).unwrap_or(720));
     let fps = argument("--fps").and_then(|v| v.parse::<u32>().ok()).unwrap_or(30).clamp(1, 120);
 
-    let (device, context, software) = capture_device(std::env::args().any(|value| value == "--warp"))?;
-    if software { eprintln!("Windows software rendering (WARP)"); }
     #[cfg(feature="motion-trace")]
     let mut motion_trace = (argument("--stats-stage").as_deref() == Some("broadcast"))
         .then(|| synthetic_motion_trace(hwnd, expected_pid)).flatten();
+    let prefer_isolation=true;
+    #[cfg(feature="motion-trace")]
+    let prefer_isolation=prefer_isolation && !(motion_trace.is_some() &&
+        std::env::var("VRCAST_SYNTHETIC_WGC_ORIGINAL").as_deref()==Ok("1"));
+    let (device, context, software) = window_device(std::env::args().any(|value| value == "--warp"),prefer_isolation)?;
+    if software { eprintln!("Windows software rendering (WARP)"); }
     #[cfg(feature="motion-trace")]
     let threading = if motion_trace.is_some() {
         let control: ID3D11Multithread = context.cast()?;
@@ -885,6 +911,15 @@ fn reference_bgra_to_nv12(bgra: &[u8], width: usize, height: usize, out: &mut [u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_isolate_microsoft_basic_render_devices() {
+        assert!(basic_renderer(0x1414,0x008c));
+        assert!(!basic_renderer(0x1414,0x008e));
+        for vendor in [0x10de,0x1002,0x8086,0] {
+            assert!(!basic_renderer(vendor,0x008c));
+        }
+    }
 
     #[test]
     fn nv12_integer_path_matches_reference() {

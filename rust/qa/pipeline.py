@@ -408,6 +408,9 @@ def source_packets(port,stop):
             names=re.findall(r'^segment-(\d+)\.ts$',response.read(65536).decode('utf-8'),re.M)
         assert names
         if not seen:
+            # Mirror -live_start_index -2 on every poll. Older playlist
+            # entries are history, never insert them after the live edge.
+            seen.update(names[:-2])
             names=names[-2:]
         for n in names:
             if n in seen: continue
