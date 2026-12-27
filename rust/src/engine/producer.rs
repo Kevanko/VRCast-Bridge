@@ -44,6 +44,20 @@ impl Source {
         match self { Self::Screen(selected) => Some(selected), _ => None }
     }
 
+    pub fn local_clip(&self) -> bool {
+        let Self::Queue{media,..}=self else {return false;};
+        if media["live"]==true {return false;}
+        let mut found=false;
+        for key in ["combinedUrl","videoUrl","audioUrl"] {
+            if let Some(path)=media[key].as_str().filter(|v|!v.is_empty()) {
+                if path.starts_with("//") || path.starts_with(r"\\")
+                    || !std::path::Path::new(path).is_absolute() {return false;}
+                found=true;
+            }
+        }
+        found
+    }
+
     pub fn replace_tracks(&mut self, target: &str, selection: &Value) -> bool {
         let Self::Queue { id,media,.. } = self else { return false; };
         if id.as_str() != target || ffmpeg::tracks(media) == *selection { return false; }

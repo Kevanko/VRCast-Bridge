@@ -74,6 +74,7 @@ struct Quality {
     freeze: Option<Instant>,
     corrections: u64,
     handoff_retries: u64,
+    local_lead: Option<(Instant,Duration)>,
     handoff_applied: u64,
     handoff_deferred: u64,
     manual_restarts: u64,
@@ -94,6 +95,15 @@ struct Quality {
 }
 
 impl Quality {
+    fn handoff_lead(&self, local:bool) -> Duration {
+        let base=Duration::from_millis(300);
+        match self.local_lead {
+            Some((at,lead)) if local && at.elapsed()<Duration::from_secs(45)=>
+                lead.clamp(base,Duration::from_millis(650)),
+            _=>base,
+        }
+    }
+
     fn note(&mut self, kind: &str, detail: &str) {
         if self.events.len() >= 12 { self.events.pop_front(); }
         self.events.push_back(json!({"kind":kind,"detail":detail,"at":chrono::Utc::now().timestamp_millis()}));
@@ -416,8 +426,7 @@ impl Session {
             && source.capture().is_none();
         let local_cut=leaving_screen && self.quality.freeze.is_none() && self.still.is_none()
             && self.last_emit.is_some_and(|last|last.elapsed()<Duration::from_millis(100))
-            && matches!(&source,Source::Queue{media,..} if media["live"]!=true
-                && ffmpeg::media_source(media).is_some_and(|path|std::path::Path::new(&path).is_absolute()));
+            && source.local_clip();
         if self.quality.freeze.is_some() || leaving_screen {
             self.clear_playing();
             if !local_cut { self.fallback(); }
@@ -457,7 +466,14 @@ impl Session {
             if self.playing.is_some() && self.pending.as_ref().is_some_and(|p|p.handoff.is_some()) {
                 self.pending=None;
             }
-            if self.timed_handoff(Duration::from_millis(300),0).is_some() {return;}
+            // A missed local cut used to cost two cold opens on every
+            // subsequent edit. Reuse the measured preparation time for
+            // this session only, and never lengthen a near-end cut.
+            let lead=self.quality.handoff_lead(source.local_clip());
+            let lead=if source.duration().is_some_and(|end|
+                end-self.elapsed()<lead.as_secs_f64()*self.playing.as_ref().map_or(1.,|p|p.tempo)+0.25
+            ){Duration::from_millis(300)}else{lead};
+            if self.timed_handoff(lead,0).is_some() {return;}
             if self.pending.is_none() && self.started.is_some()
                 && let Some(active)=self.playing.as_ref()
                 && active.published && active.source.id()==source.id()
@@ -559,6 +575,9 @@ impl Session {
         // obsolete. Publishing it would replay both tracks. Keep the old
         // producer on air and request a later frame with a measured lead.
         let lead=(pending.opened.elapsed()+Duration::from_millis(130)).min(Duration::from_secs(3));
+        if pending.source.local_clip() {
+            self.quality.local_lead=Some((Instant::now(),lead));
+        }
         self.pending=None;
         self.quality.handoff_retries+=1;
         if plan.attempt>=2 || self.timed_handoff(lead,plan.attempt+1).is_none() {
@@ -577,8 +596,7 @@ impl Session {
         if remaining <= 1.8 {
             let mut setup=self.setup();
             if remaining>=1.5 && setup.profile.encoder==Encoder::Cpu && setup.profile.light
-                && matches!(&next,Source::Queue{media,..} if media["live"]!=true
-                    && ffmpeg::media_source(media).is_some_and(|path|std::path::Path::new(&path).is_absolute()))
+                && next.local_clip()
             {
                 setup.pacing=ffmpeg::Pacing::Preload;
             }
@@ -1340,10 +1358,7 @@ impl Session {
             return;
         };
         let lag=self.edge_lag();
-        if !self.quality.pressure.observe(lag)
-            || !matches!(&active.source,Source::Queue{media,..} if media["live"]!=true
-                && ffmpeg::media_source(media).is_some_and(|file|std::path::Path::new(&file).is_absolute()))
-        { return; }
+        if !self.quality.pressure.observe(lag) || !active.source.local_clip() {return;}
         #[cfg(test)]
         println!("ENCODER_PRESSURE lag_ms={:.0} height={} fps={}",lag*1000.,active.profile.height,active.profile.fps);
         self.limits.light=true;
@@ -1565,3 +1580,22 @@ impl Session {
 }
 
 fn abort_on_drop(task: JoinHandle<()>) -> Worker { AbortOnDropHandle::new(task) }
+
+#[test]
+fn warmed_local_lead_excludes_slow_origins_and_expires() {
+    let path=std::env::temp_dir().join("clip.mp4");
+    let clip=|v| Source::from_media("film".into(),v,0.).unwrap().local_clip();
+    assert!(clip(json!({"combinedUrl":path})));
+    assert!(!clip(json!({"combinedUrl":path,"live":true})));
+    assert!(!clip(json!({"videoUrl":path,"audioUrl":"https://example.test/track"})));
+    assert!(!clip(json!({"combinedUrl":r"\\example\share\clip.mp4"})));
+    let mut q=Quality::default();
+    assert_eq!(q.handoff_lead(true).as_millis(),300);
+    q.local_lead=Some((Instant::now(),Duration::from_millis(504)));
+    assert_eq!(q.handoff_lead(true).as_millis(),504);
+    assert_eq!(q.handoff_lead(false).as_millis(),300);
+    q.local_lead=Some((Instant::now(),Duration::from_secs(3)));
+    assert_eq!(q.handoff_lead(true).as_millis(),650);
+    q.local_lead=Some((Instant::now()-Duration::from_secs(46),Duration::from_secs(3)));
+    assert_eq!(q.handoff_lead(true).as_millis(),300);
+}
