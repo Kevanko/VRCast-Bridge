@@ -694,7 +694,7 @@ fn health(state:&serde_json::Value)->Option<(String,bool,bool)>{
     let speed=state["tunnel"]["metrics"]["throughputMbps"].as_f64().unwrap_or_default();
     let lag=perf["remoteBacklogSec"].as_f64().unwrap_or_default();
     let ratio=perf["realtimeRatio"].as_f64().unwrap_or_default();
-    let ready=state["stream"]["ready"]==true;
+    let ready=state["stream"]["ready"]==true || state["stream"]["serving"]==true;
     let bad=|s:&str|Some((s.to_owned(),true,false));
     let warning=|s:&str|Some((s.to_owned(),false,false));
     if state["stream"]["state"]=="stalled"{return bad("Не успевает — снизьте качество");}

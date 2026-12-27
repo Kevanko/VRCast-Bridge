@@ -42,6 +42,10 @@ async fn switch_live(sandbox: &mut Sandbox, tools:&Tools, hls: &str) -> Result<(
         wait_for(engine, "on-air quality change", 8, |s| s["currentId"] == "switch" && elapsed(s) > after).await?;
         preset(&mut sandbox.config, id)?;
         engine.configure(sandbox.config.clone()).await?;
+        let switching=engine.status();
+        ensure!(switching["stream"]["ready"]==false && switching["stream"]["serving"]==true
+            && switching["stream"]["state"]=="switching",
+            "live change withdrew the working link or prematurely advertised the new profile: {}",switching["stream"]);
         let applied = wait_for(engine, "quality change applied on IDR", 6, |s| {
             let p = &s["performance"]["outputProfile"];
             s["playback"]["busy"] == false && p["fps"] == fps && p["quality"] == height

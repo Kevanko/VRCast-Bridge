@@ -191,7 +191,8 @@ impl Air {
             paused: value["playback"]["paused"] == true,
             revision: value["playback"]["revision"].as_u64().unwrap_or_default(),
             source: string(&value["currentId"]).to_owned(),
-            ready: value["stream"]["ready"] == true,
+            ready: value["stream"]["ready"] == true ||
+                (value["running"] == true && value["stream"]["serving"] == true),
             local_url: string(&rtsp["url"]).to_owned(),
             local_available: rtsp["available"] == true, local_live: rtsp["live"] == true,
             local_error: string(&rtsp["error"]).to_owned(),
@@ -1077,6 +1078,19 @@ mod tests {
 
     fn isolated() -> Options {
         Options::new(PathBuf::new(), PathBuf::new(), 8901, true).unwrap()
+    }
+
+    #[test]
+    fn profile_change_keeps_delivery_available_only_on_a_serving_broadcast() {
+        let mut status=json!({"running":true,"stream":{"ready":false,"serving":true,"state":"switching"}});
+        assert!(Air::read(&status).ready);
+        status["running"]=json!(false);
+        assert!(!Air::read(&status).ready);
+        status["running"]=json!(true);
+        status["stream"]["serving"]=json!(false);
+        assert!(!Air::read(&status).ready);
+        status["stream"]=json!({"ready":true});
+        assert!(Air::read(&status).ready);
     }
 
     fn profiles() -> Value {

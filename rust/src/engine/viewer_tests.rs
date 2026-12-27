@@ -188,6 +188,7 @@ async fn browser_playout() -> Result<()> {
                             && health.ready(),"origin failed during title {active}, age={:?}, live={}",
                             health.age,state["rtsp"]["live"]);
                         if let Some(start)=switching {
+                            ensure!(state["stream"]["serving"]==true,"withdrew the HLS link during a live profile change");
                             let perf=&state["performance"];
                             if state["stream"]["ready"]==true && health.shape==profile
                                 && target_rate.is_none_or(|rate:i32| perf["outputProfile"]["bitrateKbps"]==rate

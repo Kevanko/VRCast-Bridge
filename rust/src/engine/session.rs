@@ -129,7 +129,7 @@ struct Session {
     quality: Quality,
     retry: Option<Instant>,
     last_check: Instant,
-    last_ready: (bool, bool, bool),
+    last_ready: (bool, bool, bool, bool),
     last_segment_ms: u64,
     standby_error: String,
     last_error: String,
@@ -160,7 +160,7 @@ pub(super) async fn run(state: Arc<Shared>, settings: Value, mut commands: mpsc:
         controls: None, window: None, probe: None, encoder_probe: None,
         executable: None, tool_revision: 0, probed: false,
         source_failures: Failures::default(), quality: Quality::default(),
-        retry: None, last_check: Instant::now(), last_ready: (false, false, false), last_segment_ms: 0,
+        retry: None, last_check: Instant::now(), last_ready: (false, false, false, false), last_segment_ms: 0,
         standby_error: String::new(), last_error: String::new(),
     };
     session.state.hls.configure(&session.settings);
@@ -712,6 +712,12 @@ impl Session {
                 let target=if let Some(plan)=handoff && self.playing.is_some() {
                     plan.target
                 } else { self.target(incoming.profile) };
+                #[cfg(test)]
+                if incoming.source.capture().is_some() && self.playing.is_some() {
+                    let queued=self.frame.as_ref().map(|(t,f)|(*t,f.video));
+                    println!("CAPTURE_CUT previous_v={:?} previous_a={:?} queued={queued:?} target={target} incoming_pts={}",
+                        self.mux.video,self.mux.audio,frame.pts);
+                }
                 if handoff.is_some() {
                     self.quality.handoff_applied+=1;
                     self.wanted=Some(incoming.source.clone());
@@ -980,6 +986,11 @@ impl Session {
                 self.audio_tail.take().filter(|unit|unit.pts==last)
             } else {None};
             let fill=tail.or_else(||self.standby.as_ref().and_then(Still::silence));
+            #[cfg(test)]
+            if self.playing.as_ref().is_some_and(|p|p.source.capture().is_some()) {
+                println!("CAPTURE_AUDIO_PAD previous={last} incoming={time} slot={slot} video={:?} padding={}",
+                    self.mux.video,(slot-last)/AUDIO_TICKS-1);
+            }
             let mut next = last + AUDIO_TICKS;
             if let Some(fill)=fill {
                 while next < slot {
@@ -1298,9 +1309,15 @@ impl Session {
         // switching to 30 fps. Advertise readiness only after a complete
         // segment of the selected format has actually reached the ring.
         let hls_ready=health.ready() && health.shape==(desired.height,desired.fps);
+        // Existing viewers can still download the previous rendition while
+        // the first complete segment of a new profile is being encoded.
+        // Do not withdraw an on-air link, or promote an idle/stale segment.
+        let serving=hls_ready || (health.ready() && self.wanted.is_some() && self.playing.is_some()
+            && self.still.is_none() && self.last_emit.is_some_and(|t|t.elapsed()<Duration::from_millis(650)));
         let stream = json!({
-            "ready":hls_ready, "segmentCount":health.count, "latest":health.latest, "updatedAt":health.updated,
-            "state":if hls_ready { "ready" } else if health.age.is_some_and(|age|age >= 4.) { "stalled" }
+            "ready":hls_ready, "serving":serving, "segmentCount":health.count, "latest":health.latest, "updatedAt":health.updated,
+            "state":if hls_ready { "ready" } else if serving { "switching" }
+                else if health.age.is_some_and(|age|age >= 4.) { "stalled" }
                 else if error.is_empty() { "starting" } else { "offline" },
             "error":error,
         });
@@ -1324,7 +1341,7 @@ impl Session {
             "quality":quality, "events":q.events,
         });
         let rtsp = self.outputs.status(settings);
-        let ready = (hls_ready, rtsp["live"] == true, rtsp["remote"]["live"] == true);
+        let ready = (hls_ready, rtsp["live"] == true, rtsp["remote"]["live"] == true, serving);
         let port = output::http_port(settings);
         let hls = format!("http://127.0.0.1:{port}/stream/live.m3u8");
         let address = if ready.1 { rtsp["url"].as_str().unwrap_or(&hls) } else { &hls };
@@ -1332,7 +1349,7 @@ impl Session {
         let status = json!({
             "activeKind":kind, "running":kind.is_some(), "currentId":id, "progress":progress, "captureDirty":capture_dirty,
             "playback":playback, "performance":perf, "audio":audio, "stream":stream, "rtsp":rtsp,
-            "linkReady":local && (ready.1 || (ready.0 && rtsp["url"] == "")),
+            "linkReady":local && (ready.1 || (serving && rtsp["url"] == "")),
             "localPlaybackUrl":hls, "playbackUrl":address, "webrtcUrl":"",
         });
         *self.state.status.write().unwrap_or_else(|e| e.into_inner()) = status;
