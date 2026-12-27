@@ -341,6 +341,30 @@ def browser_layout(page):
     }""")
 
 
+def stable_link_states(app):
+    # Run the installed 0.62.6 watchdog against two synthetic targets. It is
+    # never started, so no network probe or retry timer can run.
+    program = app.program / "runtime" / "node" / "node.exe"
+    payload = app.program / "app" / "0.62.6"
+    script = """
+        import {createTunnelWatchdog} from './src/tunnel-watchdog.js';
+        const w = createTunnelWatchdog({});
+        const target = host => ({service:'cloudflare', url:'https://'+host+'.invalid/stream/live.m3u8'});
+        w.setTarget(target('first'));
+        const initial = w.snapshot();
+        w.setTarget(null);
+        w.setTarget(target('replacement'));
+        console.log(JSON.stringify([initial,w.snapshot()]));
+    """
+    initial, replacement = json.loads(subprocess.check_output(
+        [program, "--input-type=module", "--eval", script], cwd=payload, timeout=8))
+    assert initial["changedAt"] == 0 and replacement["changedAt"] > 0
+    assert replacement["previousUrl"] == initial["url"] != replacement["url"]
+    record("stable-installed-watchdog", {"initial_changed": False, "replacement_changed": True,
+                                         "reason": replacement["reason"]})
+    return initial, replacement
+
+
 def stable_browser_probe(app, shape):
     # Separate diagnostic renderer at the installed origin and initial viewport.
     # This browser context has its own blank storage and never drives the WebView.
@@ -363,14 +387,9 @@ def stable_browser_probe(app, shape):
             assert cold["workspace"][3] > cold["window"][1] / 2
             assert cold["hintDeck"][3] < cold["window"][1] / 4
             assert cold["statusbar"][1] + cold["statusbar"][3] <= cold["window"][1] + 1
-            page.locator("#untrustedClose").click()
-            page.locator("#hintDeck").wait_for(state="hidden")
-            assert page.locator("#firstRun").is_visible()
-            baseline = browser_layout(page)
-
-            # Model a changed tunnel link in this isolated browser's status reads.
-            # The installed app's configuration, storage and transport are untouched.
-            changed_at = time.time_ns() // 1_000_000
+            # Keep onboarding open. Deliver two successive real watchdog snapshots
+            # to this clean renderer before its first mouse or keyboard event.
+            target, replacement = stable_link_states(app)
 
             def changed_status(route):
                 response = route.fetch()
@@ -379,11 +398,15 @@ def stable_browser_probe(app, shape):
                     return
                 state = response.json()
                 state["config"]["outputMode"] = "tunnel"
-                state["tunnel"].update(ready=True, url=f"{origin}/stream/live.m3u8")
-                state["delivery"].setdefault("tunnel", {})["changedAt"] = changed_at
+                state["tunnel"].update(ready=True, url=target["url"])
+                state["delivery"]["tunnel"] = target
                 route.fulfill(status=200, json=state)
 
             page.route(f"{origin}/api/status*", changed_status)
+            page.wait_for_function("url=>document.querySelector('#playbackUrl').textContent===url",arg=target["url"])
+            baseline = browser_layout(page)
+            assert baseline["linkChanged"] is None and baseline["hintDeck"] is not None
+            target = replacement
             page.locator("#linkChanged").wait_for(state="visible")
             banner = browser_layout(page)
             record("stable-browser-synthetic-link-change", banner)
@@ -392,6 +415,9 @@ def stable_browser_probe(app, shape):
             page.locator("#linkChangedClose").click()
             page.locator("#linkChanged").wait_for(state="hidden")
             assert browser_layout(page)["workspace"] == baseline["workspace"], "stable workspace did not recover"
+            page.locator("#untrustedClose").click()
+            page.locator("#hintDeck").wait_for(state="hidden")
+            assert page.locator("#firstRun").is_visible()
         finally:
             browser.close()
 

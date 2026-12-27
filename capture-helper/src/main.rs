@@ -77,6 +77,18 @@ fn frame_time(frame: &Direct3D11CaptureFrame) -> Option<i64> {
     frame.SystemRelativeTime().ok().map(|time| time.Duration).filter(|time| *time > 0)
 }
 
+// TryGetNextFrame returns S_OK with a null interface for an empty queue.
+// windows-rs represents this as Error::empty(). Failed HRESULTs (notably
+// RO_E_CLOSED) must reach the supervisor. Replaying a cached picture would
+// otherwise keep the media clock alive forever after a lost capture.
+fn capture_result<T>(result: Result<T>) -> Result<Option<T>> {
+    match result {
+        Ok(frame) => Ok(Some(frame)),
+        Err(error) if error.code().0 == 0 => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 struct FrameCadence {
     minimum_step: i64,
     maximum_age: i64,
@@ -376,14 +388,14 @@ fn run() -> Result<()> {
             eprintln!("capture_motion fault=closed_pool result={:?}",
                 frame_pool.TryGetNextFrame().err().map(|error| error.code()));
         }
-        if let Ok(frame) = frame_pool.TryGetNextFrame() {
+        if let Some(frame) = capture_result(frame_pool.TryGetNextFrame())? {
             let mut timestamp = frame_time(&frame);
             let now = counter_frequency.and_then(frame_time_now);
             #[cfg(feature="motion-trace")]
             let mut trace_frame = motion_trace.as_mut()
                 .map(|trace| trace.frame(timestamp, capture_started.elapsed(), frame_duration));
             let newer = if force_drain || cadence.wants_newer(timestamp, now) {
-                frame_pool.TryGetNextFrame().ok()
+                capture_result(frame_pool.TryGetNextFrame())?
             } else {
                 None
             };
@@ -772,6 +784,16 @@ mod tests {
         assert_eq!(nv12[0], 16);
         assert!(nv12[width - 1] >= 234);
         Ok(())
+    }
+
+    #[test]
+    fn a_closed_pool_is_not_an_empty_queue() {
+        use windows::{core::Error, Win32::Foundation::{RO_E_CLOSED, E_FAIL}};
+        assert_eq!(capture_result(Ok(7)).unwrap(), Some(7));
+        assert!(capture_result::<()>(Err(Error::empty())).unwrap().is_none());
+        for code in [RO_E_CLOSED, E_FAIL] {
+            assert_eq!(capture_result::<()>(Err(Error::from_hresult(code))).unwrap_err().code(), code);
+        }
     }
 
     #[test]

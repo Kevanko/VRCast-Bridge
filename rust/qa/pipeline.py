@@ -297,6 +297,13 @@ def small_navigation():
                     issues.append((scenario,'hit',name,top))
             print('SMALL',scenario,'viewport',r['app'],'dpi',frame['dpi'],'monitor',r['monitor'],
                   'controls',row,'issues',len(issues),flush=True)
+            if scenario=='newLink':
+                assert r['linkChanged'][3]==53 and 'hintDeck' in r
+                app.click('linkChangedClose')
+                restored=app.frame()['rects']
+                assert 'linkChanged' not in restored and 'hintDeck' in restored
+                assert abs(restored['monitor'][3]-r['monitor'][3]-53)<.5
+                print('SMALL banner dismissed with onboarding unchanged',flush=True)
         app.send('idle',0,0,250,fixture=reference.scenario('idle'))
         app.click('tileScreen')
         app.wait('small screen tile',lambda f,s:f['tab']=='Screen',4)
