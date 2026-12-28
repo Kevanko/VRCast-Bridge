@@ -113,9 +113,9 @@ def prepare():
           "prepare=ok plink_version=" + version, "plink_sha256=" + digest(plink))
 
 
-def helpers():
+def helpers(binary=NATIVE, *, extract=False):
     # Parse the actual optimized PE without loading a DLL or invoking it.
-    with NATIVE.open("rb") as pe:
+    with binary.open("rb") as pe:
         assert pe.read(2) == b"MZ"
         pe.seek(0x3c)
         pe.seek(struct.unpack("<I", pe.read(4))[0])
@@ -151,6 +151,11 @@ def helpers():
         assert name in {"tools/" + p for p in PARTS} and name not in found
         found.add(name)
         payload = take(struct.unpack("<Q", take(8))[0])
+        if extract:
+            assert binary == TEMP / "output" / "VRCast.Bridge.exe"
+            TOOLS.mkdir(parents=True, exist_ok=True)
+            with (TEMP / "package" / name).open("xb") as target:
+                target.write(payload)
         assert payload.startswith(b"MZ") and payload == (TEMP / "package" / name).read_bytes()
     assert n == len(blob) and len(found) == len(PARTS)
     print("UPGRADE native_version=" + version, "helper_records_verified=" + str(len(found)))

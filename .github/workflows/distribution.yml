@@ -29,7 +29,7 @@ jobs:
         id: version
         run: |
           git fetch --depth 1 origin 98e8dabc69f71eb1b6a8fcc52d36057d9a766a94
-          git diff --exit-code FETCH_HEAD HEAD -- public launcher/assets/vrcast-code-signing.cer
+          git diff --exit-code FETCH_HEAD HEAD -- public launcher/assets/vrcast-code-signing.cer tools/sign.ps1
           python - <<'PY'
           import os, re, tomllib
           from pathlib import Path
@@ -124,3 +124,90 @@ jobs:
             "$RUNNER_TEMP/candidate/VRCast-Bridge-$RELEASE_NUMBER-amd64.deb" \
             "$RUNNER_TEMP/candidate/VRCast-Bridge-$RELEASE_NUMBER-x86_64.AppImage" \
             "$RUNNER_TEMP/VRCast-Bridge-0.62.6-x86_64.AppImage"
+
+  windows:
+    needs: source
+    if: github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.ref == 'refs/heads/codex/rust-gpui' && contains(github.event.head_commit.message, '(distribution)')
+    runs-on: windows-2025
+    timeout-minutes: 65
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: distribution-typefaces
+          path: rust/target/fonts
+      - name: Compile the release helpers and extract the pinned PuTTY client
+        run: |
+          cargo build --locked --release --manifest-path audio/Cargo.toml
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo build --locked --release --manifest-path ../capture-helper/Cargo.toml
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $tools = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/package/tools"
+          Copy-Item -LiteralPath 'audio/target/release/vrcast-audio-capture.exe' -Destination "$tools/VRCast.AudioCapture.exe"
+          Copy-Item -LiteralPath '../capture-helper/target/release/vrcast-window-capture.exe' -Destination "$tools/VRCast.WindowCapture.exe"
+          python -X utf8 -u qa/upgrade.py prepare
+      - name: Sign the two in-tree helpers with the existing publisher
+        env:
+          SIGN_PFX: ${{ secrets.SIGN_PFX }}
+          SIGN_PFX_PASSWORD: ${{ secrets.SIGN_PFX_PASSWORD }}
+        run: |
+          & "$PWD/tools/sign-distribution.ps1" -TargetSet Helpers
+      - name: Compile the locked production EXE with the signed helper resources
+        run: |
+          $env:VRCAST_FONTS = (Resolve-Path -LiteralPath target/fonts).Path
+          $env:VRCAST_BUNDLE = "$env:RUNNER_TEMP/package"
+          cargo build --release --locked --no-default-features
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $folder = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/package/launcher/bin/publish" -Force
+          Copy-Item -LiteralPath 'target/release/vrcast-bridge.exe' -Destination "$folder/VRCast Bridge.exe"
+      - name: Sign the actual installer
+        env:
+          SIGN_PFX: ${{ secrets.SIGN_PFX }}
+          SIGN_PFX_PASSWORD: ${{ secrets.SIGN_PFX_PASSWORD }}
+        run: |
+          & "$PWD/tools/sign-distribution.ps1" -TargetSet Launcher
+      - name: Verify the exact payloads to be distributed
+        run: |
+          New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/output" | Out-Null
+          Copy-Item -LiteralPath "$env:RUNNER_TEMP/package/launcher/bin/publish/VRCast Bridge.exe" -Destination "$env:RUNNER_TEMP/output/VRCast.Bridge.exe"
+          python -X utf8 -u qa/shipping_windows.py verify
+      - uses: actions/upload-artifact@v7
+        with:
+          name: native-windows-x64
+          path: ${{ runner.temp }}/output/VRCast.Bridge.exe
+          if-no-files-found: error
+          retention-days: 5
+          compression-level: 0
+
+  windows-upgrade:
+    needs: [source, windows]
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ['fresh', '0.61.6', '0.62.6']
+    runs-on: windows-2025
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: native-windows-x64
+          path: ${{ runner.temp }}/output
+      - name: Test the actual signed package through setup and the published update dialog
+        working-directory: rust
+        shell: pwsh
+        env:
+          VRCAST_SETUP_GUEST: ${{ runner.environment }}
+          PREVIOUS: ${{ matrix.version }}
+        run: |
+          python -m pip install -q psutil==7.0.0 pillow playwright
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -X utf8 -u qa/shipping_windows.py $env:PREVIOUS

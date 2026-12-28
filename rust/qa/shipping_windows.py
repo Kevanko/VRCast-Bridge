@@ -1,0 +1,335 @@
+"""Hosted-only acceptance of the actual signed Windows release asset.
+
+The legacy launcher, WebView, download, publisher pin, swap, bootstrap and
+shortcuts are unmodified. Only the pre-publication Releases response and
+asset host are local to the disposable VM. Never put keys in this job.
+"""
+from contextlib import contextmanager, suppress
+import ctypes as c
+from ctypes import wintypes as w
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess as sp
+import sys
+import tempfile
+from threading import Thread
+import time
+import tomllib
+from urllib.request import Request
+import wave
+
+from upgrade import (PUBLISHER, PARTS, PLINK_SHA, RELEASE_SHA, RUST, TEMP, TOOLS, WORK,
+                     digest, helpers, pwsh)
+
+EXE = TEMP / "output" / "VRCast.Bridge.exe"
+PREVIOUS = {"0.62.6": RELEASE_SHA,
+            "0.61.6": "c3149c88ebd6f512cd74ff2fa9365de11a1518e81620fa5b18224e6a08987a85"}
+NUMBER = tomllib.loads((RUST / "Cargo.toml").read_text("utf-8"))["package"]["version"]
+NOTES = (RUST.parent / "docs" / "releases" / f"{NUMBER}.md").read_text("utf-8")
+SIZE = EXE.stat().st_size
+SHA = digest(EXE)
+LAUNCHER = "VRCast Bridge.exe"
+assert os.getenv("GITHUB_REPOSITORY") == "Kevanko/VRCast-Bridge"
+assert os.getenv("VRCAST_NO_PREFETCH") == os.getenv("VRCAST_NO_OPEN") == "1"
+assert not os.getenv("SIGN_PFX") and not os.getenv("SIGN_PFX_PASSWORD")
+assert EXE.resolve(strict=True).is_relative_to(TEMP) and 1024 < SIZE < 512 << 20
+
+
+def check_publisher(exe, version=""):
+    pwsh(r"""
+        $sig = Get-AuthenticodeSignature -LiteralPath $env:RELEASE_PATH
+        if (!$sig.SignerCertificate -or $sig.Status -notin @('Valid','UnknownError','NotTrusted')) {
+            throw 'Missing or invalid production signature'
+        }
+        if ($sig.SignerCertificate.GetCertHashString([HashAlgorithmName]::SHA256) -ne $env:PUBLISHER_SHA) {
+            throw 'Unexpected release publisher'
+        }
+        if ($env:VERIFY_NUMBER) {
+            $info = (Get-Item -LiteralPath $env:RELEASE_PATH).VersionInfo
+            if ($info.FileVersion -ne $env:VERIFY_NUMBER -or $info.ProductVersion -ne $env:VERIFY_NUMBER -or
+                $info.OriginalFilename -ne 'VRCast Bridge.exe') { throw 'Incorrect release resource' }
+        }
+    """, RELEASE_PATH=exe, PUBLISHER_SHA=digest(PUBLISHER), VERIFY_NUMBER=version)
+
+
+@contextmanager
+def publication():
+    class Origin(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_GET(self):
+            if self.path == "/latest":
+                self.server.checks += 1
+                url = f"http://127.0.0.1:{self.server.server_port}/VRCast.Bridge.exe"
+                body = json.dumps(dict(tag_name="v"+NUMBER, body=NOTES, draft=False, prerelease=False,
+                    assets=[dict(name=EXE.name, browser_download_url=url, size=SIZE, digest="sha256:"+SHA)])).encode()
+                self.send_response(200)
+                self.send_header("Content-Type","application/json")
+                self.send_header("Content-Length",str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif self.path == "/VRCast.Bridge.exe":
+                self.server.downloads += 1
+                self.send_response(200)
+                self.send_header("Content-Length",str(SIZE))
+                self.send_header("Content-Type","application/octet-stream")
+                self.end_headers()
+                with EXE.open("rb") as source:
+                    while block := source.read(256 * 1024):
+                        self.wfile.write(block)
+                        time.sleep(.025)
+            else:
+                self.send_error(404)
+
+    with ThreadingHTTPServer(("127.0.0.1",0), Origin) as server:
+        server.checks = server.downloads = 0
+        worker=Thread(target=server.serve_forever)
+        worker.start()
+        try:
+            yield server
+        finally:
+            server.shutdown()
+            worker.join()
+
+
+def shortcuts(target=None):
+    raw = pwsh(r"""
+        $ws = New-Object -ComObject WScript.Shell
+        $list = @()
+        foreach ($kind in @('DesktopDirectory','Programs')) {
+            $file = Join-Path ([Environment]::GetFolderPath($kind)) 'VRCast Bridge.lnk'
+            if (Test-Path -LiteralPath $file) {
+                $link = $ws.CreateShortcut($file)
+                if ($link.TargetPath -ne $env:TRIAL_TARGET -or $link.Arguments) { throw 'Wrong shortcut target' }
+                $list += $file
+            }
+        }
+        ConvertTo-Json -InputObject $list -Compress
+    """, TRIAL_TARGET=target or "")
+    files=[Path(n) for n in json.loads(raw)]
+    assert len(files)==(0 if target is None else 2) and len(files)==len(set(files))
+    return files
+
+
+def legacy_ui(number, folder, origin):
+    from first_launch import (MAIN, NET, Session, UI, click_control, free_port, geometry, install,
+                              psutil, request, stable_controls, wait, within)
+
+    source=folder/(number+".exe")
+    url="https://github.com/Kevanko/VRCast-Bridge/releases/download/v"+number+"/VRCast.Bridge.exe"
+    sp.run(["curl.exe","--fail","--silent","--show-error","--location","--retry","4",
+            "--proto","=https","--proto-redir","=https","--max-filesize",str(512<<20),
+            "-o",str(source),url],check=True,timeout=240)
+    assert digest(source)==PREVIOUS[number]
+    check_publisher(source)
+    shortcuts()
+    # 0.61.6 has no directory override. Use a separate, clean Windows VM
+    # per version, with the original user-profile and shortcut locations.
+    data=Path(os.environ["LOCALAPPDATA"])/"VRCastBridge"
+    assert not data.exists() and not (data.parent/"Programs"/MAIN).exists()
+    port=free_port()
+    env=dict(os.environ, VRCAST_OFFLINE="0", VRCAST_NO_UPDATE="1",
+             VRCAST_PORT=str(port), VRCAST_RTSP_PORT=str(port+1),
+             VRCAST_UPDATE_API=f"http://127.0.0.1:{origin.server_port}/latest")
+    for key in ("VRCAST_DATA_DIR","VRCAST_TOOLS_DIR","VRCAST_PROGRAM_DIR"):
+        env.pop(key,None)
+
+    class Installed(Session):
+        def __init__(self):
+            self.data=data
+            self.port=port
+            self.path=folder
+            self.program=folder/"Установка № 1"/MAIN
+            self.installed=self.program/LAUNCHER
+            self.payload=self.program/"app"/NUMBER/LAUNCHER
+            self.observed=[]
+            self.launched=sp.Popen([source], env=env, cwd=folder)
+            self.processes={self.launched.pid:psutil.Process(self.launched.pid)}
+
+        def track(self):
+            super().track()
+            for proc in psutil.process_iter(("exe",)):
+                if proc.info["exe"] and Path(proc.info["exe"])==self.payload:
+                    self.processes[proc.pid]=proc
+
+        def owner(self, hwnd):
+            pid=w.DWORD()
+            UI.GetWindowThreadProcessId(hwnd,c.byref(pid))
+            return self.processes[pid.value]
+
+        def window(self, exe):
+            hwnd=self.find(MAIN)
+            if hwnd:
+                with suppress(psutil.Error,KeyError):
+                    if Path(self.owner(hwnd).exe())==exe:
+                        return hwnd
+
+    def post(path, obj):
+        base=f"http://127.0.0.1:{port}"
+        req=Request(base+path,data=json.dumps(obj).encode(),
+                    headers={"Origin":base,"Content-Type":"application/json"})
+        with NET.open(req,timeout=20) as res:
+            return json.load(res)
+
+    def state():
+        try:
+            return json.loads(request(port,"/api/status?logs=0") or "{}")
+        except ValueError:
+            return {}
+
+    def transition(app, retry):
+        hwnd=wait("installed legacy WebView",lambda:app.window(app.installed),90)
+        wait("legacy app version",lambda:state().get("appVersion")==number,50)
+        # No manual call to update/check. Let the release timer prompt.
+        current=wait("automatic release check",lambda:(
+            item if (item:=state().get("update",{})).get("available") else None),45)
+        assert current["version"]==NUMBER and not current.get("installing")
+        assert origin.checks>=1 and origin.downloads==retry
+        def offered():
+            code,rects=stable_controls(hwnd)
+            if code==0 and {"updateDialog","updateNow","updateLater"}.issubset(rects):
+                return rects
+        controls=wait("legacy update buttons",offered)
+        client=geometry(hwnd)["client"]
+        dialog=controls["updateDialog"]
+        assert within(dialog,client) and dialog[2]<=round(481*geometry(hwnd)["dpi"]/96)
+        for key in ("updateNow","updateLater","updateSkip","updateVersion","updateNotes"):
+            if key in controls:
+                assert within(controls[key],dialog), (key,controls[key],dialog)
+        assert origin.downloads==retry
+        print("SHIP_OFFER",number,"to",NUMBER,"dialog",dialog,"now",controls["updateNow"],
+              "before_click_downloads",origin.downloads-retry,flush=True)
+        old=app.owner(hwnd)
+        UI.SetForegroundWindow(hwnd)
+        wait("offer foreground",lambda:UI.GetForegroundWindow()==hwnd.value)
+        click_control(hwnd,controls["updateNow"])
+        samples=[]
+        start=time.monotonic()
+        while old.is_running() and time.monotonic()-start<100:
+            item=state().get("update",{})
+            if item.get("error"):
+                raise AssertionError("legacy apply error: "+str(item["error"]).split("http")[0][:170])
+            if item.get("installing"):
+                samples.append(int(item.get("percent",0)))
+            time.sleep(.1)
+        assert origin.downloads==retry+1 and not old.is_running()
+        assert any(0<p<100 for p in samples) and samples==sorted(samples),samples[:20]
+        print("SHIP_DOWNLOAD",number,"samples",len(samples),"peak",max(samples),"legacy_exited=true",flush=True)
+
+    app=Installed()
+    try:
+        install(app,shortcuts=True)
+        wait("legacy launch",lambda:app.window(app.installed),100)
+        wait("legacy status",lambda:state().get("appVersion")==number,60)
+        links=shortcuts(app.installed)
+        assert digest(app.installed)==PREVIOUS[number] and (app.program/"vrcast.installed").is_file()
+        # Seed the on-disk queue and preferences through the original service.
+        # These are generated silent files, never user media or external links.
+        media=[]
+        for index in (1,2):
+            path=folder/f"Ролик {index}.wav"
+            with wave.open(str(path),"wb") as file:
+                file.setparams((1,2,8000,0,"NONE","not compressed"))
+                file.writeframes(bytes(32000))
+            media.append(str(path))
+        post("/api/config",dict(videoBitrate=2500,uiLang="ru",outputMode="local",deliveryAuto=False,
+                                closeToTray=False,lanAccess=False,quality="720p",mediaQuality="720p"))
+        post("/api/queue/local",dict(paths=media))
+        saved=state()
+        assert [x["sourceUrl"] for x in saved["queue"]]==media
+        assert saved["config"]["videoBitrate"]==2500 and saved["config"]["closeToTray"] is False
+        key=[x["id"] for x in saved["queue"]]
+        print("SHIP_LEGACY",number,"queue=2 shortcuts=2 settings=true",flush=True)
+        old_dir=app.program/"app"/number
+        old_hash=digest(old_dir/"src/server.js") if number=="0.62.6" else None
+        current=app.program/"current.txt"
+        # Refuse an unmanaged destination. An already-running, real PE must
+        # be replaced on rollback. A successful POST alone is insufficient.
+        target=app.payload.parent
+        target.mkdir(parents=True)
+        sentinel=target/"unrelated.txt"
+        sentinel.write_bytes(b"untouched")
+        transition(app,0)
+        wait("automatic rollback to legacy service",lambda:state().get("appVersion")==number,95)
+        assert digest(app.installed)==PREVIOUS[number] and sentinel.read_bytes()==b"untouched"
+        assert [x["id"] for x in state()["queue"]]==key
+        assert shortcuts(app.installed)==links
+        if number=="0.62.6":
+            assert current.read_text("utf-8-sig").strip()==number
+        assert target.resolve().is_relative_to(folder) and list(target.iterdir())==[sentinel]
+        sentinel.unlink()
+        target.rmdir()
+        print("SHIP_ROLLBACK",number,"launcher=true queue=true shortcuts=true foreign_preserved=true",flush=True)
+        transition(app,1)
+        hwnd=wait("new production GPUI window",lambda:app.window(app.payload),90)
+        wait("service and version commit",lambda:request(port,"/stream/ping")==b"vrcast"
+             and current.is_file() and current.read_text("utf-8-sig").strip()==NUMBER,55)
+        assert digest(app.installed)==digest(app.payload)==SHA
+        if old_hash:
+            assert digest(old_dir/"src/server.js")==old_hash
+        for helper in PARTS:
+            assert digest(target/"tools"/helper)==digest(TOOLS/helper)
+        assert shortcuts(app.installed)==links
+
+        def persisted():
+            cfg=json.loads((data/"config.json").read_text("utf-8-sig"))
+            assert cfg["videoBitrate"]==2500 and cfg["closeToTray"] is False
+            collections=data/"collections"
+            active=json.loads((collections/"index.json").read_text("utf-8-sig"))["active"]
+            rows=json.loads((collections/(active+".json")).read_text("utf-8-sig"))["items"]
+            assert [x["sourceUrl"] for x in rows]==media and [x["id"] for x in rows]==key
+            assert Path((data/"install.txt").read_text("utf-8-sig").strip())==app.program
+            assert not list((app.program/"app").glob(".native-trial-*"))
+
+        def close(hwnd):
+            process=app.owner(hwnd)
+            assert UI.PostMessageW(hwnd,0x10,0,0)
+            assert process.wait(timeout=20)==0
+            wait("local service shut down",lambda:not request(port,"/stream/ping"))
+
+        persisted()
+        print("SHIP_UPGRADE",number,"to",NUMBER,"same_sha=true helpers=3 queue=2 settings=true",flush=True)
+        close(hwnd)
+        for link in links:
+            sp.run([sys.executable,"-c","import os,sys; os.startfile(sys.argv[1])",str(link)],
+                   check=True,env=env,timeout=25)
+            hwnd=wait("reopen payload via shortcut",lambda:app.window(app.payload),50)
+            wait("service via shortcut",lambda:request(port,"/stream/ping")==b"vrcast")
+            persisted()
+            close(hwnd)
+        print("SHIP_LINKS",number,"desktop=true start_menu=true queue=2 clean_exit=true",flush=True)
+    finally:
+        app.close()
+
+
+def main():
+    (mode,)=sys.argv[1:]
+    assert mode in ("verify","fresh",*PREVIOUS)
+    WORK.mkdir(exist_ok=True)
+    check_publisher(EXE,NUMBER)
+    helpers(EXE,extract=mode!="verify")
+    assert digest(TOOLS/"plink.exe")==PLINK_SHA
+    for name in sorted(PARTS-{"plink.exe"}):
+        check_publisher(TOOLS/name)
+    print("SHIP_VERIFIED",NUMBER,"installer_and_helpers_pinned=true","bytes",SIZE,"sha256",SHA,flush=True)
+    if mode=="verify":
+        return
+    assert os.getenv("VRCAST_SETUP_GUEST")=="github-hosted"
+    with tempfile.TemporaryDirectory(dir=TEMP,prefix="shipping-") as directory:
+        folder=Path(directory).resolve()
+        assert folder.parent==TEMP and not folder.is_relative_to(RUST.parent)
+        if mode=="fresh":
+            from install_trial import exercise
+            exercise(folder,EXE)
+        else:
+            with publication() as origin:
+                legacy_ui(mode,folder,origin)
+    assert digest(EXE)==SHA
+
+
+if __name__=="__main__":
+    main()

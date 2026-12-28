@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
     fs::{self, File, OpenOptions},
-    io::{Read, Seek, SeekFrom, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
 
@@ -141,6 +141,63 @@ fn file_hash(reader: &mut impl Read, length: u64) -> Result<String> {
     Ok(format!("{:x}", hash.finalize()))
 }
 
+fn optional_file(path: &Path) -> Result<Option<File>> {
+    match open_file(path) {
+        Ok(file) => Ok(Some(file)),
+        Err(error) if error.downcast_ref::<io::Error>()
+            .is_some_and(|error| error.kind() == io::ErrorKind::NotFound) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn optional_directory(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            ensure!(meta.is_dir() && ordinary(&meta), "Ожидается обычная папка обновления.");
+            Ok(true)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn file_matches(path: &Path, length: u64, sha256: &str) -> Result<bool> {
+    let Some(mut file) = optional_file(path)? else { return Ok(false); };
+    Ok(file.metadata()?.len() == length && file_hash(&mut file, length)? == sha256)
+}
+
+fn pending_selection(root: &Path, number: &str) -> Result<Vec<File>> {
+    let mut guards = Vec::new();
+    for name in ["current.txt", "previous.txt"] {
+        let Some(mut file) = optional_file(&root.join(name))? else { continue; };
+        let mut text = String::new();
+        (&mut file).take(1025).read_to_string(&mut text)?;
+        let selected = text.trim_start_matches('\u{feff}').trim();
+        let parsed = semver::Version::parse(selected).context("Неизвестная метка установленной версии.")?;
+        ensure!(text.len() <= 1024 && parsed.pre.is_empty() && parsed.build.is_empty()
+            && parsed.to_string() == selected, "Неизвестная метка установленной версии.");
+        ensure!(selected != number, "Нельзя заменять файлы текущей или предыдущей версии.");
+        // Deny-delete handles also keep these pointers stable on Windows.
+        guards.push(file);
+    }
+    Ok(guards)
+}
+
+#[cfg(windows)]
+fn unused_executable(path: &Path) -> Result<Option<File>> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+    if optional_file(path)?.is_none() { return Ok(None); }
+    // Write access fails for a mapped Windows executable. Denying all sharing
+    // also keeps another launcher from verifying or starting it during repair.
+    let file = OpenOptions::new().read(true).write(true).share_mode(0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path)
+        .context("Программа используется. Закройте её перед восстановлением файлов обновления.")?;
+    let meta = file.metadata()?;
+    ensure!(meta.is_file() && ordinary(&meta), "Ожидается обычный файл программы.");
+    Ok(Some(file))
+}
+
 fn fixed<const N: usize>(reader: &mut impl Read) -> Result<[u8; N]> {
     let mut bytes = [0; N];
     reader.read_exact(&mut bytes)?;
@@ -268,20 +325,98 @@ impl Image {
         write(&dir.join(MARKER), &serde_json::to_vec(&self.id)?)
     }
 
+    fn repair_inventory(&self, dir: &Path) -> Result<()> {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let path = entry.path();
+            if name == "tools" {
+                check_dir(&path)?;
+                for tool in fs::read_dir(path)? {
+                    let tool = tool?;
+                    let name = tool.file_name();
+                    ensure!(self.parts.iter().any(|part| part.name.strip_prefix("tools/")
+                        .is_some_and(|expected| name == expected)),
+                        "В папке компонентов есть посторонние файлы.");
+                    open_file(&tool.path())?;
+                }
+            } else {
+                ensure!(name == EXE || name == MARKER || self.parts.iter().any(|part| name == part.name.as_str()),
+                    "В папке этой версии есть посторонние файлы.");
+                open_file(&path)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn replace_part(&mut self, path: &Path, offset: u64, length: u64) -> Result<()> {
+        let dir = path.parent().context("Нет папки компонента обновления.")?;
+        let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+        self.file.seek(SeekFrom::Start(offset))?;
+        ensure!(io::copy(&mut (&mut self.file).take(length), &mut temp)? == length,
+            "Компонент скопирован не полностью.");
+        temp.as_file_mut().sync_all()?;
+        let path_exists = optional_file(path)?.is_some();
+        let temp = temp.into_temp_path();
+        if path_exists {
+            replace(temp, path)?;
+        } else {
+            temp.persist_noclobber(path).map_err(|error| error.error)?;
+        }
+        Ok(())
+    }
+
+    fn repair_pending(&mut self, root: &Path, dir: &Path) -> Result<()> {
+        let tools = dir.join("tools");
+        optional_directory(&tools)?;
+        let exe = dir.join(EXE);
+        let replace_exe = !file_matches(&exe, self.id.size, &self.id.sha256)?;
+        let mut damaged = Vec::new();
+        for part in &self.parts {
+            let path = dir.join(&part.name);
+            self.file.seek(SeekFrom::Start(part.offset))?;
+            let expected = file_hash(&mut self.file, part.length)?;
+            if !file_matches(&path, part.length, &expected)? {
+                damaged.push((path, part.offset, part.length));
+            }
+        }
+        if !replace_exe && damaged.is_empty() { return Ok(()); }
+
+        // The marker was checked against the freshly verified image. Refuse
+        // to repair selected versions, foreign files, or links. No directory
+        // is removed, and an interrupted copy leaves the old bytes in place.
+        let _selection = pending_selection(root, &self.id.version)?;
+        let _marker = open_file(&dir.join(MARKER))?;
+        ensure!(Identity::from_file(dir)? == self.id, "Метка ожидающей версии изменилась.");
+        self.repair_inventory(dir)?;
+        #[cfg(windows)]
+        let running = unused_executable(&exe)?;
+        ensure_dir(&tools)?;
+        for (path, offset, length) in damaged {
+            self.replace_part(&path, offset, length)?;
+        }
+        #[cfg(windows)]
+        drop(running);
+        if replace_exe { self.replace_part(&exe, 0, self.id.size)?; }
+        Ok(())
+    }
+
     pub fn stage(mut self, root: &Path) -> Result<Identity> {
         let app = root.join("app");
+        check_dir(root)?;
         ensure_dir(&app)?;
         let target = app.join(&self.id.version);
-        if !target.try_exists()? {
+        if optional_directory(&target)? {
+            ensure!(Identity::from_file(&target)? == self.id,
+                "Папка этой версии уже занята другим выпуском.");
+            self.repair_pending(root, &target)?;
+        } else {
             let temp = tempfile::Builder::new().prefix(".native-").tempdir_in(&app)?;
             self.extract(temp.path())?;
             // No old version or unrecognized directory is ever removed.
             fs::rename(temp.path(), &target)?;
             let _ = temp.keep();
         }
-        check_dir(&target)?;
-        ensure!(Identity::from_file(&target)? == self.id,
-            "Папка этой версии уже занята другим выпуском.");
         Ok(self.id)
     }
 
@@ -450,6 +585,79 @@ pub(super) mod tests {
         Ok(())
     }
 
+    #[test]
+    fn retry_repair_restores_missing_and_damaged_files_from_the_same_image() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let data = pack("0.64.1", &[HELPERS[0], HELPERS[1], "graphics.dll"]);
+        let id = synthetic(&data)?.stage(root)?;
+        let pending = root.join("app/0.64.1");
+        fs::write(root.join("current.txt"), b"0.64.0")?;
+        fs::write(root.join("previous.txt"), b"0.63.0")?;
+        let marker = fs::read(pending.join(MARKER))?;
+        fs::remove_file(pending.join(EXE))?;
+        fs::write(pending.join(HELPERS[0]), b"broken")?;
+        fs::remove_file(pending.join("graphics.dll"))?;
+        assert!(synthetic(&data)?.verify_payload(&pending, "0.64.1").is_err());
+
+        assert_eq!(synthetic(&data)?.stage(root)?, id);
+        let verified = synthetic(&data)?.verify_payload(&pending, "0.64.1")?;
+        assert_eq!(verified.id, id);
+        assert_eq!(fs::read(pending.join(EXE))?, data);
+        assert_eq!(fs::read(pending.join(MARKER))?, marker);
+        assert_eq!(small(&root.join("current.txt"))?, b"0.64.0");
+        assert_eq!(small(&root.join("previous.txt"))?, b"0.63.0");
+        Ok(())
+    }
+
+    #[test]
+    fn repair_skips_selected_versions_foreign_files_and_different_identity() -> Result<()> {
+        let data = pack("0.64.1", &HELPERS);
+        for pointer in ["current.txt", "previous.txt", ""] {
+            let dir = tempfile::tempdir()?;
+            let root = dir.path();
+            synthetic(&data)?.stage(root)?;
+            let target = root.join("app/0.64.1");
+            let damaged = target.join(HELPERS[1]);
+            fs::write(&damaged, b"broken")?;
+            if !pointer.is_empty() {
+                fs::write(root.join(pointer), "\u{feff}0.64.1\r\n")?;
+                assert!(synthetic(&data)?.stage(root).is_err());
+            } else {
+                for sentinel in [target.join("notes.txt"), target.join("tools/notes.txt")] {
+                    fs::write(&sentinel, b"keep")?;
+                    assert!(synthetic(&data)?.stage(root).is_err());
+                    assert_eq!(fs::read(&sentinel)?, b"keep");
+                    fs::remove_file(sentinel)?;
+                }
+                let other = pack("0.64.1", &[HELPERS[0], HELPERS[1], "other.dll"]);
+                assert!(synthetic(&other)?.stage(root).is_err());
+                assert!(!target.join("other.dll").exists());
+            }
+            assert_eq!(fs::read(damaged)?, b"broken");
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pending_repair_keeps_a_pinned_executable_and_its_helpers_unchanged() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let data = pack("0.64.1", &HELPERS);
+        synthetic(&data)?.stage(root)?;
+        let target = root.join("app/0.64.1");
+        let helper = target.join(HELPERS[0]);
+        fs::write(&helper, b"broken")?;
+        let pinned = open_file(&target.join(EXE))?;
+        assert!(synthetic(&data)?.stage(root).is_err());
+        assert_eq!(fs::read(&helper)?, b"broken");
+        drop(pinned);
+        synthetic(&data)?.stage(root)?;
+        assert_eq!(fs::read(helper)?, b"sample");
+        Ok(())
+    }
+
     #[cfg(windows)]
     #[test]
     fn pending_pointer_read_can_finish_while_committing_without_loosening_program_locks() -> Result<()> {
@@ -490,6 +698,26 @@ pub(super) mod tests {
         symlink(&ordinary, &link)?;
         assert!(open_file(&link).is_err());
         assert_eq!(fs::read(ordinary)?, b"keep");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repair_will_not_follow_or_replace_component_links() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let data = pack("0.64.1", &HELPERS);
+        synthetic(&data)?.stage(root)?;
+        let target = root.join("app/0.64.1");
+        let outside = root.join("user-file");
+        fs::write(&outside, b"keep")?;
+        let component = target.join(HELPERS[0]);
+        fs::remove_file(&component)?;
+        symlink(&outside, &component)?;
+        assert!(synthetic(&data)?.stage(root).is_err());
+        assert_eq!(fs::read_link(component)?, outside);
+        assert_eq!(fs::read(outside)?, b"keep");
         Ok(())
     }
 }
