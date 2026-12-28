@@ -77,7 +77,7 @@ async fn fixture(dir: &Path, second: bool) -> Result<Value> {
 
 // Never pass an address to a decoder. Compare the two independently fetched
 // payloads byte for byte, then decode their common TS in the guest sandbox.
-async fn decode(dir: &Path, ts: &[u8], height: u32, fps: u32, second: bool) -> Result<()> {
+async fn decode(dir: &Path, ts: &[u8], height: u32, fps: u32, second: bool, resume: bool) -> Result<()> {
     let input = dir.join("pair.ts");
     let audio = dir.join("audio.raw");
     fs::write(&input, ts)?;
@@ -111,19 +111,34 @@ async fn decode(dir: &Path, ts: &[u8], height: u32, fps: u32, second: bool) -> R
     ensure!(decoded.stdout.len() == bytes*video.len(), "frame count mismatch");
     let mut repeated = 0;
     let mut last = None;
+    let mut standby = 0;
     for frame in decoded.stdout.chunks_exact(bytes) {
         let is_red = |x:usize| { let n=(18*64+x)*3; frame[n]>155 && frame[n+1]<90 && frame[n+2]<90 };
         let is_blue = |x:usize| { let n=(18*64+x)*3; frame[n]<90 && frame[n+1]<90 && frame[n+2]>155 };
-        ensure!(is_red(if second {58} else {5}) && is_blue(if second {5} else {58}), "invalid edge markers");
+        let aligned = is_red(if second {58} else {5}) && is_blue(if second {5} else {58});
+        if resume && last.is_none() && !aligned { standby += 1; continue; }
+        ensure!(aligned, "invalid edge markers");
         if last == Some(frame) { repeated += 1; }
         last = Some(frame);
     }
-    ensure!(repeated < video.len()/8, "motion stalled");
+    ensure!(video.len()-standby >= fps as usize && repeated < (video.len()-standby)/8, "motion stalled");
     let pcm: Vec<_> = fs::read(audio)?.chunks_exact(2)
         .map(|b| i16::from_le_bytes([b[0],b[1]])).collect();
     ensure!(pcm.len() > 6400, "missing audio samples");
     let expected = if second {883.} else {617.};
-    for window in pcm[640..pcm.len()-320].chunks_exact(1600) {
+    let start = if resume {
+        // Include the last idle segment and every subsequent access unit.
+        // The silent splash and the active tone have distinct onset samples.
+        ensure!(standby>0, "missing pre-roll");
+        let onset=pcm.windows(80).position(|w| w.iter().filter(|v| v.unsigned_abs()>180).count()>32)
+            .context("missing resumed tone")?;
+        let skew=(sound[0]+onset as f64/8000.-video[standby])*1000.;
+        println!("GUEST-JOIN idle_frames={standby} first_audio_sample={onset} audio_minus_video_ms={skew:.2}");
+        ensure!(skew.abs()<85., "resume drift");
+        onset+640
+    } else {640};
+    ensure!(pcm.len()>start+1920, "insufficient tone");
+    for window in pcm[start..pcm.len()-320].chunks_exact(1600) {
         let hz = window.windows(2).filter(|p| p[0]<=0 && p[1]>0).count() as f64 * 5.;
         ensure!((hz-expected).abs()<18. && window.iter().any(|v| v.unsigned_abs()>180), "tone mismatch {hz}");
     }
@@ -162,17 +177,18 @@ fn newest(s: &Value) -> Option<u64> {
 }
 
 async fn sample(engine: &Engine, url: &str, clients: &[Client;2], dir: &Path,
-                profile: (u32,u32), second: bool, restart: bool) -> Result<u64> {
+                profile: (u32,u32), second: bool, restart: bool, idle_id: Option<u64>) -> Result<u64> {
     let (h,f) = profile;
     let active = until(engine, |s| {
         let p=&s["performance"]["outputProfile"];
         p["quality"]==format!("{h}p") && p["fps"]==f && s["currentId"]==if second {"blue"} else {"red"}
             && s["playback"]["busy"]==false && s["progress"]["elapsed"].as_f64().unwrap_or(0.)>=1.5
     }).await.context("active profile")?;
-    let first = newest(&active).context("invalid active segment ID")?+2;
+    let first = idle_id.unwrap_or(newest(&active).context("invalid active segment ID")?+2);
+    let pairs = if idle_id.is_some() {6} else {3};
     let (mut biggest, mut delta, mut slow) = (0,0,0);
     let mut sample = vec![];
-    for id in first..first+3 {
+    for id in first..first+pairs {
         until(engine, |s|newest(s).is_some_and(|latest| latest>=id)).await.context("next segment")?;
         let (a,b) = tokio::try_join!(playlist(&clients[0],url),playlist(&clients[1],url))?;
         ensure!(a>=id && b>=id && a.abs_diff(b)<=1, "viewer timeline error {a} {b} {id}");
@@ -194,9 +210,9 @@ async fn sample(engine: &Engine, url: &str, clients: &[Client;2], dir: &Path,
             && s["performance"]["quality"]["handoffApplied"].as_u64().unwrap_or(0)>0
             && s["playback"]["busy"]==false).await.context("manual restart")?;
     }
-    println!("GUEST-LINK {h}p{f} first={first} pairs=3 bytes_per_viewer={} peak_ms={biggest} delta_ms={delta} over_second={slow} restart={restart}",sample.len());
-    decode(dir,&sample,h,f,second).await?;
-    Ok(first+2)
+    println!("GUEST-LINK {h}p{f} first={first} pairs={pairs} bytes_per_viewer={} peak_ms={biggest} delta_ms={delta} over_second={slow} restart={restart}",sample.len());
+    decode(dir,&sample,h,f,second,idle_id.is_some()).await?;
+    Ok(first+pairs-1)
 }
 
 async fn exercise(pool:&mut Pool, rx:&mut mpsc::Receiver<Event>, limit:&Limit, dir:&Path, engine:&Engine,
@@ -209,7 +225,7 @@ async fn exercise(pool:&mut Pool, rx:&mut mpsc::Receiver<Event>, limit:&Limit, d
     let a = state.client()?;
     let initial = [a.clone(),state.client()?];
     engine.play("red".into(),clips[0].clone(),0.).await?;
-    let before=sample(engine,url,&initial,dir,(480,30),false,false).await?;
+    let before=sample(engine,url,&initial,dir,(480,30),false,false,None).await?;
     engine.stop().await?;
     drop(initial);
     println!("GUEST-IDLE seconds={idle} before={before}");
@@ -227,7 +243,7 @@ async fn exercise(pool:&mut Pool, rx:&mut mpsc::Receiver<Event>, limit:&Limit, d
         engine.configure(settings(port,h,f)).await?;
         if n==0 {engine.play("red".into(),clips[0].clone(),0.).await?;}
         if n==3 {engine.play("blue".into(),clips[1].clone(),0.).await?;}
-        sample(engine,url,&clients,dir,(h,f),n>=3,n==2).await?;
+        sample(engine,url,&clients,dir,(h,f),n>=3,n==2,(n==0).then_some(after)).await?;
     }
     ensure!(!state.stop.is_cancelled() && rx.try_recv().is_err(), "connector changed");
     Ok(())
