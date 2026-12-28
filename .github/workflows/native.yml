@@ -158,6 +158,7 @@ jobs:
           echo "$VRCAST_QA_CLOUDFLARED_SHA256  $connector" | sha256sum -c
           chmod 700 "$connector"
           if [[ "$VRCAST_QA_DNS_MODE" == dns-video ]]; then
+            cargo test --locked --lib delivery::tunnel::markers::guest_video::exact_segment_name_only -- --exact
             cargo test --locked --lib delivery::tunnel::markers::guest_video::paired_video -- --exact --ignored --nocapture
           elif [[ "$VRCAST_QA_DNS_MODE" == dns-auto ]]; then
             VRCAST_OFFLINE=1 cargo test --locked --lib delivery::tunnel::tests:: -- --nocapture

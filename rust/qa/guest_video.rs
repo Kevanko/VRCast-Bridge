@@ -18,8 +18,17 @@ struct Limit {
 
 fn index(name: &str) -> Option<u64> {
     let n = name.strip_prefix("segment-")?.strip_suffix(".ts")?;
-    if n.len() > 12 || !n.bytes().all(|b| b.is_ascii_digit()) { return None; }
-    n.parse().ok()
+    // The engine starts with microseconds since epoch, not a short counter.
+    let id = n.parse::<u64>().ok()?;
+    (id.to_string() == n).then_some(id)
+}
+
+#[test]
+fn exact_segment_name_only() {
+    assert_eq!(index("segment-1798491735200000.ts"),Some(1798491735200000));
+    for bad in ["segment-+5.ts","segment-005.ts","segment-2.ts?x=3","segment-18446744073709551616.ts","../segment-1.ts"] {
+        assert_eq!(index(bad),None);
+    }
 }
 
 async fn gate(State(limit): State<Arc<Limit>>, request: Request<Body>, next: Next) -> Response {
@@ -148,8 +157,8 @@ async fn until(engine:&Engine, predicate: impl Fn(&Value)->bool) -> Result<Value
     }).await.context("encoder deadline")
 }
 
-fn newest(s: &Value) -> u64 {
-    s["stream"]["latest"].as_str().and_then(index).unwrap_or_default()
+fn newest(s: &Value) -> Option<u64> {
+    s["stream"]["latest"].as_str().and_then(index)
 }
 
 async fn sample(engine: &Engine, url: &str, clients: &[Client;2], dir: &Path,
@@ -160,11 +169,11 @@ async fn sample(engine: &Engine, url: &str, clients: &[Client;2], dir: &Path,
         p["quality"]==format!("{h}p") && p["fps"]==f && s["currentId"]==if second {"blue"} else {"red"}
             && s["playback"]["busy"]==false && s["progress"]["elapsed"].as_f64().unwrap_or(0.)>=1.5
     }).await.context("active profile")?;
-    let first = newest(&active)+2;
+    let first = newest(&active).context("invalid active segment ID")?+2;
     let (mut biggest, mut delta, mut slow) = (0,0,0);
     let mut sample = vec![];
     for id in first..first+3 {
-        until(engine, |s|newest(s)>=id).await.context("next segment")?;
+        until(engine, |s|newest(s).is_some_and(|latest| latest>=id)).await.context("next segment")?;
         let (a,b) = tokio::try_join!(playlist(&clients[0],url),playlist(&clients[1],url))?;
         ensure!(a>=id && b>=id && a.abs_diff(b)<=1, "viewer timeline error {a} {b} {id}");
         let file = format!("segment-{id}.ts");
