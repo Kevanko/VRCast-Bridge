@@ -180,8 +180,13 @@ def legacy_ui(number, folder, origin):
              VRCAST_PORT=str(port), VRCAST_RTSP_PORT=str(port+1))
     if origin is None:
         assert "VRCAST_UPDATE_API" not in env
+        env.pop("VRCAST_NO_UPDATE",None)
     else:
         env["VRCAST_UPDATE_API"]=f"http://127.0.0.1:{origin.server_port}/latest"
+        if number=="0.62.6":
+            # Only the legacy JS updater uses the simulated listing. The
+            # installed native build always contacts the actual GitHub API.
+            env.pop("VRCAST_NO_UPDATE",None)
     for key in ("VRCAST_DATA_DIR","VRCAST_TOOLS_DIR","VRCAST_PROGRAM_DIR"):
         env.pop(key,None)
     # Python uppercases Windows environment keys. Node sorts and deduplicates
@@ -395,6 +400,20 @@ def legacy_ui(number, folder, origin):
         assert app.window(app.payload).value==hwnd.value
         print("SHIP_UPGRADE",number,"to",NUMBER,"same_sha=true helpers=3 settings=true queue",len(key),flush=True)
         if number=="0.62.6":
+            log=data/"logs"/"vrcast-debug.log"
+            def checked_by_native():
+                if not log.is_file():
+                    return False
+                lines=log.read_text("utf-8-sig",errors="replace").splitlines()
+                events=[name for line in lines for name in
+                        ("UPD_NO_NEWER","UPD_AVAILABLE","UPD_CHECK_FAILED") if f" {name} " in line]
+                if not events:
+                    return False
+                assert events[-1]=="UPD_NO_NEWER", events[-1]
+                return True
+            wait("automatic check from installed native desktop",checked_by_native,55)
+            assert app.window(app.payload).value==hwnd.value
+            print("SHIP_NATIVE_CHECK actual_api=true no_newer=true same_window=true",flush=True)
             # Use only the GUI and the public loopback viewer. No QA hooks,
             # mocked status, synthetic launcher or private control API.
             proc=app.owner(hwnd)

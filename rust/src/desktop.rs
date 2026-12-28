@@ -184,7 +184,7 @@ impl Worker {
             }
         };
         self.tray.connect(&service);
-        let updater=Updater::new(data.clone());
+        let updater=service.updater();
         let mut tasks=JoinSet::new();
         tasks.spawn(snapshots(service.clone(),updater.clone(),self.view.clone(),self.snapshots));
         tasks.spawn(thumbnails(service.clone(),self.art,self.pictures));

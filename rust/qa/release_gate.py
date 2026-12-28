@@ -32,6 +32,7 @@ CHECKS = {
         "native (ubuntu-24.04)": [
             "Native tests",
             "Keep the same picture and playhead when pausing a slow encoder",
+            "Decode automatic overload protection and manual FPS retry at the same viewer address",
             "GPUI mouse and keyboard to real broadcast and back",
             "Select two newly added links during an X11 broadcast",
             "Compare native GPUI against v0.62.6 on isolated X11",

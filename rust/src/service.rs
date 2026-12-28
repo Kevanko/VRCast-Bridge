@@ -41,7 +41,7 @@ struct Inner{
     selection:StdMutex<CancellationToken>,
     prefetch:StdMutex<Option<CancellationToken>>,
     playlist:StdMutex<Option<Playlist>>,
-    logs:Journal,
+    logs:Arc<Journal>,
     downloading:StdMutex<Value>,
     local_server:Mutex<Option<Listener>>,
     phone:crate::phone::Phone,
@@ -217,7 +217,7 @@ impl Service{
         let settings=effective(&saved,delivery.engine_overrides(),port);
         let engine=Engine::with_library(data.clone(),tools.clone(),settings.clone(),Some(library.clone()))?;
         let phone=crate::phone::Phone::new(library.clone(),port);
-        let logs=Journal::new(data.clone());
+        let logs=Arc::new(Journal::new(data.clone()));
         let app=Self(Arc::new(Inner{
             library,engine,delivery,data,tools:tools.clone(),port:AtomicU16::new(port),public_port,
             events:broadcast::channel(16).0,shutdown:CancellationToken::new(),
@@ -265,6 +265,9 @@ impl Service{
     }
     pub fn library(&self)->&Library{&self.0.library}
     pub fn data_dir(&self)->&Path{&self.0.data}
+    pub fn updater(&self)->crate::update::Updater{
+        crate::update::Updater::with_journal(self.0.data.clone(),Some(self.0.logs.clone()))
+    }
     pub fn port(&self)->u16{self.0.port.load(Ordering::Acquire)}
     pub fn origin_port(&self)->u16{self.0.public_port}
     pub fn subscribe(&self)->broadcast::Receiver<()>{self.0.events.subscribe()}

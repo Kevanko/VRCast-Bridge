@@ -49,6 +49,7 @@ fn empty() -> Value {
 
 struct Inner {
     data: PathBuf,
+    journal: Option<Arc<crate::journal::Journal>>,
     source: Option<activation::Install>,
     state: Mutex<State>,
     operation: tokio::sync::Mutex<()>,
@@ -65,9 +66,13 @@ fn mb(n: u64) -> u64 { (n + 524288) / 1048576 }
 
 impl Updater {
     pub fn new(data: PathBuf) -> Self {
+        Self::with_journal(data, None)
+    }
+
+    pub(crate) fn with_journal(data: PathBuf, journal: Option<Arc<crate::journal::Journal>>) -> Self {
         activation::service_ready();
         let update = Self(Arc::new(Inner {
-            data, source: activation::update_source(),
+            data, journal, source: activation::update_source(),
             state:Mutex::new(State { status:empty(), available:None }),
             operation:tokio::sync::Mutex::new(()),
             changed:broadcast::channel(8).0,
@@ -152,6 +157,14 @@ impl Updater {
     }
 
     fn publish_listing(&self, result: Option<Candidate>) {
+        // Never log a release body, download URL, local path or exception.
+        if let Some(logs)=&self.0.journal {
+            if result.is_some() {
+                logs.info("обновление","UPD_AVAILABLE","Доступна новая версия");
+            } else {
+                logs.debug("обновление","UPD_NO_NEWER","Проверка завершена. Нового установщика нет");
+            }
+        }
         self.set(move |s| {
             s.status = empty();
             s.status["checked"] = true.into();
@@ -205,6 +218,9 @@ impl Updater {
             let _ = std::fs::remove_file(path);
             anyhow::Ok(())
         }).await??;
+        if let Some(logs)=&self.0.journal {
+            logs.info("обновление","UPD_READY","Установщик проверен и готов к запуску");
+        }
         self.set(|s| {
             s.status["percent"] = 100.into();
             s.status["ready"] = true.into();
@@ -245,6 +261,13 @@ impl Updater {
         } else { None };
         let result = self.action(offer).await;
         if let Err(error) = &result {
+            if let Some(logs)=&self.0.journal {
+                if path == "/api/update/apply" {
+                    logs.warn("обновление","UPD_INSTALL_FAILED","Не удалось подготовить обновление","");
+                } else {
+                    logs.debug("обновление","UPD_CHECK_FAILED","Не удалось проверить наличие новой версии");
+                }
+            }
             self.set(|s| {
                 s.status["checked"] = true.into();
                 for key in ["installing", "ready", "checking", "swapReady"] {
