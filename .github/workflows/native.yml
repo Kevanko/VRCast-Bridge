@@ -219,6 +219,7 @@ jobs:
       - name: Stable link and decoded A/V across idle, resume and next item
         if: startsWith(matrix.path, 'idle-')
         working-directory: rust
+        shell: bash
         env:
           IDLE_CASE: ${{ matrix.path }}
           VRCAST_ALTERNATE_HEADERS: ${{ matrix.path == 'idle-12' && contains(github.event.head_commit.message, '(headers)') && '1' || '0' }}
@@ -228,7 +229,15 @@ jobs:
           IFS=- read -r _ seconds height <<< "$IDLE_CASE"
           export VRCAST_IDLE_SECONDS="$seconds"
           if [[ -n "$height" ]]; then export VRCAST_IDLE_HEIGHT="$height"; fi
-          cargo test --locked --lib engine::tests::resume_pipeline -- --ignored --exact --nocapture
+          # A stale --exact filter also exits 0. Require the manual cut,
+          # all three decoders and the completed test in the same execution.
+          evidence="$RUNNER_TEMP/resume-$IDLE_CASE.txt"
+          cargo test --locked --lib engine::tests::resume_pipeline -- --ignored --exact --nocapture | tee "$evidence"
+          grep -q '^RESUME manual_cut ' "$evidence"
+          for viewer in HLS RTSP late_HLS; do
+            grep -q "^PLAYOUT $viewer frames=" "$evidence"
+          done
+          grep -q '^test result: ok\. 1 passed; 0 failed;' "$evidence"
       - name: Isolate decoded AAC packet boundaries from delivery
         if: matrix.path == 'aac'
         working-directory: rust

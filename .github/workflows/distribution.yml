@@ -133,16 +133,26 @@ jobs:
         with:
           name: native-linux-x64
           path: ${{ runner.temp }}/candidate
+      - name: Provision X11 and multimedia dependencies for package checks
+        timeout-minutes: 6
+        shell: bash
+        run: |
+          apt_flags=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
+          sudo apt-get "${apt_flags[@]}" update
+          sudo apt-get "${apt_flags[@]}" install -y xvfb xauth xdotool mesa-vulkan-drivers libvulkan1 dbus-x11 ffmpeg pulseaudio-utils
+      - name: Fetch the two original 0.62.6 Linux packages
+        timeout-minutes: 5
+        run: |
+          old=https://github.com/Kevanko/VRCast-Bridge/releases/download/v0.62.6
+          for name in VRCast-Bridge-0.62.6-amd64.deb VRCast-Bridge-0.62.6-x86_64.AppImage; do
+            echo "Fetching $name"
+            curl -fsSL --retry 4 --connect-timeout 15 --speed-limit 1024 --speed-time 30 --max-time 120 \
+              --proto '=https' --proto-redir '=https' "$old/$name" -o "$RUNNER_TEMP/$name"
+          done
       - name: Launch fresh and upgrade the published Debian and AppImage builds on X11
         env:
           RELEASE_NUMBER: ${{ needs.source.outputs.version }}
         run: |
-          sudo apt-get -qq update
-          sudo apt-get -qq install -y xvfb xauth xdotool mesa-vulkan-drivers libvulkan1 dbus-x11 ffmpeg pulseaudio-utils
-          old=https://github.com/Kevanko/VRCast-Bridge/releases/download/v0.62.6
-          for name in VRCast-Bridge-0.62.6-amd64.deb VRCast-Bridge-0.62.6-x86_64.AppImage; do
-            curl -fsSL --retry 4 --proto '=https' --proto-redir '=https' "$old/$name" -o "$RUNNER_TEMP/$name"
-          done
           chmod 755 "$RUNNER_TEMP"/*.AppImage "$RUNNER_TEMP"/candidate/*.AppImage
           dbus-run-session -- xvfb-run -a -s '-screen 0 1440x900x24' python3 -u rust/qa/linux_packages.py \
             "$RUNNER_TEMP/VRCast-Bridge-0.62.6-amd64.deb" \
