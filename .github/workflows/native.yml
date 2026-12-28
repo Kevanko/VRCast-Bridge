@@ -2,6 +2,13 @@ name: Native desktop
 on:
   push:
     branches: [codex/rust-gpui]
+    paths-ignore:
+      - '.github/workflows/distribution.yml'
+      - 'rust/qa/shipping_windows.py'
+      - 'rust/qa/linux_packages.py'
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
 permissions:
   contents: read
 concurrency:

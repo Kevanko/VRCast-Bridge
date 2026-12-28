@@ -21,7 +21,9 @@ Videos, anime and your screen in a VRChat video player, with one link.
 
 ## English
 
-VRCast Bridge turns what's on your PC into a single link for the AVPro player in a VRChat world. The link stays the same while the app is open, so you can switch videos, pause or move to screen capture without anyone pressing resync. It reaches the world in about half a second.
+VRCast Bridge streams from your PC to the AVPro player in a VRChat world. The desktop app uses Rust and GPUI. You can switch videos, pause, adjust quality or switch to screen capture on the same viewer link. Viewer latency depends on the route and the player's buffer.
+
+If the picture freezes while sound continues, use **Restart video** next to quality during a broadcast. On a narrow window, look for the circular arrow. It keeps your queue and link.
 
 - **Queue:** YouTube and playlists, VK, Rutube, AnimeLib and other Kodik sites, direct `.mp4` / `.m3u8` links, your own files. Spotify playlists, albums and copied tracks play via YouTube.
 - **Screen:** a monitor, a window or a region, with system or per-app sound.
@@ -31,16 +33,16 @@ VRCast Bridge turns what's on your PC into a single link for the AVPro player in
 
 ### Quick start
 
-**Windows:** download [VRCast Bridge.exe](https://github.com/Kevanko/VRCast-Bridge/releases/latest) and run it. It installs itself and fetches everything else on first launch.
+**Windows x64** · Run [VRCast.Bridge.exe](https://github.com/Kevanko/VRCast-Bridge/releases/latest/download/VRCast.Bridge.exe) and follow setup. For an existing installation, finish your broadcast and choose **Update** when prompted. Keep the existing installation folder. On first use, allow time to download missing media tools.
 
-**Linux (X11):** download the `.AppImage` (any distro) or `.deb` (Ubuntu, Debian) from [Releases](https://github.com/Kevanko/VRCast-Bridge/releases/latest). Nothing else to install; `ffmpeg` is fetched on first launch if missing.
+**Linux x86-64 (X11)** · Download the `.AppImage` or `.deb` from [Releases](https://github.com/Kevanko/VRCast-Bridge/releases/latest). Packages are built on Ubuntu 22.04 and tested on 22.04 and 24.04. To update, replace the AppImage or install the new Debian package over the previous version.
 
 ```bash
 chmod +x VRCast-Bridge-*.AppImage && ./VRCast-Bridge-*.AppImage
 # or: sudo apt install ./VRCast-Bridge-*-amd64.deb
 ```
 
-Then:
+To go live, follow these steps.
 
 1. Paste a link into the queue, or open **Screen**.
 2. Press **Go live**.
@@ -66,7 +68,9 @@ More: [Linux, phone remote and building from source](docs/LINUX-AND-PHONE.md) (i
 
 ## Русский
 
-VRCast Bridge отдаёт то, что происходит на компьютере, одной ссылкой для плеера AVPro в мире VRChat. Ссылка не меняется, пока программа открыта: можно переключать видео, ставить паузу или переходить на захват экрана, и никому не нужно жать resync. Картинка доходит до мира примерно за полсекунды.
+VRCast Bridge передаёт эфир с компьютера в плеер AVPro в мире VRChat. Приложение для ПК работает на Rust и GPUI. Можно переключать видео, ставить на паузу, менять качество и переходить на захват экрана. Ссылка у зрителей сохраняется. Задержка зависит от маршрута и буфера плеера.
+
+Если изображение застыло, а звук идёт, нажмите **Перезапустить видео** рядом с выбором качества во время эфира. В узком окне ищите значок с круговой стрелкой. Очередь и ссылка сохранятся.
 
 - **Очередь:** YouTube и плейлисты, VK, Rutube, AnimeLib и другие сайты с Kodik, прямые ссылки `.mp4` и `.m3u8`, свои файлы. Плейлисты, альбомы и скопированные треки Spotify — звук берётся с YouTube.
 - **Экран:** монитор, окно или область, системный звук или звук одного приложения.
@@ -76,16 +80,16 @@ VRCast Bridge отдаёт то, что происходит на компьют
 
 ### Быстрый старт
 
-**Windows:** скачайте [VRCast Bridge.exe](https://github.com/Kevanko/VRCast-Bridge/releases/latest) и запустите. Программа установится сама и при первом запуске докачает всё остальное.
+**Windows x64** · Запустите [VRCast.Bridge.exe](https://github.com/Kevanko/VRCast-Bridge/releases/latest/download/VRCast.Bridge.exe) и следуйте подсказкам установщика. Если программа уже установлена, завершите эфир и нажмите **Обновить** в окне новой версии. Сохраните прежнюю папку установки. При первом запуске дождитесь загрузки недостающих компонентов.
 
-**Linux (X11):** скачайте `.AppImage` (любой дистрибутив) или `.deb` (Ubuntu, Debian) из [релизов](https://github.com/Kevanko/VRCast-Bridge/releases/latest). Больше ничего ставить не нужно; `ffmpeg` докачается при первом запуске, если его нет.
+**Linux x86-64 (X11)** · Скачайте `.AppImage` или `.deb` из [релизов](https://github.com/Kevanko/VRCast-Bridge/releases/latest). Пакеты собраны на Ubuntu 22.04 и проверены на версиях 22.04 и 24.04. Для обновления замените AppImage или установите новый пакет поверх старого.
 
 ```bash
 chmod +x VRCast-Bridge-*.AppImage && ./VRCast-Bridge-*.AppImage
 # или: sudo apt install ./VRCast-Bridge-*-amd64.deb
 ```
 
-Дальше:
+Чтобы начать эфир, выполните три шага.
 
 1. Вставьте ссылку в очередь или откройте вкладку «Экран».
 2. Нажмите «Начать эфир».

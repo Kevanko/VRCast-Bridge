@@ -50,7 +50,7 @@ impl Queue {
         let end=tail.wrapping_add(count);
         // Only a backlog over 200 ms may discard old samples. Invalidate
         // the old head before reusing its slots, racing the reader safely.
-        let _=self.head.fetch_update(Ordering::AcqRel,Ordering::Acquire,|head|{
+        let _=self.head.try_update(Ordering::AcqRel,Ordering::Acquire,|head|{
             (end.wrapping_sub(head)>self.capacity).then(||end.wrapping_sub(self.capacity))
         });
         let sample = |s: &[u8]| {

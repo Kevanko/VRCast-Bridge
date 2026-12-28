@@ -1,0 +1,78 @@
+name: Prepare native release
+on:
+  push:
+    branches: [main, codex/rust-gpui]
+    paths:
+      - '.github/workflows/prepare-native.yml'
+      - '.github/workflows/native.yml'
+      - '.github/workflows/distribution.yml'
+      - 'rust/qa/release_gate.py'
+      - 'docs/releases/**'
+  pull_request:
+    paths:
+      - '.github/workflows/prepare-native.yml'
+      - 'rust/qa/release_gate.py'
+  workflow_dispatch:
+    inputs:
+      expected_tag:
+        description: Exact stable tag (vX.Y.Z)
+        required: true
+        type: string
+      native:
+        description: Successful full Native desktop run ID on the exact candidate
+        required: true
+        type: string
+      distribution:
+        description: Successful Native distribution run ID on the exact candidate
+        required: true
+        type: string
+permissions:
+  contents: read
+
+jobs:
+  policy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: python3 rust/qa/release_gate.py test
+
+  draft:
+    needs: policy
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.repository == 'Kevanko/VRCast-Bridge' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    concurrency: native-release-draft
+    permissions:
+      actions: read
+      contents: write
+    env:
+      EXPECTED_TAG: ${{ inputs.expected_tag }}
+      NATIVE_RUN: ${{ inputs.native }}
+      DISTRIBUTION_RUN: ${{ inputs.distribution }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Require visual, playback, distribution and upgrade evidence for this exact commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 rust/qa/release_gate.py check
+      - uses: actions/download-artifact@v8
+        with:
+          name: native-windows-x64
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.distribution }}
+          path: ${{ runner.temp }}/verified
+      - uses: actions/download-artifact@v8
+        with:
+          name: native-linux-x64
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.distribution }}
+          path: ${{ runner.temp }}/verified
+      - name: Create a draft from the already-tested packages and compare GitHub asset digests
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 rust/qa/release_gate.py draft
