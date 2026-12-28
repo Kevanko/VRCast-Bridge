@@ -204,14 +204,22 @@ pub(super) async fn probe(layout: &Layout, source: &str, remote: bool) -> Result
     Ok(parse_info(&serde_json::from_slice(&bytes)?))
 }
 
-pub(super) async fn start_at(layout: &Layout, path: &Path) -> f64 {
-    let Ok(mut cmd) = layout.command("ffprobe") else { return 0.0 };
+// A fast-start MP4 can retain its original duration and stream table after
+// losing the entire payload. Reuse the bounded seek probe instead of starting
+// an extra decoder. Only a successful, empty video scan proves this condition.
+pub(super) async fn start_at(layout: &Layout, path: &Path) -> Option<f64> {
+    let Ok(mut cmd) = layout.command("ffprobe") else { return Some(0.) };
     cmd.args(["-v", "quiet", "-protocol_whitelist", "file", "-select_streams", "V:0",
         "-read_intervals", "%+8", "-show_entries", "packet=pts_time,flags", "-of", "csv=p=0", "-i"]).arg(path);
-    let Ok(bytes) = output(&mut cmd, 8, 262144, "Нет данных о ключевых кадрах.").await else { return 0.0 };
-    String::from_utf8_lossy(&bytes).lines().find(|line| line.contains(",K"))
+    let Ok(bytes) = output(&mut cmd, 8, 262144, "Нет данных о ключевых кадрах.").await else { return Some(0.) };
+    first_video_packet(&bytes)
+}
+
+fn first_video_packet(bytes: &[u8]) -> Option<f64> {
+    if bytes.iter().all(u8::is_ascii_whitespace) { return None; }
+    Some(String::from_utf8_lossy(bytes).lines().find(|line| line.contains(",K"))
         .and_then(|s| s.split(',').next()?.parse::<f64>().ok())
-        .filter(|t| *t > 0.3 && *t < 8.).unwrap_or(0.0)
+        .filter(|t| *t > 0.3 && *t < 8.).unwrap_or(0.0))
 }
 
 pub(super) async fn file_stamp(path: &Path) -> Result<Option<FileStamp>> {
@@ -239,15 +247,18 @@ pub(super) async fn inspect_cached(
     let cached = stamp.and_then(|s| cache.lock().unwrap().inspection(path, s));
     let (info, start) = if let Some((info, start)) = cached {
         if !seek || start.is_some() { return Ok((info, start.unwrap_or(0.))); }
-        (info, Some(start_at(layout, path).await))
+        (info, start_at(layout, path).await)
     } else {
         let raw = path.to_str().context("Неверный путь к файлу.")?;
         let (info, start) = tokio::join!(
             probe(layout, raw, false),
-            async { if seek { Some(start_at(layout, path).await) } else { None } }
+            async { if seek { start_at(layout, path).await } else { None } }
         );
         (info?, start)
     };
+    ensure!(!seek || info["hasVideo"] != true || start.is_some(),
+        "В сохранённой копии нет видеокадров. Воспроизведение продолжится из сети.");
+    let start = seek.then_some(start.unwrap_or(0.));
     if let Some(stamp) = stamp {
         cache.lock().unwrap().store_inspection(path.to_owned(), stamp, info.clone(), start);
     }
@@ -518,6 +529,14 @@ pub(super) fn controls(item: &Value, target: &mut Value) {
 mod tests {
     use super::*;
     use tokio::io::AsyncWriteExt;
+
+    #[test]
+    fn empty_packet_table_is_distinct_from_a_missing_or_late_keyframe() {
+        assert_eq!(first_video_packet(b"\r\n"), None);
+        assert_eq!(first_video_packet(b"0.000000,__\n"), Some(0.));
+        assert_eq!(first_video_packet(b"N/A,K_\r\n"), Some(0.));
+        assert_eq!(first_video_packet(b"0.010000,__\n0.510000,K_\n"), Some(0.51));
+    }
 
     #[tokio::test]
     async fn extractor_errors_are_classified_across_reads_without_exposing_provider_text() {

@@ -551,6 +551,7 @@ pub(super) async fn prepare_download(
     let raw = file.to_str().context("Неверный путь к файлу.")?;
     let (info, start) = tokio::join!(media::probe(layout, raw, false), media::start_at(layout, &file));
     let info = info?;
+    let start = start.context("Нет видеокадров в загруженной копии.")?;
     ensure!(complete_transfer(item,&info), "Копия ролика неполная. Воспроизведение продолжится из сети.");
     Ok(PreparedDownload::Staged { file, out, stage, stamp: FileStamp::from(&meta), info, start })
 }
