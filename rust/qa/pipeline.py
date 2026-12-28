@@ -253,6 +253,63 @@ class SmallWindow(Live):
         return self.send('current-size',0,0,250,keep=True)
 
 
+def update_navigation(app):
+    """Deliver real update status changes into the same window and use its buttons."""
+    notes=(Path(__file__).resolve().parents[2]/'docs/releases/0.63.0.md').read_text('utf-8')[:400]
+    offer=dict(checked=True,available=True,version='0.63.0',notes=notes,
+               installing=False,ready=False,percent=0,totalMb=35,doneMb=0)
+    state=reference.scenario('idle')['status']
+    state['config'].update(uiFont='rubik',uiScale=1.2)
+    app.send('idle',0,0,250,fixture={'status':state})
+    def push(**changes):
+        state['update']={**offer,**changes}
+        return app.send('release-state',0,0,250,keep=True,status_event=state)
+
+    def check(frame, enabled, actions=True, bar=False):
+        r=frame['rects']
+        assert frame['panel']=='Update', frame['panel']
+        def inside(parent,child):
+            x,y,w,h=r[parent]
+            a,b,c,d=r[child]
+            assert min(c,d)>0 and min(a-x,b-y,x+w-a-c,y+h-b-d)>=-.51, (parent,child,r[parent],r[child])
+        inside('app','updateDialog')
+        buttons=['updateNow','updateLater','updateSkip']
+        for key in ['updateTitle','updateVersion','updateNotes','updateProgress',*buttons]:
+            inside('updateDialog',key)
+        assert ('updateBar' in r)==bar
+        if bar: inside('updateDialog','updateBar')
+        for i,key in enumerate(buttons):
+            x,y,w,h=r[key]
+            for other in buttons[i+1:]:
+                a,b,c,d=r[other]
+                assert x+w<=a+.1 or y+h<=b+.1 or a+c<=x+.1 or b+d<=y+.1, (key,other,r[key],r[other])
+            assert y>=sum(r['updateBar' if bar else 'updateProgress'][1::2])-.1
+            hit=next((v for v in reversed(frame['state']['hits'])
+                      if v[1]<=x+w/2<v[1]+v[3] and v[2]<=y+h/2<v[2]+v[4]),None)
+            assert hit and hit[0]==key and hit[-1]==(enabled if i==0 else actions), (key,hit)
+
+    state.update(running=True,activeKind='screen')
+    assert push()['panel']=='None', 'unexpected popup over a broadcast'
+    app.click('updateButton')
+    check(push(),False)
+    app.escape()
+    state.update(running=False,activeKind='')
+    check(push(),True)
+    app.click('updateLater')
+    later=push()
+    assert later['panel']=='None' and later['state']['updateSnoozed']
+    app.click('updateButton')
+    check(push(installing=True,percent=47,doneMb=16),False,False,True)
+    check(push(installing=True,percent=100,doneMb=35),False,False,True)
+    check(push(installing=True,percent=100,doneMb=35,ready=True),False,False)
+    check(push(error='Не удалось подтвердить подпись файла. Повторите загрузку.'),True)
+    app.click('updateSkip')
+    skipped=push()
+    assert skipped['panel']=='None' and skipped['state']['updateSkipped']
+    print('UPDATE_UI viewport',skipped['rects']['app'],
+          'on_air_guard=true later=true progress=true verify=true retry=true skip=true',flush=True)
+
+
 def small_navigation():
     check_environment()
     app=SmallWindow()
@@ -306,6 +363,7 @@ def small_navigation():
                 assert 'linkChanged' not in restored and 'hintDeck' in restored
                 assert abs(restored['monitor'][3]-r['monitor'][3]-53)<.5
                 print('SMALL banner dismissed with onboarding unchanged',flush=True)
+        update_navigation(app)
         app.send('idle',0,0,250,fixture=reference.scenario('idle'))
         app.click('tileScreen')
         app.wait('small screen tile',lambda f,s:f['tab']=='Screen',4)
@@ -578,6 +636,7 @@ def compact_navigation():
     app=CompactWindow()
     try:
         first_link_replacement(app)
+        update_navigation(app)
         fixture=reference.scenario('newLink')
         status=fixture['status']
         status.update(running=True,activeKind='screen')

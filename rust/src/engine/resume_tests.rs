@@ -367,6 +367,11 @@ async fn decode(tools:Tools, url:String, label:&'static str, stop:Arc<AtomicBool
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 #[ignore = "Paced FFmpeg on the isolated Linux runner"]
 async fn pause_under_encoder_pressure() -> Result<()> {
+    transport_under_pressure(false).await?;
+    transport_under_pressure(true).await
+}
+
+async fn transport_under_pressure(recover:bool) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let tools = Tools { data:dir.path().to_path_buf(),directory:dir.path().join("tools") };
     let mut media=fixture(&tools,false).await?;
@@ -381,6 +386,8 @@ async fn pause_under_encoder_pressure() -> Result<()> {
     let mut pts=Vec::new();
     let mut pause_at=None;
     let mut resume_at=None;
+    let mut requested_at=None;
+    let mut applied_ms=None;
     let start=Instant::now();
     while start.elapsed()<Duration::from_secs(14) {
         let bytes=timeout(Duration::from_secs(3),packets.recv()).await??;
@@ -393,7 +400,10 @@ async fn pause_under_encoder_pressure() -> Result<()> {
         if let Some(after)=resume_at {
             if pts.len()>=after+55 {break;}
         }else if let Some((before,_,_))=pause_at {
-            if status["playback"]["stillReady"]==true && pts.len()>=before+18
+            if recover && status["performance"]["quality"]["handoffApplied"]==1 {
+                resume_at=Some(pts.len());
+                applied_ms=requested_at.map(|t:Instant|t.elapsed().as_millis());
+            } else if !recover && status["playback"]["stillReady"]==true && pts.len()>=before+18
                 && status["performance"]["edgeLagSec"].as_f64().unwrap_or(1.)<0.1 {
                 resume_at=Some(pts.len());
                 engine.resume().await?;
@@ -402,7 +412,12 @@ async fn pause_under_encoder_pressure() -> Result<()> {
             let lag=status["performance"]["edgeLagSec"].as_f64().context("missing encoder lag")?;
             let elapsed=status["progress"]["elapsed"].as_f64().context("missing position")?;
             pause_at=Some((pts.len(),lag,elapsed));
-            engine.pause().await?;
+            if recover {
+                requested_at=Some(Instant::now());
+                engine.recover_video(status["playback"]["revision"].as_u64().unwrap()).await?;
+            } else {
+                engine.pause().await?;
+            }
         }
     }
     sandbox.close().await?;
@@ -419,6 +434,14 @@ async fn pause_under_encoder_pressure() -> Result<()> {
     let largest=numbers.windows(2).map(|p|p[1]-p[0]).max().unwrap_or(0);
     let unexpected=pts.windows(2).filter(|p|p[1]-p[0]!=transport::TICKS/30).count();
     let last=numbers[before-1];
+    if recover {
+        let ms=applied_ms.context("replacement not applied")?;
+        println!("SLOW_RESTART lag_s={lag:.3} progress={progress:.3} applied_ms={ms} max_jump_ticks={largest} bad_pts={unexpected} frames={}",pts.len());
+        ensure!(unexpected==0 && largest<=4 && numbers.windows(2).all(|p|p[1]>=p[0]-1),
+            "restart skipped or replayed source pictures under pressure");
+        ensure!(ms<1500,"restart waited for pre-existing encoder debt");
+        return Ok(());
+    }
     println!("SLOW_PAUSE lag_s={lag:.3} progress={progress:.3} last_tick={last} held_tick={} max_jump_ticks={largest} bad_pts={unexpected} frames={} end_tick={}",
         numbers[after-1],pts.len(),numbers.last().unwrap());
     ensure!(numbers[after-1].abs_diff(last)<=3 && numbers.last().unwrap()-last>=60,

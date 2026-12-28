@@ -1,6 +1,6 @@
 [package]
 name = "vrcast-bridge"
-version = "0.63.0-dev.1"
+version = "0.63.0"
 edition = "2024"
 publish = false
 description = "VRCast Bridge native desktop and broadcast engine"

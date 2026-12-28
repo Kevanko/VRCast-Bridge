@@ -82,7 +82,6 @@ impl Bridge{
         };
         let lines=f.wrapped(&notes,438.,13.,400.);
         let line_h=20.14*f.scale;
-        let height=(lines.len() as f32*line_h).min(200.);
         let state_h=(f.wrapped(&state,438.,13.,400.).len() as f32).clamp(1.,5.)*18.19*f.scale;
         let header=23.8*f.scale;
         let progress=if downloading{19.}else{0.};
@@ -91,7 +90,11 @@ impl Bridge{
         let later=f.button_width("Позже",13.,500.,30.,74.).min(90.);
         let wrap=now+skip+later+16.>438.;
         let actions_h=if wrap{80.}else{36.};
-        let r=l.window.centered(480.,42.+header+10.+height+12.+state_h+progress+18.+actions_h);
+        // Keep the action row visible at large text scales. Only the release
+        // notes scroll, never the retry button or the verification status.
+        let chrome=42.+header+10.+12.+state_h+progress+18.+actions_h;
+        let height=(lines.len() as f32*line_h).min((l.window.h-chrome-24.).clamp(0.,200.));
+        let r=l.window.centered(480.,chrome+height);
         f.popup("updateDialog",r,Panel::Update,self.ui.panel_elapsed(),self.ui.closing);
         let b=r.inset(21.,21.);
         let title=b.row(0.,header).left(f.measure("Новая версия",17.,700.).min(330.));

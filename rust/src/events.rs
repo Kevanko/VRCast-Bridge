@@ -671,6 +671,15 @@ impl Bridge{
             "important"|"all"|"debug"=>{self.ui.data["level"]=json!(id);self.ui.scroll.remove("logsScroll");}
             "openLogFolder"=>self.post("/api/logs/open",json!({})),
             "saveReport"=>self.post("/api/report",json!({"lang":self.ui.prefs.lang})),
+            #[cfg(target_os="linux")]
+            "checkUpdate"=>{
+                // Linux distribution packages are upgraded by the package
+                // manager or by replacing the AppImage, never by the PE loader.
+                if self.desktop.is_some() && std::env::var_os("VRCAST_NO_OPEN").is_none(){
+                    cx.open_url("https://github.com/Kevanko/VRCast-Bridge/releases/latest");
+                }
+            }
+            #[cfg(not(target_os="linux"))]
             "checkUpdate"=>self.post("/api/update/check",json!({})),
             "updateButton"=>self.ui.open(Panel::Update),
             "retryComponents"=>self.post("/native/retry-components",json!({})),

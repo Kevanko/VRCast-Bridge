@@ -267,13 +267,7 @@ impl Bridge{
             }
         }
         self.check_progress(cx);
-        let version=string(&self.ui.status["update"]["version"],"");
-        if !self.ui.running() && self.ui.panel==Panel::None && self.ui.status["update"]["available"]==true
-            && !version.is_empty() && version!=self.ui.prefs.skip_version
-            && self.ui.prefs.snooze_until<=chrono::Utc::now().timestamp() && self.ui.data["prompted"]!=version{
-            self.ui.data["prompted"]=version.into();
-            self.ui.open(Panel::Update);
-        }
+        self.ui.offer_update();
         for (field,key) in [("regionX","regionX"),("regionY","regionY"),("regionWidth","regionWidth"),("regionHeight","regionHeight"),("whiteIp","whiteIp")]{
             if field!=self.ui.focus && let Some(edit)=self.inputs.get(field){
                 let value=&self.ui.status["config"][key];
@@ -345,7 +339,10 @@ impl Bridge{
             "/api/update/apply" if result["restart"]==true=>cx.quit(),
             "/api/update/check"=>{
                 self.ui.status["update"]=result["update"].clone();
-                if result["update"]["available"]==true{self.ui.open(Panel::Update);}
+                if result["update"]["available"]==true{
+                    self.ui.data["prompted"]=result["update"]["version"].clone();
+                    if self.ui.panel!=Panel::Update {self.ui.open(Panel::Update);}
+                }
                 else{self.ui.notice("Установлена последняя версия",false);}
             }
             "/api/capture-sources"|"/api/windows"=>self.apply_sources(path=="/api/capture-sources",reply.revision.unwrap_or_default(),result,cx),

@@ -53,7 +53,7 @@ def package(work):
         (source / rel).parent.mkdir(exist_ok=True, parents=True)
         shutil.copyfile(path, source / rel)
     old = tomllib.loads((RUST / "Cargo.toml").read_text("utf-8"))["package"]["version"]
-    assert old.startswith(NUMBER + "-dev.")
+    assert old == NUMBER or old.startswith(NUMBER + "-dev.")
     for name in ("Cargo.toml", "Cargo.lock"):
         raw = (RUST / name).read_text("utf-8")
         marker = f'name = "vrcast-bridge"\nversion = "{old}"'

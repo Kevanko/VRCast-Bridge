@@ -84,6 +84,7 @@ impl Bridge{
                         // first-run view. Only the offline visual probe can
                         // supply a synthetic status.
                         v.ui.on_status(cmd["status_event"].clone());
+                        v.ui.offer_update();
                     }else if cmd["keep"]!=true{
                         v.ui=Ui::initial();
                         v.checks.fixture(&cmd["fixture"]["check"]);
@@ -239,6 +240,10 @@ impl Bridge{
             }
         }
         if width==0 && height==0 {
+            if self.desktop.is_none(){
+                info["updateSnoozed"]=json!(self.ui.prefs.snooze_until>chrono::Utc::now().timestamp());
+                info["updateSkipped"]=json!(self.ui.prefs.skip_version==self.ui.status["update"]["version"].as_str().unwrap_or("-"));
+            }
             info["hits"]=Value::Array(self.hits.iter().filter(|h|h.area.visible()).map(|h|{
                 let r=h.area;
                 json!([h.id,r.x,r.y,r.w,r.h,h.enabled])

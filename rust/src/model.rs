@@ -237,6 +237,15 @@ impl Ui {
             self.selected.clear();
         }
     }
+    pub fn offer_update(&mut self){
+        let version=string(&self.status["update"]["version"],"");
+        if !self.running() && self.panel==Panel::None && self.status["update"]["available"]==true
+            && !version.is_empty() && version!=self.prefs.skip_version
+            && self.prefs.snooze_until<=chrono::Utc::now().timestamp() && self.data["prompted"]!=version{
+            self.data["prompted"]=version.into();
+            self.open(Panel::Update);
+        }
+    }
     pub fn choose(&mut self,patch:Value){
         if !self.pending_config.is_object(){self.pending_config=json!({});}
         self.reveal_modes(&patch);

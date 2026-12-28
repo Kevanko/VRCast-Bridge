@@ -231,7 +231,7 @@ def release_fixture():
             worker.join()
 
 
-def install(app):
+def install(app, *, shortcuts=False):
     hwnd = wait("stable setup window", lambda: app.find(SETUP))
     controls = wait("setup controls", lambda: (items if len(items := windows(hwnd)) >= 8 else None))
     fields = [control for control in controls if ".edit." in text(control, UI.GetClassNameW).lower()]
@@ -244,7 +244,7 @@ def install(app):
         UI.SendMessageW(control, 0x000D, len(caption), c.addressof(caption))  # WM_GETTEXT
         buttons[caption.value] = control
     UI.SetForegroundWindow(hwnd)
-    for label in ("Создать ярлык на рабочем столе", "Добавить в меню «Пуск»"):
+    for label in (() if shortcuts else ("Создать ярлык на рабочем столе", "Добавить в меню «Пуск»")):
         # A click updates WinForms' managed CheckBox.Checked as well as native state.
         assert UI.PostMessageW(w.HWND(buttons[label]), 0x00F5, 0, 0)  # BM_CLICK
     assert not app.data.exists() and not app.program.exists(), "profile changed before installation"
@@ -280,7 +280,8 @@ $names = foreach ($name in $controls.Keys) {
         [Windows.Automation.AutomationElement]::NameProperty, $name
     )
 }
-$names += foreach ($id in @('linkChanged','linkChangedClose','playbackUrl')) {
+$updateIds = @('updateNow','updateVersion','updateLater','updateSkip','updateProgress','updateNotes')
+$names += foreach ($id in (@('linkChanged','linkChangedClose','playbackUrl') + $updateIds)) {
     [Windows.Automation.PropertyCondition]::new(
         [Windows.Automation.AutomationElement]::AutomationIdProperty, $id
     )
@@ -294,6 +295,7 @@ foreach ($element in $root.FindAll([Windows.Automation.TreeScope]::Descendants, 
     $key = $controls[$state.Name]
     if ($state.AutomationId -eq 'linkChanged') { $key = 'bannerBox' }
     if ($state.AutomationId -eq 'linkChangedClose') { $key = 'bannerClose' }
+    if ($state.AutomationId -in $updateIds) { $key = $state.AutomationId }
     if (-not $key) { continue }
     # The dialog and its title can both expose the same accessible name.
     $last = $visible[$key]
