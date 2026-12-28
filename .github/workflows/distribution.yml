@@ -1,0 +1,126 @@
+name: Native distribution
+on:
+  push:
+    branches: [codex/rust-gpui]
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  VRCAST_OFFLINE: "1"
+  VRCAST_NO_TOOL_DOWNLOAD: "1"
+  VRCAST_NO_OPEN: "1"
+  VRCAST_NO_GPU: "1"
+  VRCAST_NO_PREFETCH: "1"
+
+jobs:
+  source:
+    if: github.repository == 'Kevanko/VRCast-Bridge' && github.actor == github.repository_owner && (contains(github.event.head_commit.message, '(distribution)') || contains(github.event.head_commit.message, '(linux-packages)'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.version.outputs.number }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check production version, lockfile, release notes and reference assets
+        id: version
+        run: |
+          git fetch --depth 1 origin 98e8dabc69f71eb1b6a8fcc52d36057d9a766a94
+          git diff --exit-code FETCH_HEAD HEAD -- public launcher/assets/vrcast-code-signing.cer
+          python - <<'PY'
+          import os, re, tomllib
+          from pathlib import Path
+          package=tomllib.loads(Path('rust/Cargo.toml').read_text())['package']
+          lock=tomllib.loads(Path('rust/Cargo.lock').read_text())['package']
+          number=package['version']
+          assert re.fullmatch(r'0\.[1-9]\d*\.(0|[1-9]\d*)', number)
+          assert [p['version'] for p in lock if p['name']=='vrcast-bridge']==[number]
+          assert Path(f'docs/releases/{number}.md').read_text().strip()
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as stream:
+              print(f'number={number}',file=stream)
+          PY
+      - name: Prepare embedded fonts from the pinned upstream tree
+        env:
+          VRCAST_FONTS: rust/target/fonts
+        run: |
+          python -m pip install -q fonttools==4.59.0
+          python rust/tools/fonts.py
+      - uses: actions/upload-artifact@v7
+        with:
+          name: distribution-typefaces
+          path: rust/target/fonts
+          if-no-files-found: error
+          retention-days: 1
+
+  linux:
+    needs: source
+    runs-on: ubuntu-22.04
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: distribution-typefaces
+          path: rust/target/fonts
+      - name: Install build libraries and packaging tools
+        run: |
+          sudo apt-get -qq update
+          sudo apt-get -y -qq install libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libfontconfig1-dev libxcb1-dev libxcb-xkb-dev libx11-xcb-dev libx11-dev libasound2-dev dpkg-dev binutils desktop-file-utils
+          curl -fsSL --retry 4 --proto '=https' --proto-redir '=https' -o "$RUNNER_TEMP/appimagetool" https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage
+          curl -fsSL --retry 4 --proto '=https' --proto-redir '=https' -o "$RUNNER_TEMP/runtime" https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64
+          echo "ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0  $RUNNER_TEMP/appimagetool" | sha256sum --check
+          echo "2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d  $RUNNER_TEMP/runtime" | sha256sum --check
+          chmod 755 "$RUNNER_TEMP/appimagetool"
+      - name: Build native Linux packages
+        run: |
+          export VRCAST_FONTS="$PWD/rust/target/fonts"
+          cargo build --locked --release --manifest-path rust/Cargo.toml
+          bash rust/tools/package-linux.sh rust/target/release/vrcast-bridge "$RUNNER_TEMP/appimagetool" "$RUNNER_TEMP/runtime" "$RUNNER_TEMP/output"
+          sha256sum "$RUNNER_TEMP"/output/*
+      - uses: actions/upload-artifact@v7
+        with:
+          name: native-linux-x64
+          path: |
+            ${{ runner.temp }}/output/VRCast-Bridge-${{ needs.source.outputs.version }}-amd64.deb
+            ${{ runner.temp }}/output/VRCast-Bridge-${{ needs.source.outputs.version }}-x86_64.AppImage
+          if-no-files-found: error
+          retention-days: 5
+          compression-level: 0
+
+  linux-upgrade:
+    needs: [source, linux]
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: native-linux-x64
+          path: ${{ runner.temp }}/candidate
+      - name: Launch fresh and upgrade the published Debian and AppImage builds on X11
+        env:
+          RELEASE_NUMBER: ${{ needs.source.outputs.version }}
+        run: |
+          sudo apt-get -qq update
+          sudo apt-get -qq install -y xvfb xauth xdotool mesa-vulkan-drivers libvulkan1 dbus-x11 ffmpeg pulseaudio-utils
+          old=https://github.com/Kevanko/VRCast-Bridge/releases/download/v0.62.6
+          for name in VRCast-Bridge-0.62.6-amd64.deb VRCast-Bridge-0.62.6-x86_64.AppImage; do
+            curl -fsSL --retry 4 --proto '=https' --proto-redir '=https' "$old/$name" -o "$RUNNER_TEMP/$name"
+          done
+          chmod 755 "$RUNNER_TEMP"/*.AppImage "$RUNNER_TEMP"/candidate/*.AppImage
+          dbus-run-session -- xvfb-run -a -s '-screen 0 1440x900x24' python3 -u rust/qa/linux_packages.py \
+            "$RUNNER_TEMP/VRCast-Bridge-0.62.6-amd64.deb" \
+            "$RUNNER_TEMP/candidate/VRCast-Bridge-$RELEASE_NUMBER-amd64.deb" \
+            "$RUNNER_TEMP/candidate/VRCast-Bridge-$RELEASE_NUMBER-x86_64.AppImage" \
+            "$RUNNER_TEMP/VRCast-Bridge-0.62.6-x86_64.AppImage"
