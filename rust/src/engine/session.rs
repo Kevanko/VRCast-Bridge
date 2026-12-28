@@ -945,7 +945,7 @@ impl Session {
         let Some(old)=self.playing.as_ref() else {return;};
         if !old.audio_unchanged || !incoming.audio_unchanged {return;}
         let (profile,limit)=if let Some(profile)=self.same_capture(incoming) {
-            (profile,1)
+            (profile,Mux::capture_packet_limit(profile.frame_ticks()))
         } else if old.published && !self.advanced && incoming.handoff.is_none()
             && old.source.duration().is_some() && incoming.source.duration().is_some()
             && old.source.id()!=incoming.source.id() && !self.paused && self.still.is_none()

@@ -288,8 +288,14 @@ impl Mux {
         (slots > 0).then_some(last + slots * AUDIO_TICKS)
     }
 
-    /// Strictly pre-cut slots only. A 30 fps picture can span two 1024
-    /// sample AAC frames. Long gaps are outages, never a request to drain.
+    /// Only drain real, consecutive audio that belongs to the last picture
+    /// of an unchanged capture. At 48 kHz, a 30 fps picture covers 1600
+    /// samples (up to two AAC starts), a 60 fps picture covers only 800.
+    pub fn capture_packet_limit(frame_ticks: i64) -> u8 {
+        if frame_ticks > AUDIO_TICKS { 2 } else { 1 }
+    }
+
+    /// Strictly pre-cut slots only. Long gaps are outages, never a request to drain.
     pub fn outgoing_audio_slots(&self, target:i64, limit:u8) -> Option<std::ops::Range<i64>> {
         let next = self.audio? + AUDIO_TICKS;
         let end = self.audio_slot(target)?;
@@ -371,8 +377,9 @@ mod tests {
     }
 
     #[test]
-    fn a_capture_cut_only_takes_one_new_unit_on_the_old_aac_grid() {
+    fn a_60fps_capture_cut_only_takes_one_new_unit_on_the_old_aac_grid() {
         let mut mux = Mux::default();
+        assert_eq!(Mux::capture_packet_limit(TICKS/60),1);
         assert_eq!(mux.outgoing_audio_slots(789000,1),None);
         for (last, target, queued) in [(739200,742500,740520),(785280,789000,788100),(737280,741000,738600)] {
             mux.audio=Some(last);
@@ -389,13 +396,39 @@ mod tests {
     }
 
     #[test]
-    fn two_packets_before_a_manual_cut_are_neither_a_capture_cut_nor_an_outage() {
+    fn manual_cuts_allow_two_packets_but_never_fill_a_long_outage() {
         let mux=Mux{audio:Some(3886080),video:Some(3888000),..Mux::default()};
         let cut=mux.next_source(3888100,3000,false);
         assert_eq!(cut,3891000);
         assert_eq!(mux.outgoing_audio_slots(cut,1),None);
         assert_eq!(mux.outgoing_audio_slots(cut,2),Some(3888000..3891840));
         assert_eq!(mux.outgoing_audio_slots(cut+AUDIO_TICKS,2),None);
+    }
+
+    #[test]
+    fn recovering_a_30fps_window_drains_both_aac_units_before_the_new_idr() {
+        // WGC 60 Hz -> 30 fps, third frame-pool closure. These are output
+        // ticks including the old producer's offset. The first audio unit
+        // was in the scheduler, the next one was still in the old pipe.
+        let period = TICKS/30;
+        let mut mux = Mux { video:Some(1_035_000), audio:Some(1_032_960), ..Mux::default() };
+        let cut = mux.next_source(1_035_119,period,false);
+        assert_eq!(cut,1_038_000);
+        let limit = Mux::capture_packet_limit(period);
+        let slots = mux.outgoing_audio_slots(cut,limit).expect("two pre-cut packets");
+        assert_eq!(slots,1_034_880..1_038_720);
+        assert_eq!(mux.outgoing_audio_slots(cut+AUDIO_TICKS,limit),None);
+        for (i,due) in [1_035_360,1_037_280].into_iter().enumerate() {
+            let slot = mux.audio_slot(due).unwrap();
+            assert_eq!(slot,slots.start+i as i64*AUDIO_TICKS);
+            assert!(slot<cut);
+            let _ = mux.emit(Frame::emitted_audio(due, Bytes::new()),slot);
+            assert_eq!(mux.audio_slot(due),None);
+        }
+        assert_eq!(mux.next(period),cut);
+        assert_eq!(mux.outgoing_audio_slots(cut,limit),None);
+        assert_eq!(mux.audio_slot(cut),Some(slots.end));
+        assert_eq!(slots.end-mux.audio.unwrap(),AUDIO_TICKS);
     }
 
     #[test]
