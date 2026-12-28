@@ -776,7 +776,7 @@ impl Session {
         Ok(())
     }
 
-    fn configure(&mut self, config: Value) -> Result<()> {
+    fn configure(&mut self, config: Value, retry_fps:bool) -> Result<()> {
         let old_profile = self.profile();
         let old_position = self.elapsed();
         let old_speed = speed(&self.settings);
@@ -799,6 +799,10 @@ impl Session {
             let light=self.limits.light && config["autoQuality"]!=false
                 && config["encoderMode"]==self.settings["encoderMode"];
             self.limits=Limits{light,..Limits::default()};
+        }else if retry_fps {
+            // Selecting the saved 60 FPS again is intentional. Keep all
+            // independent channel and resolution limits intact.
+            self.limits.max_fps=None;
         }
         let changed_route = ["activeServerId", "remotePushUrl", "remoteBindAddress"]
             .iter().any(|k| self.settings[*k] != config[*k]);
@@ -919,7 +923,7 @@ impl Session {
                 if self.paused { self.pause(position, true)?; } else { self.open(source, self.advanced, None); }
             }
             Action::Stop => self.stop(),
-            Action::Configure(config) => self.configure(config)?,
+            Action::Configure(config,retry_fps) => self.configure(config,retry_fps)?,
             Action::Shutdown => unreachable!(),
         }
         Ok(())

@@ -448,6 +448,9 @@ jobs:
       - name: Keep the same picture and playhead when pausing a slow encoder
         if: always() && steps.media.outcome == 'success'
         run: cargo test --locked --lib engine::tests::soak::resume::pause_under_encoder_pressure -- --ignored --exact --nocapture
+      - name: Decode automatic overload protection and manual FPS retry at the same viewer address
+        if: always() && steps.media.outcome == 'success'
+        run: cargo test --locked --lib engine::tests::soak::resume::overload_and_explicit_fps_retry -- --ignored --exact --nocapture
       - name: Compare standby and live H264 decoder parameters
         if: always() && steps.media.outcome == 'success'
         run: cargo test --locked --lib engine::tests::decoder_contract_pipeline -- --ignored --exact --nocapture
@@ -880,6 +883,13 @@ jobs:
               $env:VRCAST_SYNTHETIC_WGC_SLOTS = if ($trial -match 'single') { '1' } elseif ($trial -match '^(?:near|cadence)-([34])$') { $Matches[1] } else { '2' }
               $env:VRCAST_WGC_WAITABLE_SOURCE = if ($trial -match 'wait') { '1' } else { '0' }
               $env:VRCAST_WGC_LATEST_SOURCE = if ($trial -match '-latest') { '1' } else { '0' }
+              if ('${{ contains(github.event.head_commit.message, '(capture-bounded)') }}' -eq 'true') {
+                # The WARP producer owns two queued presentations and one
+                # distinct upload buffer. Audit every marker before Present.
+                $env:VRCAST_WGC_SWAP='triple'
+                $env:VRCAST_WGC_SOURCE_PIXELS='1'
+                $env:VRCAST_WGC_WAITABLE_SOURCE='1'
+              }
               cargo test --locked --lib engine::tests::desktop::motion::windows_hls_motion_recovery -- --ignored --exact --nocapture
               if ($LASTEXITCODE) { $failed += "$trial-$ratesPair" }
             }

@@ -79,7 +79,7 @@ enum Action {
     RecoverVideo(u64),
     Seek(f64),
     Stop,
-    Configure(Value),
+    Configure(Value, bool),
     Shutdown,
 }
 
@@ -192,8 +192,12 @@ impl Engine {
     pub async fn stop(&self) -> Result<()> { self.dispatch(Action::Stop).await }
 
     pub async fn configure(&self, config: Value) -> Result<()> {
+        self.configure_selection(config,false).await
+    }
+
+    pub(crate) async fn configure_selection(&self, config: Value, retry_fps:bool) -> Result<()> {
         ensure!(config.is_object(), "Некорректные настройки эфира.");
-        self.dispatch(Action::Configure(config)).await
+        self.dispatch(Action::Configure(config,retry_fps)).await
     }
 
     pub async fn sources(&self) -> Result<Value> { sources::list(&self.state.tools).await }

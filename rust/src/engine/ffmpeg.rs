@@ -505,9 +505,11 @@ pub(super) fn queue_plan(
         pace_finite(&mut tail,"",pacing);
         pace_finite(&mut af,"a",pacing);
         #[cfg(test)]
-        if position==0. && media["fixtureSlowPlayout"]==true {
+        if (position==0. && media["fixtureSlowPlayout"]==true)
+            || (p.fps==60 && position<6. && media["fixtureSlowFps"]==true) {
             // Delay both tracks without changing PTS, as a saturated
-            // encoder would. A seek or resume runs at full speed.
+            // encoder would. In the FPS trial keep the debt rising on the
+            // light encoder too, then remove contention before retry.
             tail=tail.replace("realtime=limit=8","realtime=limit=8:speed=0.65");
             af=af.replace("realtime=limit=8","realtime=limit=8:speed=0.65");
         }

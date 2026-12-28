@@ -721,6 +721,9 @@ fn health(state:&serde_json::Value)->Option<(String,bool,bool)>{
         return warning("Свой сервер не успевал — битрейт снижен автоматически");
     }
     if output=="remote" && lag>=1.{return warning(&format!("Свой сервер отстаёт на {lag:.1} с").replace('.',","));}
+    if perf["quality"]["fpsLimited"]==true && profile["fps"]==30 && perf["hardware"]==false {
+        return warning("Процессор загружен — временно 30 к/с");
+    }
     if state["config"]["encoderMode"]!="cpu" && perf["hardware"]==false
         && (profile["quality"]=="1080p" || profile["fps"].as_u64().unwrap_or(0)>30){
         return bad("Видеокарта не кодирует — поставьте 720p и 30 кадров");
@@ -753,6 +756,9 @@ fn health_distinguishes_manual_cpu_and_rate_protection_from_failures(){
     assert_eq!(health(&state).unwrap().0,"Свой сервер не успевал — битрейт снижен автоматически");
     state["config"]["outputMode"]="tunnel".into();
     assert_eq!(health(&state),None);
+    state["performance"]["quality"]["fpsLimited"]=true.into();
+    state["performance"]["outputProfile"]["fps"]=30.into();
+    assert_eq!(health(&state).unwrap().0,"Процессор загружен — временно 30 к/с");
 }
 
 #[test]

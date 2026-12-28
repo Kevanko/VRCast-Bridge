@@ -371,6 +371,87 @@ async fn pause_under_encoder_pressure() -> Result<()> {
     transport_under_pressure(true).await
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "Paced FFmpeg on the isolated Linux runner"]
+async fn overload_and_explicit_fps_retry() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let tools = Tools { data:dir.path().to_path_buf(),directory:dir.path().join("tools") };
+    let mut media=timed_clip(&tools,false,18).await?;
+    media["fixtureSlowFps"]=json!(true);
+    for automatic in [false,true] {
+        let mut sandbox=Sandbox::start(&tools,1080,60).await?;
+        let engine=&sandbox.engine;
+        sandbox.config["autoQuality"]=json!(automatic);
+        sandbox.config["videoBitrate"]=json!(4200);
+        engine.configure(sandbox.config.clone()).await?;
+        let mut packets=engine.subscribe_transport();
+        engine.play("pressure".into(),media.clone(),0.).await?;
+        let mut raw=Vec::new();
+        let mut pts=Vec::new();
+        let mut audio=Vec::new();
+        let mut limited=None;
+        let mut retry=None;
+        let mut restored=None;
+        let mut debt=0.0_f64;
+        let start=Instant::now();
+        while start.elapsed()<Duration::from_secs(22) {
+            let bytes=timeout(Duration::from_secs(3),packets.recv()).await??;
+            let unit=transport::elementary(&bytes).context("invalid TS in overload trial")?;
+            let state=engine.status();
+            if raw.is_empty() && (!unit.key || state["playback"]["busy"]!=false) { continue; }
+            raw.extend_from_slice(&bytes);
+            if !unit.video { audio.push(unit.pts); continue; }
+            pts.push(unit.pts);
+            let perf=&state["performance"];
+            let active=&perf["outputProfile"];
+            ensure!(state["currentId"]=="pressure" && state["rtsp"]["url"]==sandbox.rtsp
+                && active["quality"]=="1080p" && active["bitrateKbps"]==4200,
+                "overload replaced the source, route, bitrate or resolution");
+            let elapsed=state["progress"]["elapsed"].as_f64().unwrap_or_default();
+            debt=debt.max(perf["edgeLagSec"].as_f64().unwrap_or_default());
+            if !automatic {
+                ensure!(active["fps"]==60 && perf["quality"]["fpsLimited"]==false,"manual rate changed");
+                if elapsed>=2. {break;}
+            } else if active["fps"]==30 && retry.is_none() {
+                ensure!(perf["quality"]["fpsLimited"]==true && elapsed<12.);
+                if limited.is_none() {
+                    limited=Some(elapsed);
+                    // A normal settings sync must not reset CPU protection.
+                    engine.configure(sandbox.config.clone()).await?;
+                }else if elapsed>6.25 && elapsed>limited.unwrap()+1. {
+                    retry=Some(elapsed);
+                    engine.configure_selection(sandbox.config.clone(),true).await?;
+                }
+            } else if retry.is_some() && active["fps"]==60 {
+                ensure!(perf["quality"]["fpsLimited"]==false);
+                let first=*restored.get_or_insert(elapsed);
+                if elapsed>first+1.5 && state["stream"]["ready"]==true {break;}
+            }
+        }
+        sandbox.close().await?;
+        let step=transport::TICKS/60;
+        let gaps=pts.windows(2).map(|p|p[1]-p[0]).collect::<Vec<_>>();
+        let bad=gaps.iter().filter(|&&d| d!=step && d!=2*step).count();
+        let slow=gaps.iter().filter(|&&d| d==2*step).count();
+        let bad_audio=audio.windows(2).filter(|p|p[1]-p[0]!=1920).count();
+        let mut cmd=tools.ffmpeg();
+        cmd.args(ffmpeg::base()).args(["-threads","1","-f","mpegts","-i","pipe:0","-an","-vf",COUNTER_FILTER,
+            "-fps_mode","passthrough","-threads","1","-pix_fmt","gray","-f","rawvideo","pipe:1"]);
+        let decoded=ffmpeg::collect(cmd,Some(&raw),18).await?;
+        ensure!(decoded.status.success() && decoded.stdout.len()==pts.len()*24,"invalid AVC after overload");
+        let numbers=decoded.stdout.chunks_exact(24).map(source_number).collect::<Option<Vec<_>>>()
+            .context("missing picture number during overload")?;
+        println!("FPS_GUARD auto={automatic} max_debt={debt:.3} limited={limited:?} retry={retry:?} restored={restored:?} frames={} at30={slow} bad_pts={bad} audio={} bad_audio={bad_audio}",
+            pts.len(),audio.len());
+        ensure!(debt>=0.25 && pts.len()>100 && audio.len()>70 && bad==0 && bad_audio==0);
+        ensure!(numbers.windows(2).all(|p|(-1..=4).contains(&(p[1]-p[0]))),"source jumped during FPS recovery");
+        if automatic {
+            ensure!(limited.is_some() && restored.is_some() && slow>=25 && gaps.ends_with(&[step;60]));
+        }else{ensure!(slow==0);}
+    }
+    Ok(())
+}
+
 async fn transport_under_pressure(recover:bool) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let tools = Tools { data:dir.path().to_path_buf(),directory:dir.path().join("tools") };

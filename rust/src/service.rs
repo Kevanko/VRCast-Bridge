@@ -143,6 +143,14 @@ fn merge(dest:&mut Value,other:Value){
     }
 }
 
+fn reselect_high_fps(patch:&Value)->bool{
+    // Both desktop FPS and preset buttons send these paired values.
+    // A settings echo, volume edit or route refresh is not a request
+    // to lift an active overload limit.
+    patch["fps"]==60 && patch["mediaFps"]==60 && patch.as_object().is_some_and(|fields|
+        fields.keys().all(|key|matches!(key.as_str(),"quality"|"mediaQuality"|"videoBitrate"|"fps"|"mediaFps")))
+}
+
 fn effective(config:&Value,overrides:Value,port:u16)->Value{
     let mut out=config.clone();
     merge(&mut out,overrides);
@@ -569,6 +577,10 @@ impl Service{
         s
     }
     async fn sync(&self,force:bool)->Result<()>{
+        self.sync_selection(force,false).await
+    }
+
+    async fn sync_selection(&self,force:bool,retry_fps:bool)->Result<()>{
         let mut settings=self.0.settings.lock().await;
         let mut current=self.library().config();
         if settings.measurement_error.is_none_or(|t|t.elapsed()>=Duration::from_secs(60))
@@ -591,8 +603,8 @@ impl Service{
             settings.saved=current.clone();
         }
         let config=effective(&current,self.0.delivery.engine_overrides(),self.port());
-        if force || settings.engine!=config{
-            self.engine().configure(config.clone()).await?;
+        if force || retry_fps || settings.engine!=config{
+            self.engine().configure_selection(config.clone(),retry_fps).await?;
             settings.engine=config;
         }
         Ok(())
@@ -659,7 +671,9 @@ impl Service{
             if address!=old{self.rebind(old).await?;}
             return Err(error);
         }
-        if let Err(error)=self.sync(false).await{
+        let retry_fps=running && reselect_high_fps(&patch)
+            && self.engine().status()["performance"]["quality"]["fpsLimited"]==true;
+        if let Err(error)=self.sync_selection(false,retry_fps).await{
             if address!=old{self.rebind(old).await?;}
             let mut rollback=json!({});
             for key in patch.as_object().unwrap().keys(){rollback[key]=current[key].clone();}
@@ -996,6 +1010,16 @@ impl Service{
 mod tests{
     use super::*;
     use std::fs;
+
+    #[test]
+    fn fps_selection_is_distinct_from_unrelated_settings_echoes(){
+        assert!(reselect_high_fps(&json!({"fps":60,"mediaFps":60})));
+        assert!(reselect_high_fps(&json!({"quality":"1080p","mediaQuality":"1080p","fps":60,"mediaFps":60,"videoBitrate":8000})));
+        for patch in [json!({"fps":30,"mediaFps":30}),json!({"mediaFps":60}),
+            json!({"fps":60,"mediaFps":60,"mediaVolume":0.8}),json!({"videoBitrate":4200})] {
+            assert!(!reselect_high_fps(&patch));
+        }
+    }
 
     #[test]
     fn loop_selection_tracks_reorders_and_manual_boundaries(){

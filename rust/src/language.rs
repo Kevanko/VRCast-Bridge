@@ -21,6 +21,10 @@ static EN:LazyLock<Messages>=LazyLock::new(||{
     exact.extend([
         ("Папка данных программы","Application data folder"),
         ("Перезапустить видео","Restart video"),
+        ("Временно 30 к/с. Нажмите 60, чтобы повторить.","Temporarily at 30 fps. Select 60 to try again."),
+        ("Процессор загружен — временно 30 к/с","High CPU load — temporarily at 30 fps"),
+        ("Процессор не успевает. Временно снижаю частоту до 30 к/с.","The CPU is falling behind. Temporarily reducing the frame rate to 30 fps."),
+        ("Список обновлений изменился. Проверьте версию ещё раз.","The update changed. Check the version again."),
         ("Нет доступа к ролику. Предыдущий ролик остался в эфире","Access denied. The previous video is still playing"),
         ("Нет доступа к ролику. Проверьте ссылку","Access denied. Check the video link"),
         ("Сервер не ответил. Предыдущий ролик остался в эфире","The server timed out. The previous video is still playing"),

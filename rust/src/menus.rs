@@ -358,7 +358,10 @@ impl Bridge {
                 "Новый формат применится при следующем запуске эфира."
             });
         }
-        if perf["bitrateLimited"]==true && (!running || notices.is_empty()) {notices.push("Битрейт снижен из-за скорости канала.");}
+        if running && notices.is_empty() && perf["quality"]["fpsLimited"]==true && fps<q.fps {
+            notices.push("Временно 30 к/с. Нажмите 60, чтобы повторить.");
+        }
+        else if perf["bitrateLimited"]==true && (!running || notices.is_empty()) {notices.push("Битрейт снижен из-за скорости канала.");}
         else if notices.is_empty() && (h.trim_end_matches('p').parse::<u64>().is_ok_and(|v|v<q.height) || fps<q.fps){
             notices.push("Программа снизила качество для стабильного эфира.");
         }
