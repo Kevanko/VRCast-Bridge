@@ -36,6 +36,7 @@ CHECKS = {
             "GPUI mouse and keyboard to real broadcast and back",
             "Select two newly added links during an X11 broadcast",
             "Compare native GPUI against v0.62.6 on isolated X11",
+            "Verify automatic public delivery to two clients across 31 minutes on one URL",
         ],
         "windows-release": [
             "Cold install and first launch without saved window state",

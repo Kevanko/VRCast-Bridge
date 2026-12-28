@@ -377,9 +377,14 @@ impl Pool {
     }
 
     fn ensure_fallback(&mut self) {
+        // A registered Quick Tunnel can have no public DNS record for the
+        // entire verification window. Use the same early signal as choose()
+        // when there isn't even a verified backup to choose yet.
+        let auto = self.settings.preferred.is_none() && self.status.provider.is_none();
         if !self.slots.contains_key(&Provider::Pinggy)
             && (self.settings.preferred == Some(Provider::Pinggy)
-                || self.slots.values().all(|slot| matches!(slot.stage, Stage::Failed | Stage::AwaitingDns))) {
+                || self.slots.values().all(|slot| matches!(slot.stage, Stage::Failed | Stage::AwaitingDns)
+                    || (auto && slot.stage == Stage::Verifying && slot.slow_dns))) {
             self.start(Provider::Pinggy, self.settings.routes[0]);
         }
     }
@@ -1066,6 +1071,45 @@ mod tests {
         assert_eq!(pool.status.provider,Some(Provider::Serveo));
         assert_eq!(pool.status.base,base);
         assert_eq!(pool.active_epoch,epoch);
+    }
+
+    #[tokio::test]
+    async fn auto_starts_one_last_resort_on_slow_dns_only_when_other_links_failed() {
+        let (primary, second, last) = (Provider::Cloudflare, Provider::Serveo, Provider::Pinggy);
+        for preference in [None, Some(primary)] {
+            for other in [Stage::Failed, Stage::Starting, Stage::Verifying, Stage::Ready] {
+                let mut candidates = pool();
+                candidates.deactivate("selected");
+                candidates.previous = None;
+                candidates.settings.preferred = preference;
+                assert!(candidates.opts.offline);
+                candidates.opts.tools.plink = Some(PathBuf::from("offline-test-only"));
+                candidates.slots.get_mut(&second).unwrap().stage = other;
+                let slot = candidates.slots.get_mut(&primary).unwrap();
+                slot.stage = Stage::Verifying;
+                let serial = slot.serial;
+                candidates.handle(Event::AwaitingDns(primary, serial + 1, provider::NameWait::Delayed));
+                candidates.ensure_fallback();
+                assert!(!candidates.slots.contains_key(&last));
+                candidates.handle(Event::AwaitingDns(primary, serial, provider::NameWait::Delayed));
+                candidates.ensure_fallback();
+                let needed = preference.is_none() && other == Stage::Failed;
+                assert_eq!(candidates.slots.contains_key(&last), needed);
+                if needed {
+                    let generation = candidates.slots[&last].serial;
+                    candidates.ensure_fallback();
+                    assert_eq!(candidates.slots[&last].serial, generation);
+                    candidates.choose();
+                    assert_eq!(candidates.status.provider, None);
+                    candidates.handle(Event::Ready(last, generation, "https://last.invalid".into(), None));
+                    candidates.choose();
+                    assert_eq!(candidates.status.provider, Some(last));
+                    candidates.handle(Event::Ready(primary, serial, "https://late.invalid".into(), None));
+                    candidates.choose();
+                    assert_eq!(candidates.status.base, "https://last.invalid");
+                }
+            }
+        }
     }
 
     #[tokio::test]

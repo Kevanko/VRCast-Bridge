@@ -138,6 +138,7 @@ jobs:
           echo "$VRCAST_QA_CLOUDFLARED_SHA256  $connector" | sha256sum -c
           chmod 700 "$connector"
           if [[ "$VRCAST_QA_DNS_MODE" == dns-auto ]]; then
+            VRCAST_OFFLINE=1 cargo test --locked --lib delivery::tunnel::tests:: -- --nocapture
             cargo test --locked --lib delivery::tunnel::markers::auto_two_viewers -- --exact --ignored --nocapture
           else
             cargo test --locked --lib delivery::tunnel::markers::fresh_name_readiness -- --exact --ignored --nocapture
@@ -993,13 +994,14 @@ jobs:
           name: native-layout-differences
           path: ${{ runner.temp }}/comparison.json
           retention-days: 1
-      - name: Verify two independent clients on an ephemeral public marker origin
-        if: always() && runner.os == 'Linux' && steps.desktop.outcome == 'success' && contains(github.event.head_commit.message, '(markers)')
+      - name: ${{ contains(github.event.head_commit.message, '(auto-link)') && contains(github.event.head_commit.message, '(linger)') && 'Verify automatic public delivery to two clients across 31 minutes on one URL' || 'Verify two independent clients on an ephemeral public marker origin' }}
+        if: always() && runner.os == 'Linux' && steps.desktop.outcome == 'success' && contains(github.event.head_commit.message, '(markers)') && github.event_name == 'push' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
         timeout-minutes: 38
         env:
           VRCAST_OFFLINE: '0'
           VRCAST_QA_ALLOW_PUBLIC_MARKERS: '1'
           VRCAST_QA_MARKER_HOLD: ${{ contains(github.event.head_commit.message, '(linger)') && '1860' || '0' }}
+          VRCAST_QA_ALLOW_AUTO_MARKERS: ${{ contains(github.event.head_commit.message, '(auto-link)') && '1' || '0' }}
           VRCAST_QA_CLOUDFLARED_SHA256: '758796d8fdea3c095a6899865e50a7a80b99d12d63a6e0e881ac14dcb1da51c2'
         run: |
           mkdir -m 700 "$RUNNER_TEMP/vrcast-marker-bin"
@@ -1007,4 +1009,8 @@ jobs:
           curl --proto '=https' -fsSL --retry 2 --max-time 60 https://github.com/cloudflare/cloudflared/releases/download/2026.12.2/cloudflared-linux-amd64 -o "$connector"
           echo "$VRCAST_QA_CLOUDFLARED_SHA256  $connector" | sha256sum -c
           chmod 700 "$connector"
-          cargo test --locked --lib delivery::tunnel::markers::cloudflare_two_viewers -- --exact --ignored --nocapture
+          if [[ "$VRCAST_QA_ALLOW_AUTO_MARKERS" == 1 ]]; then
+            cargo test --locked --lib delivery::tunnel::markers::auto_two_viewers -- --exact --ignored --nocapture
+          else
+            cargo test --locked --lib delivery::tunnel::markers::cloudflare_two_viewers -- --exact --ignored --nocapture
+          fi
