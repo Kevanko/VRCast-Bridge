@@ -13,9 +13,10 @@ use tokio::{
 };
 use tokio_util::task::AbortOnDropHandle;
 use windows_sys::Win32::{
-    Foundation::RECT,
+    Foundation::{HWND as RawWindow, RECT},
     Graphics::Gdi::{
-        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, HDC, SRCCOPY, StretchDIBits,
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, GdiFlush, GetDC, HDC, ReleaseDC,
+        SRCCOPY, StretchDIBits,
     },
 };
 
@@ -117,6 +118,8 @@ impl Paints {
 }
 
 pub(super) struct Source {
+    hold_dc: bool,
+    fence_gdi: bool,
     epoch: Instant,
     recovered: Arc<AtomicBool>,
     last: Option<u32>,
@@ -140,7 +143,7 @@ impl Renderer {
 }
 
 impl Source {
-    pub(super) unsafe fn paint(&mut self, dc: HDC, rect: RECT) {
+    pub(super) unsafe fn paint(&mut self, window: RawWindow, rect: RECT) {
         let tick = (self.epoch.elapsed().as_nanos() * u128::from(self.fps) / 1_000_000_000) as u32;
         if tick > COUNT_MASK {
             if !self.paints.overflow.swap(true, Ordering::Relaxed) {
@@ -174,10 +177,18 @@ impl Source {
                 *pixel = if light { 0x00eeeeee } else { 0x00101010 };
             }
         }
+        // A flip-model producer has no reason to acquire an HWND's GDI
+        // redirection surface for every Present. Keep the old path only as a
+        // paired lab control. Never change a real application's presentation.
+        let dc = if self.hold_dc || matches!(&self.renderer, Renderer::Gdi) {
+            unsafe { GetDC(window) }
+        } else { std::ptr::null_mut() };
         let result = match &mut self.renderer {
-            Renderer::Dxgi(presenter) => presenter.present(dc, rect, &pixels, tick).map(Some),
-            Renderer::Gdi => Self::paint_gdi(dc, rect, &pixels).map(|()| None),
+            Renderer::Dxgi(presenter) => presenter.present(window, rect, &pixels, tick).map(Some),
+            Renderer::Gdi if dc.is_null() => Err(anyhow::anyhow!("Synthetic producer GetDC failed")),
+            Renderer::Gdi => Self::paint_gdi(dc, rect, &pixels, self.fence_gdi).map(|()| None),
         };
+        if !dc.is_null() { unsafe { ReleaseDC(window,dc); } }
         match result {
             Ok(present_elapsed) => {
                 let timing = &self.paints.timings[code as usize];
@@ -225,7 +236,7 @@ impl Source {
         wait.max_overrun_us.fetch_max(actual.saturating_sub(requested).as_micros() as u32, Ordering::Relaxed);
     }
 
-    fn paint_gdi(dc: HDC, rect: RECT, pixels: &[u32; COLS * ROWS]) -> Result<()> {
+    fn paint_gdi(dc: HDC, rect: RECT, pixels: &[u32; COLS * ROWS], fence: bool) -> Result<()> {
         let bitmap = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -258,6 +269,12 @@ impl Source {
             )
         };
         ensure!(rows != 0 && rows != -1, "StretchDIBits returned {rows}");
+        if fence {
+            // Only drain the synthetic presenter's command batch.
+            ensure!(unsafe { GdiFlush() } != 0, "source GdiFlush failed");
+            let hr = unsafe { windows_sys::Win32::Graphics::Dwm::DwmFlush() };
+            ensure!(hr>=0, "GDI source DwmFlush failed {hr}");
+        }
         Ok(())
     }
 }
@@ -288,7 +305,6 @@ mod dxgi {
         },
         core::Interface,
     };
-    use windows_sys::Win32::Graphics::Gdi::WindowFromDC;
 
     #[derive(Default)]
     pub(super) struct Presenter(Option<std::result::Result<SwapChain, String>>);
@@ -386,10 +402,10 @@ mod dxgi {
     }
 
     impl Presenter {
-        pub(super) fn present(&mut self, dc: HDC, rect: RECT, pixels: &[u32; COLS * ROWS], tick:u32) -> Result<Duration> {
+        pub(super) fn present(&mut self, window: RawWindow, rect: RECT, pixels: &[u32; COLS * ROWS], tick:u32) -> Result<Duration> {
             let width = (rect.right - rect.left) as usize;
             let height = (rect.bottom - rect.top) as usize;
-            let swap = self.0.get_or_insert_with(|| SwapChain::create(dc, width, height)
+            let swap = self.0.get_or_insert_with(|| SwapChain::create(window, width, height)
                 .map_err(|error| format!("{error:#}")));
             match swap {
                 Ok(swap) => swap.present(width, height, pixels, tick),
@@ -399,11 +415,11 @@ mod dxgi {
     }
 
     impl SwapChain {
-        fn create(dc: HDC, width: usize, height: usize) -> Result<Self> {
+        fn create(window: RawWindow, width: usize, height: usize) -> Result<Self> {
             ensure!(width >= COLS && height >= ROWS, "synthetic DXGI window is too small");
             let mut device = None;
             let mut context = None;
-            // SAFETY: this is the synthetic window's client DC on its owning
+            // SAFETY: this is the synthetic window's handle on its owning
             // thread. Device, factory and swap chain are used on this thread.
             let waitable = std::env::var("VRCAST_WGC_WAITABLE_SOURCE").as_deref()==Ok("1");
             let blt = std::env::var("VRCAST_WGC_SWAP").as_deref()==Ok("blt");
@@ -413,7 +429,7 @@ mod dxgi {
             let primary=std::env::var("VRCAST_WGC_PRIMARY_SOURCE").as_deref()==Ok("1");
             ensure!(!blt || !waitable, "a waitable swap chain requires flip presentation");
             let (chain, frame_ready, context, verify) = unsafe {
-                let hwnd = HWND(WindowFromDC(dc));
+                let hwnd = HWND(window);
                 ensure!(!hwnd.0.is_null(), "missing synthetic DXGI window");
                 D3D11CreateDevice(
                     None, if primary {D3D_DRIVER_TYPE_HARDWARE}else{D3D_DRIVER_TYPE_WARP},
@@ -1241,6 +1257,8 @@ async fn windows_hls_motion_recovery() -> Result<()> {
         waits: [SourceWait::default(), SourceWait::default()],
     });
     let pattern = win::Pattern::motion(Source {
+        hold_dc: std::env::var("VRCAST_WGC_SOURCE_DC").as_deref()==Ok("1"),
+        fence_gdi: std::env::var("VRCAST_WGC_GDI_FENCE").as_deref()==Ok("1"),
         epoch,
         recovered: recovered.clone(),
         last: None,

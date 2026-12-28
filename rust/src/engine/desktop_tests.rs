@@ -183,17 +183,17 @@ mod win {
                         }
                         let mut rect = RECT::default();
                         if GetClientRect(hwnd, &mut rect) != 0 {
-                            let dc = GetDC(hwnd);
-                            if !dc.is_null() {
-                                if let Some(source) = &mut motion {
-                                    source.paint(dc, rect);
-                                } else {
+                            if let Some(source) = &mut motion {
+                                source.paint(hwnd, rect);
+                            } else {
+                                let dc = GetDC(hwnd);
+                                if !dc.is_null() {
                                     let split = rect.right * (38 + (start.elapsed().as_millis() / 5 % 25) as i32) / 100;
                                     FillRect(dc, &RECT { right:split, ..rect }, dark);
                                     FillRect(dc, &RECT { left:split, ..rect }, light);
                                     FillRect(dc, &RECT { top:rect.bottom * 3 / 4, ..rect }, red);
+                                    ReleaseDC(hwnd,dc);
                                 }
-                                ReleaseDC(hwnd,dc);
                             }
                         }
                         if let Some(source) = &motion {
@@ -202,6 +202,9 @@ mod win {
                             thread::sleep(Duration::from_millis(32));
                         }
                     }
+                    // Release the synthetic swap chain on its owner thread
+                    // before the HWND disappears.
+                    drop(motion);
                     DeleteObject(light);
                     DeleteObject(dark);
                     DeleteObject(red);

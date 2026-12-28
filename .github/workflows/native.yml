@@ -584,6 +584,7 @@ jobs:
           VRCAST_NO_GPU: '0'
           VRCAST_WGC_MOTION_SOURCE: 'gdi'
           VRCAST_WGC_RESIZE: '1'
+          VRCAST_WGC_GDI_FENCE: ${{ contains(github.event.head_commit.message, '(resize-fence)') && '1' || '0' }}
           VRCAST_WGC_MOTION_PRESSURE: '1'
           VRCAST_CAPTURE_STATS: '1'
           VRCAST_WGC_TIMED_PCM: '1'
@@ -817,6 +818,13 @@ jobs:
             $env:VRCAST_WGC_MOTION_PRESSURE='1'
             $env:VRCAST_WGC_MOTION_SECONDS='15'
           }
+          if ($env:VRCAST_SYNTHETIC_WGC_TRACE -eq '1' -and '${{ contains(github.event.head_commit.message, '(capture-dc)') }}' -eq 'true') {
+            $rates=@('60-60')
+            $pair=@('cadence-verify-dc','cadence-verify')
+            $trials=@($pair[0],$pair[1],$pair[1],$pair[0],$pair[1],$pair[0])
+            $env:VRCAST_WGC_MOTION_PRESSURE='1'
+            $env:VRCAST_WGC_MOTION_SECONDS='16'
+          }
           if ($env:VRCAST_SYNTHETIC_WGC_TRACE -eq '1' -and '${{ contains(github.event.head_commit.message, '(capture-regions)') }}' -eq 'true') {
             # Compare cursor composition on the same display and measure
             # WGC region metadata on a frame-by-frame verified source.
@@ -852,6 +860,7 @@ jobs:
               $env:VRCAST_SYNTHETIC_WGC_INTERVAL = if ($trial -match 'interval') { '1' } elseif ($trial -match 'paced') { '12' } elseif ($trial -match '^near') { '15' } elseif ($trial -match '^(cadence|closed|drain)') { 'production' } else { 'default' }
               $env:VRCAST_WGC_SWAP = if ($trial -match 'blt') { 'blt' } elseif ($trial -match 'triple') { 'triple' } elseif ($trial -match '-seq') { 'sequential' } else { 'flip' }
               $env:VRCAST_WGC_SOURCE_PIXELS = if ($trial -match '-verify') { '1' } else { '0' }
+              $env:VRCAST_WGC_SOURCE_DC = if ($trial -match '-dc') { '1' } else { '0' }
               $env:VRCAST_WGC_PRIMARY_SOURCE = if ($trial -match '-primary') { '1' } else { '0' }
               $env:VRCAST_SYNTHETIC_WGC_WARP_CAPTURE = if ($trial -match '-warp') { '1' } else { '0' }
               $env:VRCAST_SYNTHETIC_WGC_ORIGINAL = if ($trial -match '-original') { '1' } else { '0' }
