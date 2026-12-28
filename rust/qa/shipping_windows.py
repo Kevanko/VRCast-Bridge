@@ -152,13 +152,16 @@ def legacy_ui(number, folder, origin):
              VRCAST_UPDATE_API=f"http://127.0.0.1:{origin.server_port}/latest")
     for key in ("VRCAST_DATA_DIR","VRCAST_TOOLS_DIR","VRCAST_PROGRAM_DIR"):
         env.pop(key,None)
+    # 0.61.6 creates its own shortcuts with ANSI WScript.Shell. The next
+    # launcher uses IShellLinkW, so cover a Unicode destination in 0.62.6.
+    directory="Install 1" if number=="0.61.6" else "Установка № 1"
 
     class Installed(Session):
         def __init__(self):
             self.data=data
             self.port=port
             self.path=folder
-            self.program=folder/"Установка № 1"/MAIN
+            self.program=folder/directory/MAIN
             self.installed=self.program/LAUNCHER
             self.payload=self.program/"app"/NUMBER/LAUNCHER
             self.observed=[]
@@ -227,6 +230,7 @@ def legacy_ui(number, folder, origin):
         while old.is_running() and time.monotonic()-start<100:
             item=state().get("update",{})
             if item.get("error"):
+                explain_legacy_check(data,folder,env)
                 raise AssertionError("legacy apply error: "+str(item["error"]).split("http")[0][:170])
             if item.get("installing"):
                 samples.append(int(item.get("percent",0)))
@@ -319,6 +323,29 @@ def legacy_ui(number, folder, origin):
         print("SHIP_LINKS",number,"desktop=true start_menu=true queue=2 clean_exit=true",flush=True)
     finally:
         app.close()
+
+
+def explain_legacy_check(data, folder, env):
+    # Only the legacy verifier diagnostics in this disposable profile.
+    for path in (data/"logs/vrcast-debug.log",data/"vrcast-debug.log"):
+        if path.is_file():
+            lines=[line for line in path.read_text("utf-8",errors="replace").splitlines()
+                   if "Проверка подписи (попытка" in line]
+            for line in lines[-2:]:
+                print("SHIP_VERIFIER",line.split("Проверка подписи",1)[1][:250],flush=True)
+    temporary=folder/"signature.exe.part"
+    shutil.copyfile(EXE,temporary)
+    assert digest(temporary)==SHA
+    for explicit in (False,True):
+        trial=dict(env,VRCAST_VERIFY_PATH=str(temporary))
+        if explicit:
+            trial["PSMODULEPATH"]=str(Path(trial["SYSTEMROOT"])/"System32/WindowsPowerShell/v1.0/Modules")
+        command="(Get-AuthenticodeSignature -LiteralPath $env:VRCAST_VERIFY_PATH) | " \
+                "ForEach-Object { $_.Status.ToString() + [char]124 + [bool]$_.SignerCertificate }"
+        result=sp.run(["powershell.exe","-NoProfile","-NonInteractive","-Command",command],
+                      env=trial,capture_output=True,timeout=30)
+        print("SHIP_VERIFIER","system_modules",explicit,"status",result.returncode,
+              "output",result.stdout[:60],"error",result.stderr[:160],flush=True)
 
 
 def main():
