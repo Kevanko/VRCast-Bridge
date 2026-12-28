@@ -139,6 +139,14 @@ async fn registered(
         if address.is_none() {
             address = provider.url(&text);
             if address.is_some() { observe("https"); }
+            #[cfg(all(test, target_os = "linux"))]
+            if address.is_none() && provider != Provider::Cloudflare {
+                for hint in ["permission denied", "connection refused", "connection timed out",
+                    "host key verification failed", "forwarding failed", ".serveo.net",
+                    ".serveousercontent.com", ".free.pinggy.net", ".pinggy-free.link", ".free.pinggy.link"] {
+                    if text.to_ascii_lowercase().contains(hint) { observe(hint); }
+                }
+            }
         }
         if registered && let Some(base) = address { return Ok(base); }
         if !registered && allow_fallback && edge_failure(&text) {
@@ -188,6 +196,15 @@ pub(super) async fn launch(opts: &Options, provider: Provider, bind: Route, quic
         ssh::tunnel_command(opts, host, peer, port, pinggy).await
             .map_err(|_| Error::open("Не удалось подготовить SSH-соединение"))?
     };
+    #[cfg(all(test, target_os = "linux"))]
+    if opts.marker_stop.is_some() && provider != Provider::Cloudflare {
+        command.env_clear().env("PATH", "/usr/bin:/bin").env("HOME", &opts.data_dir)
+            .env("XDG_CONFIG_HOME", &opts.data_dir).env("TMPDIR", &opts.data_dir)
+            .current_dir(&opts.data_dir);
+        if provider == Provider::Pinggy {
+            command.env("SSH_ASKPASS", "/bin/true").env("SSH_ASKPASS_REQUIRE", "force");
+        }
+    }
     let mut child = command.spawn().map_err(|_| Error::open("Не удалось запустить туннель"))?;
     let (tx, rx) = mpsc::channel(16);
     let streams = [
@@ -198,7 +215,8 @@ pub(super) async fn launch(opts: &Options, provider: Provider, bind: Route, quic
         #[cfg(all(test, target_os = "linux"))]
         if opts.marker_stop.is_some() {
             let protocol = if quic { "quic" } else { "http2" };
-            println!("CF-START protocol={protocol} stage={_stage}");
+            if provider == Provider::Cloudflare { println!("CF-START protocol={protocol} stage={_stage}"); }
+            else { println!("AUTO-ROUTE {provider:?} stage={_stage}"); }
         }
     })).await
         .unwrap_or_else(|_| Err(Error::route("Сервис не выдал адрес за 25 с")));

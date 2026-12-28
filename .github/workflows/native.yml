@@ -75,6 +75,7 @@ jobs:
         # cases against the same immutable commit. Short runs rehearse both.
         path: >-
           ${{ fromJSON(
+            contains(github.event.head_commit.message, '(auto-probe)') && '["dns-auto"]' ||
             contains(github.event.head_commit.message, '(dns-probe)') && '["dns-immediate","dns-delayed"]' ||
             contains(github.event.head_commit.message, '(resume)') &&
             contains(github.event.head_commit.message, '(soak)') &&
@@ -128,6 +129,7 @@ jobs:
           VRCAST_OFFLINE: '0'
           VRCAST_QA_ALLOW_PUBLIC_MARKERS: '1'
           VRCAST_QA_DNS_MODE: ${{ matrix.path }}
+          VRCAST_QA_ALLOW_AUTO_MARKERS: ${{ matrix.path == 'dns-auto' && '1' || '0' }}
           VRCAST_QA_CLOUDFLARED_SHA256: '758796d8fdea3c095a6899865e50a7a80b99d12d63a6e0e881ac14dcb1da51c2'
         run: |
           mkdir -m 700 "$RUNNER_TEMP/vrcast-marker-bin"
@@ -135,7 +137,11 @@ jobs:
           curl --proto '=https' -fsSL --retry 2 --max-time 60 https://github.com/cloudflare/cloudflared/releases/download/2026.12.2/cloudflared-linux-amd64 -o "$connector"
           echo "$VRCAST_QA_CLOUDFLARED_SHA256  $connector" | sha256sum -c
           chmod 700 "$connector"
-          cargo test --locked --lib delivery::tunnel::markers::fresh_name_readiness -- --exact --ignored --nocapture
+          if [[ "$VRCAST_QA_DNS_MODE" == dns-auto ]]; then
+            cargo test --locked --lib delivery::tunnel::markers::auto_two_viewers -- --exact --ignored --nocapture
+          else
+            cargo test --locked --lib delivery::tunnel::markers::fresh_name_readiness -- --exact --ignored --nocapture
+          fi
       - name: Monitor displayed frames and decoded browser audio over a paced link
         if: matrix.path == 'watch'
         working-directory: rust

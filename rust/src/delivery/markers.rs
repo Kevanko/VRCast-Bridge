@@ -159,7 +159,11 @@ async fn exchange(pool: &mut Pool, rx: &mut mpsc::Receiver<Event>, state: &Marke
     let matched = adapters.iter().any(|nic| Some(nic.address) == source);
     println!("CF-PATH quic={} source_known={} matching_interface={matched}", slot.quic, source.is_some());
     ensure!(source.is_none() || matched, "reported connector source missing on host");
-    let url = &pool.status.base;
+    paired_markers(&pool.status.base, rx, state, hold, open).await
+}
+
+async fn paired_markers(url: &str, rx: &mut mpsc::Receiver<Event>, state: &Markers,
+                        hold: u64, open: u128) -> Result<()> {
     let (a, b) = (state.client()?, state.client()?);
     let mut slowest = 0;
     let mut skew = 0;
@@ -189,7 +193,7 @@ async fn exchange(pool: &mut Pool, rx: &mut mpsc::Receiver<Event>, state: &Marke
     }
     ensure!(state.seen.load(Ordering::Acquire) == (1 << (ROUNDS * 2)) - 1
         && !state.stop.is_cancelled(), "marker budget or sequence mismatch");
-    println!("CF-MARKERS viewers=2 pairs={ROUNDS} ready_ms={open} first_pair_ms={} max_ms={slowest} max_pair_delta_ms={skew} total_requests={}",
+    println!("PUBLIC-MARKERS viewers=2 pairs={ROUNDS} ready_ms={open} first_pair_ms={} max_ms={slowest} max_pair_delta_ms={skew} total_requests={}",
         first.unwrap_or_default(), state.requests.load(Ordering::Relaxed));
     Ok(())
 }
@@ -197,6 +201,73 @@ async fn exchange(pool: &mut Pool, rx: &mut mpsc::Receiver<Event>, state: &Marke
 #[tokio::test]
 #[ignore = "requires an explicitly authorized hosted VM and pinned cloudflared"]
 async fn cloudflare_two_viewers() -> Result<()> {
+    public_delivery(false).await
+}
+
+#[tokio::test]
+#[ignore = "requires an explicitly authorized hosted VM and disposable public connectors"]
+async fn auto_two_viewers() -> Result<()> {
+    ensure!(env::var("VRCAST_QA_ALLOW_AUTO_MARKERS").as_deref()==Ok("1"), "automatic delivery not enabled");
+    public_delivery(true).await
+}
+
+async fn auto_exchange(pool: &mut Pool, rx: &mut mpsc::Receiver<Event>, state: &Markers, hold: u64) -> Result<()> {
+    let started = Instant::now();
+    pool.boot();
+    ensure!(pool.slots.contains_key(&Provider::Cloudflare) && pool.slots.contains_key(&Provider::Serveo),
+        "automatic selection was not exercised");
+    // Let the real event loop launch backups and choose a working address.
+    // The guest is allowed only one allocation per service; no retry storms.
+    while pool.status.provider.is_none() {
+        tokio::select! {
+            event = rx.recv() => {
+                let event = event.context("connector closed")?;
+                let elapsed = started.elapsed().as_millis();
+                match &event {
+                    Event::Failed(p,_,why) => println!("AUTO-ROUTE {p:?} failed_ms={elapsed} registration={}", why.startup),
+                    Event::Verifying(p,_,_) => println!("AUTO-ROUTE {p:?} registered_ms={elapsed}"),
+                    Event::Ready(p,_,_,_) => println!("AUTO-ROUTE {p:?} ready_ms={elapsed}"),
+                    Event::AwaitingDns(p,_,_) => println!("AUTO-ROUTE {p:?} pending_dns_ms={elapsed}"),
+                    _ => {}
+                }
+                pool.handle(event);
+                for slot in pool.slots.values_mut() { slot.retry = None; }
+            }
+            _ = tokio::time::sleep_until(pool.next()) => {}
+        }
+        pool.tick();
+        ensure!(pool.slots.values().any(|s| s.stage!=super::Stage::Failed), "no public route verified");
+    }
+    let chosen = pool.status.provider.context("no provider")?;
+    let open = started.elapsed().as_millis();
+    let base = &pool.status.base;
+    let parsed = Url::parse(base)?;
+    let host = parsed.host_str().context("missing hostname")?;
+    let valid = match chosen {
+        Provider::Cloudflare => allowed(base),
+        Provider::Serveo => host.ends_with(".serveousercontent.com"),
+        Provider::Pinggy => host.ends_with(".free.pinggy.net"),
+    };
+    ensure!(valid && network::valid_host(host) && *base==format!("https://{host}")
+        && pool.status.bind.is_none() && pool.slots[&chosen].base==*base,
+        "unexpected public route");
+    ensure!(state.probes.load(Ordering::Acquire)>0, "missing authorized origin probe");
+    println!("AUTO-ROUTE chosen={chosen:?} verified_ms={open}");
+    // Close unused forwards before the long idle. Never move a caller to a
+    // second URL to pass the check. Commands all have kill_on_drop set.
+    for (provider, slot) in &mut pool.slots {
+        if *provider != chosen && let Some(mut task) = slot.process.take() {
+            task.0.abort();
+            let _ = (&mut task.0).await;
+        }
+    }
+    while let Ok(event) = rx.try_recv() {
+        ensure!(!matches!(event, Event::Failed(p,_,_) if p==chosen), "chosen connector stopped");
+    }
+    paired_markers(base, rx, state, hold, open).await
+}
+
+async fn public_delivery(auto: bool) -> Result<()> {
     let binary = connector()?;
     let hold = match env::var("VRCAST_QA_MARKER_HOLD").ok().as_deref() {
         None | Some("0") => 0,
@@ -206,7 +277,7 @@ async fn cloudflare_two_viewers() -> Result<()> {
     let home = tempfile::tempdir()?;
     let state = Markers::new();
     let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let opts = Options {
+    let mut opts = Options {
         data_dir: home.path().to_owned(), tools_dir: home.path().to_owned(),
         port: listener.local_addr()?.port(), offline: false,
         tools: Tools { cloudflared: Some(binary), ..Tools::default() },
@@ -215,20 +286,26 @@ async fn cloudflare_two_viewers() -> Result<()> {
     };
     let router = Router::new().fallback(serve).with_state(state.clone());
     let _origin = Task(tokio::spawn(async move { let _ = axum::serve(listener, router).await; }));
-    // The production pool sees exactly one eligible connector. The normal
-    // "testing" flag suppresses automatic speed samples. No playback exists.
-    let settings = Settings::new(&json!({"tunnelProvider":"cloudflare"}), vec![None],
+    // Testing suppresses automatic speed samples. Never expose a playback endpoint.
+    if auto { opts.tools.ssh = Some(PathBuf::from("/usr/bin/ssh")); }
+    let preferred = if auto { "auto" } else { "cloudflare" };
+    let settings = Settings::new(&json!({"tunnelProvider":preferred}), vec![None],
         &Reach::default(), true, &opts.tools);
     let (tx, mut rx) = mpsc::channel(8);
     let mut pool = Pool::new(opts, settings, Air::default(), tx);
-    let result = timeout(secs(105 + hold), exchange(&mut pool, &mut rx, &state, hold)).await;
+    let result = timeout(secs(105 + hold), async {
+        if auto { auto_exchange(&mut pool, &mut rx, &state, hold).await }
+        else { exchange(&mut pool, &mut rx, &state, hold).await }
+    }).await;
     state.stop.cancel();
     println!("CF-ORIGIN requests={} authorized_ping={} blocked={} malformed={} markers={} overall_timeout={}",
         state.requests.load(Ordering::Relaxed), state.probes.load(Ordering::Relaxed),
         state.blocked.load(Ordering::Relaxed), state.malformed.load(Ordering::Relaxed),
         state.seen.load(Ordering::Relaxed).count_ones(), result.is_err());
-    if let Some(mut task) = pool.slots.get_mut(&Provider::Cloudflare).and_then(|s| s.process.take()) {
-        timeout(secs(5), &mut task.0).await.context("connector cleanup timeout")??;
+    for slot in pool.slots.values_mut() {
+        if let Some(mut task) = slot.process.take() {
+            timeout(secs(5), &mut task.0).await.context("connector cleanup timeout")??;
+        }
     }
     result.context("marker test exceeded its deadline")?
 }
