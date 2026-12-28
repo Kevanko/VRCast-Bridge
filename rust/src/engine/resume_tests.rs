@@ -610,6 +610,46 @@ pub(in super::super) async fn run() -> Result<()> {
     Ok(())
 }
 
+// A busy 1080p60 host may already have switched to a cheaper encoder
+// preset. Count this click and its completed IDR relative to the last
+// settled state. A previous automatic cut alone is not a manual recovery.
+fn manual_cut_completed(before: &Value, after: &Value) -> bool {
+    let old = &before["performance"]["quality"];
+    let new = &after["performance"]["quality"];
+    let advanced_once = |key: &str| {
+        old[key].as_u64().and_then(|n| n.checked_add(1))
+            .is_some_and(|expected| new[key].as_u64() == Some(expected))
+    };
+    before["playback"]["busy"] == false && after["playback"]["busy"] == false
+        && before["currentId"] == "resumed" && after["currentId"] == before["currentId"]
+        && advanced_once("manualRestarts") && advanced_once("handoffApplied")
+        && old["handoffDeferred"].as_u64().is_some()
+        && new["handoffDeferred"] == old["handoffDeferred"]
+}
+
+#[test]
+fn manual_restart_counts_only_a_new_cut_after_automatic_load_shedding() {
+    let state = |cuts: u64, manual: u64, busy: bool| json!({
+        "currentId":"resumed","playback":{"busy":busy},
+        "performance":{"quality":{"handoffApplied":cuts,"manualRestarts":manual,"handoffDeferred":0}}
+    });
+    for prior in [0, 1, 2] {
+        let before = state(prior, 0, false);
+        assert!(manual_cut_completed(&before, &state(prior+1, 1, false)));
+        assert!(!manual_cut_completed(&before, &before));
+        assert!(!manual_cut_completed(&before, &state(prior, 1, false)));
+        assert!(!manual_cut_completed(&before, &state(prior+1, 0, false)));
+        assert!(!manual_cut_completed(&before, &state(prior+1, 1, true)));
+        assert!(!manual_cut_completed(&before, &state(prior+2, 1, false)));
+        let mut wrong = state(prior+1, 1, false);
+        wrong["currentId"] = json!("other");
+        assert!(!manual_cut_completed(&before, &wrong));
+        let mut deferred = state(prior+1, 1, false);
+        deferred["performance"]["quality"]["handoffDeferred"] = json!(1);
+        assert!(!manual_cut_completed(&before, &deferred));
+    }
+}
+
 async fn scenario(single:bool) -> Result<()> {
     let idle = std::env::var("VRCAST_IDLE_SECONDS").ok()
         .and_then(|s|s.parse::<u64>().ok()).unwrap_or(12).clamp(10,4200);
@@ -678,11 +718,15 @@ async fn scenario(single:bool) -> Result<()> {
     engine.queue_next("other".into(),b).await?;
     wait_for(engine,"resume",10,|s|s["progress"]["elapsed"].as_f64().unwrap_or(0.)>2.).await?;
     let late = connect("late",playlist,true);
-    let before = wait_for(engine,"restart point",6,|s|s["progress"]["elapsed"].as_f64().unwrap_or(0.)>5.).await?;
+    let before = wait_for(engine,"restart point",6,|s|s["progress"]["elapsed"].as_f64().unwrap_or(0.)>5.
+        && s["currentId"]=="resumed" && s["playback"]["busy"]==false).await?;
     let restart=sample();
     engine.recover_video(before["playback"]["revision"].as_u64().unwrap()).await?;
-    let recovered = wait_for(engine,"replacement IDR",5,|s|s["performance"]["quality"]["handoffApplied"]==1
-        && s["playback"]["busy"]==false).await?;
+    let recovered = wait_for(engine,"replacement IDR",5,|s|manual_cut_completed(&before,s)).await?;
+    println!("RESUME manual_cut before={} after={} clicks={}",
+        before["performance"]["quality"]["handoffApplied"],
+        recovered["performance"]["quality"]["handoffApplied"],
+        recovered["performance"]["quality"]["manualRestarts"]);
     ensure!(recovered["currentId"]=="resumed" && recovered["rtsp"]["url"]==sandbox.rtsp);
     wait_for(engine,"queued successor",18,|s|s["currentId"]=="other"
         && s["progress"]["elapsed"].as_f64().unwrap_or(0.)>7.).await?;
