@@ -808,6 +808,15 @@ jobs:
             $env:VRCAST_WGC_MOTION_PRESSURE='1'
             $env:VRCAST_WGC_MOTION_SECONDS='19'
           }
+          if ($env:VRCAST_SYNTHETIC_WGC_TRACE -eq '1' -and '${{ contains(github.event.head_commit.message, '(capture-schedule)') }}' -eq 'true') {
+            # Keep the consumer identical. Validate each source texture, then
+            # vary how the disposable producer synchronizes with composition.
+            $rates=@('60-60')
+            $arms=@('cadence-verify','cadence-wait-verify','cadence-wait-flush-verify')
+            $trials=$arms+$arms[2..0]
+            $env:VRCAST_WGC_MOTION_PRESSURE='1'
+            $env:VRCAST_WGC_MOTION_SECONDS='15'
+          }
           if ($env:VRCAST_SYNTHETIC_WGC_TRACE -eq '1' -and '${{ contains(github.event.head_commit.message, '(capture-regions)') }}' -eq 'true') {
             # Compare cursor composition on the same display and measure
             # WGC region metadata on a frame-by-frame verified source.

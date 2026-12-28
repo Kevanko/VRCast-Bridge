@@ -149,6 +149,7 @@ const LEGACY_PROFILE_LIMIT: u64 = 64 * 1024 * 1024;
 #[cfg(any(windows, test))]
 pub(super) struct LegacyProfile {
     files: Vec<(PathBuf, PathBuf, String)>,
+    new_catalog: Option<tempfile::NamedTempFile>,
 }
 
 #[cfg(any(windows, test))]
@@ -163,15 +164,48 @@ impl LegacyProfile {
                 files.push((original, archive, sha256));
             }
         }
-        Ok(Self { files })
+        // The pre-0.62 launcher still edits queue.json. If the native child
+        // opens its library but publishing current.txt then fails, a stale
+        // index would shadow those later edits on the next upgrade. Claim
+        // only a directory created by this trial, never an existing library.
+        let catalog = data.join("collections");
+        let new_catalog = if data.try_exists()? {
+            bundle::check_dir(data)?;
+            match fs::create_dir(&catalog) {
+                Ok(()) => Some(tempfile::Builder::new().prefix(".native-migration-").tempfile_in(&catalog)?),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+                Err(e) => return Err(e.into()),
+            }
+        } else { None };
+        Ok(Self { files, new_catalog })
     }
 
     pub(super) fn restore(self) {
+        let mut complete = true;
         for (original, archive, sha256) in self.files {
             if let Err(error) = Self::restore_file(&original, &archive, &sha256) {
+                complete = false;
                 eprintln!("VRCast update: не удалось вернуть {}: {error:#}", original.display());
             }
         }
+        if complete && let Some(marker) = self.new_catalog
+            && let Err(error) = Self::preserve_trial(marker) {
+            eprintln!("VRCast update: не удалось отложить пробную коллекцию: {error:#}");
+        }
+    }
+
+    fn preserve_trial(marker: tempfile::NamedTempFile) -> Result<()> {
+        let dir = marker.path().parent().context("Нет папки коллекций.")?.to_owned();
+        bundle::check_dir(&dir)?;
+        ensure!(marker.path().is_file(), "Пробная коллекция перемещена.");
+        marker.close()?;
+        if fs::read_dir(&dir)?.next().is_none() {
+            fs::remove_dir(dir)?;
+        } else {
+            let backup = dir.with_file_name(format!(".collections-rollback-{}", uuid::Uuid::new_v4().simple()));
+            fs::rename(&dir, backup)?;
+        }
+        Ok(())
     }
 
     fn restore_file(original: &Path, archive: &Path, expected: &str) -> Result<()> {
@@ -507,6 +541,41 @@ fn shortcuts(_: &Path, _: bool, _: bool) -> Result<()> { Ok(()) }
 mod tests {
     use super::*;
     use crate::update::bundle::tests::{pack, synthetic};
+
+    #[test]
+    fn late_rollback_reimports_subsequent_legacy_edits_on_each_retry() -> Result<()> {
+        use crate::library::Library;
+        use serde_json::json;
+        let data = tempfile::tempdir()?;
+        let root = data.path();
+        let open = || Library::open(root.to_owned(), root.join("tools"));
+        let queue = root.join("queue.json");
+        for generation in 1..=3 {
+            let rows = json!([{"id":format!("row-{generation}"),
+                "sourceUrl":format!("https://example.invalid/{generation}.mp4"),
+                "title":"Video","duration":60,"local":false,"direct":true}]);
+            fs::write(&queue, serde_json::to_vec(&rows)?)?;
+            let trial = LegacyProfile::capture(root)?;
+            let library = open()?;
+            assert_eq!(library.queue()[0]["id"], rows[0]["id"]);
+            drop(library);
+            if generation < 3 {
+                trial.restore();
+                assert_eq!(serde_json::from_slice::<serde_json::Value>(&fs::read(&queue)?)?, rows);
+                let backups = fs::read_dir(root)?.filter_map(Result::ok)
+                    .filter(|file| file.file_name().to_string_lossy().starts_with(".collections-rollback-")
+                        && file.path().join("index.json").is_file()).count();
+                assert_eq!(backups, generation);
+            }
+        }
+        // Never set aside a library that existed before a trial.
+        let index = root.join("collections/index.json");
+        let before = fs::read(&index)?;
+        LegacyProfile::capture(root)?.restore();
+        assert_eq!(fs::read(index)?, before);
+        assert_eq!(open()?.queue()[0]["id"], "row-3");
+        Ok(())
+    }
 
     #[test]
     fn legacy_profile_rollback_restores_only_identical_missing_files() -> Result<()> {
