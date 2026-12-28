@@ -171,7 +171,19 @@ class Session:
             kind = name if name in (SETUP, MAIN, "Обновление VRCast Bridge") else "other"
             if text(hwnd, UI.GetClassNameW) == "#32770":
                 kind = "system-dialog"
-            sample = dict(kind=kind, **geometry(hwnd))
+            try:
+                shape = geometry(hwnd)
+            except AssertionError:
+                # EnumWindows is a snapshot. WM_CLOSE can destroy a handle
+                # between getting the title and measuring the client rect.
+                if not UI.IsWindow(hwnd):
+                    continue
+                raise
+            actual = w.DWORD()
+            UI.GetWindowThreadProcessId(hwnd, c.byref(actual))
+            if actual.value != owner.value:
+                continue
+            sample = dict(kind=kind, **shape)
             if sample not in self.observed:
                 self.observed.append(sample)
             if kind == title:

@@ -19,6 +19,9 @@ use windows_sys::Win32::{
     },
 };
 
+#[path = "wgc_desktop_observer.rs"]
+mod observer;
+
 const COLS: usize = 16;
 const ROWS: usize = 4;
 const WIDTH: usize = 160;
@@ -1288,6 +1291,12 @@ async fn windows_hls_motion_recovery() -> Result<()> {
     } else {
         None
     };
+    let observer = if std::env::var("VRCAST_WGC_OBSERVER").as_deref() == Ok("1") {
+        ensure!(trace_window.is_some(), "desktop observer needs the paired raw WGC trace");
+        Some(observer::Observer::start(pattern.hwnd.parse()?)?)
+    } else {
+        None
+    };
     let result = async {
         engine.screen().await?;
         wait_for(&engine, "first HLS segment", 8, |s| {
@@ -1388,6 +1397,7 @@ async fn windows_hls_motion_recovery() -> Result<()> {
     .await;
     // Collect the last WGC and pipe samples even if the viewer detected
     // damage before the first restart. Preserve the original failure.
+    drop(observer);
     let stopped = engine.stop().await;
     if std::env::var("VRCAST_SYNTHETIC_WGC_TRACE").as_deref()==Ok("1") {
         tokio::time::sleep(Duration::from_millis(700)).await;

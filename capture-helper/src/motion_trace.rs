@@ -192,8 +192,9 @@ impl MarkerTimeline {
             let timestamp = sample.frame.and_then(|frame| frame.timestamp);
             let delta = timestamp.zip(previous_qpc).map(|(now, last)| now.saturating_sub(last) / 10);
             previous_qpc = timestamp;
-            let _ = write!(points, " {}[tick={},frame={:?},qpc_delta_us={delta:?},dequeue_us={:?},observed_us={},age_us={:?},dirty={:?}]",
+            let _ = write!(points, " {}[tick={},frame={:?},qpc_us={:?},qpc_delta_us={delta:?},dequeue_us={:?},observed_us={},age_us={:?},dirty={:?}]",
                 sample.stage, sample.tick, sample.frame.map(|frame| frame.number),
+                timestamp.map(|value|value/10),
                 sample.frame.map(|frame| frame.dequeue_us), sample.observed_us,
                 sample.frame.and_then(|frame| frame.age_us),sample.frame.map(|frame|frame.dirty));
         }
@@ -229,6 +230,10 @@ impl MotionMarkers {
         if rows.iter().any(|&row| row != first) {
             self.mixed += 1;
             self.first_mixed.get_or_insert(rows);
+            if let Some(frame) = frame.filter(|_| self.mixed <= 4) {
+                eprintln!("capture_motion mixed stage={stage} frame={} qpc_us={:?} rows={rows:?}",
+                    frame.number, frame.timestamp.map(|value|value/10));
+            }
         } else if first.count_ones() % 2 == 0 {
             let phase = usize::from((first >> 12) & 1);
             let tick = first & 0x0fff;
