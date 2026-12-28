@@ -152,6 +152,12 @@ def legacy_ui(number, folder, origin):
              VRCAST_UPDATE_API=f"http://127.0.0.1:{origin.server_port}/latest")
     for key in ("VRCAST_DATA_DIR","VRCAST_TOOLS_DIR","VRCAST_PROGRAM_DIR"):
         env.pop(key,None)
+    # Python uppercases Windows environment keys. Node sorts and deduplicates
+    # them when spawning PowerShell, so a second PSMODULEPATH shadows the old
+    # launcher's own PSModulePath override. Preserve the runner's value but
+    # pass the same spelling that a normal Windows desktop inherits.
+    if "PSMODULEPATH" in env:
+        env["PSModulePath"]=env.pop("PSMODULEPATH")
     # 0.61.6 creates its own shortcuts with ANSI WScript.Shell. The next
     # launcher uses IShellLinkW, so cover a Unicode destination in 0.62.6.
     directory="Install 1" if number=="0.61.6" else "Установка № 1"
