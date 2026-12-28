@@ -586,7 +586,12 @@ impl Session {
         let step=active.profile.frame_ticks();
         let last=self.mux.video?;
         let ahead=(lead.as_secs_f64()*TICKS as f64).round() as i64;
-        let frames=((self.clock()-last).max(0)+ahead+step-1)/step;
+        // A replacement is cut at an *outgoing video PTS*, not a wall
+        // deadline. Include the current fraction of a frame, never old
+        // backlog. Otherwise a 3 s late encoder has to encode those same
+        // 3 s before it can even reach the switch to a cheaper profile.
+        let backlog=self.clock()-last;
+        let frames=(backlog.clamp(0,step)+ahead+step-1)/step;
         let target=last+frames*step;
         // Anchor to presentation instants. Measuring from encoder startup
         // instead can count an already scheduled standby frame as playback.
@@ -604,6 +609,11 @@ impl Session {
         self.last_error.clear();
         let mut setup=self.setup();
         setup.planned_cut=true;
+        if backlog>TICKS/5 && source.local_clip() {
+            // Return up to 300 ms of pacing headroom to a late stream.
+            // The new producer must still emit every original PTS.
+            setup.pacing=ffmpeg::Pacing::CatchUp;
+        }
         let mut incoming=Producer::open(setup,source);
         incoming.handoff=Some(Handoff{
             target,attempt,
