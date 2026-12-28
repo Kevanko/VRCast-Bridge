@@ -30,6 +30,7 @@ env:
   VRCAST_LINK_DAMAGED: ${{ contains(github.event.head_commit.message, '(links-damaged)') && '1' || '0' }}
 jobs:
   device-helpers:
+    if: github.event_name != 'push' || !contains(github.event.head_commit.message, '(dns-probe)')
     strategy:
       fail-fast: false
       matrix:
@@ -66,7 +67,7 @@ jobs:
         if: runner.os == 'Windows' && contains(github.event.head_commit.message, '(capture)')
         run: cargo test --locked --release --manifest-path capture-helper/Cargo.toml tests::nv12_integer_path_matches_reference -- --exact --nocapture
   endurance:
-    if: contains(github.event.head_commit.message, '(soak)') || contains(github.event.head_commit.message, '(resume)') || contains(github.event.head_commit.message, '(watch-idle)')
+    if: contains(github.event.head_commit.message, '(soak)') || contains(github.event.head_commit.message, '(resume)') || contains(github.event.head_commit.message, '(watch-idle)') || contains(github.event.head_commit.message, '(dns-probe)')
     strategy:
       fail-fast: false
       matrix:
@@ -74,6 +75,7 @@ jobs:
         # cases against the same immutable commit. Short runs rehearse both.
         path: >-
           ${{ fromJSON(
+            contains(github.event.head_commit.message, '(dns-probe)') && '["dns-immediate","dns-delayed"]' ||
             contains(github.event.head_commit.message, '(resume)') &&
             contains(github.event.head_commit.message, '(soak)') &&
               (contains(github.event.head_commit.message, '(short)') &&
@@ -103,6 +105,7 @@ jobs:
           echo "Package index ready at ${SECONDS}s"
           sudo apt-get "${opts[@]}" install -y -qq libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libfontconfig1-dev libxcb1-dev libxcb-xkb-dev libx11-xcb-dev libx11-dev libasound2-dev ffmpeg
           echo "Media libraries ready at ${SECONDS}s"
+          if [[ "${{ matrix.path }}" == dns-* ]]; then exit 0; fi
           cd "$RUNNER_TEMP"
           curl -fsSL --connect-timeout 20 --max-time 120 --retry 4 https://github.com/bluenviron/mediamtx/releases/download/v1.20.1/mediamtx_v1.20.1_linux_amd64.tar.gz -o server.tar.gz
           echo '81b143f55a5d23d4a8c028d52869c14ea4a59919900528698fcc97a747fd69c6  server.tar.gz' | sha256sum -c
@@ -117,6 +120,22 @@ jobs:
             rust/target/debug
           key: gpui-${{ runner.os }}-v1-${{ hashFiles('rust/Cargo.toml', 'rust/Cargo.lock') }}
           restore-keys: gpui-${{ runner.os }}-v1-
+      - name: Compare OS and provider DNS on a newly registered disposable hostname
+        if: startsWith(matrix.path, 'dns-') && github.event_name == 'push' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
+        working-directory: rust
+        timeout-minutes: 15
+        env:
+          VRCAST_OFFLINE: '0'
+          VRCAST_QA_ALLOW_PUBLIC_MARKERS: '1'
+          VRCAST_QA_DNS_MODE: ${{ matrix.path }}
+          VRCAST_QA_CLOUDFLARED_SHA256: '758796d8fdea3c095a6899865e50a7a80b99d12d63a6e0e881ac14dcb1da51c2'
+        run: |
+          mkdir -m 700 "$RUNNER_TEMP/vrcast-marker-bin"
+          connector="$RUNNER_TEMP/vrcast-marker-bin/cloudflared"
+          curl --proto '=https' -fsSL --retry 2 --max-time 60 https://github.com/cloudflare/cloudflared/releases/download/2026.12.2/cloudflared-linux-amd64 -o "$connector"
+          echo "$VRCAST_QA_CLOUDFLARED_SHA256  $connector" | sha256sum -c
+          chmod 700 "$connector"
+          cargo test --locked --lib delivery::tunnel::markers::fresh_name_readiness -- --exact --ignored --nocapture
       - name: Monitor displayed frames and decoded browser audio over a paced link
         if: matrix.path == 'watch'
         working-directory: rust
@@ -292,6 +311,7 @@ jobs:
           VRCAST_SETUP_GUEST: ${{ runner.environment }}
         run: python -X utf8 -u qa/install_trial.py
   typefaces:
+    if: github.event_name != 'push' || !contains(github.event.head_commit.message, '(dns-probe)')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:

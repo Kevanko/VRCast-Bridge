@@ -233,6 +233,100 @@ async fn cloudflare_two_viewers() -> Result<()> {
     result.context("marker test exceeded its deadline")?
 }
 
+// These observations never feed the resolver, the transport or the release
+// gate. Test only a fresh guest-owned Quick Tunnel. Do not copy the marker
+// client's secret header, a path, or a full URL into the DNS request.
+async fn provider_answer(client: &Client, host: &str) -> (i64, usize, u64) {
+    let reply = client.get("https://cloudflare-dns.com/dns-query")
+        .query(&[("name", host), ("type", "A")])
+        .header("accept", "application/dns-json").send().await;
+    let Ok(reply) = reply else { return (-1, 0, 0); };
+    if !reply.status().is_success() {
+        return (-i64::from(reply.status().as_u16()), 0, 0);
+    }
+    let Ok(body) = limited_body(reply, 64 * 1024).await else { return (-2, 0, 0); };
+    let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&body) else { return (-3, 0, 0); };
+    let answers = parsed["Answer"].as_array().into_iter().flatten()
+        .filter(|item| item["type"] == 1).count();
+    let ttl = ["Answer", "Authority"].iter()
+        .flat_map(|key| parsed[*key].as_array().into_iter().flatten())
+        .filter_map(|record| record["TTL"].as_u64()).min().unwrap_or_default();
+    (parsed["Status"].as_i64().unwrap_or(-4), answers, ttl)
+}
+
+async fn system_answer(host: &str) -> (usize, usize, i32) {
+    match timeout(secs(3), tokio::net::lookup_host((host, 443))).await {
+        Ok(Ok(addrs)) => {
+            let (mut v4, mut v6) = (0, 0);
+            for address in addrs {
+                if address.is_ipv4() { v4 += 1; } else { v6 += 1; }
+            }
+            (v4, v6, 0)
+        }
+        Ok(Err(err)) => (0, 0, err.raw_os_error().unwrap_or(-1)),
+        Err(_) => (0, 0, -2),
+    }
+}
+
+#[tokio::test]
+#[ignore = "diagnostic only: requires an isolated, explicitly authorized hosted VM"]
+async fn fresh_name_readiness() -> Result<()> {
+    let binary = connector()?;
+    let delay = match env::var("VRCAST_QA_DNS_MODE").as_deref() {
+        Ok("dns-immediate") => 0,
+        Ok("dns-delayed") => 15,
+        _ => return Err(anyhow!("unrecognized DNS timing experiment")),
+    };
+    let home = tempfile::tempdir()?;
+    let state = Markers::new();
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let opts = Options {
+        data_dir: home.path().to_owned(), tools_dir: home.path().to_owned(),
+        port: listener.local_addr()?.port(), offline: false,
+        tools: Tools { cloudflared: Some(binary), ..Tools::default() },
+        client: state.client()?, samples: speed::Samples::default(), latest:tokio::sync::watch::channel((0,0)).0,
+        marker_stop: Some(state.stop.clone()),
+    };
+    let router = Router::new().fallback(serve).with_state(state.clone());
+    let _origin = Task(tokio::spawn(async move { let _ = axum::serve(listener, router).await; }));
+    let dns = Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
+        .timeout(secs(4)).build()?;
+    let mut session = crate::delivery::provider::launch(&opts, Provider::Cloudflare, None, false, false)
+        .await.map_err(|e| anyhow!("registration failed: {}", e.message))?;
+    let result = async {
+        ensure!(allowed(&session.base), "unexpected connector address");
+        let base = session.base.clone();
+        let host = &base["https://".len()..];
+        ensure!(network::valid_host(host), "unexpected hostname");
+        let start = Instant::now();
+        for t in [0, 3, 7, 15, 25, 45, 70, 95, 125, 160] {
+            if t < delay { continue; }
+            tokio::time::sleep_until(start + secs(t)).await;
+            ensure!(!state.stop.is_cancelled() && !session.reaped(), "connector stopped");
+            let (system, public) = tokio::join!(system_answer(host), provider_answer(&dns,host));
+            let (v4, v6, os_error) = system;
+            let (status, count, ttl) = public;
+            println!("CF-DNS delay_s={delay} t_ms={} os_v4={v4} os_v6={v6} os_error={os_error} cf_status={status} cf_v4={count} ttl={ttl}", start.elapsed().as_millis());
+            if v4+v6 > 0 {
+                let uri = format!("{}/stream/ping",session.base);
+                if let Ok(response) = opts.client.get(uri).send().await
+                    && response.status() == 200
+                    && limited_body(response, 64).await.is_ok_and(|bytes| bytes.as_slice() == b"vrcast")
+                    && state.probes.load(Ordering::Acquire) > 0
+                {
+                    println!("CF-DNS verified_ms={} via=system",start.elapsed().as_millis());
+                    return Ok(());
+                }
+            }
+        }
+        Err(anyhow!("disposable hostname unavailable through the system resolver"))
+    }.await;
+    state.stop.cancel();
+    session.stop().await;
+    ensure!(session.reaped(), "connector was not cleaned up");
+    result
+}
+
 #[tokio::test]
 async fn one_time_origin_has_no_media_controls_or_other_data() {
     let guest = Markers::new();
