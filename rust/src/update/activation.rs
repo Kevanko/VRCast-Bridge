@@ -160,12 +160,9 @@ fn trial_directory(install: &Install, name: &str) -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// Manual setup waits for the real app without publishing its version pointer.
-pub(super) fn run_trial(root: &Path, app: Verified) -> Result<()> {
-    confirm_trial(root, app, false, || Ok(()))
-}
-
-fn confirm_trial(root: &Path, app: Verified, stop_failed: bool,
+/// Keep ownership of the trial process until both the payload and the
+/// launcher's selection are committed, for setup and for automatic updates.
+pub(super) fn confirm_trial(root: &Path, app: Verified,
     commit_ready: impl FnOnce() -> Result<()>) -> Result<()> {
     let trial = tempfile::Builder::new().prefix(TRIAL_PREFIX).tempdir_in(root.join("app"))?;
     bundle::write(&trial.path().join("request"), trial_request(&app.id).as_bytes())?;
@@ -181,12 +178,13 @@ fn confirm_trial(root: &Path, app: Verified, stop_failed: bool,
             }
             if bundle::small(&ready).is_ok_and(|bytes| bytes == b"ready") { return commit_ready(); }
             ensure!(started.elapsed() < Duration::from_secs(90),
-                "Приложение не подтвердило запуск. Закройте пробный экземпляр перед повторной установкой.");
+                "Приложение не подтвердило запуск. Повторите установку.");
             thread::sleep(Duration::from_millis(150));
         }
     })();
-    if stop_failed && result.is_err() && child.try_wait()?.is_none() {
-        // Only the child of this uncommitted auto-update may be stopped.
+    if result.is_err() && child.try_wait()?.is_none() {
+        // Only the child created above can be stopped. Never look up or
+        // terminate a process by name, window title or a persisted PID.
         let terminated = child.kill();
         if child.try_wait()?.is_none() {
             terminated.context("Не удалось закрыть пробный экземпляр.")?;
@@ -303,7 +301,7 @@ fn upgrade_legacy(root: &Path, exe: &Path, backup: super::install::LegacyBackup)
         if backup.version < semver::Version::new(0, 62, 0) {
             profile = Some(LegacyProfile::capture(&crate::library::default_data_dir())?);
         }
-        confirm_trial(root, app, true, || {
+        confirm_trial(root, app, || {
             commit_trial(root, &identity)?;
             Ok(())
         })
@@ -422,7 +420,7 @@ fn helper(install: &Install, pid: u32, next: &str, expected: &str, nonce: &str) 
 }
 
 #[cfg(windows)]
-fn wait_for_old_launcher() -> Result<()> {
+pub(super) fn wait_for_old_launcher() -> Result<()> {
     use windows_sys::Win32::{
         Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND, WAIT_ABANDONED, WAIT_OBJECT_0},
         System::Threading::{OpenMutexW, MUTEX_MODIFY_STATE, ReleaseMutex, WaitForSingleObject},
@@ -446,7 +444,7 @@ fn wait_for_old_launcher() -> Result<()> {
 }
 
 #[cfg(not(windows))]
-fn wait_for_old_launcher() -> Result<()> { Ok(()) }
+pub(super) fn wait_for_old_launcher() -> Result<()> { Ok(()) }
 
 #[cfg(windows)]
 fn await_exit(pid: u32, reply: &Path) -> Result<()> {

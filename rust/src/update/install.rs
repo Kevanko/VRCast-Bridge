@@ -387,7 +387,7 @@ fn publish_trial(folder: &Path, staged: Option<TempPath>, known: bool,
     let published = staged.is_some();
     let backup = if let Some(path) = staged {
         publish(path, &destination, known)
-            .context("Не удалось заменить загрузчик. Закройте пробный экземпляр перед повторной установкой.")?
+            .context("Не удалось заменить загрузчик. Закройте другие экземпляры программы и повторите установку.")?
     } else {
         None
     };
@@ -398,7 +398,7 @@ fn publish_trial(folder: &Path, staged: Option<TempPath>, known: bool,
                 restore_launcher(&destination, backup.as_deref(), identity)
                     .with_context(|| format!("Не удалось выбрать новую версию ({error}) и вернуть загрузчик."))?;
             }
-            Err(error).context("Не удалось выбрать новую версию. Закройте пробный экземпляр.")
+            Err(error).context("Не удалось выбрать новую версию. Проверьте доступ к папке установки.")
         }
     }
 }
@@ -456,15 +456,27 @@ pub fn install_report(folder: PathBuf, desktop: bool, menu: bool,
         ensure!(copy.id == identity, "Проверка скопированного установщика не пройдена.");
         Some(path)
     };
+    activation::wait_for_old_launcher()?;
     let mut marker = install_marker(&folder)?;
-    activation::run_trial(&folder, app)?;
-    if let Some(path) = &staged {
-        ensure!(Image::open(path)?.id == identity, "Файл установки изменился.");
-    }
-    drop(old_launcher);
+    #[cfg(windows)]
+    let legacy = if current.is_none() && ["queue.json","templates.json"].iter().any(|name| data.join(name).is_file()) {
+        Some(LegacyProfile::capture(&data)?)
+    } else { None };
     let mut report = InstallReport::default();
-    if let Some(error) = publish_trial(&folder, staged, known, &identity)? {
-        report.warnings.push(format!("Не удалось записать версию для отката: {error}"));
+    let installed = activation::confirm_trial(&folder, app, || {
+        if let Some(path) = &staged {
+            ensure!(Image::open(path)?.id == identity, "Файл установки изменился.");
+        }
+        drop(old_launcher);
+        if let Some(error) = publish_trial(&folder, staged, known, &identity)? {
+            report.warnings.push(format!("Не удалось записать версию для отката: {error}"));
+        }
+        Ok(())
+    });
+    if let Err(error) = installed {
+        #[cfg(windows)]
+        if let Some(legacy) = legacy && activation::wait_for_old_launcher().is_ok() { legacy.restore(); }
+        return Err(error);
     }
     marker.created = None;
     if let Err(error) = remember(&data, &folder) {
