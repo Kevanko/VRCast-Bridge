@@ -311,6 +311,7 @@ mod dxgi {
 
     struct SwapChain {
         chain: IDXGISwapChain1,
+        sync_interval: u32,
         flush_present: bool,
         audit: Option<PresentAudit>,
         verify: Option<SourceReadback>,
@@ -422,6 +423,7 @@ mod dxgi {
             // SAFETY: this is the synthetic window's handle on its owning
             // thread. Device, factory and swap chain are used on this thread.
             let waitable = std::env::var("VRCAST_WGC_WAITABLE_SOURCE").as_deref()==Ok("1");
+            let sync_interval = if waitable && std::env::var("VRCAST_WGC_LATEST_SOURCE").as_deref()==Ok("1") {0} else {1};
             let blt = std::env::var("VRCAST_WGC_SWAP").as_deref()==Ok("blt");
             let triple = std::env::var("VRCAST_WGC_SWAP").as_deref()==Ok("triple");
             let sequential = std::env::var("VRCAST_WGC_SWAP").as_deref()==Ok("sequential");
@@ -470,7 +472,7 @@ mod dxgi {
                     "unexpected DXGI swap chain: {actual:?}");
                 let frame_ready = if waitable {
                     let chain2: IDXGISwapChain2 = chain.cast()?;
-                    chain2.SetMaximumFrameLatency(1)?;
+                    chain2.SetMaximumFrameLatency(if triple {2} else {1})?;
                     let wait = chain2.GetFrameLatencyWaitableObject();
                     ensure!(!wait.is_invalid(), "missing frame latency handle");
                     // This is a new handle owned and closed by this presenter.
@@ -487,13 +489,13 @@ mod dxgi {
                     Some(SourceReadback{staging:staging.context("DXGI source staging texture")?,checked:0})
                 }else{None};
                 let effect=if blt {"blt"} else if sequential {"flip_sequential"} else {"flip_discard"};
-                println!("WGC_MOTION DXGI adapter_flags={:#x} effect={effect} buffers={} client={}x{} sync_interval=1 waitable={waitable} readback={verify_pixels}",
+                println!("WGC_MOTION DXGI adapter_flags={:#x} effect={effect} buffers={} client={}x{} sync_interval={sync_interval} waitable={waitable} readback={verify_pixels}",
                     adapter_desc.Flags, actual.BufferCount, actual.Width, actual.Height);
                 (chain, frame_ready, context, verify)
             };
             let audit=(verify_pixels || std::env::var("VRCAST_SYNTHETIC_WGC_HELD").as_deref()==Ok("1")).then(PresentAudit::default);
             let flush_present=std::env::var("VRCAST_WGC_SOURCE_FLUSH").as_deref()==Ok("1");
-            Ok(Self { chain, flush_present, audit, verify, frame_ready, context, width, height, upload: vec![0; width * height] })
+            Ok(Self { chain, sync_interval, flush_present, audit, verify, frame_ready, context, width, height, upload: vec![0; width * height] })
         }
 
         fn present(&mut self, width: usize, height: usize, pixels: &[u32; COLS * ROWS], tick:u32) -> Result<Duration> {
@@ -531,9 +533,9 @@ mod dxgi {
                     verify.check(&self.context,&back_buffer,width,&self.upload,tick)?;
                 }
                 let present_started = Instant::now();
-                let status = self.chain.Present(1, DXGI_PRESENT(0));
-                status.ok().context("DXGI Present(1)")?;
-                ensure!(status == S_OK, "DXGI Present(1) did not queue the frame: {status:?}");
+                let status = self.chain.Present(self.sync_interval, DXGI_PRESENT(0));
+                status.ok().context("DXGI Present")?;
+                ensure!(status == S_OK, "DXGI Present did not queue the frame: {status:?}");
                 // This fence covers only this synthetic presenter's work.
                 // It cannot synchronize an arbitrary captured application.
                 if self.flush_present {

@@ -131,6 +131,17 @@ impl Quality {
 
     fn transition_lead(&self,local:bool,active:Option<Profile>,requested:Profile)->Duration {
         let lead=self.handoff_lead(local);
+        // A seek into a higher frame rate may cost more than the earlier
+        // low-resolution samples. While a busy CPU is still serving 1080p30,
+        // a missed 60 Hz cut would repeat the expensive seek on that same
+        // core. Only extend a cut with recent evidence of local contention.
+        if local && lead>=Duration::from_millis(780)
+            && requested.encoder==Encoder::Cpu && requested.light
+            && requested.height>=1080 && requested.fps>=60
+            && active.is_some_and(|p|p.encoder==Encoder::Cpu && p.height>=1080 && p.fps<=30)
+        {
+            return lead.max(Duration::from_millis(1200));
+        }
         // A downshift still has to decode from the preceding keyframe
         // while the heavy rendition is on air. Once CPU overload has
         // already forced light mode, avoid two simultaneous cold seeks
@@ -1793,6 +1804,14 @@ fn warmed_local_lead_excludes_slow_origins_and_expires() {
     let active=Profile{light:true,..high};
     let low=Profile{height:480,fps:30,..active};
     let fresh=Quality::default();
+    let hd30=Profile{fps:30,..high};
+    assert_eq!(q.transition_lead(true,Some(hd30),active).as_millis(),1200);
+    assert_eq!(fresh.transition_lead(true,Some(hd30),active).as_millis(),300);
+    assert_eq!(q.transition_lead(false,Some(hd30),active).as_millis(),300);
+    for (from,to) in [(hd30,high),(low,active),(active,active),
+        (hd30,Profile{encoder:Encoder::Nvenc,..active}),(Profile{encoder:Encoder::Qsv,..hd30},active)] {
+        assert_eq!(q.transition_lead(true,Some(from),to).as_millis(),950);
+    }
     assert_eq!(fresh.transition_lead(true,Some(active),low).as_millis(),1100);
     for (local,current,next) in [(false,active,low),(true,high,low),(true,active,active),
         (true,active,Profile{light:false,..low}),(true,active,Profile{encoder:Encoder::Nvenc,..low}),
