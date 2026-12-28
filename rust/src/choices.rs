@@ -158,7 +158,7 @@ fn rate(kbps:f64)->String{
 
 pub fn provider_label(tunnel:&Value,key:&str)->String{
     let name=match key{
-        "cloudflare"=>"Cloudflare","serveo"=>"Serveo","pinggy"=>"Pinggy — ссылка на час",
+        "cloudflare"=>"Cloudflare","serveo"=>"Serveo — 10 минут","pinggy"=>"Pinggy — ссылка на час",
         _=>return "Авто — самый быстрый".into(),
     };
     let test=&tunnel["test"];

@@ -75,13 +75,15 @@ jobs:
         # cases against the same immutable commit. Short runs rehearse both.
         path: >-
           ${{ fromJSON(
-            contains(github.event.head_commit.message, '(auto-probe)') && '["dns-auto"]' ||
+            contains(github.event.head_commit.message, '(auto-probe)') && '["dns-auto","dns-windows"]' ||
             contains(github.event.head_commit.message, '(dns-probe)') && '["dns-immediate","dns-delayed"]' ||
             contains(github.event.head_commit.message, '(resume)') &&
             contains(github.event.head_commit.message, '(soak)') &&
               (contains(github.event.head_commit.message, '(short)') &&
                 '["rtsp","relay","idle-12","watch","aac"]' ||
-                '["rtsp","relay","idle-600-480","idle-1200-480","idle-1860-720","idle-3600-720","idle-1860-1080","idle-3600-1080","watch","aac"]') ||
+                (contains(github.event.head_commit.message, '(auto-link)') &&
+                  '["rtsp","relay","idle-600-480","idle-1200-480","idle-1860-720","idle-3600-720","idle-1860-1080","idle-3600-1080","watch","aac","dns-windows"]' ||
+                  '["rtsp","relay","idle-600-480","idle-1200-480","idle-1860-720","idle-3600-720","idle-1860-1080","idle-3600-1080","watch","aac"]')) ||
             contains(github.event.head_commit.message, '(resume)') &&
               (contains(github.event.head_commit.message, '(short)') &&
                 (contains(github.event.head_commit.message, '(aac)') && '["idle-12","aac"]' || '["idle-12"]') ||
@@ -91,7 +93,7 @@ jobs:
             contains(github.event.head_commit.message, '(watch-idle)') && '["rtsp","relay","aac","watch"]' ||
             contains(github.event.head_commit.message, '(soak)') &&
               (contains(github.event.head_commit.message, '(decode)') && '["rtsp","relay","aac"]' || '["rtsp","relay"]') || '["watch"]') }}
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.path == 'dns-windows' && 'windows-2025' || 'ubuntu-24.04' }}
     # Provisioning a fresh guest can take over 13 minutes before the first
     # frame. Keep the full wall-clock playback schedule independent of that.
     timeout-minutes: ${{ matrix.path == 'watch' && contains(github.event.head_commit.message, '(watch-deep)') && 135 || contains(github.event.head_commit.message, '(extended)') && 110 || 90 }}
@@ -100,6 +102,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Synthetic workload dependencies
+        if: runner.os == 'Linux'
         run: |
           opts=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
           sudo apt-get "${opts[@]}" update -qq
@@ -121,8 +124,22 @@ jobs:
             rust/target/debug
           key: gpui-${{ runner.os }}-v1-${{ hashFiles('rust/Cargo.toml', 'rust/Cargo.lock') }}
           restore-keys: gpui-${{ runner.os }}-v1-
-      - name: Compare OS and provider DNS on a newly registered disposable hostname
-        if: startsWith(matrix.path, 'dns-') && github.event_name == 'push' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
+      - name: Verify the bundled Windows SSH helper with two public marker clients
+        if: matrix.path == 'dns-windows' && github.event_name == 'push' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
+        working-directory: rust
+        timeout-minutes: 30
+        env:
+          VRCAST_OFFLINE: '0'
+          VRCAST_QA_ALLOW_PUBLIC_MARKERS: '1'
+          VRCAST_QA_ALLOW_AUTO_MARKERS: '1'
+        run: |
+          $folder = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'vrcast-marker-bin')
+          $exe = Join-Path $folder.FullName 'plink.exe'
+          Invoke-WebRequest -Uri 'https://the.earth.li/~sgtatham/putty/0.85/w64/plink.exe' -OutFile $exe -MaximumRetryCount 2 -TimeoutSec 60
+          if ((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash -ne '969f36879d5716aa1a9811f43a6a6510e8f08372dbeb9695b810b9c776f39c75') { throw 'Incorrect helper' }
+          cargo test --locked --lib delivery::tunnel::markers::auto_two_viewers -- --exact --ignored --nocapture
+      - name: Check public tunnel registration and delivery on a disposable Linux guest
+        if: runner.os == 'Linux' && startsWith(matrix.path, 'dns-') && github.event_name == 'push' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
         working-directory: rust
         timeout-minutes: 15
         env:

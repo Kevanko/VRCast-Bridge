@@ -1,6 +1,6 @@
 //! Pool selection, generation-safe verification, failover and rate control.
 //! Only worker-owned child processes are replaced during recovery.
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(windows, target_os = "linux")))]
 #[path = "markers.rs"]
 mod markers;
 
@@ -118,7 +118,7 @@ impl Status {
             "ready":!url.is_empty() && self.serves == Some(true),
             "verifying":!url.is_empty() && self.serves.is_none(),
             "serves":self.serves,"metrics":self.metrics,"error":self.error,
-            "expiresInMinutes":(self.provider == Some(Provider::Pinggy)).then_some(60),
+            "expiresInMinutes":self.provider.and_then(Provider::guest_minutes),
             "url":url, "speeds":speeds,"test":test,"options":self.options,
         })
     }
@@ -283,7 +283,7 @@ impl Pool {
                 let mut session = provider::launch(&opts, p, bind, quic, fallback).await?;
                 let _ = tx.send(Event::Verifying(p, serial, session.owner())).await;
                 let waiting = |state| { let _ = tx.try_send(Event::AwaitingDns(p, serial, state)); };
-                #[cfg(all(test, target_os = "linux"))]
+                #[cfg(all(test, any(windows, target_os = "linux")))]
                 let verification = if let Some(stop) = &opts.marker_stop {
                     tokio::select! {
                         _ = stop.cancelled() => {
@@ -294,7 +294,7 @@ impl Pool {
                         result = provider::verify(&opts, &viewer, &mut session, waiting) => result
                     }
                 } else { provider::verify(&opts, &viewer, &mut session, waiting).await };
-                #[cfg(not(all(test, target_os = "linux")))]
+                #[cfg(not(all(test, any(windows, target_os = "linux"))))]
                 let verification = provider::verify(&opts, &viewer, &mut session, waiting).await;
                 if let Err(error) = verification {
                     session.stop().await;
@@ -312,7 +312,7 @@ impl Pool {
                     Event::Ready(p, serial, session.base.clone(), session.metrics_port)
                 };
                 let _ = tx.send(ready).await;
-                #[cfg(all(test, target_os = "linux"))]
+                #[cfg(all(test, any(windows, target_os = "linux")))]
                 if let Some(stop) = &opts.marker_stop {
                     tokio::select! {
                         _ = stop.cancelled() => session.stop().await,
@@ -321,7 +321,7 @@ impl Pool {
                     assert!(session.reaped());
                     println!("CF-CLEANUP child_reaped=true");
                 } else { session.wait().await; }
-                #[cfg(not(all(test, target_os = "linux")))]
+                #[cfg(not(all(test, any(windows, target_os = "linux"))))]
                 session.wait().await;
                 Err::<(), _>(provider::Error { message:"Сервис оборвал соединение", retry:false, startup:false })
             }.await;
@@ -368,10 +368,21 @@ impl Pool {
         self.status.watch["routeChange"] = "ready".into();
     }
 
+    // Anonymous Serveo URLs only last ten minutes. Keep it as a last
+    // resort when the one-hour SSH service is available. Starting both SSH
+    // services unconditionally would waste a process and an allocation.
+    fn reserve(&self) -> Provider {
+        if self.settings.preferred != Some(Provider::Serveo) && Provider::Pinggy.available(&self.opts.tools) {
+            Provider::Serveo
+        } else {
+            Provider::Pinggy
+        }
+    }
+
     fn boot(&mut self) {
         let bind = self.settings.routes[0];
         for p in Provider::ALL {
-            if p != Provider::Pinggy || self.settings.preferred == Some(p) { self.start(p, bind); }
+            if p != self.reserve() { self.start(p, bind); }
         }
         self.ensure_fallback();
     }
@@ -381,11 +392,11 @@ impl Pool {
         // entire verification window. Use the same early signal as choose()
         // when there isn't even a verified backup to choose yet.
         let auto = self.settings.preferred.is_none() && self.status.provider.is_none();
-        if !self.slots.contains_key(&Provider::Pinggy)
-            && (self.settings.preferred == Some(Provider::Pinggy)
-                || self.slots.values().all(|slot| matches!(slot.stage, Stage::Failed | Stage::AwaitingDns)
-                    || (auto && slot.stage == Stage::Verifying && slot.slow_dns))) {
-            self.start(Provider::Pinggy, self.settings.routes[0]);
+        let reserve = self.reserve();
+        if !self.slots.contains_key(&reserve)
+            && self.slots.values().all(|slot| matches!(slot.stage, Stage::Failed | Stage::AwaitingDns)
+                || (auto && slot.stage == Stage::Verifying && slot.slow_dns)) {
+            self.start(reserve, self.settings.routes[0]);
         }
     }
 
@@ -405,15 +416,11 @@ impl Pool {
             && (self.settings.routes.first() != next.routes.first() || !next.routes.contains(&self.status.bind)) {
             self.trial_route(next.routes[0]);
         }
-        if self.settings.preferred != next.preferred {
+        let changed_preference = self.settings.preferred != next.preferred;
+        if changed_preference {
             self.hold = None;
             self.deadline = None;
             self.manual_switch = next.preferred.is_some();
-            if next.preferred != Some(Provider::Pinggy) && self.slots.iter().any(|(p, slot)|
-                *p != Provider::Pinggy && slot.stage == Stage::Ready) {
-                if self.status.provider == Some(Provider::Pinggy) { self.deactivate("selected"); }
-                self.slots.remove(&Provider::Pinggy);
-            }
         }
         self.settings = next;
         if changed_routes {
@@ -428,13 +435,19 @@ impl Pool {
                 self.start(p, self.settings.routes[0]);
             }
         }
-        if changed_tools {
-            // The Windows package can boot Serveo from bundled Plink while
+        if changed_tools || changed_preference {
+            // A preference change must not tear down the current URL while
+            // its replacement is still starting or waiting for DNS.
+            let reserve = self.reserve();
+            if self.status.provider != Some(reserve) && self.slots.iter().any(|(p, slot)|
+                *p != reserve && slot.stage == Stage::Ready) {
+                self.slots.remove(&reserve);
+            }
+            // The Windows package can boot from bundled Plink while
             // cloudflared is still being prepared. Add a newly available
             // connector in place, keeping the URL already sent to viewers.
             for p in Provider::ALL {
-                if !self.slots.contains_key(&p) && p.available(&self.opts.tools)
-                    && (p != Provider::Pinggy || self.settings.preferred == Some(p)) {
+                if !self.slots.contains_key(&p) && p.available(&self.opts.tools) && p != reserve {
                     if self.settings.preferred == Some(p) && !self.air.running { self.manual_switch = true; }
                     self.start(p,self.settings.routes[0]);
                 }
@@ -611,7 +624,8 @@ impl Pool {
             else if p == Provider::Pinggy { secs(3) } else { secs(10) };
         slot.retry = Some(Instant::now() + delay);
         if self.status.provider == Some(p) {
-            let expiry = p == Provider::Pinggy && slot.started.elapsed() > secs(55 * 60);
+            let expiry = p.guest_minutes().is_some_and(|minutes|
+                slot.started.elapsed() >= secs(minutes * 55));
             self.deactivate(recovery.unwrap_or(if expiry { "expired" } else { "dropped" }));
         }
     }
@@ -623,7 +637,8 @@ impl Pool {
         self.recovery.retain(|(_, at)| at.elapsed() < secs(600));
         let local = self.recovery.iter().filter(|(provider, _)| *provider == p).count();
         let can_switch = self.slots.iter().any(|(other, slot)| *other != p && slot.stage == Stage::Ready);
-        let extra = !self.slots.contains_key(&Provider::Pinggy) && Provider::Pinggy.available(&self.opts.tools);
+        let reserve = self.reserve();
+        let extra = !self.slots.contains_key(&reserve) && reserve.available(&self.opts.tools);
         if self.recovery.len() >= 6 || (local >= 2 && !can_switch && !extra) {
             self.pause_until = Some(now + secs(120));
             self.status.watch_state("failed");
@@ -638,7 +653,7 @@ impl Pool {
         self.recovery.push_back((p, now));
         let restart = local < 2;
         if restart { self.hold = Some((p, now + secs(45))); }
-        else if !can_switch && extra { self.start(Provider::Pinggy, self.settings.routes[0]); }
+        else if !can_switch && extra { self.start(reserve, self.settings.routes[0]); }
         self.status.event(json!({"type":"action","kind":if restart { "restart" } else { "switch" },"service":p.name()}));
         self.failed(p, provider::Error { message:"Ссылка перестала отдавать поток", retry:true, startup:false },
             Some(if restart { "restarted" } else { "switched" }));
@@ -1074,8 +1089,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn guest_lifetime_and_a_manual_service_change_keep_the_existing_url_until_ready() {
+        let mut candidates = pool();
+        candidates.deactivate("selected");
+        candidates.previous = None;
+        candidates.slots.clear();
+        let (primary, long, short) = (Provider::Cloudflare, Provider::Pinggy, Provider::Serveo);
+        assert!(candidates.opts.offline);
+        candidates.opts.tools.plink = Some(PathBuf::from("offline-test-only"));
+        candidates.opts.tools.cloudflared = Some(PathBuf::from("offline-test-only"));
+        candidates.settings.tools = candidates.opts.tools.clone();
+        candidates.boot();
+        assert!(candidates.slots.contains_key(&primary));
+        assert!(candidates.slots.contains_key(&long));
+        assert!(!candidates.slots.contains_key(&short));
+        let serial = candidates.slots[&long].serial;
+        candidates.handle(Event::Ready(long, serial, "https://long.invalid".into(), None));
+        candidates.choose();
+        assert_eq!(candidates.status.provider, None);
+        let cf = candidates.slots[&primary].serial;
+        candidates.handle(Event::Verifying(primary, cf, None));
+        candidates.handle(Event::AwaitingDns(primary, cf, provider::NameWait::Delayed));
+        candidates.choose();
+        assert_eq!(candidates.status.provider, Some(long));
+        assert_eq!(candidates.status.public(&Value::Null, &Value::Null)["expiresInMinutes"], 60);
+        candidates.handle(Event::Ready(primary, cf, "https://recovered.invalid".into(), None));
+        let mut settings = candidates.settings.clone();
+        settings.preferred = Some(short);
+        candidates.configure(settings);
+        candidates.choose();
+        assert_eq!(candidates.slots[&long].serial, serial);
+        assert_eq!(candidates.status.base, "https://long.invalid");
+        let requested = candidates.slots[&short].serial;
+        candidates.handle(Event::Ready(short, requested, "https://selected.invalid".into(), None));
+        candidates.choose();
+        assert_eq!(candidates.status.base, "https://selected.invalid");
+        assert_eq!(candidates.status.public(&Value::Null, &Value::Null)["expiresInMinutes"], 10);
+        assert!(primary.guest_minutes().is_none());
+    }
+
+    #[tokio::test]
     async fn auto_starts_one_last_resort_on_slow_dns_only_when_other_links_failed() {
-        let (primary, second, last) = (Provider::Cloudflare, Provider::Serveo, Provider::Pinggy);
+        let (primary, second, last) = (Provider::Cloudflare, Provider::Pinggy, Provider::Serveo);
         for preference in [None, Some(primary)] {
             for other in [Stage::Failed, Stage::Starting, Stage::Verifying, Stage::Ready] {
                 let mut candidates = pool();
@@ -1084,7 +1139,10 @@ mod tests {
                 candidates.settings.preferred = preference;
                 assert!(candidates.opts.offline);
                 candidates.opts.tools.plink = Some(PathBuf::from("offline-test-only"));
-                candidates.slots.get_mut(&second).unwrap().stage = other;
+                candidates.slots.remove(&last);
+                let mut alternate = Slot::new(2, None);
+                alternate.stage = other;
+                candidates.slots.insert(second, alternate);
                 let slot = candidates.slots.get_mut(&primary).unwrap();
                 slot.stage = Stage::Verifying;
                 let serial = slot.serial;

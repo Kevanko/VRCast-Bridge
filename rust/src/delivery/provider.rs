@@ -26,6 +26,12 @@ impl Provider {
         match self { Self::Cloudflare => "Cloudflare", Self::Serveo => "Serveo", Self::Pinggy => "Pinggy" }
     }
 
+    // Both SSH transports use guest sessions, never the owner's identity.
+    // https://serveo.net/docs/ and https://pinggy.io/ (free plan)
+    pub fn guest_minutes(self) -> Option<u64> {
+        match self { Self::Cloudflare => None, Self::Serveo => Some(10), Self::Pinggy => Some(60) }
+    }
+
     pub fn available(self, tools: &Tools) -> bool {
         match self {
             Self::Cloudflare => tools.cloudflared.is_some(),
@@ -60,7 +66,7 @@ impl Session {
     pub async fn wait(&mut self) { let _ = self.child.wait().await; }
     pub async fn stop(&mut self) { stop_child(&mut self.child).await; }
 
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(all(test, any(windows, target_os = "linux")))]
     pub fn reaped(&mut self) -> bool { self.child.try_wait().is_ok_and(|s| s.is_some()) }
 }
 
@@ -139,7 +145,7 @@ async fn registered(
         if address.is_none() {
             address = provider.url(&text);
             if address.is_some() { observe("https"); }
-            #[cfg(all(test, target_os = "linux"))]
+            #[cfg(all(test, any(windows, target_os = "linux")))]
             if address.is_none() && provider != Provider::Cloudflare {
                 for hint in ["permission denied", "connection refused", "connection timed out",
                     "host key verification failed", "forwarding failed", ".serveo.net",
@@ -164,7 +170,7 @@ pub(super) async fn launch(opts: &Options, provider: Provider, bind: Route, quic
     let mut command = if provider == Provider::Cloudflare {
         let path = opts.tools.cloudflared.as_deref().ok_or_else(|| Error::open("Cloudflared не найден"))?;
         let mut cmd = process(path);
-        #[cfg(all(test, target_os = "linux"))]
+        #[cfg(all(test, any(windows, target_os = "linux")))]
         if opts.marker_stop.is_some() {
             // A guest connector must not inherit credentials, proxy settings,
             // config files or access to a preconfigured Cloudflare account.
@@ -196,13 +202,18 @@ pub(super) async fn launch(opts: &Options, provider: Provider, bind: Route, quic
         ssh::tunnel_command(opts, host, peer, port, pinggy).await
             .map_err(|_| Error::open("Не удалось подготовить SSH-соединение"))?
     };
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(all(test, any(windows, target_os = "linux")))]
     if opts.marker_stop.is_some() && provider != Provider::Cloudflare {
-        command.env_clear().env("PATH", "/usr/bin:/bin").env("HOME", &opts.data_dir)
+        command.env_clear().env("HOME", &opts.data_dir)
             .env("XDG_CONFIG_HOME", &opts.data_dir).env("TMPDIR", &opts.data_dir)
             .current_dir(&opts.data_dir);
+        #[cfg(windows)]
+        if let Some(root) = std::env::var_os("SystemRoot") {
+            command.env("SystemRoot", root).env("TEMP", &opts.data_dir).env("TMP", &opts.data_dir);
+        }
+        #[cfg(target_os = "linux")]
         if provider == Provider::Pinggy {
-            command.env("SSH_ASKPASS", "/bin/true").env("SSH_ASKPASS_REQUIRE", "force");
+            command.env("PATH", "/usr/bin:/bin").env("SSH_ASKPASS", "/bin/true").env("SSH_ASKPASS_REQUIRE", "force");
         }
     }
     let mut child = command.spawn().map_err(|_| Error::open("Не удалось запустить туннель"))?;
@@ -212,7 +223,7 @@ pub(super) async fn launch(opts: &Options, provider: Provider, bind: Route, quic
         drain(child.stderr.take().ok_or_else(|| Error::open("Туннель не отвечает"))?, tx),
     ];
     let result = timeout(Duration::from_secs(25), registered(provider, rx, fallback, |_stage| {
-        #[cfg(all(test, target_os = "linux"))]
+        #[cfg(all(test, any(windows, target_os = "linux")))]
         if opts.marker_stop.is_some() {
             let protocol = if quic { "quic" } else { "http2" };
             if provider == Provider::Cloudflare { println!("CF-START protocol={protocol} stage={_stage}"); }
@@ -286,7 +297,7 @@ pub(super) async fn verify(opts: &Options, viewer: &reqwest::Client, session: &m
     let mut name = PendingName::default();
     let mut notified = false;
     let mut delayed = false;
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(all(test, any(windows, target_os = "linux")))]
     let mut attempt = 0u8;
     loop {
         // A newly allocated hostname may return a cached negative answer
@@ -297,14 +308,14 @@ pub(super) async fn verify(opts: &Options, viewer: &reqwest::Client, session: &m
         if now >= standard && now < until && !notified {
             notified = true;
             waiting(NameWait::Grace);
-            #[cfg(all(test, target_os = "linux"))]
+            #[cfg(all(test, any(windows, target_os = "linux")))]
             if opts.marker_stop.is_some() { println!("CF-PING dns_grace_seconds=50"); }
         }
         let message = if notified { "Публичное имя туннеля не открылось вовремя" }
             else { "Ссылка не открылась за 40 с" };
         if now >= until { return Err(Error {message, retry:true, startup:false}); }
         let (mut ready, mut dns) = (false, false);
-        #[cfg(all(test, target_os = "linux"))]
+        #[cfg(all(test, any(windows, target_os = "linux")))]
         { attempt += 1; }
         tokio::select! {
             _ = session.child.wait() => return Err(Error {
@@ -314,19 +325,19 @@ pub(super) async fn verify(opts: &Options, viewer: &reqwest::Client, session: &m
                 match result {
                     Ok(status) => {
                         if step == "ready" { ready = status == 200; }
-                        #[cfg(all(test, target_os = "linux"))]
+                        #[cfg(all(test, any(windows, target_os = "linux")))]
                         if opts.marker_stop.is_some() { println!("CF-PING attempt={attempt} step={step} http={status}"); }
                     }
                     Err(error) => {
                         let category = transport_category(error);
                         dns = step == "public" && category == "dns";
-                        #[cfg(all(test, target_os = "linux"))]
+                        #[cfg(all(test, any(windows, target_os = "linux")))]
                         if opts.marker_stop.is_some() { println!("CF-PING attempt={attempt} step={step} failure={category}"); }
                     }
                 }
             }) => {
                 if result.is_ok() { return Ok(()); }
-                #[cfg(all(test, target_os = "linux"))]
+                #[cfg(all(test, any(windows, target_os = "linux")))]
                 if opts.marker_stop.is_some() && result.as_ref().is_err_and(|e|
                     matches!(e.message.as_str(), "неверный ответ сервиса" | "вместо потока пришла страница-заглушка")) {
                     println!("CF-PING attempt={attempt} failure=unexpected_body");

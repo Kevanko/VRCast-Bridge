@@ -108,7 +108,7 @@ struct Options {
     samples: speed::Samples,
     latest: watch::Sender<(u64, i64)>,
     offline: bool,
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(all(test, any(windows, target_os = "linux")))]
     marker_stop: Option<tokio_util::sync::CancellationToken>,
 }
 
@@ -121,7 +121,7 @@ impl Options {
             tools: if offline { Tools::default() } else { Tools::detect(&tools_dir) },
             tools_dir,
             samples: speed::Samples::default(), latest: watch::channel((0,0)).0,
-            #[cfg(all(test, target_os = "linux"))]
+            #[cfg(all(test, any(windows, target_os = "linux")))]
             marker_stop: None,
         })
     }

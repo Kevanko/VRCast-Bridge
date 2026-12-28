@@ -87,7 +87,8 @@ fn connector() -> Result<PathBuf> {
     // All opt-ins must hold before file access, socket creation or a child.
     for (name, value) in [
         ("GITHUB_ACTIONS", "true"), ("RUNNER_ENVIRONMENT", "github-hosted"),
-        ("RUNNER_OS", "Linux"), ("GITHUB_REPOSITORY", "Kevanko/VRCast-Bridge"),
+        ("RUNNER_OS", if cfg!(windows) { "Windows" } else { "Linux" }),
+        ("GITHUB_REPOSITORY", "Kevanko/VRCast-Bridge"),
         ("GITHUB_REF", "refs/heads/codex/rust-gpui"),
         ("VRCAST_QA_ALLOW_PUBLIC_MARKERS", "1"), ("VRCAST_OFFLINE", "0"),
         ("VRCAST_NO_TOOL_DOWNLOAD", "1"),
@@ -96,10 +97,14 @@ fn connector() -> Result<PathBuf> {
     }
     ensure!(matches!(env::var("GITHUB_EVENT_NAME").as_deref(), Ok("push" | "workflow_dispatch")),
         "unsupported VM event");
-    let expected = env::var("VRCAST_QA_CLOUDFLARED_SHA256")?;
+    let (binary, expected) = if cfg!(windows) {
+        ("plink.exe", "969f36879d5716aa1a9811f43a6a6510e8f08372dbeb9695b810b9c776f39c75".to_string())
+    } else {
+        ("cloudflared", env::var("VRCAST_QA_CLOUDFLARED_SHA256")?)
+    };
     ensure!(expected.len() == 64 && expected.bytes().all(|b| b.is_ascii_hexdigit()), "missing connector pin");
     let temp = PathBuf::from(env::var_os("RUNNER_TEMP").context("missing VM root")?).canonicalize()?;
-    let path = temp.join("vrcast-marker-bin/cloudflared");
+    let path = temp.join("vrcast-marker-bin").join(binary);
     ensure!(path.canonicalize()? == path && path.symlink_metadata()?.is_file(), "ambiguous connector path");
     let mut image = fs::File::open(&path)?;
     ensure!((1..=128 << 20).contains(&image.metadata()?.len()), "invalid connector size");
@@ -198,6 +203,7 @@ async fn paired_markers(url: &str, rx: &mut mpsc::Receiver<Event>, state: &Marke
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires an explicitly authorized hosted VM and pinned cloudflared"]
 async fn cloudflare_two_viewers() -> Result<()> {
@@ -214,7 +220,9 @@ async fn auto_two_viewers() -> Result<()> {
 async fn auto_exchange(pool: &mut Pool, rx: &mut mpsc::Receiver<Event>, state: &Markers, hold: u64) -> Result<()> {
     let started = Instant::now();
     pool.boot();
-    ensure!(pool.slots.contains_key(&Provider::Cloudflare) && pool.slots.contains_key(&Provider::Serveo),
+    ensure!(pool.slots.contains_key(&Provider::Cloudflare) == cfg!(target_os = "linux")
+        && pool.slots.contains_key(&Provider::Pinggy)
+        && !pool.slots.contains_key(&Provider::Serveo),
         "automatic selection was not exercised");
     // Let the real event loop launch backups and choose a working address.
     // The guest is allowed only one allocation per service; no retry storms.
@@ -277,17 +285,22 @@ async fn public_delivery(auto: bool) -> Result<()> {
     let home = tempfile::tempdir()?;
     let state = Markers::new();
     let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let mut opts = Options {
+    let tools = if cfg!(windows) {
+        ensure!(auto && hold == 0, "Windows guest tests the bundled SSH helper on a fresh install");
+        Tools { plink: Some(binary), ..Tools::default() }
+    } else {
+        Tools { cloudflared: Some(binary), ssh: auto.then(|| PathBuf::from("/usr/bin/ssh")), ..Tools::default() }
+    };
+    let opts = Options {
         data_dir: home.path().to_owned(), tools_dir: home.path().to_owned(),
         port: listener.local_addr()?.port(), offline: false,
-        tools: Tools { cloudflared: Some(binary), ..Tools::default() },
+        tools,
         client: state.client()?, samples: speed::Samples::default(), latest:tokio::sync::watch::channel((0,0)).0,
         marker_stop: Some(state.stop.clone()),
     };
     let router = Router::new().fallback(serve).with_state(state.clone());
     let _origin = Task(tokio::spawn(async move { let _ = axum::serve(listener, router).await; }));
     // Testing suppresses automatic speed samples. Never expose a playback endpoint.
-    if auto { opts.tools.ssh = Some(PathBuf::from("/usr/bin/ssh")); }
     let preferred = if auto { "auto" } else { "cloudflare" };
     let settings = Settings::new(&json!({"tunnelProvider":preferred}), vec![None],
         &Reach::default(), true, &opts.tools);
@@ -313,6 +326,7 @@ async fn public_delivery(auto: bool) -> Result<()> {
 // These observations never feed the resolver, the transport or the release
 // gate. Test only a fresh guest-owned Quick Tunnel. Do not copy the marker
 // client's secret header, a path, or a full URL into the DNS request.
+#[cfg(target_os = "linux")]
 async fn provider_answer(client: &Client, host: &str) -> (i64, usize, u64) {
     let reply = client.get("https://cloudflare-dns.com/dns-query")
         .query(&[("name", host), ("type", "A")])
@@ -331,6 +345,7 @@ async fn provider_answer(client: &Client, host: &str) -> (i64, usize, u64) {
     (parsed["Status"].as_i64().unwrap_or(-4), answers, ttl)
 }
 
+#[cfg(target_os = "linux")]
 async fn system_answer(host: &str) -> (usize, usize, i32) {
     match timeout(secs(3), tokio::net::lookup_host((host, 443))).await {
         Ok(Ok(addrs)) => {
@@ -345,6 +360,7 @@ async fn system_answer(host: &str) -> (usize, usize, i32) {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "diagnostic only: requires an isolated, explicitly authorized hosted VM"]
 async fn fresh_name_readiness() -> Result<()> {
