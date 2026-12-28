@@ -1,6 +1,10 @@
 //! Optional hosted-VM connector smoke test. Never runs as a normal test.
 //! Only individual short opaque markers and the standard probe are served.
-//! No application, player, media pipeline, profile or control router exists.
+//! The separate, explicitly enabled guest_video check uses a synthetic
+//! encoder behind a different, bounded origin. Neither exposes controls.
+#[cfg(target_os = "linux")]
+#[path = "../../qa/guest_video.rs"]
+mod guest_video;
 use super::{Air, Event, Options, Pool, Provider, Reach, Settings, Task, ms, secs};
 use crate::delivery::{PLAYER, Tools, limited_body, network, provider::transport_category, speed};
 use anyhow::{Context, Result, anyhow, ensure};
@@ -218,6 +222,11 @@ async fn auto_two_viewers() -> Result<()> {
 }
 
 async fn auto_exchange(pool: &mut Pool, rx: &mut mpsc::Receiver<Event>, state: &Markers, hold: u64) -> Result<()> {
+    let open = verified_auto(pool, rx, state).await?;
+    paired_markers(&pool.status.base, rx, state, hold, open).await
+}
+
+async fn verified_auto(pool: &mut Pool, rx: &mut mpsc::Receiver<Event>, state: &Markers) -> Result<u128> {
     let started = Instant::now();
     pool.boot();
     ensure!(pool.slots.contains_key(&Provider::Cloudflare) == cfg!(target_os = "linux")
@@ -272,7 +281,7 @@ async fn auto_exchange(pool: &mut Pool, rx: &mut mpsc::Receiver<Event>, state: &
     while let Ok(event) = rx.try_recv() {
         ensure!(!matches!(event, Event::Failed(p,_,_) if p==chosen), "chosen connector stopped");
     }
-    paired_markers(base, rx, state, hold, open).await
+    Ok(open)
 }
 
 async fn public_delivery(auto: bool) -> Result<()> {

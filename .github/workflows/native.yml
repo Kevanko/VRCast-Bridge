@@ -75,6 +75,7 @@ jobs:
         # cases against the same immutable commit. Short runs rehearse both.
         path: >-
           ${{ fromJSON(
+            contains(github.event.head_commit.message, '(guest-video)') && '["dns-video"]' ||
             contains(github.event.head_commit.message, '(auto-probe)') && '["dns-auto","dns-windows"]' ||
             contains(github.event.head_commit.message, '(dns-probe)') && '["dns-immediate","dns-delayed"]' ||
             contains(github.event.head_commit.message, '(resume)') &&
@@ -109,7 +110,7 @@ jobs:
           echo "Package index ready at ${SECONDS}s"
           sudo apt-get "${opts[@]}" install -y -qq libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libfontconfig1-dev libxcb1-dev libxcb-xkb-dev libx11-xcb-dev libx11-dev libasound2-dev ffmpeg
           echo "Media libraries ready at ${SECONDS}s"
-          if [[ "${{ matrix.path }}" == dns-* ]]; then exit 0; fi
+          if [[ "${{ matrix.path }}" == dns-* && "${{ matrix.path }}" != dns-video ]]; then exit 0; fi
           cd "$RUNNER_TEMP"
           curl -fsSL --connect-timeout 20 --max-time 120 --retry 4 https://github.com/bluenviron/mediamtx/releases/download/v1.20.1/mediamtx_v1.20.1_linux_amd64.tar.gz -o server.tar.gz
           echo '81b143f55a5d23d4a8c028d52869c14ea4a59919900528698fcc97a747fd69c6  server.tar.gz' | sha256sum -c
@@ -141,12 +142,14 @@ jobs:
       - name: Check public tunnel registration and delivery on a disposable Linux guest
         if: runner.os == 'Linux' && startsWith(matrix.path, 'dns-') && github.event_name == 'push' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
         working-directory: rust
-        timeout-minutes: 15
+        timeout-minutes: ${{ matrix.path == 'dns-video' && 48 || 15 }}
         env:
           VRCAST_OFFLINE: '0'
           VRCAST_QA_ALLOW_PUBLIC_MARKERS: '1'
           VRCAST_QA_DNS_MODE: ${{ matrix.path }}
           VRCAST_QA_ALLOW_AUTO_MARKERS: ${{ matrix.path == 'dns-auto' && '1' || '0' }}
+          VRCAST_QA_SYNTHETIC_GUEST: ${{ matrix.path == 'dns-video' && '1' || '0' }}
+          VRCAST_QA_SYNTHETIC_IDLE: ${{ contains(github.event.head_commit.message, '(guest-hold)') && '1860' || '12' }}
           VRCAST_QA_CLOUDFLARED_SHA256: '758796d8fdea3c095a6899865e50a7a80b99d12d63a6e0e881ac14dcb1da51c2'
         run: |
           mkdir -m 700 "$RUNNER_TEMP/vrcast-marker-bin"
@@ -154,7 +157,9 @@ jobs:
           curl --proto '=https' -fsSL --retry 2 --max-time 60 https://github.com/cloudflare/cloudflared/releases/download/2026.12.2/cloudflared-linux-amd64 -o "$connector"
           echo "$VRCAST_QA_CLOUDFLARED_SHA256  $connector" | sha256sum -c
           chmod 700 "$connector"
-          if [[ "$VRCAST_QA_DNS_MODE" == dns-auto ]]; then
+          if [[ "$VRCAST_QA_DNS_MODE" == dns-video ]]; then
+            cargo test --locked --lib delivery::tunnel::markers::guest_video::paired_video -- --exact --ignored --nocapture
+          elif [[ "$VRCAST_QA_DNS_MODE" == dns-auto ]]; then
             VRCAST_OFFLINE=1 cargo test --locked --lib delivery::tunnel::tests:: -- --nocapture
             cargo test --locked --lib delivery::tunnel::markers::auto_two_viewers -- --exact --ignored --nocapture
           else
