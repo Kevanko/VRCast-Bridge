@@ -26,7 +26,6 @@ from urllib.request import build_opener, ProxyHandler
 from urllib.parse import urljoin
 import zipfile
 
-import pefile
 from PIL import ImageGrab
 import psutil
 
@@ -71,6 +70,7 @@ def fetch(url, name, sha256):
 
 
 def inspect_build():
+    import pefile
     with pefile.PE(str(BRANCH), fast_load=True) as pe:
         pe.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_IMPORT"]])
         assert pe.OPTIONAL_HEADER.Subsystem == 2  # Windows GUI, no console
@@ -110,6 +110,11 @@ def prerequisites():
     inspect_build()
     fetch("https://github.com/Kevanko/VRCast-Bridge/releases/download/v0.62.6/VRCast.Bridge.exe",
           STABLE.name, "a3da48cb074afe935a1bc16e9a08099b5d89f3fe0f7d4dc9bdfcd5e2afab123c")
+    prepare_media()
+    print("Release 0.62.6 SHA256 matched", STABLE.stat().st_size, "bytes", "logical cores", psutil.cpu_count())
+
+
+def prepare_media():
     archives = [
         (fetch("https://github.com/bluenviron/mediamtx/releases/download/v1.20.1/mediamtx_v1.20.1_windows_amd64.zip",
                "mtx.zip", "dc970f8e1f3ad58edafcf536bcd1ffe0adcb4390e7ace9377694a9ea2c1ebe53"), ["mediamtx.exe"]),
@@ -127,7 +132,6 @@ def prerequisites():
             "-f", "lavfi", "-i", "sine=frequency=445:sample_rate=48000", "-t", "75", "-codec:v", "libx264",
             "-threads", "2", "-preset", "ultrafast", "-g", "15", "-codec:a", "aac", str(ROOT / "sample.mp4")],
            check=True, timeout=60)
-    print("Release 0.62.6 SHA256 matched", STABLE.stat().st_size, "bytes", "logical cores", psutil.cpu_count())
 
 
 def profile(name):

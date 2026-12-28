@@ -18,7 +18,7 @@ import tempfile
 from threading import Thread
 import time
 import tomllib
-from urllib.request import Request
+from urllib.request import Request, urlopen
 import wave
 
 from upgrade import (PUBLISHER, PARTS, PLINK_SHA, RELEASE_SHA, RUST, TEMP, TOOLS, WORK,
@@ -29,6 +29,35 @@ PREVIOUS = {"0.62.6": RELEASE_SHA,
             "0.61.6": "c3149c88ebd6f512cd74ff2fa9365de11a1518e81620fa5b18224e6a08987a85"}
 NUMBER = tomllib.loads((RUST / "Cargo.toml").read_text("utf-8"))["package"]["version"]
 NOTES = (RUST.parent / "docs" / "releases" / f"{NUMBER}.md").read_text("utf-8")
+
+
+def published_asset():
+    assert __debug__ and os.environ["GITHUB_REF"]=="refs/heads/main"
+    assert os.environ["GITHUB_REPOSITORY"]=="Kevanko/VRCast-Bridge"
+    assert os.environ["GITHUB_EVENT_NAME"]=="workflow_dispatch" and "VRCAST_UPDATE_API" not in os.environ
+    repo="Kevanko/VRCast-Bridge"
+    with urlopen(Request(f"https://api.github.com/repos/{repo}/releases/latest",
+                         headers={"User-Agent":"VRCast-Bridge-release-verifier"}),timeout=30) as reply:
+        release=json.load(reply)
+    assert release["tag_name"]=="v"+NUMBER and not release["draft"] and not release["prerelease"]
+    assert release["body"].replace("\r\n","\n").strip()==NOTES.strip()
+    files={a["name"]:a for a in release["assets"]}
+    assert len(release["assets"])==3 and set(files)=={
+        EXE.name,f"VRCast-Bridge-{NUMBER}-amd64.deb",f"VRCast-Bridge-{NUMBER}-x86_64.AppImage"}
+    asset=files[EXE.name]
+    url=f"https://github.com/{repo}/releases/download/v{NUMBER}/{EXE.name}"
+    assert asset["browser_download_url"]==url and asset["digest"]=="sha256:"+os.environ["PUBLIC_SHA256"]
+    assert 1024<asset["size"]<512<<20
+    EXE.parent.mkdir()
+    sp.run(["curl.exe","--fail","--silent","--show-error","--location","--retry","4",
+            "--proto","=https","--proto-redir","=https","--max-filesize",str(asset["size"]),
+            "-o",str(EXE),url],check=True,timeout=240)
+    assert EXE.stat().st_size==asset["size"] and digest(EXE)==os.environ["PUBLIC_SHA256"]
+    print("SHIP_PUBLIC",NUMBER,"api=true digest=true notes=true assets=3",flush=True)
+
+
+if __name__=="__main__" and sys.argv[1:]==["public"]:
+    published_asset()
 SIZE = EXE.stat().st_size
 SHA = digest(EXE)
 LAUNCHER = "VRCast Bridge.exe"
@@ -132,7 +161,7 @@ def shortcuts(target=None):
 
 def legacy_ui(number, folder, origin):
     from first_launch import (MAIN, NET, Session, UI, click_control, free_port, geometry, install,
-                              psutil, request, stable_controls, wait, within)
+                              psutil, request, stable_controls, wait, within, check_native_settings)
 
     source=folder/(number+".exe")
     url="https://github.com/Kevanko/VRCast-Bridge/releases/download/v"+number+"/VRCast.Bridge.exe"
@@ -164,6 +193,10 @@ def legacy_ui(number, folder, origin):
     # 0.61.6 creates its own shortcuts with ANSI WScript.Shell. The next
     # launcher uses IShellLinkW, so cover a Unicode destination in 0.62.6.
     directory="Install 1" if number=="0.61.6" else "Установка № 1"
+    if number=="0.62.6":
+        import windows_perf as perf
+        perf.prepare_media()
+        env["PATH"]=str(perf.ROOT)+os.pathsep+env["PATH"]
 
     class Installed(Session):
         def __init__(self):
@@ -261,15 +294,22 @@ def legacy_ui(number, folder, origin):
         links=shortcuts(app.installed)
         assert digest(app.installed)==PREVIOUS[number] and (app.program/"vrcast.installed").is_file()
         # Seed the on-disk queue and preferences through the original service.
-        # These are generated silent files, never user media or external links.
+        # Only synthetic local inputs. Use an actual video as the first entry
+        # on the currently published version to exercise the shipped player.
         media=[]
         for index in (1,2):
+            if number=="0.62.6" and index==1:
+                path=folder/"Ролик 1.mp4"
+                shutil.copyfile(perf.ROOT/"sample.mp4",path)
+                media.append(str(path))
+                continue
             path=folder/f"Ролик {index}.wav"
             with wave.open(str(path),"wb") as file:
                 file.setparams((1,2,8000,0,"NONE","not compressed"))
                 file.writeframes(bytes(32000))
             media.append(str(path))
         post("/api/config",dict(videoBitrate=2500,uiLang="ru",outputMode="local",deliveryAuto=False,
+                                theme="midnight",fps=30,mediaFps=30,encoderMode="cpu",
                                 closeToTray=False,lanAccess=False,quality="720p",mediaQuality="720p"))
         post("/api/queue/local",dict(paths=media))
         saved=state()
@@ -350,7 +390,32 @@ def legacy_ui(number, folder, origin):
             wait("local service shut down",lambda:not request(port,"/stream/ping"))
 
         persisted()
+        UI.SetForegroundWindow(hwnd)
+        check_native_settings(hwnd)
+        assert app.window(app.payload).value==hwnd.value
         print("SHIP_UPGRADE",number,"to",NUMBER,"same_sha=true helpers=3 settings=true queue",len(key),flush=True)
+        if number=="0.62.6":
+            # Use only the GUI and the public loopback viewer. No QA hooks,
+            # mocked status, synthetic launcher or private control API.
+            proc=app.owner(hwnd)
+            url=f"http://127.0.0.1:{port}/stream/"
+            wait("enabled broadcast button",lambda:perf.button(hwnd)>=30)
+            perf.click_button(hwnd,proc.pid)
+            wait("broadcast starts",lambda:perf.button(hwnd)<30)
+            time.sleep(6)
+            tag="gpui-shipped"
+            perf.stream_profile(url,tag,proc)
+            started=time.monotonic()
+            with perf.capture_viewer(url) as capture:
+                time.sleep(24)
+            wall=time.monotonic()-started
+            assert perf.button(hwnd)<30 and app.window(app.payload).value==hwnd.value
+            perf.click_button(hwnd,proc.pid)
+            wait("broadcast stops",lambda:perf.button(hwnd)>=30)
+            report=perf.decoded_delivery(tag,capture,perf.reference_colors(),wall)
+            assert not report["request_errors"],report
+            print("SHIP_PLAYBACK",number,"window=true start=true decode=true stop=true",flush=True)
+            persisted()
         close(hwnd)
         for link in links:
             sp.run([sys.executable,"-c","import os,sys; os.startfile(sys.argv[1])",str(link)],

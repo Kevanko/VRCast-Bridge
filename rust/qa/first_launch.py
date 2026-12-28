@@ -674,58 +674,63 @@ def stable(path, fixture, instrumented=False):
         app.close()
 
 
+def check_native_settings(hwnd):
+    """Click the real GPUI settings button and confirm the workspace returns."""
+    wait("native foreground", lambda: UI.GetForegroundWindow() == hwnd.value)
+    shape = geometry(hwnd)
+    record("native-cold", shape)
+    assert not shape["maximized"]
+    left, top, ow, oh = shape["outer"]
+    wx, wy, ww, wh = shape["work"]
+    assert left >= wx and top >= wy and left+ow <= wx+ww and top+oh <= wy+wh, shape
+    x, y, width, height = shape["client"]
+    scale = shape["dpi"] / 96
+    pad = 14 if width / scale <= 1140 else 20
+    target = w.POINT(x + width - round((pad + 18) * scale),
+                     y + round((26 if height / scale <= 760 else 30) * scale))
+    center = (x + width // 2, y + height // 2)
+    crop = (center[0] - 340, center[1] - 228, center[0] + 340, center[1] + 228)
+
+    def pixels():
+        return ImageGrab.grab(crop, all_screens=True).convert("RGB")
+
+    def changed(before):
+        counts = ImageChops.difference(before, pixels()).convert("L").histogram()
+        return round(100 * sum(counts[18:]) / sum(counts))
+
+    def gear_visible():
+        r = round(12 * scale)
+        icon = ImageGrab.grab((target.x-r, target.y-r, target.x+r, target.y+r), all_screens=True)
+        return sum(icon.convert("L").histogram()[100:]) > 12
+
+    # A listening origin can precede the first non-splash GPUI frame.
+    wait("settings icon was never painted", gear_visible)
+    assert UI.GetAncestor(UI.WindowFromPoint(target), 2) == hwnd.value, "native settings target is obscured"
+    assert UI.SetCursorPos(target.x, target.y)
+    time.sleep(0.25)
+    cold = pixels()
+    UI.mouse_event(2, 0, 0, 0, 0)
+    time.sleep(.06)
+    UI.mouse_event(4, 0, 0, 0, 0)
+    time.sleep(.4)
+    opened = changed(cold)
+    record("native-open", {"changed_percent": opened})
+    assert opened >= 6, "native settings did not open on first launch"
+    UI.keybd_event(0x1B, 0, 0, 0)  # Escape
+    UI.keybd_event(0x1B, 0, 2, 0)
+    wait("native settings did not close", lambda: changed(cold) <= 3, seconds=4)
+    record("native-settings", {"opened_changed_percent": opened, "closed_changed_percent": changed(cold)})
+
+
 def native(path):
     app = Session(path, NATIVE)
     try:
         hwnd = wait("native main window", lambda: app.find(MAIN))
         wait("native local streaming origin", lambda: (
             app.find(MAIN) and request(app.port, "/stream/ping") == b"vrcast"))
-        wait("native foreground", lambda: UI.GetForegroundWindow() == hwnd.value)
-        shape = geometry(hwnd)
-        record("native-cold", shape)
-        assert not shape["maximized"]
-        left, top, ow, oh = shape["outer"]
-        wx, wy, ww, wh = shape["work"]
-        assert left >= wx and top >= wy and left+ow <= wx+ww and top+oh <= wy+wh, shape
-        x, y, width, height = shape["client"]
-        scale = shape["dpi"] / 96
-        pad = 14 if width / scale <= 1140 else 20
-        target = w.POINT(x + width - round((pad + 18) * scale),
-                         y + round((26 if height / scale <= 760 else 30) * scale))
-        center = (x + width // 2, y + height // 2)
-        crop = (center[0] - 340, center[1] - 228, center[0] + 340, center[1] + 228)
-
-        def pixels():
-            return ImageGrab.grab(crop, all_screens=True).convert("RGB")
-
-        def changed(before):
-            counts = ImageChops.difference(before, pixels()).convert("L").histogram()
-            return round(100 * sum(counts[18:]) / sum(counts))
-
-        def gear_visible():
-            r = round(12 * scale)
-            icon = ImageGrab.grab((target.x-r, target.y-r, target.x+r, target.y+r), all_screens=True)
-            return sum(icon.convert("L").histogram()[100:]) > 12
-
-        # A listening origin can precede the first non-splash GPUI frame.
-        wait("settings icon was never painted", gear_visible)
-        assert UI.GetAncestor(UI.WindowFromPoint(target), 2) == hwnd.value, "native settings target is obscured"
-        assert UI.SetCursorPos(target.x, target.y)
-        time.sleep(0.25)
-        cold = pixels()
-        UI.mouse_event(2, 0, 0, 0, 0)
-        time.sleep(.06)
-        UI.mouse_event(4, 0, 0, 0, 0)
-        time.sleep(.4)
-        opened = changed(cold)
-        record("native-open", {"changed_percent": opened})
-        assert opened >= 6, "native settings did not open on first launch"
-        UI.keybd_event(0x1B, 0, 0, 0)  # Escape
-        UI.keybd_event(0x1B, 0, 2, 0)
-        wait("native settings did not close", lambda: changed(cold) <= 3, seconds=4)
+        check_native_settings(hwnd)
         assert app.find(MAIN).value == hwnd.value
         assert all(item["kind"] == MAIN for item in app.observed), "unexpected native top-level window"
-        record("native-settings", {"opened_changed_percent": opened, "closed_changed_percent": changed(cold)})
         record("native-windows", app.observed)
     finally:
         app.close()

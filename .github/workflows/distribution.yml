@@ -2,6 +2,12 @@ name: Native distribution
 on:
   push:
     branches: [codex/rust-gpui]
+  workflow_dispatch:
+    inputs:
+      expected_sha256:
+        description: SHA256 of the signed Windows package in the published, reviewed draft
+        type: string
+        required: true
 permissions:
   contents: read
 
@@ -15,6 +21,25 @@ env:
   VRCAST_NO_PREFETCH: "1"
 
 jobs:
+  public-upgrade:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.repository == 'Kevanko/VRCast-Bridge' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
+    runs-on: windows-2025
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Confirm the public release and update through the original 0.62.6 desktop
+        working-directory: rust
+        env:
+          VRCAST_SETUP_GUEST: ${{ runner.environment }}
+          PUBLIC_SHA256: ${{ inputs.expected_sha256 }}
+        shell: pwsh
+        run: |
+          python -m pip install -q psutil==7.0.0 pillow playwright
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -X utf8 -u qa/shipping_windows.py public
+
   source:
     if: github.repository == 'Kevanko/VRCast-Bridge' && github.actor == github.repository_owner && (contains(github.event.head_commit.message, '(distribution)') || contains(github.event.head_commit.message, '(linux-packages)'))
     runs-on: ubuntu-24.04

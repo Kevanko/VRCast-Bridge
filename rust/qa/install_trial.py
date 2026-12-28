@@ -19,7 +19,7 @@ import tomllib
 
 from upgrade import NATIVE, PARTS, PUBLISHER, RUST, TEMP, TOOLS, digest
 from first_launch import (MAIN, SETUP, Session, UI, click_control, free_port,
-                          geometry, psutil, request, wait)
+                          geometry, psutil, request, wait, check_native_settings)
 
 assert os.environ.get("VRCAST_SETUP_GUEST") == "github-hosted"
 assert os.environ.get("VRCAST_NO_PREFETCH") == os.environ.get("VRCAST_NO_OPEN") == "1"
@@ -196,6 +196,31 @@ def exercise(work, setup):
             print("INSTALL_TRIAL blocked_port=true publication=false legacy_queue=unchanged")
         finally:
             app.close()
+    # Late failure: a sharing conflict prevents replacing current.txt after
+    # GPUI and the service have both started. Neither a live orphan nor a
+    # migrated index may outlast the installer's rollback.
+    with current.open("xb") as marker:
+        marker.write(b"0.61.6")
+    try:
+        with current.open("rb"):
+            app = Trial(base, setup, port)
+            try:
+                app.submit()
+                wait("real catalog migration", lambda: (data/"queue.json.migrated").is_file(), 45)
+                wait("rollback after publication failure", lambda: not (root/"vrcast.installed").exists())
+                live = request(port,"/stream/ping")==b"vrcast"
+                indexed = (data/"collections/index.json").exists()
+                print("INSTALL_TRIAL locked_selection=true still_live",live,
+                      "legacy_present",profile.exists(),"stale_index",indexed,flush=True)
+                assert not live and not indexed and digest(profile)==initial
+                assert current.read_bytes()==b"0.61.6" and not launch.exists()
+                assert not (data/"install.txt").exists()
+                assert len(list(data.glob(".collections-rollback-*/index.json")))==1
+            finally:
+                app.close()
+    finally:
+        assert current.read_bytes()==b"0.61.6"
+        current.unlink()
     entries = None
     for phase, exe in (("retry", setup), ("reopen", launch), ("reinstall", setup)):
         app = Trial(base, exe, port)
@@ -217,6 +242,9 @@ def exercise(work, setup):
             assert digest(data / "queue.json.migrated") == initial
             entries = entries or read_collections(data)
             assert read_collections(data) == entries
+            if phase == "retry":
+                UI.SetForegroundWindow(hwnd)
+                check_native_settings(hwnd)
             app.exit_payload(hwnd)
             print(f"INSTALL_TRIAL {phase} current={NUMBER} helpers={len(PARTS)} same_queue=true clean_exit=true")
         finally:
