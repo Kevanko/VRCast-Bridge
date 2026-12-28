@@ -434,7 +434,7 @@ pub fn install_report(folder: PathBuf, desktop: bool, menu: bool,
     let destination = folder.join(EXE);
     let known = destination.try_exists()?;
     let same_file = known && source.canonicalize()? == destination.canonicalize()?;
-    let old_launcher = if known && !same_file {
+    let mut old_launcher = if known && !same_file {
         ensure!(existing(&folder), "В папке уже есть неизвестный файл VRCast Bridge.exe.");
         let old = bundle::open_file(&destination)?;
         trust::verify(&destination, &old).context("Не удалось подтвердить издателя установленной программы.")?;
@@ -447,7 +447,13 @@ pub fn install_report(folder: PathBuf, desktop: bool, menu: bool,
     let identity = image.stage(&folder)?;
     let app = bundle::installed(&folder, &identity.version)?;
     ensure!(app.id == identity, "Файлы программы изменились.");
-    let staged = if same_file {
+    // A repair from Downloads may have a different path but the identical
+    // signed image. Still repair missing payloads and run the complete trial.
+    // Replacing identical launchers would retain another full .old file
+    // on every repair and could fail on a launcher opened for reading.
+    let unchanged = same_file || old_launcher.as_mut().map(|old|
+        identity.matches_launcher(old)).transpose()?.unwrap_or(false);
+    let staged = if unchanged {
         progress(identity.size, identity.size);
         None
     } else {
@@ -467,7 +473,7 @@ pub fn install_report(folder: PathBuf, desktop: bool, menu: bool,
         if let Some(path) = &staged {
             ensure!(Image::open(path)?.id == identity, "Файл установки изменился.");
         }
-        drop(old_launcher);
+        if staged.is_some() { drop(old_launcher); }
         if let Some(error) = publish_trial(&folder, staged, known, &identity)? {
             report.warnings.push(format!("Не удалось записать версию для отката: {error}"));
         }
@@ -720,6 +726,14 @@ mod tests {
             remember(&data, root)?;
             assert!(existing(root));
             assert_eq!(fs::read(root.join(EXE))?, data_exe);
+            assert!(id.matches_launcher(&mut bundle::open_file(&root.join(EXE))?)?);
+            let mut changed=data_exe.clone();
+            *changed.last_mut().unwrap()^=1;
+            let other=system.path().join("different-image.bin");
+            fs::write(&other,&changed)?;
+            assert!(!id.matches_launcher(&mut bundle::open_file(&other)?)?);
+            fs::write(&other,&changed[..changed.len()-1])?;
+            assert!(!id.matches_launcher(&mut bundle::open_file(&other)?)?);
             if migrate {
                 assert_eq!(fs::read(backup.unwrap())?, b"legacy synthetic launcher");
                 assert_eq!(fs::read(root.join(INSTALLED))?, b"legacy-install-date");

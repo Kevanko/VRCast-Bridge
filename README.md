@@ -45,7 +45,7 @@ chmod +x VRCast-Bridge-*.AppImage && ./VRCast-Bridge-*.AppImage
 To go live, follow these steps.
 
 1. Paste a link into the queue, or open **Screen**.
-2. Press **Go live**.
+2. Press **Show in VRChat**.
 3. Copy the link at the top and paste it into AVPro in the world. The button next to it chooses who can open the link: only you, everyone via a free tunnel, or everyone via your own server.
 
 The world needs an **AVPro** player, and **Allow Untrusted URLs** must be on in your VRChat settings (it is per account).
@@ -92,7 +92,7 @@ chmod +x VRCast-Bridge-*.AppImage && ./VRCast-Bridge-*.AppImage
 Чтобы начать эфир, выполните три шага.
 
 1. Вставьте ссылку в очередь или откройте вкладку «Экран».
-2. Нажмите «Начать эфир».
+2. Нажмите «Показать в VRChat».
 3. Скопируйте ссылку сверху и вставьте в AVPro в мире. Кнопка рядом со ссылкой выбирает, кто сможет её открыть: только вы, все через бесплатный туннель или все через свой сервер.
 
 В мире нужен плеер **AVPro**, а в настройках VRChat включён **Allow Untrusted URLs** (это настройка аккаунта, у каждого своя).

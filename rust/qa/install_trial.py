@@ -222,6 +222,7 @@ def exercise(work, setup):
         assert current.read_bytes()==b"0.61.6"
         current.unlink()
     entries = None
+    launcher_id = None
     for phase, exe in (("retry", setup), ("reopen", launch), ("reinstall", setup)):
         app = Trial(base, exe, port)
         try:
@@ -233,6 +234,10 @@ def exercise(work, setup):
             assert current.read_text("utf-8") == NUMBER
             assert Path((data / "install.txt").read_text("utf-8-sig").strip()) == root
             assert digest(setup) == digest(launch) == digest(app.installed)
+            if launcher_id is None:
+                launcher_id = launch.stat().st_ino
+            assert launch.stat().st_ino == launcher_id, "repair replaced an identical launcher"
+            assert not list((root / "app").glob(".launcher-*.old")), "duplicate repair backup"
             tools = app.installed.parent / "tools"
             for name in PARTS:
                 assert digest(tools / name) == digest(TOOLS / name)
@@ -246,7 +251,7 @@ def exercise(work, setup):
                 UI.SetForegroundWindow(hwnd)
                 check_native_settings(hwnd)
             app.exit_payload(hwnd)
-            print(f"INSTALL_TRIAL {phase} current={NUMBER} helpers={len(PARTS)} same_queue=true clean_exit=true")
+            print(f"INSTALL_TRIAL {phase} current={NUMBER} helpers={len(PARTS)} same_queue=true same_launcher=true clean_exit=true")
         finally:
             app.close()
 

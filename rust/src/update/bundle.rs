@@ -27,6 +27,14 @@ pub(super) struct Identity {
 }
 
 impl Identity {
+    /// The caller already verified and locked this launcher. Compare the
+    /// complete file, including the Authenticode signature, on that handle.
+    pub fn matches_launcher(&self, file:&mut File) -> Result<bool> {
+        if file.metadata()?.len()!=self.size {return Ok(false);}
+        file.rewind()?;
+        Ok(file_hash(file,self.size)?==self.sha256)
+    }
+
     pub fn from_file(path: &Path) -> Result<Self> {
         let marker: Self = serde_json::from_slice(&small(&path.join(MARKER))?)?;
         ensure!(marker.family == FAMILY && version(&marker.version).is_some() && digest(&marker.sha256)
