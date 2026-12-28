@@ -148,8 +148,11 @@ def legacy_ui(number, folder, origin):
     assert not data.exists() and not (data.parent/"Programs"/MAIN).exists()
     port=free_port()
     env=dict(os.environ, VRCAST_OFFLINE="0", VRCAST_NO_UPDATE="1",
-             VRCAST_PORT=str(port), VRCAST_RTSP_PORT=str(port+1),
-             VRCAST_UPDATE_API=f"http://127.0.0.1:{origin.server_port}/latest")
+             VRCAST_PORT=str(port), VRCAST_RTSP_PORT=str(port+1))
+    if origin is None:
+        assert "VRCAST_UPDATE_API" not in env
+    else:
+        env["VRCAST_UPDATE_API"]=f"http://127.0.0.1:{origin.server_port}/latest"
     for key in ("VRCAST_DATA_DIR","VRCAST_TOOLS_DIR","VRCAST_PROGRAM_DIR"):
         env.pop(key,None)
     # Python uppercases Windows environment keys. Node sorts and deduplicates
@@ -212,7 +215,9 @@ def legacy_ui(number, folder, origin):
         current=wait("automatic release check",lambda:(
             item if (item:=state().get("update",{})).get("available") else None),45)
         assert current["version"]==NUMBER and not current.get("installing")
-        assert origin.checks>=1 and origin.downloads==retry
+        if origin is not None:
+            assert origin.checks>=1 and origin.downloads==retry
+        assert current.get("notes","").strip().replace("\r\n","\n")==NOTES[:400].strip()
         def offered():
             code,rects=stable_controls(hwnd)
             if code==0 and {"updateDialog","updateNow","updateLater"}.issubset(rects):
@@ -224,9 +229,10 @@ def legacy_ui(number, folder, origin):
         for key in ("updateNow","updateLater","updateSkip","updateVersion","updateNotes"):
             if key in controls:
                 assert within(controls[key],dialog), (key,controls[key],dialog)
-        assert origin.downloads==retry
+        if origin is not None:
+            assert origin.downloads==retry
         print("SHIP_OFFER",number,"to",NUMBER,"dialog",dialog,"now",controls["updateNow"],
-              "before_click_downloads",origin.downloads-retry,flush=True)
+              "before_click_downloads",origin.downloads-retry if origin else "public","notes=matched",flush=True)
         old=app.owner(hwnd)
         UI.SetForegroundWindow(hwnd)
         wait("offer foreground",lambda:UI.GetForegroundWindow()==hwnd.value)
@@ -241,7 +247,9 @@ def legacy_ui(number, folder, origin):
             if item.get("installing"):
                 samples.append(int(item.get("percent",0)))
             time.sleep(.1)
-        assert origin.downloads==retry+1 and not old.is_running()
+        if origin is not None:
+            assert origin.downloads==retry+1
+        assert not old.is_running()
         assert any(0<p<100 for p in samples) and samples==sorted(samples),samples[:20]
         print("SHIP_DOWNLOAD",number,"samples",len(samples),"peak",max(samples),"legacy_exited=true",flush=True)
 
@@ -272,24 +280,49 @@ def legacy_ui(number, folder, origin):
         old_dir=app.program/"app"/number
         old_hash=digest(old_dir/"src/server.js") if number=="0.62.6" else None
         current=app.program/"current.txt"
-        # Refuse an unmanaged destination. An already-running, real PE must
-        # be replaced on rollback. A successful POST alone is insufficient.
         target=app.payload.parent
-        target.mkdir(parents=True)
-        sentinel=target/"unrelated.txt"
-        sentinel.write_bytes(b"untouched")
-        transition(app,0)
-        wait("automatic rollback to legacy service",lambda:state().get("appVersion")==number,95)
-        assert digest(app.installed)==PREVIOUS[number] and sentinel.read_bytes()==b"untouched"
-        assert [x["id"] for x in state()["queue"]]==key
-        assert shortcuts(app.installed)==links
-        if number=="0.62.6":
-            assert current.read_text("utf-8-sig").strip()==number
-        assert target.resolve().is_relative_to(folder) and list(target.iterdir())==[sentinel]
-        sentinel.unlink()
-        target.rmdir()
-        print("SHIP_ROLLBACK",number,"launcher=true queue=true shortcuts=true foreign_preserved=true",flush=True)
-        transition(app,1)
+        attempts=0
+        if origin is not None:
+            # First refuse an unmanaged destination, before running a payload.
+            target.mkdir(parents=True)
+            sentinel=target/"unrelated.txt"
+            sentinel.write_bytes(b"untouched")
+            transition(app,attempts)
+            attempts+=1
+            wait("automatic rollback to legacy service",lambda:state().get("appVersion")==number,95)
+            assert digest(app.installed)==PREVIOUS[number] and sentinel.read_bytes()==b"untouched"
+            assert [x["id"] for x in state()["queue"]]==key
+            assert shortcuts(app.installed)==links
+            if number=="0.62.6":
+                assert current.read_text("utf-8-sig").strip()==number
+            assert target.resolve().is_relative_to(folder) and list(target.iterdir())==[sentinel]
+            sentinel.unlink()
+            target.rmdir()
+            print("SHIP_ROLLBACK",number,"launcher=true queue=true shortcuts=true foreign_preserved=true",flush=True)
+            if number=="0.61.6":
+                # The pre-collections version has no current.txt. Lock an
+                # authentic legacy marker to fail only the final atomic swap
+                # after the actual GPUI child has already migrated the queue.
+                assert not current.exists() and not (data/"collections").exists()
+                with current.open("xb") as marker:
+                    marker.write(number.encode())
+                with current.open("rb"):
+                    transition(app,attempts)
+                    attempts+=1
+                    wait("rollback after profile migration",lambda:state().get("appVersion")==number,100)
+                assert digest(app.installed)==PREVIOUS[number]
+                assert current.read_text()==number and (data/"queue.json.migrated").is_file()
+                assert [x["id"] for x in state()["queue"]]==key
+                current.unlink()
+                added=folder/"Ролик 3.wav"
+                shutil.copyfile(media[0],added)
+                post("/api/queue/local",dict(paths=[str(added)]))
+                media.append(str(added))
+                rows=state()["queue"]
+                assert [x["sourceUrl"] for x in rows]==media
+                key=[x["id"] for x in rows]
+                print("SHIP_ROLLBACK",number,"late_failure=true edited_after_rollback=3",flush=True)
+        transition(app,attempts)
         hwnd=wait("new production GPUI window",lambda:app.window(app.payload),90)
         wait("service and version commit",lambda:request(port,"/stream/ping")==b"vrcast"
              and current.is_file() and current.read_text("utf-8-sig").strip()==NUMBER,55)
@@ -306,7 +339,7 @@ def legacy_ui(number, folder, origin):
             collections=data/"collections"
             active=json.loads((collections/"index.json").read_text("utf-8-sig"))["active"]
             rows=json.loads((collections/(active+".json")).read_text("utf-8-sig"))["items"]
-            assert [x["sourceUrl"] for x in rows]==media and [x["id"] for x in rows]==key
+            assert [x["sourceUrl"] for x in rows]==media and [x["id"] for x in rows]==key, (len(rows),len(media))
             assert Path((data/"install.txt").read_text("utf-8-sig").strip())==app.program
             assert not list((app.program/"app").glob(".native-trial-*"))
 
@@ -317,7 +350,7 @@ def legacy_ui(number, folder, origin):
             wait("local service shut down",lambda:not request(port,"/stream/ping"))
 
         persisted()
-        print("SHIP_UPGRADE",number,"to",NUMBER,"same_sha=true helpers=3 queue=2 settings=true",flush=True)
+        print("SHIP_UPGRADE",number,"to",NUMBER,"same_sha=true helpers=3 settings=true queue",len(key),flush=True)
         close(hwnd)
         for link in links:
             sp.run([sys.executable,"-c","import os,sys; os.startfile(sys.argv[1])",str(link)],
@@ -326,7 +359,7 @@ def legacy_ui(number, folder, origin):
             wait("service via shortcut",lambda:request(port,"/stream/ping")==b"vrcast")
             persisted()
             close(hwnd)
-        print("SHIP_LINKS",number,"desktop=true start_menu=true queue=2 clean_exit=true",flush=True)
+        print("SHIP_LINKS",number,"desktop=true start_menu=true clean_exit=true queue",len(key),flush=True)
     finally:
         app.close()
 
@@ -356,7 +389,7 @@ def explain_legacy_check(data, folder, env):
 
 def main():
     (mode,)=sys.argv[1:]
-    assert mode in ("verify","fresh",*PREVIOUS)
+    assert mode in ("verify","fresh","public",*PREVIOUS)
     WORK.mkdir(exist_ok=True)
     check_publisher(EXE,NUMBER)
     helpers(EXE,extract=mode!="verify")
@@ -373,6 +406,10 @@ def main():
         if mode=="fresh":
             from install_trial import exercise
             exercise(folder,EXE)
+        elif mode=="public":
+            assert os.getenv("GITHUB_REF")=="refs/heads/main"
+            assert os.environ["PUBLIC_SHA256"]==SHA
+            legacy_ui("0.62.6",folder,None)
         else:
             with publication() as origin:
                 legacy_ui(mode,folder,origin)
