@@ -19,12 +19,21 @@ pub(super) struct Candidate {
     pub url: Url,
 }
 
-pub(super) fn version(text: &str) -> Option<Version> {
+fn numeric_version(text: &str) -> Option<Version> {
     if text.is_empty() || text.len() > 54 || !text.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
         return None;
     }
     let v = Version::parse(text).ok()?;
-    (v >= Version::new(0, 63, 0) && v.to_string() == text).then_some(v)
+    (v.to_string() == text).then_some(v)
+}
+
+pub(super) fn version(text: &str) -> Option<Version> {
+    numeric_version(text).filter(|v| *v >= Version::new(0, 63, 0))
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn legacy_version(text: &str) -> Option<Version> {
+    numeric_version(text).filter(|v| *v < Version::new(0, 63, 0))
 }
 
 fn permitted(url: &Url) -> bool {

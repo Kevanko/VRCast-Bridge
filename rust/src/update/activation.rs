@@ -77,10 +77,13 @@ pub(super) fn update_source() -> Option<Install> {
     active().filter(|_| env::var("VRCAST_NO_UPDATE").as_deref() != Ok("1"))
 }
 
+fn pointer_text(path: &Path) -> Result<String> {
+    let bytes = bundle::small(path)?;
+    Ok(std::str::from_utf8(&bytes)?.trim_start_matches('\u{feff}').trim().to_owned())
+}
+
 fn pointer(root: &Path, file: &str) -> Option<String> {
-    let bytes = bundle::small(&root.join(file)).ok()?;
-    let text = std::str::from_utf8(&bytes).ok()?.trim_start_matches('\u{feff}').trim();
-    version(text).map(|v| v.to_string())
+    version(&pointer_text(&root.join(file)).ok()?).map(|v| v.to_string())
 }
 
 pub(super) fn current(root: &Path) -> Option<String> { pointer(root, "current.txt") }
@@ -159,6 +162,11 @@ fn trial_directory(install: &Install, name: &str) -> Result<PathBuf> {
 
 /// Manual setup waits for the real app without publishing its version pointer.
 pub(super) fn run_trial(root: &Path, app: Verified) -> Result<()> {
+    confirm_trial(root, app, false, || Ok(()))
+}
+
+fn confirm_trial(root: &Path, app: Verified, stop_failed: bool,
+    commit_ready: impl FnOnce() -> Result<()>) -> Result<()> {
     let trial = tempfile::Builder::new().prefix(TRIAL_PREFIX).tempdir_in(root.join("app"))?;
     bundle::write(&trial.path().join("request"), trial_request(&app.id).as_bytes())?;
     let name = trial.path().file_name().context("Не найдена метка пробного запуска.")?;
@@ -166,15 +174,26 @@ pub(super) fn run_trial(root: &Path, app: Verified) -> Result<()> {
     drop(app);
     let ready = trial.path().join("ready");
     let started = Instant::now();
-    loop {
-        if child.try_wait()?.is_some() {
-            bail!("Приложение завершилось до подтверждения запуска.");
+    let result = (|| {
+        loop {
+            if child.try_wait()?.is_some() {
+                bail!("Приложение завершилось до подтверждения запуска.");
+            }
+            if bundle::small(&ready).is_ok_and(|bytes| bytes == b"ready") { return commit_ready(); }
+            ensure!(started.elapsed() < Duration::from_secs(90),
+                "Приложение не подтвердило запуск. Закройте пробный экземпляр перед повторной установкой.");
+            thread::sleep(Duration::from_millis(150));
         }
-        if bundle::small(&ready).is_ok_and(|bytes| bytes == b"ready") { return Ok(()); }
-        ensure!(started.elapsed() < Duration::from_secs(90),
-            "Приложение не подтвердило запуск. Закройте пробный экземпляр перед повторной установкой.");
-        thread::sleep(Duration::from_millis(150));
+    })();
+    if stop_failed && result.is_err() && child.try_wait()?.is_none() {
+        // Only the child of this uncommitted auto-update may be stopped.
+        let terminated = child.kill();
+        if child.try_wait()?.is_none() {
+            terminated.context("Не удалось закрыть пробный экземпляр.")?;
+            child.wait()?;
+        }
     }
+    result
 }
 
 pub(super) fn commit_trial(root: &Path, id: &Identity) -> Result<Option<anyhow::Error>> {
@@ -260,6 +279,52 @@ fn bootstrap(root: &Path, exe: &Path) -> Result<()> {
     run(root, app, prior)
 }
 
+#[cfg(any(windows, test))]
+fn legacy_marker(root: &Path) -> Result<Option<semver::Version>> {
+    let pointer = root.join("current.txt");
+    pointer.try_exists()?.then(|| {
+        super::release::legacy_version(&pointer_text(&pointer)?)
+            .context("Метка предыдущей версии недействительна.")
+    }).transpose()
+}
+
+#[cfg(windows)]
+fn upgrade_legacy(root: &Path, exe: &Path, backup: super::install::LegacyBackup) -> Result<()> {
+    use super::install::{LegacyProfile, lock_installation, restore_legacy_launcher};
+    bundle::check_dir(root)?;
+    let _lock = lock_installation(root)?;
+    let mut profile = None;
+    let attempt = (|| {
+        let image = Image::open(exe)?;
+        ensure!(image.id.version == NUMBER, "Версия загрузчика не совпадает с его содержимым.");
+        let identity = image.stage(root)?;
+        let app = bundle::installed(root, &identity.version)?;
+        ensure!(app.id == identity, "Программа изменилась до запуска.");
+        if backup.version < semver::Version::new(0, 62, 0) {
+            profile = Some(LegacyProfile::capture(&crate::library::default_data_dir())?);
+        }
+        confirm_trial(root, app, true, || {
+            commit_trial(root, &identity)?;
+            Ok(())
+        })
+    })();
+    if let Err(failure) = attempt {
+        let closed = wait_for_old_launcher();
+        if closed.is_ok() && let Some(profile) = profile { profile.restore(); }
+        restore_legacy_launcher(root, exe, &backup)
+            .with_context(|| format!("Не удалось установить обновление ({failure:#}) и вернуть предыдущую версию."))?;
+        closed?;
+        // The restored name is the one referenced by both existing shortcuts.
+        // Keep the verified file open until the process has opened the image.
+        let restored = backup.open(exe)?;
+        super::trust::verify(exe, &restored)?;
+        Command::new(exe).current_dir(root).env_remove(TRIAL_ENV).spawn()
+            .context("Прежний загрузчик восстановлен. Откройте приложение через его ярлык.")?;
+        eprintln!("VRCast update: восстановлена предыдущая версия после сбоя: {failure:#}");
+    }
+    Ok(())
+}
+
 pub(super) fn startup() -> Result<bool> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     let action = action(&args, NUMBER)?;
@@ -284,6 +349,22 @@ pub(super) fn startup() -> Result<bool> {
     let root = exe.parent().context("Нет папки программы.")?;
     if named && root.join("vrcast.installed").is_file() {
         if action == Action::AfterUpdate { wait_for_old_launcher()?; }
+        #[cfg(windows)]
+        if action != Action::Silent && current(root).is_none()
+            && super::install::legacy_backup(root).symlink_metadata().is_ok() {
+            let backup = legacy_marker(root).and_then(|version| {
+                bundle::open_file(&root.join("vrcast.installed"))?;
+                super::install::LegacyBackup::prepare(root, version.as_ref())
+            });
+            match backup {
+                Ok(backup) => {
+                    if action != Action::AfterUpdate { wait_for_old_launcher()?; }
+                    upgrade_legacy(root, &exe, backup)?;
+                    return Ok(true);
+                }
+                Err(error) => eprintln!("VRCast update: прежний загрузчик не подходит для отката: {error:#}"),
+            }
+        }
         bootstrap(root, &exe)?;
         return Ok(true);
     }
@@ -515,6 +596,23 @@ mod tests {
     }
 
     #[test]
+    fn legacy_update_accepts_missing_pointer_and_rejects_nonlegacy_markers() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let current = root.join("current.txt");
+        assert_eq!(legacy_marker(root)?, None);
+        fs::write(&current, "0.60.1")?;
+        assert_eq!(legacy_marker(root)?, Some(semver::Version::new(0, 60, 1)));
+        fs::write(&current, "\u{feff}0.62.6\r\n")?;
+        assert_eq!(legacy_marker(root)?, Some(semver::Version::new(0, 62, 6)));
+        fs::write(&current, "0.63.0")?;
+        assert!(legacy_marker(root).is_err());
+        fs::write(&current, "../0.62.6")?;
+        assert!(legacy_marker(root).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn manual_trial_reports_readiness_without_changing_either_version_pointer() -> Result<()> {
         let system = tempfile::tempdir()?;
         let root = system.path();
@@ -560,6 +658,16 @@ mod tests {
         super::super::trust::verify(&original, &old_pe)?;
         assert_eq!(format!("{:x}", Sha256::digest(fs::read(&original)?)),
             "a3da48cb074afe935a1bc16e9a08099b5d89f3fe0f7d4dc9bdfcd5e2afab123c");
+        assert_eq!(super::super::install::signed_launcher_version(&original)?, semver::Version::new(0, 62, 6));
+        let rollback = tempfile::tempdir_in(&work)?;
+        let recovered = rollback.path().join(EXE);
+        let backup = super::super::install::legacy_backup(rollback.path());
+        fs::copy(&original, &backup)?;
+        let build = super::super::install::LegacyBackup::prepare(rollback.path(), None)?;
+        fs::write(&recovered, b"failed candidate")?;
+        super::super::install::restore_legacy_launcher(rollback.path(), &recovered, &build)?;
+        super::super::trust::verify(&recovered, &build.open(&recovered)?)?;
+        assert!(!backup.exists());
         let old_dir = root.join("app/0.62.6");
         assert!(old_dir.join("src/server.js").is_file() && old_dir.join(bundle::MARKER).is_file());
         let old = fs::read(root.join("current.txt"))?;

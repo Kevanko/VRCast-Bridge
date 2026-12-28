@@ -108,7 +108,7 @@ fn install_marker(folder: &Path) -> Result<InstallMarker> {
     Ok(InstallMarker { path, created })
 }
 
-fn lock_installation(folder: &Path) -> Result<File> {
+pub(super) fn lock_installation(folder: &Path) -> Result<File> {
     let path = folder.join(".native-install.lock");
     if !path.try_exists()?
         && let Err(error) = tempfile::NamedTempFile::new_in(folder)?.persist_noclobber(&path)
@@ -118,6 +118,199 @@ fn lock_installation(folder: &Path) -> Result<File> {
     let lock = bundle::open_file(&path)?;
     fs2::FileExt::try_lock_exclusive(&lock).context("Установка в эту папку уже выполняется.")?;
     Ok(lock)
+}
+
+#[cfg(windows)]
+pub(super) fn legacy_backup(root: &Path) -> PathBuf { root.join(format!("{EXE}.old")) }
+
+#[cfg(any(windows, test))]
+fn hash_file(path: &Path, limit: u64) -> Result<(File, String)> {
+    use std::io::Seek;
+    let mut file = bundle::open_file(path)?;
+    ensure!(file.metadata()?.len() <= limit, "Резервная копия превышает допустимый размер.");
+    let mut hash = Sha256::new();
+    let mut input = (&mut file).take(limit + 1);
+    let mut size = 0;
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        let n = input.read(&mut buffer)?;
+        if n == 0 { break; }
+        size += n as u64;
+        ensure!(size <= limit, "Резервная копия превышает допустимый размер.");
+        hash.update(&buffer[..n]);
+    }
+    file.rewind()?;
+    Ok((file, format!("{:x}", hash.finalize())))
+}
+
+#[cfg(any(windows, test))]
+const LEGACY_PROFILE_LIMIT: u64 = 64 * 1024 * 1024;
+
+#[cfg(any(windows, test))]
+pub(super) struct LegacyProfile {
+    files: Vec<(PathBuf, PathBuf, String)>,
+}
+
+#[cfg(any(windows, test))]
+impl LegacyProfile {
+    pub(super) fn capture(data: &Path) -> Result<Self> {
+        let mut files = Vec::new();
+        for name in ["queue.json", "templates.json"] {
+            let original = data.join(name);
+            let archive = data.join(format!("{name}.migrated"));
+            if original.try_exists()? && !archive.try_exists()? {
+                let (_, sha256) = hash_file(&original, LEGACY_PROFILE_LIMIT)?;
+                files.push((original, archive, sha256));
+            }
+        }
+        Ok(Self { files })
+    }
+
+    pub(super) fn restore(self) {
+        for (original, archive, sha256) in self.files {
+            if let Err(error) = Self::restore_file(&original, &archive, &sha256) {
+                eprintln!("VRCast update: не удалось вернуть {}: {error:#}", original.display());
+            }
+        }
+    }
+
+    fn restore_file(original: &Path, archive: &Path, expected: &str) -> Result<()> {
+        if original.try_exists()? { return Ok(()); }
+        let (mut source, sha256) = hash_file(archive, LEGACY_PROFILE_LIMIT)?;
+        ensure!(sha256 == expected, "Содержимое перенесённого файла изменилось.");
+        let dir = original.parent().context("Нет папки данных.")?;
+        bundle::check_dir(dir)?;
+        let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+        ensure!(std::io::copy(&mut source, &mut temp)? == source.metadata()?.len(),
+            "Копирование перенесённого файла прервано.");
+        temp.as_file_mut().sync_all()?;
+        if let Err(error) = temp.persist_noclobber(original)
+            && error.error.kind() != std::io::ErrorKind::AlreadyExists {
+            return Err(error.error.into());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+pub(super) struct LegacyBackup {
+    pub version: semver::Version,
+    sha256: String,
+}
+
+#[cfg(windows)]
+impl LegacyBackup {
+    pub(super) fn prepare(root: &Path, installed: Option<&semver::Version>) -> Result<Self> {
+        const V0616: &str = "c3149c88ebd6f512cd74ff2fa9365de11a1518e81620fa5b18224e6a08987a85";
+        const V0626: &str = "a3da48cb074afe935a1bc16e9a08099b5d89f3fe0f7d4dc9bdfcd5e2afab123c";
+        use super::release::legacy_version;
+
+        bundle::check_dir(root)?;
+        let (mut source, sha256) = hash_file(&legacy_backup(root), MAX_BYTES)?;
+        let version = match sha256.as_str() {
+            V0616 => semver::Version::new(0, 61, 6),
+            V0626 => semver::Version::new(0, 62, 6),
+            _ => {
+                // WinTrust sees a regular .exe even if its provider cannot
+                // identify the original .old extension. The source stays locked.
+                let mut temp = tempfile::Builder::new().prefix(".native-legacy-").suffix(".exe").tempfile_in(root)?;
+                ensure!(std::io::copy(&mut source, &mut temp)? == source.metadata()?.len(),
+                    "Копия предыдущего загрузчика изменилась.");
+                temp.as_file_mut().sync_all()?;
+                let path = temp.into_temp_path();
+                let locked = bundle::open_file(&path)?;
+                trust::verify(&path, &locked)?;
+                let number = signed_launcher_version(&path)?;
+                legacy_version(&number.to_string()).context("Резервная копия относится к нативной версии.")?
+            }
+        };
+        ensure!(installed.is_none_or(|value| *value == version),
+            "Версия прежнего загрузчика не совпадает с установленной версией.");
+        Ok(Self { version, sha256 })
+    }
+
+    pub(super) fn open(&self, path: &Path) -> Result<File> {
+        let (file, sha256) = hash_file(path, MAX_BYTES)?;
+        ensure!(sha256 == self.sha256, "Резервная копия загрузчика изменилась.");
+        Ok(file)
+    }
+}
+
+#[cfg(windows)]
+pub(super) fn signed_launcher_version(path: &Path) -> Result<semver::Version> {
+    use std::{os::windows::ffi::OsStrExt, ptr};
+    use windows_sys::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
+    let name: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut handle = 0;
+    // SAFETY: name points to a NUL-terminated UTF-16 path and handle is writable.
+    let size = unsafe { GetFileVersionInfoSizeW(name.as_ptr(), &mut handle) };
+    ensure!((52..=65536).contains(&size), "У прежней программы нет данных о версии.");
+    let mut data = vec![0u8; size as usize];
+    // SAFETY: data contains exactly size writable bytes.
+    ensure!(unsafe { GetFileVersionInfoW(name.as_ptr(), 0, size, data.as_mut_ptr().cast()) } != 0,
+        "Не удалось прочитать данные о версии.");
+    let query = |key: &str, unit_size: usize| -> Option<&[u8]> {
+        let key: Vec<_> = key.encode_utf16().chain([0]).collect();
+        let (mut value, mut len) = (ptr::null_mut(), 0);
+        // SAFETY: Windows inspects data and writes the two local out-parameters.
+        if unsafe { VerQueryValueW(data.as_ptr().cast(), key.as_ptr(), &mut value, &mut len) } == 0 {
+            return None;
+        }
+        let start = (value as usize).checked_sub(data.as_ptr() as usize)?;
+        data.get(start..start.checked_add((len as usize).checked_mul(unit_size)?)?)
+    };
+    let fixed = query("\\", 1).filter(|value| value.len() >= 52).context("Неизвестный формат версии.")?;
+    let field = |at| u32::from_le_bytes(fixed[at..at + 4].try_into().unwrap());
+    ensure!(field(0) == 0xfeef04bd, "Метка версии повреждена.");
+    let translations = query("\\VarFileInfo\\Translation", 1).context("Неизвестный язык метаданных.")?;
+    ensure!(translations.chunks_exact(4).any(|translation| {
+        let language = u16::from_le_bytes([translation[0], translation[1]]);
+        let codepage = u16::from_le_bytes([translation[2], translation[3]]);
+        let key = format!("\\StringFileInfo\\{language:04x}{codepage:04x}\\OriginalFilename");
+        query(&key, 2).is_some_and(|raw| {
+            let bytes = raw.chunks_exact(2).map(|p| u16::from_le_bytes([p[0], p[1]]));
+            ["VRCast Bridge.dll", EXE].iter().any(|filename| {
+                bytes.clone().take_while(|&word| word != 0).eq(filename.encode_utf16())
+            })
+        })
+    }), "Резервный файл не относится к загрузчику VRCast Bridge.");
+    Ok(semver::Version::new((field(8) >> 16).into(), (field(8) & 0xffff).into(), (field(12) >> 16).into()))
+}
+
+#[cfg(windows)]
+pub(super) fn restore_legacy_launcher(root: &Path, exe: &Path, build: &LegacyBackup) -> Result<()> {
+    use std::{os::windows::ffi::OsStrExt, ptr, thread, time::Duration};
+    use windows_sys::Win32::Storage::FileSystem::ReplaceFileW;
+
+    let backup = legacy_backup(root);
+    build.open(&backup)?;
+    let displaced = root.join(format!(".native-failed-{}.old", uuid::Uuid::new_v4().simple()));
+    let wide = |path: &Path| path.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+    let (to, from, save) = (wide(exe), wide(&backup), wide(&displaced));
+    for retry in 0..=5 {
+        // Use the same Windows replacement operation as the legacy launcher.
+        // All three names are on the same volume. The backup argument keeps
+        // the running native image under a separate name during replacement.
+        // SAFETY: all paths are NUL-terminated and the unused params are null.
+        let replaced = unsafe { ReplaceFileW(to.as_ptr(), from.as_ptr(), save.as_ptr(),
+            0, ptr::null(), ptr::null()) };
+        if replaced != 0 {
+            let _ = fs::remove_file(displaced);
+            return Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        if !exe.try_exists()? {
+            // ReplaceFileW can move the target before reporting an error.
+            // The verified legacy source still has its original path.
+            build.open(&backup)?;
+            return fs::rename(&backup, exe).context("Не удалось вернуть предыдущий загрузчик.");
+        }
+        if retry == 5 || !matches!(error.raw_os_error(), Some(5 | 32 | 33)) {
+            return Err(error).with_context(|| format!("Предыдущий загрузчик сохранён в {}.", backup.display()));
+        }
+        thread::sleep(Duration::from_millis(40u64 << retry));
+    }
+    unreachable!()
 }
 
 fn publish(staged: TempPath, destination: &Path, replace: bool) -> Result<Option<PathBuf>> {
@@ -314,6 +507,33 @@ fn shortcuts(_: &Path, _: bool, _: bool) -> Result<()> { Ok(()) }
 mod tests {
     use super::*;
     use crate::update::bundle::tests::{pack, synthetic};
+
+    #[test]
+    fn legacy_profile_rollback_restores_only_identical_missing_files() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let queue = data.path().join("queue.json");
+        let templates = data.path().join("templates.json");
+        let queued = data.path().join("queue.json.migrated");
+        let saved = data.path().join("templates.json.migrated");
+        fs::write(&queue, b"before queue")?;
+        fs::write(&templates, b"before templates")?;
+        let profile = LegacyProfile::capture(data.path())?;
+        fs::rename(&queue, &queued)?;
+        fs::rename(&templates, &saved)?;
+        fs::write(&templates, b"new originals must survive")?;
+        profile.restore();
+        assert_eq!(fs::read(&queue)?, b"before queue");
+        assert_eq!(fs::read(&queued)?, b"before queue");
+        assert_eq!(fs::read(&templates)?, b"new originals must survive");
+        assert_eq!(fs::read(&saved)?, b"before templates");
+
+        fs::remove_file(&queue)?;
+        fs::write(&queued, b"modified archive")?;
+        let digest = format!("{:x}", Sha256::digest(b"before queue"));
+        assert!(LegacyProfile::restore_file(&queue, &queued, &digest).is_err());
+        assert!(!queue.exists());
+        Ok(())
+    }
 
     #[cfg(windows)]
     #[test]
