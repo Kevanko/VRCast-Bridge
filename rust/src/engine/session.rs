@@ -57,6 +57,11 @@ impl EncoderPressure {
         self.rising=if growing {self.rising.saturating_add(1)} else {0};
         self.rising>=2 && lag>=0.15
     }
+
+    fn needs_fps_cap(&self, lag:f64, profile:Profile) -> bool {
+        profile.encoder==Encoder::Cpu && profile.light && profile.height>=1080 && profile.fps>30
+            && self.rising>=3 && lag>=0.25
+    }
 }
 
 #[test]
@@ -71,6 +76,16 @@ fn encoder_pressure_distinguishes_drift_from_cold_open_and_recovery() {
     assert!(!samples.observe(0.14,309000,310000));
     for elapsed in 1..=4 {
         assert!(!samples.observe(0.14+elapsed as f64*0.08,309000,310000+elapsed*15000));
+    }
+    let high=Profile{height:1080,fps:60,encoder:Encoder::Cpu,remote:false,bitrate:4200,light:true};
+    for (i,lag) in [0.08,0.12,0.18,0.22,0.29,0.30,0.40,0.48,0.55,0.25].into_iter().enumerate() {
+        let t=400000+i as i64*17000;
+        samples.observe(lag,t,t+100);
+        assert_eq!(samples.needs_fps_cap(lag,high),matches!(i,4|8));
+        for other in [Profile{fps:30,..high},Profile{height:720,..high},Profile{light:false,..high},
+            Profile{encoder:Encoder::Nvenc,..high}] {
+            assert!(!samples.needs_fps_cap(lag,other));
+        }
     }
 }
 
@@ -135,12 +150,12 @@ impl Quality {
         // low-resolution samples. While a busy CPU is still serving 1080p30,
         // a missed 60 Hz cut would repeat the expensive seek on that same
         // core. Only extend a cut with recent evidence of local contention.
-        if local && lead>=Duration::from_millis(780)
+        if local && lead>=Duration::from_millis(650)
             && requested.encoder==Encoder::Cpu && requested.light
             && requested.height>=1080 && requested.fps>=60
             && active.is_some_and(|p|p.encoder==Encoder::Cpu && p.height>=1080 && p.fps<=30)
         {
-            return lead.max(Duration::from_millis(1200));
+            return lead.max(Duration::from_millis(1300));
         }
         // A downshift still has to decode from the preceding keyframe
         // while the heavy rendition is on air. Once CPU overload has
@@ -1531,11 +1546,12 @@ impl Session {
 
     fn check_encoder_pressure(&mut self) {
         // Do not wait for five complete slow HLS segments after an eight
-        // second warmup. That policy can miss an entire short title. Only
-        // change encoder effort here, never the chosen size, rate or FPS.
+        // second warmup. That policy can miss an entire short title.
+        // First cut CPU cost without changing the selected profile.
         let Some(active)=self.playing.as_ref().filter(|p|
-            p.published && p.profile.encoder==Encoder::Cpu && !p.profile.light
-            && !self.limits.light && self.settings["autoQuality"]!=false
+            p.published && p.profile.encoder==Encoder::Cpu && p.profile.light==self.limits.light
+            && (!p.profile.light || (p.profile.height>=1080 && p.profile.fps>30 && self.limits.max_fps.is_none()))
+            && self.settings["autoQuality"]!=false
             && self.pending.is_none() && self.controls.is_none() && self.retry.is_none()
             && !self.paused && self.still.is_none() && self.quality.freeze.is_none()
             && self.picture_gap.is_none() && self.last_emit.is_some_and(|t|t.elapsed()<Duration::from_millis(300))
@@ -1548,7 +1564,27 @@ impl Session {
         let (Some(video),Some(audio))=(self.mux.video,self.mux.audio) else {return;};
         if !self.quality.pressure.observe(lag,video,audio) || !active.source.local_clip() {return;}
         #[cfg(test)]
-        println!("ENCODER_PRESSURE lag_ms={:.0} height={} fps={}",lag*1000.,active.profile.height,active.profile.fps);
+        println!("ENCODER_PRESSURE lag_ms={:.0} height={} fps={} light={} rising={}",lag*1000.,
+            active.profile.height,active.profile.fps,active.profile.light,self.quality.pressure.rising);
+        if active.profile.light {
+            // A second independent run of rising audio AND video debt
+            // after the cheapest preset. Do not retry on a one-off stall,
+            // an already warming next clip or a cut too close to the end.
+            if !self.quality.pressure.needs_fps_cap(lag,active.profile)
+                || self.preroll.is_some()
+                || active.source.duration().is_none_or(|end|end-self.elapsed()<2.*active.tempo)
+            {return;}
+            self.limits.max_fps=Some(30);
+            self.quality.last_change=Some(Instant::now());
+            self.quality.lag_spells=0;
+            self.quality.slow+=1;
+            self.quality.note("degrade","Процессор не успевает. Временно снижаю частоту до 30 к/с.");
+            #[cfg(test)]
+            println!("ENCODER_AUTO_FPS lag_ms={:.0} at={:.3}",lag*1000.,self.elapsed());
+            self.prepare();
+            self.restart();
+            return;
+        }
         self.reduce_encoder_effort();
         // Never discard an already warmed successor for the trailing
         // fraction of a title. The new effort applies to subsequent opens.
@@ -1711,6 +1747,7 @@ impl Session {
             "videoGaps":q.video_gaps, "videoRepairs":q.video_repairs,
             "coveredFrames":q.covered_frames, "waitingForVideo":self.picture_gap.is_some(),
             "slowSpells":q.slow, "worstRatio":q.worst_ratio.unwrap_or(1.0),
+            "fpsLimited":self.limits.max_fps.is_some(),
             "currentFreezeSec":q.freeze.map_or(0.,|t|t.elapsed().as_secs_f64()),
         });
         let health = self.state.hls.health();
@@ -1751,6 +1788,12 @@ impl Session {
             "liveLatencySec":self.edge_lag().abs(), "maxLiveLatencySec":q.max_lag,
             "quality":quality, "events":q.events,
         });
+        #[cfg(test)]
+        let perf={
+            let mut value=perf;
+            value["sourceStartSec"]=json!(self.playing.as_ref().map(|p|p.source.position()));
+            value
+        };
         let rtsp = self.outputs.status(settings);
         let ready = (hls_ready, rtsp["live"] == true, rtsp["remote"]["live"] == true, serving);
         let port = output::http_port(settings);
@@ -1805,7 +1848,10 @@ fn warmed_local_lead_excludes_slow_origins_and_expires() {
     let low=Profile{height:480,fps:30,..active};
     let fresh=Quality::default();
     let hd30=Profile{fps:30,..high};
-    assert_eq!(q.transition_lead(true,Some(hd30),active).as_millis(),1200);
+    assert_eq!(q.transition_lead(true,Some(hd30),active).as_millis(),1300);
+    let mut once=Quality::default();
+    once.remember_local_miss(Duration::from_secs(1));
+    assert_eq!(once.transition_lead(true,Some(hd30),active).as_millis(),1300);
     assert_eq!(fresh.transition_lead(true,Some(hd30),active).as_millis(),300);
     assert_eq!(q.transition_lead(false,Some(hd30),active).as_millis(),300);
     for (from,to) in [(hd30,high),(low,active),(active,active),

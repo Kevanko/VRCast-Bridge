@@ -122,6 +122,7 @@ jobs:
           VRCAST_WATCH_PROBE_DROP: ${{ contains(github.event.head_commit.message, '(watch-probe)') && '1' || '0' }}
           VRCAST_WATCH_PLAIN: ${{ contains(github.event.head_commit.message, '(watch-plain)') && '1' || '0' }}
           VRCAST_WATCH_SWITCH: ${{ contains(github.event.head_commit.message, '(watch-switch)') && '1' || '0' }}
+          VRCAST_WATCH_ADAPTIVE: ${{ contains(github.event.head_commit.message, '(watch-adapt)') && '1' || '0' }}
           WATCH_CHUNKS: ${{ contains(github.event.head_commit.message, '(watch-chunks)') && '1' || '0' }}
           WATCH_SEEK: ${{ contains(github.event.head_commit.message, '(watch-seek)') && '1' || '0' }}
           VRCAST_WATCH_TIGHT: ${{ contains(github.event.head_commit.message, '(watch-loaded)') && '3' || contains(github.event.head_commit.message, '(watch-busy)') && '2' || contains(github.event.head_commit.message, '(watch-tight)') && '1' || '0' }}

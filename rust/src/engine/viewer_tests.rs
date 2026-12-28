@@ -119,6 +119,9 @@ async fn browser_playout() -> Result<()> {
     ensure!(matches!(titles,2|10|30|302));
     let edits=std::env::var("VRCAST_WATCH_SWITCH").as_deref()==Ok("1");
     ensure!(!edits || titles>=10);
+    let adaptive=std::env::var("VRCAST_WATCH_ADAPTIVE").as_deref()==Ok("1");
+    let cuts=dir.path().join("adaptive-cuts.json");
+    ensure!(!adaptive || (edits && titles==10));
     let restricted=std::env::var("VRCAST_WATCH_TIGHT").unwrap_or_default();
     let restricted_core=if matches!(restricted.as_str(),"1"|"2"|"3") {
         // Contention starts after standby. Exercise the same ten-title
@@ -148,6 +151,7 @@ async fn browser_playout() -> Result<()> {
         let playlist=edge.playlist();
         let origin=playlist.strip_suffix("/stream/live.m3u8").context("local origin")?;
         let mut chrome=ffmpeg::command("python");
+        if adaptive {chrome.env("VRCAST_WATCH_CUTS",&cuts);}
         chrome.args(["-u","qa/viewer.py",origin,&idle.to_string()]).stdin(Stdio::piped()).stderr(Stdio::inherit());
         let mut child=chrome.spawn()?;
         let mut out=BufReader::new(child.stdout.take().context("missing browser pipe")?).lines();
@@ -236,6 +240,8 @@ async fn browser_playout() -> Result<()> {
             let mut applied=0;
             let mut target_rate=None;
             let mut switching=Some(Instant::now());
+            let mut high_start=None;
+            let mut limited=false;
             let mut last_update=0;
             let mut work=Cost{load_tid:pressure.tid,..Cost::default()};
             let mut other=Cost{load_tid:extra.as_ref().and_then(|p|p.tid),..Cost::default()};
@@ -250,7 +256,36 @@ async fn browser_playout() -> Result<()> {
                         // the ring must keep serving the previous complete rendition
                         // until an IDR for the replacement has been segmented.
                         let health=engine.state.hls.health();
-                        if let Some(core)=restricted_core && (active==6 || active==7) && health.shape==(1080,60) {
+                        let perf=&state["performance"];
+                        if adaptive && active==6 && applied==6 {
+                            let output=&perf["outputProfile"];
+                            if output["quality"]=="1080p" && output["fps"]==60 {
+                                high_start=perf["sourceStartSec"].as_f64();
+                            }
+                            if perf["quality"]["fpsLimited"]==true && !limited {
+                                ensure!(high_start.is_some() && perf["desiredProfile"]["fps"]==30
+                                    && perf["desiredProfile"]["quality"]=="1080p"
+                                    && perf["desiredProfile"]["bitrateKbps"]==4200,
+                                    "unexpected adaptive limit");
+                                profile=(1080,30);
+                                limited=true;
+                                switching=Some(Instant::now());
+                            }
+                            if limited && output["fps"]==30 && !cuts.exists() {
+                                let start=high_start.context("missing 60 Hz producer")?;
+                                let end=perf["sourceStartSec"].as_f64().context("missing downshift PTS")?;
+                                ensure!(end-start>1. && end<12. && output["quality"]=="1080p"
+                                    && output["bitrateKbps"]==4200 && sandbox.config["mediaFps"]==60,
+                                    "invalid 60 Hz interval {start}..{end}");
+                                std::fs::write(&cuts,serde_json::to_vec(&[start,end])?)?;
+                                println!("WATCH adaptive high={start:.3} limited={end:.3} saved_fps=60");
+                            }
+                        }
+                        if adaptive && applied>=7 && switching.is_none() {
+                            ensure!(perf["quality"]["fpsLimited"]==false,"explicit edit retained the emergency cap");
+                        }
+                        if let Some(core)=restricted_core && (active==6 || active==7)
+                            && (health.shape==(1080,60) || (adaptive && health.shape==(1080,30))) {
                             let before=work.ticks.clone();
                             let start=work.elapsed;
                             work.sample();
@@ -361,6 +396,7 @@ async fn browser_playout() -> Result<()> {
             ensure!(child.wait().await?.success(),"browser playback or recovery failed");
             if titles>2 {ensure!(active+1==titles && switching.is_none(),"short queue after {active} transitions");}
             ensure!(!edits || applied==changes.len(),"missed live quality changes");
+            if limited {ensure!(cuts.exists(),"missing adaptive handoff");}
             Ok::<_,anyhow::Error>(())
         }).await??;
         ensure!(engine.status()["performance"]["quality"]["manualRestarts"]==1);

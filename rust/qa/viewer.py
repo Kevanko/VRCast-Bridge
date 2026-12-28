@@ -286,10 +286,27 @@ def metrics(page,label,play,samples):
         assert 1080 in result["sizes"], "1080p never reached the viewer"
         broken |= bool(result["waits"])
         sizes=(480,720,720,720,1080,1080,480,720)
+        cuts=os.environ.get("VRCAST_WATCH_CUTS")
         for i,rate in enumerate((60,60,60,60,30,60,30,30),1):
             around=[r for r in groups[i] if 120<=r[1]<360]
             body=[r for r in groups[i] if 360<=r[1]<660]
             assert len(body)>100 and all(r[4]==sizes[i-1] for r in body)
+            if i==6 and cuts and Path(cuts).exists():
+                # The dedicated overload trial records the two actual source
+                # PTS at the publisher. Validate both sides independently.
+                start,end=json.loads(Path(cuts).read_text())
+                assert 3<=start<end<12 and end-start>1
+                fast=[r for r in groups[i] if start+.1<=r[1]/60<end-.1]
+                slow=[r for r in groups[i] if end+.1<=r[1]/60<11.95]
+                slow+=[[n,t+720,*rest] for n,t,*rest in groups[i+1] if t<120]
+                for segment,expected in [(fast,60),(slow,30)]:
+                    assert len(segment)>=24 and all(r[4]==1080 for r in segment)
+                    a,b=segment[0],segment[-1]
+                    count=b[3]-a[3]
+                    rates=(count*1000/(b[2]-a[2]),count*90000/(b[5]-a[5]),count*60/(b[1]-a[1]))
+                    print(f"WATCH_ADAPT client={label} fps={expected} display_media_source={rates} frames={count}")
+                    broken |= any(abs(r-expected)>expected*.05 for r in rates)
+                continue
             # A busy renderer may not invoke JS on every compositor frame.
             # Read the browser's cumulative counter over this exact interval
             # and compare the source, media and display clocks independently.
