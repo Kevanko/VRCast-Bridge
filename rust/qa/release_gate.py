@@ -19,6 +19,9 @@ ASSETS = {"VRCast.Bridge.exe", f"VRCast-Bridge-{VERSION}-amd64.deb",
 CHECKS = {
     "native": {
         "typefaces": [], "reference": [],
+        "endurance (dns-windows)": [
+            "Verify the bundled Windows SSH helper with two public marker clients",
+        ],
         "device-helpers (windows-2025)": [], "device-helpers (ubuntu-24.04)": [],
         "native (windows-2025)": [
             "Native tests",
