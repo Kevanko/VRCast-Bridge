@@ -185,8 +185,46 @@ jobs:
           retention-days: 5
           compression-level: 0
 
+  # Iterate on the installer harness using the same signed bytes. This path
+  # cannot sign, publish, or satisfy the release gate (windows is skipped).
+  rehearsal:
+    if: github.repository == 'Kevanko/VRCast-Bridge' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && contains(github.event.head_commit.message, '(rehearse-') && !contains(github.event.head_commit.message, '(distribution)')
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+    outputs:
+      asset-run: ${{ steps.previous.outputs.id }}
+    steps:
+      - name: Locate a signed package from this workflow on the candidate branch
+        id: previous
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import json, os, re, subprocess
+          event = json.load(open(os.environ["GITHUB_EVENT_PATH"]))
+          number, = re.findall(r"\(rehearse-([0-9]+)\)", event["head_commit"]["message"])
+          endpoint = f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{number}"
+          def get(path):
+              return json.loads(subprocess.check_output(["gh","api",endpoint+path]))
+          run = get("")
+          assert run["head_repository"]["full_name"] == os.environ["GITHUB_REPOSITORY"]
+          assert run["event"] == "push" and run["head_branch"] == os.environ["GITHUB_REF_NAME"]
+          assert run["actor"]["login"] == run["triggering_actor"]["login"] == os.environ["GITHUB_REPOSITORY_OWNER"]
+          assert run["path"] == ".github/workflows/distribution.yml"
+          jobs = {j["name"]:j["conclusion"] for j in get("/jobs?per_page=100")["jobs"]}
+          assert jobs["source"] == jobs["windows"] == "success"
+          print("Test only, package from", run["head_sha"])
+          with open(os.environ["GITHUB_OUTPUT"],"a") as out:
+              print(f"id={number}",file=out)
+          PY
+
   windows-upgrade:
-    needs: [source, windows]
+    needs: [source, windows, rehearsal]
+    if: ${{ !cancelled() && ((needs.source.result == 'success' && needs.windows.result == 'success') || needs.rehearsal.result == 'success') }}
+    permissions:
+      contents: read
+      actions: read
     strategy:
       fail-fast: false
       matrix:
@@ -200,6 +238,8 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           name: native-windows-x64
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.rehearsal.outputs.asset-run || github.run_id }}
           path: ${{ runner.temp }}/output
       - name: Test the actual signed package through setup and the published update dialog
         working-directory: rust

@@ -99,18 +99,33 @@ def publication():
 def shortcuts(target=None):
     raw = pwsh(r"""
         $ws = New-Object -ComObject WScript.Shell
+        $shell = New-Object -ComObject Shell.Application
         $list = @()
         foreach ($kind in @('DesktopDirectory','Programs')) {
-            $file = Join-Path ([Environment]::GetFolderPath($kind)) 'VRCast Bridge.lnk'
+            $directory = [Environment]::GetFolderPath($kind)
+            $file = Join-Path $directory 'VRCast Bridge.lnk'
             if (Test-Path -LiteralPath $file) {
-                $link = $ws.CreateShortcut($file)
-                if ($link.TargetPath -ne $env:TRIAL_TARGET -or $link.Arguments) { throw 'Wrong shortcut target' }
-                $list += $file
+                $item = $shell.NameSpace($directory).ParseName('VRCast Bridge.lnk')
+                if (!$item.IsLink) { throw 'Not a shell link' }
+                $link = $item.GetLink
+                if (!$link.Path -or $link.Arguments) { throw 'Missing shortcut target or unexpected arguments' }
+                $list += @{file=$file; path=$link.Path; cwd=$link.WorkingDirectory;
+                           wsh=$ws.CreateShortcut($file).TargetPath}
             }
         }
         ConvertTo-Json -InputObject $list -Compress
-    """, TRIAL_TARGET=target or "")
-    files=[Path(n) for n in json.loads(raw)]
+    """)
+    files=[]
+    for link in json.loads(raw):
+        assert target is not None, "unclean desktop or Start menu"
+        # WScript.Shell can return a DOS alias in a non-ANSI directory.
+        # Verify the Unicode target and working directory used by Explorer.
+        dest, cwd=Path(link["path"]),Path(link["cwd"])
+        print("SHIP_SHORTCUT","wsh_exact",Path(link["wsh"])==target,
+              "unicode_exact",dest==target,"working_dir",cwd==target.parent,flush=True)
+        assert dest.is_absolute() and dest.resolve(strict=True)==target.resolve(strict=True),link
+        assert cwd.is_absolute() and cwd.resolve(strict=True)==target.parent.resolve(strict=True),link
+        files.append(Path(link["file"]))
     assert len(files)==(0 if target is None else 2) and len(files)==len(set(files))
     return files
 
