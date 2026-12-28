@@ -228,6 +228,17 @@ impl Ui {
         // A saved choice must be visible the first time its controls are
         // opened. Do not reopen a manually collapsed section on every poll.
         self.reveal_modes(&status["config"]);
+        if self.status["update"]["version"] != status["update"]["version"] {
+            self.scroll.remove("updateScroll");
+            if self.panel==Panel::Update {
+                self.pressed.clear();
+                if status["update"]["available"]!=true {
+                    self.finish_close();
+                }else{
+                    self.data["prompted"]=status["update"]["version"].clone();
+                }
+            }
+        }
         self.status=status;
         if matches!(self.panel,Panel::Speed|Panel::Loop) && !(self.running() && self.transport()){
             self.close();
@@ -236,6 +247,16 @@ impl Ui {
         if queue_changed && !self.selected.is_empty() && !self.queue().iter().any(|row| row["id"]==self.selected) {
             self.selected.clear();
         }
+    }
+    pub fn snooze_update(&mut self){
+        self.prefs.snooze_until=chrono::Utc::now().timestamp()+86400;
+        // The same version is allowed to prompt again after the deadline
+        // without requiring a restart of the desktop.
+        self.data["prompted"]=Value::Null;
+    }
+    pub fn skip_update(&mut self){
+        self.prefs.skip_version=string(&self.status["update"]["version"],"").to_owned();
+        self.prefs.snooze_until=0;
     }
     pub fn offer_update(&mut self){
         let version=string(&self.status["update"]["version"],"");
@@ -341,6 +362,37 @@ fn queue_issue(state:&Value)->Option<&'static str>{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn reminder_and_skip_do_not_suppress_new_offers_or_interrupt_playback(){
+        let mut ui=Ui::default();
+        let update=|v:&str|json!({"update":{"available":!v.is_empty(),"version":v}});
+        ui.on_snapshot(update("0.64.0"),Arc::default());
+        ui.offer_update();
+        assert_eq!(ui.panel,Panel::Update);
+        ui.snooze_update();
+        ui.finish_close();
+        ui.offer_update();
+        assert_eq!(ui.panel,Panel::None);
+        ui.prefs.snooze_until=chrono::Utc::now().timestamp()-1;
+        ui.status["running"]=true.into();
+        ui.offer_update();
+        assert_eq!(ui.panel,Panel::None);
+        ui.status["running"]=false.into();
+        ui.offer_update();
+        assert_eq!(ui.panel,Panel::Update);
+        ui.snooze_update();
+        ui.skip_update();
+        ui.finish_close();
+        ui.offer_update();
+        assert_eq!(ui.panel,Panel::None);
+        ui.scroll.insert("updateScroll".into(),88.);
+        ui.on_snapshot(update("0.64.1"),Arc::default());
+        ui.offer_update();
+        assert_eq!(ui.panel,Panel::Update);
+        assert!(!ui.scroll.contains_key("updateScroll"));
+        ui.on_snapshot(update(""),Arc::default());
+        assert_eq!(ui.panel,Panel::None);
+    }
     #[test]
     fn late_queue_failure_notifies_once_per_selection_without_revealing_the_address(){
         let mut ui=Ui::default();

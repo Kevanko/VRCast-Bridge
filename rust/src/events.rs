@@ -649,8 +649,8 @@ impl Bridge{
             "animeEpisode"|"animeTeam"=>self.open_select(id),
             "serverDialogClose"|"serverPermanent"|"serverNewLink"|"serverForget"|"serverWipe"|"saveServer"|"revealServerKey"|"copyServerKey"=>self.server_action(id,cx),
             "outside"|"closeSettings"|"closeLogs"|"confirmCancel"|"addDialogClose"=>self.dismiss(),
-            "updateLater"=>{self.ui.prefs.snooze_until=chrono::Utc::now().timestamp()+86400;self.dismiss();self.ui.notice("Напомню завтра",false);}
-            "updateSkip"=>{self.ui.prefs.skip_version=string(&self.ui.status["update"]["version"],"").to_owned();self.dismiss();self.ui.notice("Эта версия пропущена",false);}
+            "updateLater"=>{self.ui.snooze_update();self.dismiss();self.ui.notice("Напомню завтра",false);}
+            "updateSkip"=>{self.ui.skip_update();self.dismiss();self.ui.notice("Эта версия пропущена",false);}
             "vbCableLink"=>{
                 if self.desktop.is_some() && std::env::var_os("VRCAST_NO_OPEN").is_none(){
                     cx.open_url("https://vb-audio.com/Cable/");
@@ -683,7 +683,7 @@ impl Bridge{
             "checkUpdate"=>self.post("/api/update/check",json!({})),
             "updateButton"=>self.ui.open(Panel::Update),
             "retryComponents"=>self.post("/native/retry-components",json!({})),
-            "applyUpdate"|"updateNow" if !self.ui.running()=>self.post("/api/update/apply",json!({})),
+            "applyUpdate"|"updateNow" if !self.ui.running()=>self.post("/api/update/apply",json!({"version":self.ui.status["update"]["version"]})),
             "queueTab"=>{
                 if self.ui.tab==Tab::Screen && !self.ui.running(){self.replace_image(None,cx);}
                 self.ui.tab=Tab::Queue;

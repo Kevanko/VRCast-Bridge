@@ -86,12 +86,16 @@ impl Updater {
                     let Some(inner) = weak.upgrade() else { return };
                     let update = Self(inner);
                     let status = update.status();
-                    if status["available"] == true { return; }
+                    if status["swapReady"] == true { return; }
                     if delay == 8 && status["checked"] == true {
                         delay = if status["error"] == "" { 21600 } else { 600 };
                         continue;
                     }
-                    let result = update.request("POST", "/api/update/check").await;
+                    let result = if status["available"] == true {
+                        update.refresh_offer().await
+                    } else {
+                        update.request("POST", "/api/update/check", None).await.map(|_| ())
+                    };
                     delay = if result.is_ok() { 21600 } else { 600 };
                 }
             });
@@ -121,6 +125,33 @@ impl Updater {
             _ = self.0.stop.cancelled() => bail!("Приложение закрывается."),
             result = release::latest(client) => result?,
         };
+        self.publish_listing(result);
+        Ok(())
+    }
+
+    // A skipped or snoozed release must not stop discovery for the rest
+    // of a long session. Keep the existing offer on a transient failure.
+    async fn refresh_offer(&self) -> Result<()> {
+        let _guard = self.0.operation.try_lock()?;
+        if self.status()["swapReady"] == true { return Ok(()); }
+        let client = release::client()?;
+        let next = tokio::select! {
+            _ = self.0.stop.cancelled() => return Ok(()),
+            result = release::latest(&client) => result?,
+        };
+        let same = self.0.state.lock().unwrap().available.as_ref().zip(next.as_ref())
+            .is_some_and(|(a,b)| a.version == b.version && a.sha256 == b.sha256 && a.notes == b.notes);
+        if same {
+            // Wake the otherwise idle UI to check the reminder deadline,
+            // preserving the most recent install error and retry button.
+            let _ = self.0.changed.send(());
+        } else {
+            self.publish_listing(next);
+        }
+        Ok(())
+    }
+
+    fn publish_listing(&self, result: Option<Candidate>) {
         self.set(move |s| {
             s.status = empty();
             s.status["checked"] = true.into();
@@ -133,7 +164,6 @@ impl Updater {
             }
             s.available = result;
         });
-        Ok(())
     }
 
     fn progress(&self, bytes: u64, total: u64) {
@@ -147,20 +177,25 @@ impl Updater {
         let _ = self.0.changed.send(());
     }
 
-    async fn apply(&self, client: &reqwest::Client, installed: activation::Install) -> Result<()> {
-        if self.0.state.lock().unwrap().available.is_none() {
-            self.discover(client).await?;
-        }
-        let item = self.0.state.lock().unwrap().available.clone()
-            .ok_or_else(|| anyhow::anyhow!("Обновлений нет."))?;
+    async fn download(&self, client: &reqwest::Client, item: &Candidate) -> Result<PathBuf> {
         self.set(|s| {
             s.status["installing"] = true.into();
             s.status["error"] = "".into();
+            s.status["percent"] = 0.into();
+            s.status["doneMb"] = 0.into();
         });
         let path = tokio::select! {
             _ = self.0.stop.cancelled() => bail!("Приложение закрывается."),
-            path = download::receive(client, &self.0.data, &item, |n| self.progress(n, item.length)) => path?,
+            path = download::receive(client, &self.0.data, item, |n| self.progress(n, item.length)) => path?,
         };
+        // The size and digest now match. Show verification while WinTrust
+        // and the installer check the actual signed payload, before ready.
+        self.set(|s| s.status["percent"] = 100.into());
+        Ok(path)
+    }
+
+    async fn apply(&self, client: &reqwest::Client, installed: activation::Install, item: Candidate) -> Result<()> {
+        let path = self.download(client, &item).await?;
         let stop = self.0.stop.clone();
         tokio::task::spawn_blocking(move || {
             ensure!(!stop.is_cancelled(), "Приложение закрывается.");
@@ -178,20 +213,21 @@ impl Updater {
         Ok(())
     }
 
-    async fn action(&self, apply: bool) -> Result<Value> {
+    async fn action(&self, offer: Option<Candidate>) -> Result<Value> {
         let Some(installed) = self.0.source.clone() else {
             bail!("Автообновление доступно в установленной версии Windows.");
         };
         let client = release::client()?;
-        if apply {
-            self.apply(&client, installed).await?;
+        let apply = offer.is_some();
+        if let Some(item) = offer {
+            self.apply(&client, installed, item).await?;
         } else {
             self.discover(&client).await?;
         }
         Ok(json!({"update":self.status(),"restart":apply}))
     }
 
-    pub async fn request(&self, method: &str, path: &str) -> Result<Value> {
+    pub async fn request(&self, method: &str, path: &str, version: Option<&str>) -> Result<Value> {
         ensure!(method == "POST" && matches!(path, "/api/update/check" | "/api/update/apply"),
             "Неизвестная команда обновления.");
         ensure!(!self.0.stop.is_cancelled(), "Приложение закрывается.");
@@ -199,7 +235,15 @@ impl Updater {
             bail!("Дождитесь окончания текущей проверки обновления.");
         };
         ensure!(self.status()["swapReady"] != true, "Обновление уже подготовлено.");
-        let result = self.action(path == "/api/update/apply").await;
+        // A periodic refresh can finish between a visible click and this
+        // command. Never start downloading a different version on that click.
+        let offer = if path == "/api/update/apply" {
+            let candidate = self.0.state.lock().unwrap().available.clone();
+            ensure!(candidate.as_ref().is_some_and(|v| Some(v.version.as_str()) == version),
+                "Список обновлений изменился. Проверьте версию ещё раз.");
+            candidate
+        } else { None };
+        let result = self.action(offer).await;
         if let Err(error) = &result {
             self.set(|s| {
                 s.status["checked"] = true.into();
@@ -223,11 +267,11 @@ mod tests {
         let app = Updater::new(dir.path().to_path_buf());
         let mut events = app.subscribe();
         assert_eq!(app.status(), empty());
-        assert!(app.request("POST", "/api/update/check").await.is_err());
+        assert!(app.request("POST", "/api/update/check", None).await.is_err());
         assert!(events.try_recv().is_ok());
-        assert!(app.request("POST", "/api/update/apply").await.is_err());
-        assert!(app.request("GET", "/api/update/check").await.is_err());
-        assert!(app.request("POST", "/api/update/apply-script").await.is_err());
+        assert!(app.request("POST", "/api/update/apply", None).await.is_err());
+        assert!(app.request("GET", "/api/update/check", None).await.is_err());
+        assert!(app.request("POST", "/api/update/apply-script", None).await.is_err());
         assert_eq!(app.status()["installing"], false);
         assert_eq!(app.status()["swapReady"], false);
         assert!(!dir.path().join("update").exists());

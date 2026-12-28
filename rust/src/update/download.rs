@@ -151,9 +151,24 @@ mod tests {
                 assert_eq!(fs::read(result?)?, data);
             }
         }
+        let app = super::super::Updater::new(dir.path().to_owned());
+        app.publish_listing(Some(item.clone()));
+        for stale in [None, Some("0.63.1")] {
+            let err = app.request("POST", "/api/update/apply", stale).await.unwrap_err();
+            assert!(err.to_string().contains("Список обновлений изменился"));
+            assert_eq!(app.status()["installing"], false);
+        }
+        fs::write(&part, &data[..3])?;
+        assert_eq!(fs::read(app.download(&http, &item).await?)?,data);
+        let status = app.status();
+        assert_eq!(status["installing"],true);
+        assert_eq!(status["percent"],100);
+        assert_eq!(status["ready"],false);
+        assert_eq!(status["swapReady"],false);
+        app.shutdown();
         item.sha256 = "11".repeat(32);
         assert!(receive(&http, dir.path(), &item, |_| {}).await.is_err());
-        assert_eq!(*requests.lock().unwrap(), ["bytes=3-", "bytes=4-", "bytes=5-", ""]);
+        assert_eq!(*requests.lock().unwrap(), ["bytes=3-", "bytes=4-", "bytes=5-", "bytes=3-", ""]);
         task.abort();
         Ok(())
     }

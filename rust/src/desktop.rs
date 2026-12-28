@@ -489,13 +489,13 @@ async fn execute(service:&Service,updater:&Updater,tx:&Sender<Reply>,images:&Sen
     let result=if path=="/api/update/apply"{
         match service.begin_update().await{
             Ok(guard)=>{
-                let result=updater.request(&method,&path).await;
+                let result=updater.request(&method,&path,body["version"].as_str()).await;
                 if result.as_ref().is_ok_and(|v|v["restart"]==true){guard.handoff();}
                 result
             }
             Err(error)=>Err(error),
         }
-    }else if path.starts_with("/api/update/"){updater.request(&method,&path).await}else{
+    }else if path.starts_with("/api/update/"){updater.request(&method,&path,None).await}else{
         run_command(service,images,&method,&path,body).await
     };
     let _=tx.send(Reply{path,revision,result}).await;

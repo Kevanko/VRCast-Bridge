@@ -235,6 +235,7 @@ impl Bridge {
             let installing=update["installing"]==true;
             let label=if !installing{format!("Обновить до {version}")}
                 else if update["ready"]==true{format!("Устанавливаю {version}…")}
+                else if update["percent"].as_u64().unwrap_or(0)>=100{"Проверяю…".to_owned()}
                 else{format!("Скачиваю {version} — {}%",update["percent"].as_u64().unwrap_or(0))};
             let available=(end-brand.right()-gap*2.-256.).max(36.);
             let width=(30.+f.measure(&label,13.,600.)).min(available);
