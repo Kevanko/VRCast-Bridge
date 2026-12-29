@@ -514,7 +514,7 @@ def source_packets(port,stop):
     return tracks
 
 
-def live_source_controls(app,port):
+def live_source_controls(app,port,observe=False):
     """Keep one local HLS decoder running through Queue > Screen > Queue."""
     import itertools
     import tempfile
@@ -523,11 +523,26 @@ def live_source_controls(app,port):
     import numpy as np
     from PIL import Image, ImageGrab, ImageOps
     check_environment()
+    def desktop_pixels():
+        return np.asarray(ImageOps.pad(ImageGrab.grab().convert('RGB'),(96,54),
+                                       method=Image.Resampling.BOX),dtype=np.int16)
+
+    def sample_onset():
+        # A separate observer for the disposable monitor. Only aggregate
+        # differences are printed. Never use these samples to bypass the
+        # stable desktop reference or the continuous decoder checks.
+        started=time.monotonic()
+        samples=[]
+        while time.monotonic()-started<1.8:
+            samples.append((round(1000*(time.monotonic()-started)),desktop_pixels()))
+            time.sleep(.04)
+        return samples
+
     before=app.wait('playing a file before screen switch',lambda f,s:
         s['running'] and s['sourceKind']=='queue' and not s['replacing'] and s['elapsed']>2)['state']
     assert before['captureAudio']=='none' and before['linkCopied'] and not before['preview']
     assert before['profile']['fps']==30
-    with tempfile.TemporaryDirectory(dir=TMP) as private, ThreadPoolExecutor(max_workers=2) as pool:
+    with tempfile.TemporaryDirectory(dir=TMP) as private, ThreadPoolExecutor(max_workers=3) as pool:
         pcm=Path(private)/'synthetic.pcm'
         vt,at=Path(private)/'video.pts',Path(private)/'audio.pts'
         args=['ffmpeg','-v','error','-nostdin','-xerror','-copyts','-start_at_zero',
@@ -546,10 +561,13 @@ def live_source_controls(app,port):
             raw_pts=pool.submit(source_packets,port,stop)
             try:
                 time.sleep(2)
+                onset=None
                 for tab,kind in [('screenTab','screen'),('queueTab','queue')]:
                     app.click(tab)
                     app.wait('show switch option '+kind,lambda f,s:
                         s['running'] and s['linkCopied'] and 'goLive' in f['rects'])
+                    if kind=='screen' and observe:
+                        onset=pool.submit(sample_onset)
                     clicked=time.monotonic()
                     app.click('goLive')
                     active=app.wait('on-air source '+kind,lambda f,s:
@@ -562,8 +580,7 @@ def live_source_controls(app,port):
                         time.sleep(1.3)
                         # Only this disposable hosted monitor, reduced in memory.
                         # No pictures or media files leave the job.
-                        reference=np.asarray(ImageOps.pad(ImageGrab.grab().convert('RGB'),(96,54),
-                                                            method=Image.Resampling.BOX),dtype=np.int16)
+                        reference=desktop_pixels()
                         time.sleep(2.)
                     else:
                         for delay in (1.,3.):
@@ -608,6 +625,28 @@ def live_source_controls(app,port):
     runs=[(key,len(list(group))) for key,group in itertools.groupby(labels)]
     print('LIVE_TIMELINE runs',runs[:15],'total_runs',len(runs),flush=True)
     screen=np.flatnonzero(diff<baseline*.62)
+    if WINDOWS:
+        samples=onset.result() if onset else []
+        anomalies=[i for i,kind in enumerate(labels) if kind=='other']
+        within=range(int(screen[0]),int(screen[-1])+1) if len(screen) else []
+        worst=max(within,key=lambda i:diff[i],default=None)
+        print('LIVE_SCREEN samples',len(samples),'limit_mae',round(float(baseline*.62),2),
+              'unknown',len(anomalies),'worst_index',worst,
+              'worst_mae',None if worst is None else round(float(diff[worst]),2),flush=True)
+        for i in sorted(set(anomalies[:6]+([] if worst is None else [worst]))):
+            image=frames[i].astype(np.int16)
+            def distance(other):
+                return round(float(np.abs(image-other).mean()),2)
+            closest=min(((distance(sample),t) for t,sample in samples),default=None)
+            rows=np.abs(image-reference).reshape(6,9,96,3).mean(axis=(1,2,3))
+            print('LIVE_PIXELS index',i,'label',labels[i],'mae',distance(reference),
+                  'closest_mae_ms',closest,
+                  'prev_next_mae',[distance(frames[j]) for j in (i-1,i+1) if 0<=j<len(frames)],
+                  'rgb_mean',image.mean(axis=(0,1)).round(1).tolist(),
+                  'rgb_std',image.std(axis=(0,1)).round(1).tolist(),
+                  'rows_mae',rows.round(1).tolist(),flush=True)
+        if observe:
+            assert samples, 'missing independent desktop samples'
     assert len(screen)>30,(len(screen),float(min(diff)),baseline)
     start,end=screen[0],screen[-1]
     blocks=np.abs(samples[:len(samples)//480*480].reshape(-1,480)).max(axis=1)
@@ -1355,9 +1394,11 @@ def run():
         app.click('nextTrack' if previous == 0 else 'previousTrack')
         app.wait('change track', lambda f, s: s['running'] and s['current'] is not None and s['current'] != previous)
         if LIVE_SOURCES:
-            for attempt in range(4 if WINDOWS and os.environ.get('VRCAST_QA_REPEAT_SOURCES')=='1' else 1):
+            # Keep the original four trials uninstrumented, then repeat with
+            # a second observer to locate transient changes on the desktop.
+            for attempt in range(8 if WINDOWS and os.environ.get('VRCAST_QA_REPEAT_SOURCES')=='1' else 1):
                 print('LIVE_SOURCE trial',attempt+1,flush=True)
-                live_source_controls(app,port)
+                live_source_controls(app,port,observe=attempt>=4)
         app.click('playerSettings')
         app.wait('open quality before stop',lambda f,s:f['panel']=='Quality')
         app.click('stopLive')

@@ -731,7 +731,8 @@ jobs:
         run: cargo test --locked --lib region::tests::native_overlay_lifecycle -- --ignored --exact --nocapture
       - name: Navigate from a blocked port through a full Windows broadcast and restart
         if: always() && steps.windows-media.outcome == 'success' && steps.desktop.outcome == 'success'
-        timeout-minutes: 7
+        # Four original screen handoffs plus four with a desktop observer.
+        timeout-minutes: ${{ contains(github.event.head_commit.message, '(sources-repeat)') && 9 || 7 }}
         shell: pwsh
         run: |
           python -m pip install -q playwright pillow numpy psutil
