@@ -37,6 +37,7 @@ CHECKS = {
             "Native tests",
             "Keep the same picture and playhead when pausing a slow encoder",
             "Decode automatic overload protection and manual FPS retry at the same viewer address",
+            "Check media timestamps across audio formats and speeds",
             "GPUI mouse and keyboard to real broadcast and back",
             "Select two newly added links during an X11 broadcast",
             "Follow live 1080p rate changes with two browsers and one encoder core",

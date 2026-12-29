@@ -230,7 +230,8 @@ async fn switches(tools:&Tools,file:&Path,delays:[u64;3],origin:Origin) -> Resul
             (Origin::Local,2) => engine.replace_tracks("clock".into(),media.clone()).await?,
             _ => {},
         }
-        ensure!(engine.status()["playback"]["busy"]==true,"replacement not scheduled");
+        ensure!(engine.status()["playback"]["busy"]==true,
+            "replacement not scheduled at t={t:.3} frames={pictures} edits={edits} applied={applied:?}");
         edits+=1;
     }
     sandbox.close().await?;
@@ -304,6 +305,9 @@ pub(crate) async fn check() -> Result<()> {
     // Collect handoff diagnostics even when an independent format failed.
     for (origin,delays) in [
         (Origin::Local,[0,0,0]),(Origin::Local,[450,0,0]),(Origin::Local,[0,800,0]),
+        // Recreate the observed first-use subtitle stall. The warm retry
+        // and a second track edit must both fit before the same 6 s EOF.
+        (Origin::Local,[0,1417,0]),
         (Origin::SlowRange,[0;3]),(Origin::RefuseRange,[0;3]),(Origin::StalledRange,[0;3]),
     ] {
         if let Err(error)=switches(&tools,&file,delays,origin).await {

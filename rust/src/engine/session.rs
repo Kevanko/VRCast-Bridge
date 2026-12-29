@@ -39,6 +39,7 @@ enum Signal {
 }
 
 type Worker = AbortOnDropHandle<()>;
+const PREROLL_SECONDS: f64 = 1.8;
 
 // Three adjacent media-clock samples. A fixed startup offset, a single
 // delayed timer and a producer already catching up are not overload.
@@ -62,6 +63,24 @@ impl EncoderPressure {
         profile.encoder==Encoder::Cpu && profile.light && profile.height>=1080 && profile.fps>30
             && self.rising>=3 && lag>=0.25
     }
+
+    fn can_finish_cut(remaining:f64, queued:bool, lead:Duration) -> bool {
+        // A scheduled CPU downshift must clear before the next item needs
+        // its encoder. Otherwise it blocks prefetch, starts another poster
+        // encoder and replaces only the last few frames of the current clip.
+        // Reserve one health tick for frame rounding and dispatch.
+        remaining >= 2. && (!queued || remaining >= PREROLL_SECONDS + lead.as_secs_f64() + 0.25)
+    }
+}
+
+#[test]
+fn a_late_cpu_spike_does_not_displace_the_next_clip() {
+    let lead=Duration::from_millis(1100);
+    // At 9.7 s of a 12 s clip the next decoder needs to start in 0.5 s.
+    assert!(!EncoderPressure::can_finish_cut(12.-9.7,true,lead));
+    assert!(EncoderPressure::can_finish_cut(12.-8.5,true,lead));
+    assert!(EncoderPressure::can_finish_cut(12.-9.7,false,lead));
+    assert!(!EncoderPressure::can_finish_cut(1.9,false,lead));
 }
 
 #[test]
@@ -131,6 +150,19 @@ impl Quality {
         match self.local_lead {
             Some((at,lead)) if local && at.elapsed()<Duration::from_secs(45)=>lead.max(base),
             _=>base,
+        }
+    }
+
+    fn local_retry_lead(&self, measured:Duration, remaining:f64, tempo:f64) -> Duration {
+        // A single cold subtitle/font load can take much longer than a
+        // warm retry. Do not spend the last editable part of a short clip
+        // waiting for an already prepared IDR. Keep the full measurement
+        // when there is time for another cut, or after repeated misses.
+        let warm = self.handoff_lead(true);
+        if remaining < (measured.as_secs_f64() + 0.5) * tempo + 0.15 {
+            measured.min(warm)
+        } else {
+            measured
         }
     }
 
@@ -715,8 +747,9 @@ impl Session {
             && id.as_str()==pending.source.id() {
             *media=*fresh;
         }
-        let lead=(pending.opened.elapsed()+Duration::from_millis(130)).min(Duration::from_secs(3));
+        let mut lead=(pending.opened.elapsed()+Duration::from_millis(130)).min(Duration::from_secs(3));
         if pending.source.local_clip() {
+            let duration=pending.source.duration();
             self.quality.remember_local_miss(lead);
             // Reuse the fresh measurement for the retry that already needs
             // a new process. Waiting for in-flight pressure would require
@@ -724,6 +757,9 @@ impl Session {
             let active=self.playing.as_ref().map(|p|p.profile);
             if plan.attempt<2 && self.quality.prepare_light(true,pending.profile,self.settings["autoQuality"]!=false,active) {
                 self.reduce_encoder_effort();
+            }
+            if plan.attempt==0 && let Some(end)=duration && let Some(old)=&self.playing {
+                lead=self.quality.local_retry_lead(lead,end-self.elapsed(),old.tempo);
             }
         }
         self.pending=None;
@@ -741,7 +777,7 @@ impl Session {
         let Some(next) = self.next.clone() else { return; };
         let Some(duration) = self.wanted.as_ref().and_then(Source::duration) else { return; };
         let remaining=(duration - self.elapsed()) / speed(&self.settings);
-        if remaining <= 1.8 {
+        if remaining <= PREROLL_SECONDS {
             let mut setup=self.setup();
             if remaining>=1.5 && setup.profile.encoder==Encoder::Cpu && setup.profile.light
                 && next.local_clip()
@@ -1591,10 +1627,16 @@ impl Session {
             // A second independent run of rising audio AND video debt
             // after the cheapest preset. Do not retry on a one-off stall,
             // an already warming next clip or a cut too close to the end.
-            if !self.quality.pressure.needs_fps_cap(lag,active.profile)
-                || self.preroll.is_some()
-                || active.source.duration().is_none_or(|end|end-self.elapsed()<2.*active.tempo)
-            {return;}
+            if !self.quality.pressure.needs_fps_cap(lag,active.profile) || self.preroll.is_some() {return;}
+            let Some(end)=active.source.duration() else {return;};
+            let remaining=(end-self.elapsed())/active.tempo;
+            let lead=self.quality.transition_lead(true,Some(active.profile),Profile{fps:30,..active.profile});
+            if !EncoderPressure::can_finish_cut(remaining,self.next.is_some(),lead) {
+                #[cfg(test)]
+                println!("ENCODER_KEEP_TAIL remaining_ms={:.0} queued={} lead_ms={}",
+                    remaining*1000.,self.next.is_some(),lead.as_millis());
+                return;
+            }
             self.limits.max_fps=Some(30);
             self.quality.last_change=Some(Instant::now());
             self.quality.lag_spells=0;
@@ -1838,6 +1880,19 @@ impl Session {
 }
 
 fn abort_on_drop(task: JoinHandle<()>) -> Worker { AbortOnDropHandle::new(task) }
+
+#[test]
+fn cold_local_subtitles_leave_time_for_the_next_edit_on_a_short_clip() {
+    let mut quality=Quality::default();
+    let measured=Duration::from_millis(1432+130);
+    quality.remember_local_miss(measured);
+    let short=quality.local_retry_lead(measured,1.83,1.);
+    assert_eq!(short,Duration::from_millis(650));
+    assert_eq!(quality.local_retry_lead(measured,3.,1.),measured);
+    assert_eq!(quality.local_retry_lead(measured,1.83,0.5),measured);
+    assert_eq!(quality.local_retry_lead(measured,3.,2.),short);
+    assert_eq!(quality.local_retry_lead(Duration::from_millis(500),0.7,1.).as_millis(),500);
+}
 
 #[test]
 fn repeated_missed_cuts_protect_1080p_rate_doubling_before_a_viewer_drains() {
