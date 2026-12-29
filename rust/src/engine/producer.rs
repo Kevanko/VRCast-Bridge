@@ -641,13 +641,13 @@ impl Loop {
 
     /// A live IDR can arrive between any two batches. Only spend its
     /// nearest AAC slot on silence if the same batch will also commit
-    /// the corresponding poster picture.
-    pub fn take_due(&mut self, mux: &Mux, limit: i64, last: bool) -> Option<(i64, Frame)> {
+    /// the corresponding poster pictures.
+    pub fn take_due(&mut self, mux: &Mux, limit: i64, remaining: usize) -> Option<(i64, Frame)> {
         let time = self.time();
         if time > limit { return None; }
         if !self.still.frames[self.index].1.video
-            && mux.silence_needs_picture(time, self.profile().frame_ticks())
-                .is_some_and(|picture| picture > limit || last) {
+            && mux.silence_bundle(time, self.profile().frame_ticks())
+                .is_some_and(|(through, count)| through > limit || count >= remaining) {
             return None;
         }
         Some((time, self.take()))
@@ -745,7 +745,7 @@ mod tests {
                     // Resolve normal wakeups and the eight-unit cap when late.
                     let limit = start + 3600 + if wake % 9 == 0 { 9000 } else { 0 };
                     for i in 0..8 {
-                        let Some((at, unit)) = playback.take_due(&mux, limit, i == 7) else { break; };
+                        let Some((at, unit)) = playback.take_due(&mux, limit, 8 - i) else { break; };
                         assert!(at <= limit);
                         let pts = if unit.video {
                             assert_eq!(at, mux.video.map_or(0, |v| v + period));
@@ -759,7 +759,9 @@ mod tests {
                     }
                     assert!(playback.time() > start, "standby timer cannot spin");
                     let cut = mux.next(period);
-                    let first = mux.audio_slot(cut).expect("standby consumed the live onset");
+                    let first = mux.audio_slot(cut).unwrap_or_else(|| {
+                        panic!("standby consumed live onset at {cut}, audio={:?} fps={fps} phase={phase} wake={wake}", mux.audio)
+                    });
                     assert!(first.abs_diff(cut) <= (AUDIO_TICKS / 2) as u64);
                 }
                 assert!(playback.time() > 2 * LOOP_TICKS);

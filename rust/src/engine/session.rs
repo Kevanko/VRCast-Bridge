@@ -1514,7 +1514,7 @@ impl Session {
         let limit = self.clock() + 3600;
         for i in 0..8 {
             let Some(still) = &mut self.still else { return; };
-            let Some((time, frame)) = still.take_due(&self.mux, limit, i == 7) else { break; };
+            let Some((time, frame)) = still.take_due(&self.mux, limit, 8 - i) else { break; };
             self.write(time, frame);
         }
     }

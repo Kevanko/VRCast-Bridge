@@ -288,13 +288,16 @@ impl Mux {
         (slots > 0).then_some(last + slots * AUDIO_TICKS)
     }
 
-    /// Do not end a standby batch with silence in the AAC slot nearest
-    /// the next IDR. If that picture is still the poster, both can be
-    /// emitted together. Otherwise the first live packet owns the slot.
-    pub fn silence_needs_picture(&self, desired:i64, period:i64) -> Option<i64> {
-        let next = self.video? + period;
+    /// Return the last poster PTS and number of pictures that must
+    /// accompany this silence. At 60 Hz one rounded 1024-sample AAC slot
+    /// can be the nearest slot for TWO consecutive 800-sample frames.
+    pub fn silence_bundle(&self, desired:i64, period:i64) -> Option<(i64, usize)> {
+        let last = self.video?;
         let slot = self.audio_slot(desired)?;
-        (slot + AUDIO_TICKS / 2 > next).then_some(next)
+        // A tie rounds forward in audio_slot. All pictures strictly before
+        // that edge also precede the next silent unit on the source clock.
+        let count = (slot + AUDIO_TICKS / 2 - 1 - last).div_euclid(period);
+        (count > 0).then(|| (last + count * period, count as usize))
     }
 
     /// Only drain real, consecutive audio that belongs to the last picture
@@ -472,11 +475,11 @@ mod tests {
                 let candidate = cut-phase;
                 let mut mux = Mux { video:Some(cut-period), audio:Some(candidate-AUDIO_TICKS),
                     ..Mux::default() };
-                let due=mux.silence_needs_picture(candidate,period);
+                let due=mux.silence_bundle(candidate,period);
                 if due.is_none() {
                     mux.audio=Some(candidate);
                 }else{
-                    assert_eq!(due,Some(cut));
+                    assert_eq!(due,Some((cut,1)));
                     // Continuing the poster can still emit both units in
                     // the same batch, without changing either timestamp.
                     assert_eq!(mux.audio_slot(candidate),Some(candidate));
@@ -487,6 +490,17 @@ mod tests {
                 assert!(first.abs_diff(cut)<=AUDIO_TICKS as u64/2);
             }
         }
+    }
+
+    #[test]
+    fn a_rounded_silent_unit_can_cover_two_distinct_live_cut_points() {
+        let mux = Mux { video: Some(12_000), audio: Some(12_480), ..Mux::default() };
+        assert_eq!(mux.audio_slot(13_440), Some(14_400));
+        assert_eq!(mux.audio_slot(13_500), Some(14_400));
+        assert_eq!(mux.audio_slot(15_000), Some(14_400));
+        assert_eq!(mux.silence_bundle(13_440, 1500), Some((15_000, 2)));
+        assert_eq!(mux.silence_bundle(13_440, 3000), Some((15_000, 1)));
+        assert_eq!(mux.audio_slot(16_500), Some(16_320));
     }
 
     #[test]
