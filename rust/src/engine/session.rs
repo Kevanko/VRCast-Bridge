@@ -1052,6 +1052,11 @@ impl Session {
                         self.mux.video,self.mux.audio,frame.pts,(self.clock()-target)/90);
                 }
                 #[cfg(test)]
+                if self.still.is_some() && incoming.source.capture().is_some() {
+                    println!("CAPTURE_ONSET video={:?} audio={:?} target={target} nearest_available={:?}",
+                        self.mux.video,self.mux.audio,self.mux.audio_slot(target));
+                }
+                #[cfg(test)]
                 if incoming.source.capture().is_some() && self.playing.is_some() {
                     #[cfg(windows)]
                     println!("CAPTURE_GUARD waiting={} remaining_ms={}",
@@ -1503,10 +1508,19 @@ impl Session {
         // Idle standby and pause need no frame timer per audio sample block.
         // One wake-up delivers up to 40 ms of the same pre-encoded image.
         let limit = self.clock() + 3600;
-        for _ in 0..8 {
+        for i in 0..8 {
             let Some(still) = &mut self.still else { return; };
             let time = still.time();
             if time > limit { break; }
+            // A live IDR can arrive between any two batches. Do not spend
+            // its nearest AAC slot on silence unless this same batch also
+            // commits the corresponding poster picture. Keep the 40 ms
+            // lookahead and the original PTS of both tracks.
+            if !still.next_is_video()
+                && self.mux.silence_needs_picture(time,still.profile().frame_ticks())
+                    .is_some_and(|picture|picture>limit || i==7) {
+                break;
+            }
             let frame = still.take();
             self.write(time, frame);
         }

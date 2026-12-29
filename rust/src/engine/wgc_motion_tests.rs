@@ -190,7 +190,12 @@ impl Source {
             unsafe { GetDC(window) }
         } else { std::ptr::null_mut() };
         let result = match &mut self.renderer {
-            Renderer::Dxgi(presenter) => presenter.present(window, rect, &pixels, tick).map(Some),
+            Renderer::Dxgi(presenter) => presenter.present(window, rect, &pixels, tick).map(|elapsed| {
+                if resized {
+                    println!("WGC_RESIZE source_paint={}x{} same_tick={same_tick} marker={code}",rect.right,rect.bottom);
+                }
+                Some(elapsed)
+            }),
             Renderer::Gdi if dc.is_null() => Err(anyhow::anyhow!("Synthetic producer GetDC failed")),
             Renderer::Gdi => Self::paint_gdi(dc, rect, &pixels, self.fence_gdi).and_then(|()| {
                 if resized || (initial && self.fence_gdi) {
@@ -342,6 +347,7 @@ mod dxgi {
 
     struct SwapChain {
         chain: IDXGISwapChain1,
+        stretch: bool,
         sync_interval: u32,
         flush_present: bool,
         audit: Option<PresentAudit>,
@@ -456,6 +462,7 @@ mod dxgi {
             let waitable = std::env::var("VRCAST_WGC_WAITABLE_SOURCE").as_deref()==Ok("1");
             let sync_interval = if waitable && std::env::var("VRCAST_WGC_LATEST_SOURCE").as_deref()==Ok("1") {0} else {1};
             let blt = std::env::var("VRCAST_WGC_SWAP").as_deref()==Ok("blt");
+            let stretch = std::env::var("VRCAST_WGC_RESIZE").as_deref()==Ok("1");
             let triple = std::env::var("VRCAST_WGC_SWAP").as_deref()==Ok("triple");
             let sequential = std::env::var("VRCAST_WGC_SWAP").as_deref()==Ok("sequential");
             let verify_pixels=std::env::var("VRCAST_WGC_SOURCE_PIXELS").as_deref()==Ok("1");
@@ -487,7 +494,7 @@ mod dxgi {
                     SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                     BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
                     BufferCount: if blt {1} else if triple {3} else {2},
-                    Scaling: if blt {DXGI_SCALING_STRETCH} else {DXGI_SCALING_NONE},
+                    Scaling: if blt || stretch {DXGI_SCALING_STRETCH} else {DXGI_SCALING_NONE},
                     SwapEffect: if blt {DXGI_SWAP_EFFECT_DISCARD} else if sequential {DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL}
                         else {DXGI_SWAP_EFFECT_FLIP_DISCARD},
                     AlphaMode: DXGI_ALPHA_MODE_IGNORE,
@@ -526,12 +533,16 @@ mod dxgi {
             };
             let audit=(verify_pixels || std::env::var("VRCAST_SYNTHETIC_WGC_HELD").as_deref()==Ok("1")).then(PresentAudit::default);
             let flush_present=std::env::var("VRCAST_WGC_SOURCE_FLUSH").as_deref()==Ok("1");
-            Ok(Self { chain, sync_interval, flush_present, audit, verify, frame_ready, context, width, height, upload: vec![0; width * height] })
+            Ok(Self { chain, stretch, sync_interval, flush_present, audit, verify, frame_ready, context, width, height, upload: vec![0; width * height] })
         }
 
         fn present(&mut self, width: usize, height: usize, pixels: &[u32; COLS * ROWS], tick:u32) -> Result<Duration> {
-            ensure!((width, height) == (self.width, self.height),
+            ensure!(self.stretch || (width, height) == (self.width, self.height),
                 "synthetic DXGI client size changed to {width}x{height}");
+            // Present a complete back buffer even during a resize. DXGI
+            // scales it to the real client area. The subscriber must still
+            // resolve all eight geometries and every marker independently.
+            let (width,height)=(self.width,self.height);
             // Bound queued source work independently of WGC. Include the
             // first frame, and fail if the VM cannot service the wait.
             if let Some(frame_ready) = &self.frame_ready {

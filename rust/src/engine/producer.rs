@@ -634,6 +634,8 @@ impl Loop {
         self.offset + self.still.frames[self.index].0
     }
 
+    pub fn next_is_video(&self) -> bool { self.still.frames[self.index].1.video }
+
     pub fn take(&mut self) -> Frame {
         let unit = self.still.frames[self.index].1.clone();
         self.index += 1;

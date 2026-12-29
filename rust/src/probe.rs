@@ -193,6 +193,9 @@ impl Bridge{
         info["localIndex"]=json!(self.ui.queue().iter().position(|q|q["id"]==self.ui.local_preview));
         info["selectedIndex"]=json!(self.ui.queue().iter().position(|q|q["id"]==self.ui.selected));
         info["previewError"]=json!(s["previewError"].is_string());
+        info["capturePreview"]=s["capturePreview"].clone();
+        info["sourceRequest"]=self.source_revision.into();
+        info["sourceReply"]=self.ui.data["appliedSources"].clone();
         info["trayIcon"]=json!(icon);
         info["closeToTray"]=self.ui.config()["closeToTray"].clone();
         info["encoderChoice"]=self.ui.config()["encoderMode"].clone();

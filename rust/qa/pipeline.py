@@ -187,21 +187,46 @@ class Live(Desktop):
             xdo('windowfocus', '--sync', window)
         self.wait('active window', lambda f, s: s['active'])
 
+    def media_children(self):
+        # Inspect only this disposable app's own workers. Return roles and
+        # timing, never a command line, input filename, URL or device name.
+        found = []
+        for p in self.process.children(recursive=True):
+            try:
+                worker = Path(p.name()).stem.lower()
+                if worker not in ('ffmpeg','ffprobe','vrcast-window-capture','vrcast.windowcapture'):
+                    continue
+                role = worker
+                if worker == 'ffmpeg':
+                    args = p.cmdline()[1:]
+                    if args == ['-hide_banner','-list_devices','true','-f','dshow','-i','dummy']:
+                        role = 'device-list'
+                    elif 'rawvideo' in args and 'bgra' in args:
+                        role = 'raw-preview'
+                    elif 'mpegts' in args:
+                        role = 'stream'
+                cpu = p.cpu_times()
+                found.append((p.pid,role,round((time.time()-p.create_time())*1000),
+                              round((cpu.user+cpu.system)*1000)))
+            except psutil.NoSuchProcess:
+                pass
+            except psutil.AccessDenied:
+                # Never report a child we could not inspect as idle.
+                found.append((p.pid,'unverified',None,None))
+        return found
+
     def measure(self, seconds):
         begin = self.frame()['state']
+        before = self.media_children()
         self.process.cpu_percent()
         time.sleep(seconds)
         cpu = self.process.cpu_percent()
         self.paint_stats(begin,seconds,'idle')
         children = self.process.children(recursive=True)
-        media = []
-        for p in children:
-            try:
-                if Path(p.name()).stem.lower() in ('ffmpeg','ffprobe','vrcast-window-capture','vrcast.windowcapture'):
-                    media.append(p)
-            except psutil.NoSuchProcess:
-                pass
-        assert not media, 'idle encoder or decoder'
+        media = self.media_children()
+        print('IDLE_MEDIA',seconds,'before',before,'after',media,'capture',begin['capturePreview'],
+              'request',begin['sourceRequest'],'reply',begin['sourceReply'],flush=True)
+        assert not media, ('idle encoder or decoder',media)
         print('desktop idle (debug)', 'D3D' if WINDOWS else 'Vulkan', 'RSS_MiB', round(self.process.memory_info().rss / 1048576, 2),
               'single_core_pct', cpu, 'child_count', len(children), flush=True)
 
@@ -1077,9 +1102,18 @@ def run():
         app.wait('screen navigation', lambda f, s: f['tab'] == 'Screen')
         app.click('previewToggle')
         app.wait('private screen preview', lambda f,s: s['preview'] and s['frame'] and not s['running'])
+        print('ACTIVE_PREVIEW',app.media_children(),flush=True)
         app.click('previewToggle')
         app.wait('screen stopped before leaving picker', lambda f,s: not s['preview'] and not s['frame'])
         app.measure(2)
+        if WINDOWS and os.environ.get('VRCAST_QA_REPEAT_SOURCES')=='1':
+            for attempt in range(3):
+                app.click('previewToggle')
+                app.wait('reopen screen preview',lambda f,s:s['preview'] and s['frame'] and not s['running'])
+                print('ACTIVE_PREVIEW',attempt+2,app.media_children(),flush=True)
+                app.click('previewToggle')
+                app.wait('hide screen preview',lambda f,s:not s['preview'] and not s['frame'])
+                app.measure(2)
         app.click('queueTab')
         app.click('openSettings')
         app.click('setLook')

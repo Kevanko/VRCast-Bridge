@@ -288,6 +288,15 @@ impl Mux {
         (slots > 0).then_some(last + slots * AUDIO_TICKS)
     }
 
+    /// Do not end a standby batch with silence in the AAC slot nearest
+    /// the next IDR. If that picture is still the poster, both can be
+    /// emitted together. Otherwise the first live packet owns the slot.
+    pub fn silence_needs_picture(&self, desired:i64, period:i64) -> Option<i64> {
+        let next = self.video? + period;
+        let slot = self.audio_slot(desired)?;
+        (slot + AUDIO_TICKS / 2 > next).then_some(next)
+    }
+
     /// Only drain real, consecutive audio that belongs to the last picture
     /// of an unchanged capture. At 48 kHz, a 30 fps picture covers 1600
     /// samples (up to two AAC starts), a 60 fps picture covers only 800.
@@ -451,6 +460,31 @@ mod tests {
                 let last=mux.audio.unwrap();
                 let next=(0..12).find_map(|i|mux.audio_slot(target+i*AUDIO_TICKS)).unwrap();
                 assert_eq!(next,last+AUDIO_TICKS);
+            }
+        }
+    }
+
+    #[test]
+    fn standby_keeps_the_first_audible_slot_at_all_30_and_60_hz_cut_phases() {
+        for period in [TICKS/30,TICKS/60] {
+            for phase in 0..AUDIO_TICKS {
+                let cut = 2*TICKS;
+                let candidate = cut-phase;
+                let mut mux = Mux { video:Some(cut-period), audio:Some(candidate-AUDIO_TICKS),
+                    ..Mux::default() };
+                let due=mux.silence_needs_picture(candidate,period);
+                if due.is_none() {
+                    mux.audio=Some(candidate);
+                }else{
+                    assert_eq!(due,Some(cut));
+                    // Continuing the poster can still emit both units in
+                    // the same batch, without changing either timestamp.
+                    assert_eq!(mux.audio_slot(candidate),Some(candidate));
+                }
+                assert_eq!(mux.next(period),cut);
+                let first=mux.audio_slot(cut).expect("silence swallowed the first live AAC unit");
+                assert_eq!(first,mux.audio.unwrap()+AUDIO_TICKS);
+                assert!(first.abs_diff(cut)<=AUDIO_TICKS as u64/2);
             }
         }
     }
