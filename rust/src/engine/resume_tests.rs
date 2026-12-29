@@ -68,6 +68,8 @@ fn identify(rgb: &[u8]) -> Option<Mark> {
     source_number(&bits).map(|number| Mark{second,number})
 }
 
+const JOIN_FRAMES: i32 = 5 * 60; // The source counter is always 60 Hz.
+
 // Keep the newest observation per source number. Replaying the same first
 // title after idle replaces its earlier entries, so late joiners are compared
 // against the same pictures without saving a clock sample per idle picture.
@@ -266,7 +268,7 @@ fn playout(label:&str, frames:&Arrivals, play:Instant, joined:bool) -> Result<()
         if at<play {continue;}
         let media=f64::from(number)/60.+if second {12.}else{0.};
         let seconds=(at-play).as_secs_f64()-media;
-        if joined && media<5. {startup.push(seconds);}else{playing.push(seconds);}
+        if joined && !second && number<JOIN_FRAMES {startup.push(seconds);}else{playing.push(seconds);}
     }
     ensure!(!playing.is_empty(),"{label} no pictures after resume");
     let missed=|budget:f64| playing.iter().filter(|&&s|s>budget).count();
@@ -277,33 +279,86 @@ fn playout(label:&str, frames:&Arrivals, play:Instant, joined:bool) -> Result<()
     Ok(())
 }
 
-fn delivery_delta(label:&str, first:&Arrivals, other:&Arrivals, fps:u32) -> Result<()> {
+fn delivery_delta(label:&str, first:&Arrivals, other:&Arrivals, fps:u32, play:Instant, joined:bool) -> Result<()> {
     // Measure decode availability, not monitor presentation. HLS demuxers
     // read in bursts and the actual VRChat playback buffer is outside CI.
     let mut matched=Vec::new();
     let mut early=Vec::new();
+    let mut settled=Vec::new();
     let mut late=Vec::new();
     let mut timeline:[Vec<f64>;24]=Default::default();
     for (key,a) in first {
         let Some(b)=other.get(key) else { continue; };
+        // A missing frame on replay can leave the same counter from before
+        // standby in the map. Never pair pictures from different playbacks.
+        if *a<play || *b<play { continue; }
         let delta=if b>=a { (*b-*a).as_secs_f64() } else { -(*a-*b).as_secs_f64() };
-        if !key.0 && (60..300).contains(&key.1) { early.push(delta); }
+        if !key.0 && (60..JOIN_FRAMES).contains(&key.1) { early.push(delta); }
+        if !key.0 && key.1>=JOIN_FRAMES { settled.push(delta); }
         if key.0 { late.push(delta); }
         if (0..720).contains(&key.1){timeline[usize::from(key.0)*12+key.1 as usize/60].push(delta);}
         matched.push(delta.abs());
     }
     let p99=percentile(&matched,0.99);
-    let growth=percentile(&late,0.5)-percentile(&early,0.5);
+    // A client connecting two seconds into the clip catches up in bursts.
+    // Keep every sample in p99 and measure the gap through startup, but
+    // compare signed drift only between two fully connected intervals.
+    let baseline=if joined { &settled } else { &early };
+    let growth=percentile(&late,0.5)-percentile(baseline,0.5);
+    let gap=|v:&[f64]| percentile(&v.iter().map(|d|d.abs()).collect::<Vec<_>>(),0.5);
+    let gap_change=gap(&late)-gap(&early);
     println!("ARRIVALS {label} median_delta_ms_per_second={:?}",
         timeline.iter().filter(|v|!v.is_empty()).map(|v|(1000.*percentile(v,0.5)).round() as i32).collect::<Vec<_>>());
     println!("VIEWERS {label} identical_frames={} median_ms={:.1} p99_ms={:.1} \
-        early_ms={:.1} late_ms={:.1} growth_ms={:.1}",
+        early_ms={:.1} late_ms={:.1} growth_ms={:.1} settled_ms={:.1} gap_change_ms={:.1}",
         matched.len(),percentile(&matched,0.5)*1000.,p99*1000.,
-        percentile(&early,0.5)*1000.,percentile(&late,0.5)*1000.,growth*1000.);
-    ensure!(matched.len()>=12*fps as usize && early.len()>=fps as usize && late.len()>=fps as usize,
+        percentile(&early,0.5)*1000.,percentile(&late,0.5)*1000.,growth*1000.,
+        percentile(&settled,0.5)*1000.,gap_change*1000.);
+    ensure!(matched.len()>=12*fps as usize && [early.len(),settled.len(),late.len()].into_iter().all(|n|n>=fps as usize),
         "too few matching {label} pictures");
-    ensure!(p99<2.5 && growth.abs()<1., "{label} viewers drifting apart");
+    ensure!(p99<2.5 && growth.abs()<1. && gap_change.abs()<1., "{label} viewers drifting apart");
     Ok(())
+}
+
+#[test]
+fn viewer_drift_distinguishes_join_catchup_from_divergence() {
+    let play=Instant::now();
+    let compare=|offsets:[i64;19],joined:bool| {
+        let mut a=Arrivals::new();
+        let mut b=Arrivals::new();
+        for (second,ms) in offsets.into_iter().enumerate() {
+            for frame in 0..30 {
+                let key=(second>=12,(second%12) as i32*60+frame*2);
+                let at=play+Duration::from_secs(4+second as u64)+Duration::from_micros(frame as u64*1_000_000/30);
+                let shift=Duration::from_millis(ms.unsigned_abs());
+                a.insert(key,at);
+                b.insert(key,if ms<0 {at-shift} else {at+shift});
+            }
+        }
+        // The first second may have been dropped on replay at one end.
+        // A pre-idle sample with that frame number is not a match.
+        for n in 0..30 {
+            a.insert((false,n*2+1),play-Duration::from_millis(1));
+            b.insert((false,n*2+1),play+Duration::from_secs(8));
+        }
+        delivery_delta("fixture",&a,&b,30,play,joined)
+    };
+    // Per-second medians from the 31-minute 1080p30 run. The late decoder
+    // caught up, then led by ~295 ms before the cut and ~245 ms after it.
+    let observed=[897,786,783,291,-291,-295,-296,-295,-298,-294,-293,-291,459,854,280,-251,-246,-249,-247];
+    compare(observed,true).unwrap();
+    for sign in [-1,1] {
+        let mut drift=[650*sign;19];
+        drift[12..].fill(-650*sign);
+        assert!(compare(drift,true).is_err()); // same size, different sign after startup
+        drift[5..].fill(-650*sign);
+        assert!(compare(drift,false).is_err()); // continuously attached
+        drift[5..].fill(1800*sign);
+        assert!(compare(drift,true).is_err()); // wider gap even before the cut
+        let mut burst=[0;19];
+        burst[0]=2600*sign;
+        assert!(compare(burst,true).is_err()); // startup still counts in p99
+    }
 }
 
 async fn decode(tools:Tools, url:String, label:&'static str, stop:Arc<AtomicBool>,single:bool) -> Result<Decoded> {
@@ -767,7 +822,7 @@ async fn scenario(single:bool) -> Result<()> {
     for (i,label) in ["HLS","RTSP","late_HLS"].into_iter().enumerate() {
         playout(label,&clients[i],play,i==2)?;
     }
-    delivery_delta("HLS-late_HLS",&clients[0],&clients[2],fps)?;
-    delivery_delta("RTSP-HLS",&clients[1],&clients[0],fps)?;
+    delivery_delta("HLS-late_HLS",&clients[0],&clients[2],fps,play,true)?;
+    delivery_delta("RTSP-HLS",&clients[1],&clients[0],fps,play,false)?;
     Ok(())
 }

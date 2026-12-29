@@ -50,8 +50,11 @@ CHECKS = {
             "Validate publisher rejection and recovery from interrupted staging",
             "Rehearse native install, failed activation, retry and double-click with a disposable test identity",
         ],
-        **{f"endurance ({case})": [] for case in (
-            "rtsp", "relay", "watch", "aac", "idle-600-480", "idle-1200-480", "idle-1860-720",
+        **{f"endurance ({case})": [] for case in ("rtsp", "relay", "watch", "aac")},
+        **{f"endurance ({case})": [
+            "Stable link and decoded A/V across idle, resume and next item",
+        ] for case in (
+            "idle-600-480", "idle-1200-480", "idle-1860-720",
             "idle-3600-720", "idle-1860-1080", "idle-3600-1080")},
     },
     "distribution": {
