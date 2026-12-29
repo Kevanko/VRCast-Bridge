@@ -106,7 +106,7 @@ mod win {
             CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, IDI_INFORMATION,
             LoadIconW, MSG, PM_REMOVE, PeekMessageW, RegisterClassW, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
             SWP_NOMOVE, SWP_NOZORDER, SetWindowPos, TranslateMessage,
-            UnregisterClassW, WNDCLASSW, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+            UnregisterClassW, WNDCLASSW, WS_EX_APPWINDOW, WS_EX_COMPOSITED, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
         },
     };
 
@@ -163,7 +163,13 @@ mod win {
                     // WGC rejects tool windows. Exercise the same kind of
                     // visible top-level window offered in the application UI.
                     let style = if motion.is_some() { WS_POPUP } else { WS_OVERLAPPEDWINDOW };
-                    let hwnd = CreateWindowExW(WS_EX_APPWINDOW,
+                    // Finish the GDI marker offscreen before WGC can see
+                    // any of its rows. Leave the DXGI and basic HWND cases alone.
+                    let mut extended = WS_EX_APPWINDOW;
+                    if motion.as_ref().is_some_and(|source| source.buffered_gdi()) {
+                        extended |= WS_EX_COMPOSITED;
+                    }
+                    let hwnd = CreateWindowExW(extended,
                         class.0.as_ptr(), title.as_ptr(), WS_VISIBLE | style, 10, 10, 640, 360,
                         ptr::null_mut(),ptr::null_mut(),instance,ptr::null());
                     if hwnd.is_null() { return; }

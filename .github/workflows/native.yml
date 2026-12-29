@@ -653,24 +653,37 @@ jobs:
           VRCAST_WGC_MOTION_SOURCE: 'gdi'
           VRCAST_WGC_RESIZE: '1'
           VRCAST_WGC_GDI_FENCE: ${{ contains(github.event.head_commit.message, '(resize-fence)') && '1' || '0' }}
-          VRCAST_SYNTHETIC_WGC_TRACE: ${{ contains(github.event.head_commit.message, '(resize-trace)') && '1' || '0' }}
+          VRCAST_RESIZE_DIAGNOSTICS: ${{ (contains(github.event.head_commit.message, '(resize-trace)') || contains(github.event.head_commit.message, '(trace)')) && '1' || '0' }}
           VRCAST_WGC_MOTION_PRESSURE: '1'
           VRCAST_CAPTURE_STATS: '1'
           VRCAST_WGC_TIMED_PCM: '1'
         shell: pwsh
         run: |
-          if ($env:VRCAST_SYNTHETIC_WGC_TRACE -eq '1') {
-            cargo build --locked --release --features motion-trace --manifest-path ../capture-helper/Cargo.toml
-            if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          }
           $env:VRCAST_CAPTURE_HELPER = (Resolve-Path -LiteralPath '../capture-helper/target/release/vrcast-window-capture.exe').Path
           $failed = @()
-          foreach ($fps in @(30,60,60,30)) {
-            $env:VRCAST_WGC_MOTION_HEIGHT = if ($fps -eq 30) { '480' } else { '720' }
-            $env:VRCAST_WGC_MOTION_FPS = $fps.ToString()
-            $env:VRCAST_WGC_MOTION_SOURCE_FPS = '30'
-            cargo test --locked --lib engine::tests::desktop::motion::windows_hls_motion_recovery -- --ignored --exact --nocapture
-            if ($LASTEXITCODE) { $failed += $fps }
+          # Keep the distribution helper free of instrumentation for all
+          # four acceptance runs. Only then add a pair of diagnostic runs.
+          $passes = @('normal')
+          if ($env:VRCAST_RESIZE_DIAGNOSTICS -eq '1') {
+            $passes += 'trace'
+          }
+          foreach ($pass in $passes) {
+            $rates = @(30,60,60,30)
+            $env:VRCAST_SYNTHETIC_WGC_TRACE = '0'
+            if ($pass -eq 'trace') {
+              cargo build --locked --release --features motion-trace --manifest-path ../capture-helper/Cargo.toml
+              if ($LASTEXITCODE) { exit $LASTEXITCODE }
+              $env:VRCAST_SYNTHETIC_WGC_TRACE = '1'
+              $rates = @(30,60)
+            }
+            foreach ($fps in $rates) {
+              Write-Host "WGC_RESIZE pass=$pass fps=$fps"
+              $env:VRCAST_WGC_MOTION_HEIGHT = if ($fps -eq 30) { '480' } else { '720' }
+              $env:VRCAST_WGC_MOTION_FPS = $fps.ToString()
+              $env:VRCAST_WGC_MOTION_SOURCE_FPS = '30'
+              cargo test --locked --lib engine::tests::desktop::motion::windows_hls_motion_recovery -- --ignored --exact --nocapture
+              if ($LASTEXITCODE) { $failed += "$pass-$fps" }
+            }
           }
           if ($failed.Count) { throw "Windows resize regressions at $($failed -join ', ') FPS" }
       - name: Inspect first display packets with both silence and synthetic audio on Windows

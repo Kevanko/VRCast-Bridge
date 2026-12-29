@@ -143,6 +143,10 @@ impl Renderer {
 }
 
 impl Source {
+    pub(super) fn buffered_gdi(&self) -> bool {
+        self.fence_gdi && matches!(&self.renderer, Renderer::Gdi)
+    }
+
     pub(super) unsafe fn paint(&mut self, window: RawWindow, rect: RECT) {
         let tick = (self.epoch.elapsed().as_nanos() * u128::from(self.fps) / 1_000_000_000) as u32;
         if tick > COUNT_MASK {
@@ -208,7 +212,17 @@ impl Source {
                 Ok(None)
             }),
         };
-        if !dc.is_null() { unsafe { ReleaseDC(window,dc); } }
+        let released = dc.is_null() || unsafe { ReleaseDC(window,dc) } != 0;
+        // WS_EX_COMPOSITED publishes this window's back buffer on
+        // ReleaseDC. Waiting on the compositor with a live DC is too early.
+        let result = result.and_then(|timing| {
+            if self.buffered_gdi() {
+                ensure!(released, "synthetic ReleaseDC failed");
+                let hr = unsafe { windows_sys::Win32::Graphics::Dwm::DwmFlush() };
+                ensure!(hr>=0, "GDI source DwmFlush failed {hr}");
+            }
+            Ok(timing)
+        });
         match result {
             Ok(_) if same_tick => {} // Preserve the original marker's presentation time.
             Ok(present_elapsed) => {
@@ -293,8 +307,6 @@ impl Source {
         if fence {
             // Only drain the synthetic presenter's command batch.
             ensure!(unsafe { GdiFlush() } != 0, "source GdiFlush failed");
-            let hr = unsafe { windows_sys::Win32::Graphics::Dwm::DwmFlush() };
-            ensure!(hr>=0, "GDI source DwmFlush failed {hr}");
         }
         Ok(())
     }
@@ -708,12 +720,15 @@ impl Viewer {
                     Err(_) if first.is_none()=>continue,
                     Err(error)=>match self.resized_code(size){
                         Ok(code) if size!=target=>(code,false),
-                        _=>{
+                        previous=>{
                             invalid+=1;
                             let pixels=self.pixels.chunks_exact(3)
                                 .filter(|p|p[1]>p[0].saturating_add(55) && p[1]>p[2].saturating_add(55)).count();
                             if pixels>0 {green+=1;}
-                            if invalid<=6 {println!("WGC_RESIZE invalid={error} old={size:?} new={target:?} pts={pts:.4} green_pixels={pixels}");}
+                            if invalid<=6 {
+                                let old_error=previous.err().map(|e|e.to_string());
+                                println!("WGC_RESIZE invalid={error} prior_error={old_error:?} prior_code={prior:?} old={size:?} new={target:?} pts={pts:.4} green_pixels={pixels}");
+                            }
                             continue;
                         }
                     }

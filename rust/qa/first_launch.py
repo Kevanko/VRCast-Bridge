@@ -717,7 +717,11 @@ def check_native_settings(hwnd):
     # A listening origin can precede the first non-splash GPUI frame.
     wait("settings icon was never painted", gear_visible)
     assert UI.GetAncestor(UI.WindowFromPoint(target), 2) == hwnd.value, "native settings target is obscured"
-    assert UI.SetCursorPos(target.x, target.y)
+    # At 1006 x 678 the gear's tooltip covers y=51..80 after 550 ms,
+    # including the close-icon sample at y=77. Compare the same resting
+    # pointer position on both sides of the actual open/close interaction.
+    resting = (x + width // 2, y + height - 5)
+    assert UI.SetCursorPos(*resting)
 
     def settled_workspace():
         before = pixels()
@@ -727,7 +731,12 @@ def check_native_settings(hwnd):
             return after
 
     cold = wait("native workspace did not settle", settled_workspace, seconds=8)
+    assert UI.SetCursorPos(target.x, target.y)
+    time.sleep(.72)
+    center, close = differences(cold, pixels())
+    record("native-gear-hover", {"changed_percent": center, "close_region_changed_percent": close})
     assert UI.GetForegroundWindow() == hwnd.value, "native workspace lost focus before click"
+    assert UI.GetAncestor(UI.WindowFromPoint(target), 2) == hwnd.value, "settings target lost"
     UI.mouse_event(2, 0, 0, 0, 0)
     time.sleep(.06)
     UI.mouse_event(4, 0, 0, 0, 0)
@@ -749,6 +758,7 @@ def check_native_settings(hwnd):
         opened, opened_close = wait("native settings did not open on first launch", settings_open, seconds=4)
     finally:
         record("native-open", evidence())
+    assert UI.SetCursorPos(*resting)
     assert UI.GetForegroundWindow() == hwnd.value, "native settings lost focus before Escape"
     scan = UI.MapVirtualKeyW(0x1B, 0)
     assert scan

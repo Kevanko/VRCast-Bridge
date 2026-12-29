@@ -286,6 +286,7 @@ struct DropReasons {
 pub(super) struct MotionTrace {
     chosen: MotionMarkers,
     discarded: MotionMarkers,
+    discarded_unreadable: u64,
     skip_discard_readback: bool,
     check_held: bool,
     checks: u8,
@@ -397,7 +398,12 @@ impl MotionTrace {
     pub(super) fn discard(&mut self, frame: &Direct3D11CaptureFrame, stamp: TraceFrame, device: &ID3D11Device, context: &ID3D11DeviceContext) {
         // Dequeue timing and drop reasons are recorded even without this copy.
         if self.skip_discard_readback { return; }
-        let rows = self.read_bgra(frame, device, context).ok().flatten();
+        let Ok(rows) = self.read_bgra(frame, device, context) else {
+            // A superseded frame can still be clipped to the old pool.
+            // Do not count a rejected read as a decoded marker error.
+            self.discarded_unreadable += 1;
+            return;
+        };
         if let Some((phase, point)) = self.discarded.observe("discarded", rows, Some(stamp), stamp.dequeue_us) {
             self.wgc_timeline.record(phase, "wgc_dequeued", point);
         }
@@ -448,6 +454,7 @@ impl MotionTrace {
             self.discarded.timeline.reversals, self.pipe.timeline.reversals);
         self.chosen.report("wgc_cpu");
         self.discarded.report("discarded");
+        eprintln!("capture_motion discarded_unreadable={}", self.discarded_unreadable);
         self.pipe.report("pipe");
     }
 }
