@@ -137,6 +137,8 @@ jobs:
         shell: bash
         run: |
           failed=0
+          cargo test --locked --lib engine::session::retry_an_unready_local_cut_only_in_its_last_usable_window -- --exact | tee "$RUNNER_TEMP/cut-window.txt" || failed=1
+          grep -q '^test result: ok\. 1 passed; 0 failed;' "$RUNNER_TEMP/cut-window.txt" || failed=1
           cargo test --locked --lib engine::ffmpeg::tests::linux_subtitle_preview -- --ignored --exact --nocapture | tee "$RUNNER_TEMP/subtitle-fonts.txt" || failed=1
           grep -q '^test result: ok\. 1 passed; 0 failed;' "$RUNNER_TEMP/subtitle-fonts.txt" || failed=1
           for trial in 1 2 3; do
@@ -146,6 +148,8 @@ jobs:
             grep -q '^test result: ok\. 1 passed; 0 failed;' "$evidence" || failed=1
             [[ $(grep -c '^FORMAT .* peak_ms=' "$evidence") -ge 11 ]] || failed=1
             [[ $(grep -c '^HANDOFF frames=.* mismatches=0 ' "$evidence") -ge 8 ]] || failed=1
+            grep -q '^ENCODER_CUT stale_open .* retry_before_preroll=true' "$evidence" || failed=1
+            grep -q '^HANDOFF_SUBTITLE visible_frames=' "$evidence" || failed=1
           done
           exit "$failed"
       - name: Verify the bundled Windows SSH helper with two public marker clients

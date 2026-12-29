@@ -40,6 +40,20 @@ enum Signal {
 
 type Worker = AbortOnDropHandle<()>;
 const PREROLL_SECONDS: f64 = 1.8;
+const LOCAL_REPEAT_CAP: Duration = Duration::from_millis(950);
+
+// At this point the outgoing video has already passed the planned cut.
+// The old first frame can never be published. Stop measuring a stalled
+// local open while there is still room for a warm seek and the next item.
+fn retry_before_preroll(plan:Handoff, time:i64, source:&Source, tempo:f64) -> bool {
+    let late = time - plan.target;
+    if plan.attempt != 0 || late < TICKS / 4 || !source.local_clip() { return false; }
+    let Some(end) = source.duration() else { return false; };
+    // The pending position is the file time at the old target. Continue
+    // in the active producer's time base, even during a speed change.
+    let remaining = end - source.position() - late as f64 / TICKS as f64 * tempo;
+    remaining <= PREROLL_SECONDS * tempo && remaining > LOCAL_REPEAT_CAP.as_secs_f64() * tempo + 0.15
+}
 
 // Three adjacent media-clock samples. A fixed startup offset, a single
 // delayed timer and a producer already catching up are not overload.
@@ -141,7 +155,7 @@ impl Quality {
         // The lifetime retry counter includes network sources. Only a
         // second nearby local miss justifies a longer cut or less CPU.
         let repeat=self.local_lead.is_some_and(|(at,_)|at.elapsed()<Duration::from_secs(45));
-        let cap=Duration::from_millis(if repeat {950}else{650});
+        let cap=if repeat {LOCAL_REPEAT_CAP} else {Duration::from_millis(650)};
         self.local_lead=Some((Instant::now(),lead.min(cap)));
     }
 
@@ -682,6 +696,7 @@ impl Session {
             setup.pacing=ffmpeg::Pacing::CatchUp;
         }
         let mut incoming=Producer::open(setup,source);
+        if attempt==0 {self.quality.handoff_ready_ms=None;}
         incoming.handoff=Some(Handoff{
             target,attempt,
             #[cfg(test)]
@@ -713,11 +728,26 @@ impl Session {
         let Some(plan)=pending.handoff else { return false; };
         if time<plan.target { return false; }
         #[cfg(test)]
-        if plan.release.is_some_and(|at|Instant::now()<at) { return false; }
-        let message=match pending.receiver.try_recv() {
+        let read=if plan.release.is_some_and(|at|Instant::now()<at) {
+            Err(mpsc::error::TryRecvError::Empty)
+        } else {
+            pending.receiver.try_recv()
+        };
+        #[cfg(not(test))]
+        let read=pending.receiver.try_recv();
+        let message=match read {
             Ok(message)=>message,
             Err(mpsc::error::TryRecvError::Empty)=>{
-                if time-plan.target>=3*TICKS {self.defer_handoff();}
+                if self.next.is_some() && self.playing.as_ref().is_some_and(|old|
+                    retry_before_preroll(plan,time,&pending.source,old.tempo)
+                ) {
+                    #[cfg(test)]
+                    println!("ENCODER_CUT stale_open waited_ms={} missed_ms={} retry_before_preroll=true",
+                        pending.opened.elapsed().as_millis(),(time-plan.target)/90);
+                    self.retry_handoff(plan);
+                } else if time-plan.target>=3*TICKS {
+                    self.defer_handoff();
+                }
                 return false;
             }
             Err(mpsc::error::TryRecvError::Disconnected)=>Message::Error("Источник остановился.".into(),false),
@@ -747,6 +777,12 @@ impl Session {
             && id.as_str()==pending.source.id() {
             *media=*fresh;
         }
+        self.retry_handoff(plan);
+        false
+    }
+
+    fn retry_handoff(&mut self, plan:Handoff) {
+        let Some(pending)=self.pending.take() else {return;};
         let mut lead=(pending.opened.elapsed()+Duration::from_millis(130)).min(Duration::from_secs(3));
         if pending.source.local_clip() {
             let duration=pending.source.duration();
@@ -762,14 +798,13 @@ impl Session {
                 lead=self.quality.local_retry_lead(lead,end-self.elapsed(),old.tempo);
             }
         }
-        self.pending=None;
+        drop(pending);
         self.quality.handoff_retries+=1;
         if plan.attempt>=2 || self.timed_handoff(lead,plan.attempt+1).is_none() {
             self.defer_handoff();
         } else {
             self.publish_status(true);
         }
-        false
     }
 
     fn prefetch(&mut self) {
@@ -1880,6 +1915,30 @@ impl Session {
 }
 
 fn abort_on_drop(task: JoinHandle<()>) -> Worker { AbortOnDropHandle::new(task) }
+
+#[test]
+fn retry_an_unready_local_cut_only_in_its_last_usable_window() {
+    let path=std::env::temp_dir().join("subtitle-handoff.mp4");
+    let clip=|v| Source::from_media("film".into(),v,3.).unwrap();
+    let local=clip(json!({"combinedUrl":path,"duration":6.}));
+    let plan=Handoff{target:3*TICKS,attempt:0,release:None};
+    let due=|ms:i64| plan.target + ms*TICKS/1000;
+    assert!(!retry_before_preroll(plan,due(900),&local,1.));
+    assert!(retry_before_preroll(plan,due(1250),&local,1.));
+    assert!(!retry_before_preroll(plan,due(2000),&local,1.));
+    assert!(!retry_before_preroll(Handoff{attempt:1,..plan},due(1250),&local,1.));
+    assert!(!retry_before_preroll(plan,due(1250),&local,0.5));
+    assert!(!retry_before_preroll(plan,due(150),&local,2.));
+    assert!(retry_before_preroll(plan,due(400),&local,2.));
+    for media in [
+        json!({"combinedUrl":"https://example.test/movie","duration":6.}),
+        json!({"videoUrl":path,"audioUrl":"https://example.test/sound","duration":6.}),
+        json!({"combinedUrl":path,"duration":6.,"live":true}),
+        json!({"combinedUrl":path}),
+    ] {
+        assert!(!retry_before_preroll(plan,due(1250),&clip(media),1.));
+    }
+}
 
 #[test]
 fn cold_local_subtitles_leave_time_for_the_next_edit_on_a_short_clip() {

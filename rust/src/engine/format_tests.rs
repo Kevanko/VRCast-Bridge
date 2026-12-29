@@ -148,7 +148,9 @@ async fn switches(tools:&Tools,file:&Path,delays:[u64;3],origin:Origin) -> Resul
     let expected=if deferred {1}else{3};
     let rates=if origin==Origin::Local {[2100;3]} else {[2100,1800,2300]};
     let sidecar=file.with_extension("srt");
-    fs::write(&sidecar,"1\n00:00:01,000 --> 00:00:05,000\nVRCast\n\n")?;
+    let late_open=delays==[0,2500,0];
+    let end=if late_open {6}else{5};
+    fs::write(&sidecar,format!("1\n00:00:01,000 --> 00:00:0{end},000\nVRCast\n\n"))?;
     let mut marked=media.clone();
     marked["subtitle"]=json!({"kind":"external","path":sidecar});
     let mut frames=engine.subscribe_transport();
@@ -268,6 +270,23 @@ async fn switches(tools:&Tools,file:&Path,delays:[u64;3],origin:Origin) -> Resul
     ensure!(flashes.len()==7 && tones.len()==7,"missing or repeated handoff marker");
     ensure!(error(&flashes)<67. && error(&tones)<67. && skew<80.,"handoff repeated or skipped content");
     ensure!(numbers.len()>=195 && mismatches.is_empty(),"lost, repeated or shifted source frame");
+    if late_open {
+        // The left half is black except for known flashes. Verify real
+        // glyphs after the retry and their removal before the next item.
+        let mut cmd=tools.ffmpeg();
+        cmd.args(ffmpeg::base()).args(["-threads","1","-f","mpegts","-i","pipe:0","-an",
+            "-vf","crop=112:96:iw/2-124:ih-96,format=gray","-fps_mode","passthrough",
+            "-threads","1","-f","rawvideo","pipe:1"]);
+        let out=ffmpeg::collect(cmd,Some(&raw),12).await?;
+        ensure!(out.status.success() && out.stdout.len()==pictures*112*96,"subtitle pixel decode");
+        let visible=out.stdout.chunks_exact(112*96).enumerate()
+            .filter(|(index,frame)| !(9..=13).contains(&(index%30))
+                && frame.iter().filter(|&&v|v>160).take(16).count()==16)
+            .map(|(index,_)|index).collect::<Vec<_>>();
+        println!("HANDOFF_SUBTITLE visible_frames={} first={:?} last={:?}",visible.len(),visible.first(),visible.last());
+        ensure!(visible.len()>=3 && visible.iter().all(|&n|(84..176).contains(&n)),
+            "late subtitle was not added and then removed: {visible:?}");
+    }
     Ok(())
 }
 
