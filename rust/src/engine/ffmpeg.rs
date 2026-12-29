@@ -301,16 +301,17 @@ fn subtitles(media: &Value, source: &str) -> Option<String> {
         Some("large") => 24,
         _ => 18,
     };
-    let (font, dir) = if cfg!(windows) {
-        // The Windows build of libass uses DirectWrite for system fonts.
-        // fontsdir is for additional files: enumerating the entire system
-        // folder here eagerly loads hundreds of fonts per decoder/encoder.
-        ("Arial", None)
+    let font = if cfg!(windows) { "Arial" } else { "DejaVu Sans" };
+    // Let DirectWrite or Fontconfig find the selected face. Passing
+    // fontsdir additionally loads every file on each seek and preview.
+    // Keep an explicit fallback for systems without a font registry.
+    let fonts = if cfg!(windows) || cfg!(target_os="linux") && Path::new("/etc/fonts/fonts.conf").is_file() {
+        String::new()
     } else {
-        ("DejaVu Sans", ["/usr/share/fonts/truetype/dejavu", "/usr/share/fonts/dejavu", "/usr/share/fonts/TTF"]
-            .iter().find(|dir| Path::new(dir).join("DejaVuSans.ttf").is_file()).map(|s| s.to_string()))
+        ["/usr/share/fonts/truetype/dejavu", "/usr/share/fonts/dejavu", "/usr/share/fonts/TTF"]
+            .into_iter().find(|dir| Path::new(dir).join("DejaVuSans.ttf").is_file())
+            .map_or_else(String::new,|dir|format!(":fontsdir={}",escaped(dir)))
     };
-    let fonts = dir.map_or_else(String::new, |dir| format!(":fontsdir={}", escaped(&dir)));
     let style = format!("FontName={font},FontSize={size},PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=1,Outline=2,Shadow=0,MarginV=14");
     Some(format!("subtitles=filename={}{selection}{fonts}:force_style={}", escaped(path), escaped(&style)))
 }
@@ -593,13 +594,12 @@ mod tests {
         let sub=temp.path().join("clip.ru.srt");
         std::fs::write(&sub,"1\n00:00:00,000 --> 00:00:03,000\nCI subtitles — первый кадр\n\n")?;
         let case=json!({"subtitle":{"kind":"external","path":sub}});
-        let (configured,_)=preview_subtitles(&case,"",0.);
+        let (system,_)=preview_subtitles(&case,"",0.);
         #[cfg(windows)]
         let fonts=format!("{}/Fonts",env::var("WINDIR")?);
         #[cfg(target_os="linux")]
         let fonts=String::from("/usr/share/fonts/truetype/dejavu");
         ensure!(Path::new(&fonts).is_dir(),"missing guest font directory");
-        let system=configured.replace(&format!(":fontsdir={}",escaped(&fonts)), "");
         ensure!(system.contains(":force_style=") && !system.contains(":fontsdir="));
         let original=system.replacen(":force_style=",&format!(":fontsdir={}:force_style=",escaped(&fonts)),1);
         let mut baseline:Option<Vec<u8>>=None;

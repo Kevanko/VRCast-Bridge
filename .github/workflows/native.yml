@@ -139,9 +139,27 @@ jobs:
           failed=0
           cargo test --locked --lib engine::session::retry_an_unready_local_cut_only_in_its_last_usable_window -- --exact | tee "$RUNNER_TEMP/cut-window.txt" || failed=1
           grep -q '^test result: ok\. 1 passed; 0 failed;' "$RUNNER_TEMP/cut-window.txt" || failed=1
-          cargo test --locked --lib engine::ffmpeg::tests::linux_subtitle_preview -- --ignored --exact --nocapture | tee "$RUNNER_TEMP/subtitle-fonts.txt" || failed=1
-          grep -q '^test result: ok\. 1 passed; 0 failed;' "$RUNNER_TEMP/subtitle-fonts.txt" || failed=1
-          for trial in 1 2 3; do
+          # Keep the distribution FFmpeg repeats and also exercise the
+          # Linux GPL build used by the component downloader, pinned here
+          # to the matching immutable release instead of the moving alias.
+          for trial in 1 2 3 component; do
+            if [[ "$trial" == component ]]; then
+              ff_dir=ffmpeg-N-131011-gd65878e7c9-linux64-gpl
+              ff_archive="$RUNNER_TEMP/$ff_dir.tar.xz"
+              curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --max-time 120 \
+                "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-28-13-27/$ff_dir.tar.xz" -o "$ff_archive"
+              echo "1e2be1a3e4a5dae4a049fc58914bb275df491eab330a476e0882d0a05a43e387  $ff_archive" | sha256sum -c
+              tar -xJf "$ff_archive" -C "$RUNNER_TEMP" "$ff_dir/bin/ffmpeg" "$ff_dir/bin/ffprobe"
+              export PATH="$RUNNER_TEMP/$ff_dir/bin:$PATH"
+              for tool in ffmpeg ffprobe; do
+                [[ $(command -v "$tool") == "$RUNNER_TEMP/$ff_dir/bin/$tool" ]]
+              done
+            fi
+            if [[ "$trial" == 1 || "$trial" == component ]]; then
+              ffmpeg -version | sed -n '1p'
+              cargo test --locked --lib engine::ffmpeg::tests::linux_subtitle_preview -- --ignored --exact --nocapture | tee "$RUNNER_TEMP/subtitle-$trial.txt" || failed=1
+              grep -q '^test result: ok\. 1 passed; 0 failed;' "$RUNNER_TEMP/subtitle-$trial.txt" || failed=1
+            fi
             echo "FORMAT_TRIAL $trial"
             evidence="$RUNNER_TEMP/formats-$trial.txt"
             cargo test --locked --lib engine::tests::format_pipeline -- --ignored --exact --nocapture | tee "$evidence" || failed=1
