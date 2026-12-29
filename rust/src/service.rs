@@ -213,7 +213,15 @@ impl Service{
         saved["port"]=port.into();
         let public=TcpListener::bind((Ipv4Addr::LOCALHOST,0)).await?;
         let public_port=public.local_addr()?.port();
-        let delivery=Delivery::new(data.clone(),tools.clone(),public_port,saved.clone())?;
+        let start_delivery=Delivery::prepare(data.clone(),tools.clone(),public_port,saved.clone())?;
+        // Both listeners are bound, the profile is locked and migrated and
+        // the HTTP clients are ready. Keep these reservations through commit.
+        // A rejected trial is forcibly stopped, so no worker that can launch
+        // SSH, FFmpeg or a queue probe may run until the installer accepts it.
+        local.local_addr()?;
+        crate::update::await_trial_selection().await?;
+        library.start_maintenance();
+        let delivery=start_delivery();
         let settings=effective(&saved,delivery.engine_overrides(),port);
         let engine=Engine::with_library(data.clone(),tools.clone(),settings.clone(),Some(library.clone()))?;
         let phone=crate::phone::Phone::new(library.clone(),port);

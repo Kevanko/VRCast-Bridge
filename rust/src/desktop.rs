@@ -166,7 +166,11 @@ impl Worker {
         // A transient data lock or busy port should not leave a dead window.
         // Wait for an explicit retry. The error screen consumes no timer.
         let service=loop{
-            match Service::open(data.clone(),tools.clone()).await{
+            let opening=tokio::select!{
+                _=self.stop.cancelled()=>return Ok(()),
+                result=Service::open(data.clone(),tools.clone())=>result,
+            };
+            match opening{
                 Ok(service)=>break service,
                 Err(error)=>{
                     if self.replies.send(Reply{path:"/native/start".into(),revision:None,result:Err(error)}).await.is_err(){return Ok(());}

@@ -8,6 +8,7 @@ mod release;
 mod trust;
 
 pub use install::{InstallReport, Setup, install, install_report, setup};
+pub(crate) use activation::await_trial_selection;
 
 use anyhow::{Result, bail, ensure};
 use release::Candidate;

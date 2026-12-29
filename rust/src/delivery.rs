@@ -254,12 +254,21 @@ pub struct Delivery(Arc<Handle>);
 
 impl Delivery {
     pub fn new(data_dir: PathBuf, tools_dir: PathBuf, port: u16, config: Value) -> Result<Self> {
-        let offline = std::env::var("VRCAST_OFFLINE").as_deref() == Ok("1");
-        Self::start(Options::new(data_dir, tools_dir, port, offline)?, config)
+        let start = Self::prepare(data_dir, tools_dir, port, config)?;
+        Ok(start())
     }
 
-    fn start(options: Options, config: Value) -> Result<Self> {
+    /// Validate the HTTP client, tools and configuration without starting a
+    /// connector. The installer can still roll back at this point.
+    pub(crate) fn prepare(data_dir: PathBuf, tools_dir: PathBuf, port: u16, config: Value)
+        -> Result<impl FnOnce() -> Self> {
+        let offline = std::env::var("VRCAST_OFFLINE").as_deref() == Ok("1");
+        let options = Options::new(data_dir, tools_dir, port, offline)?;
         ensure!(config.is_object(), "Настройки доставки должны быть объектом");
+        Ok(move || Self::start(options, config))
+    }
+
+    fn start(options: Options, config: Value) -> Self {
         let (actions, inbox) = mpsc::channel(16);
         let (air, air_rx) = watch::channel(Air::default());
         let (demand, demand_rx) = watch::channel(Demand::default());
@@ -267,9 +276,9 @@ impl Delivery {
         let runner = Runner::new(options.clone(), config, air_rx, demand_rx);
         let (output, current) = watch::channel(runner.snapshot());
         let task = tokio::spawn(runner.run(inbox, output, changed.clone()));
-        Ok(Self(Arc::new(Handle {
+        Self(Arc::new(Handle {
             options, actions, air, demand, current, changed, task: Mutex::new(Some(task)),
-        })))
+        }))
     }
 
     pub fn status(&self) -> Value { self.0.current.borrow().public.clone() }
@@ -1410,7 +1419,7 @@ mod tests {
     async fn server_controls_preserve_profile_identity_when_editing_and_removing_a_spare() {
         let mut config = profiles();
         config["outputMode"] = "remote".into();
-        let handle = Delivery::start(isolated(), config.clone()).unwrap();
+        let handle = Delivery::start(isolated(), config.clone());
         let key = handle.request("GET","/api/servers/two/key",json!({})).await.unwrap();
         assert_eq!(key["key"],"private-b");
         let repeat = handle.request("POST","/api/servers/two/activate",json!({})).await.unwrap();
@@ -1453,7 +1462,7 @@ mod tests {
 
     #[tokio::test]
     async fn public_listener_exposes_neither_control_routes_nor_unauthorized_speed_data() {
-        let handle = Delivery::start(isolated(), profiles()).unwrap();
+        let handle = Delivery::start(isolated(), profiles());
         let service = handle.routes();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
@@ -1478,7 +1487,7 @@ mod tests {
     #[tokio::test]
     async fn timeline_updates_do_not_trigger_new_delivery_events() {
         let config = json!({"port":8900,"deliveryAuto":false,"outputMode":"local"});
-        let delivery = Delivery::start(isolated(), config.clone()).unwrap();
+        let delivery = Delivery::start(isolated(), config.clone());
         let mut signal = delivery.subscribe();
         let mut status = json!({"running":true,"currentId":"test","stream":{"ready":true},
             "rtsp":{"live":true,"available":true,"url":"rtsp://127.0.0.1:8901/live"}});

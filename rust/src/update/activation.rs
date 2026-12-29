@@ -119,6 +119,32 @@ impl Gate {
         }
         Ok(())
     }
+
+    fn selected(&self, trial: &Path) -> bool {
+        // The same version may already be selected during repair. Only the
+        // installer releases this trial's request, after commit or after it
+        // has terminated and reaped the failed process.
+        self.ready.load(Ordering::Acquire) == (SERVICE | WINDOW)
+            && matches!(trial.join("request").try_exists(), Ok(false))
+            && current(&self.install.root).as_deref() == Some(self.install.id.version.as_str())
+    }
+
+    async fn await_selection(&self) -> Result<()> {
+        let Some(trial) = &self.trial else { return Ok(()) };
+        self.signal(SERVICE)?;
+        let started = Instant::now();
+        while !self.selected(trial) {
+            ensure!(started.elapsed() < Duration::from_secs(90),
+                "Установка не подтверждена. Закройте приложение и повторите установку.");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) async fn await_trial_selection() -> Result<()> {
+    if let Some(gate) = START.get() { gate.await_selection().await?; }
+    Ok(())
 }
 
 pub(super) fn service_ready() {
@@ -182,7 +208,11 @@ pub(super) fn confirm_trial(root: &Path, app: Verified,
             thread::sleep(Duration::from_millis(150));
         }
     })();
-    if result.is_err() && child.try_wait()?.is_none() {
+    if result.is_ok() {
+        // Unblock the selected service without depending on cleanup of
+        // unrelated files in the temporary directory. TempDir retries on drop.
+        let _ = fs::remove_file(trial.path().join("request"));
+    } else if child.try_wait()?.is_none() {
         // Only the child created above can be stopped. Never look up or
         // terminate a process by name, window title or a persisted PID.
         let terminated = child.kill();
@@ -629,11 +659,38 @@ mod tests {
         assert!(!trial.path().join("ready").try_exists()?);
         state.signal(SERVICE)?;
         assert_eq!(fs::read(trial.path().join("ready"))?, b"ready");
+        assert!(!state.selected(trial.path()));
         assert_eq!(fs::read(root.join("current.txt"))?, b"0.64.0");
         assert_eq!(fs::read(root.join("previous.txt"))?, b"0.63.0");
         assert!(commit_trial(root, &state.install.id)?.is_none());
+        assert!(!state.selected(trial.path()));
+        fs::remove_file(trial.path().join("request"))?;
+        assert!(state.selected(trial.path()));
         assert_eq!(current(root).as_deref(), Some("0.65.0"));
         assert_eq!(fs::read(root.join("previous.txt"))?, b"0.64.0");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn repair_cannot_start_workers_just_because_the_version_matches() -> Result<()> {
+        let system = tempfile::tempdir()?;
+        let root = system.path();
+        let mut state = gate(root)?;
+        state.await_selection().await?;
+        assert_eq!(state.ready.load(Ordering::Acquire), 0);
+        let trial = tempfile::Builder::new().prefix(TRIAL_PREFIX).tempdir_in(root)?;
+        state.trial = Some(trial.path().to_owned());
+        let request = trial.path().join("request");
+        fs::write(&request, trial_request(&state.install.id))?;
+        fs::write(root.join("current.txt"), &state.install.id.version)?;
+        state.signal(WINDOW)?;
+        let mut waiting = Box::pin(state.await_selection());
+        assert!(tokio::time::timeout(Duration::from_millis(120), &mut waiting).await.is_err());
+        assert_eq!(fs::read(trial.path().join("ready"))?, b"ready");
+        fs::remove_file(request)?;
+        tokio::time::timeout(Duration::from_secs(2), waiting).await??;
+        fs::write(root.join("current.txt"), b"0.61.6")?;
+        assert!(!state.selected(trial.path()));
         Ok(())
     }
 

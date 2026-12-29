@@ -240,7 +240,9 @@ impl Reply {
 
 impl Library {
     pub fn open(data_dir: PathBuf, tools_dir: PathBuf) -> Result<Self> {
-        Self::open_after_config(data_dir,tools_dir,|_|Ok(())).map(|(lib,())|lib)
+        let (library,())=Self::open_after_config(data_dir,tools_dir,|_|Ok(()))?;
+        library.start_maintenance();
+        Ok(library)
     }
 
     /// Reserve the service address under the profile lock, before opening
@@ -281,11 +283,14 @@ impl Library {
             warm_generation: Arc::new(AtomicU64::new(0)),
             cancel,
         }));
-        if tokio::runtime::Handle::try_current().is_ok() {
-            library.scan_storage(false);
-            library.schedule_repair();
-        }
         Ok((library,reservation))
+    }
+
+    pub(crate) fn start_maintenance(&self) {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            self.scan_storage(false);
+            self.schedule_repair();
+        }
     }
 
     fn snapshot(&self) -> Arc<Snapshot> {
