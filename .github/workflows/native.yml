@@ -652,7 +652,6 @@ jobs:
           VRCAST_NO_GPU: '0'
           VRCAST_WGC_MOTION_SOURCE: 'gdi'
           VRCAST_WGC_RESIZE: '1'
-          VRCAST_RESIZE_PAIR: ${{ contains(github.event.head_commit.message, '(resize-pair)') && '1' || '0' }}
           VRCAST_WGC_GDI_FENCE: ${{ contains(github.event.head_commit.message, '(resize-fence)') && '1' || '0' }}
           VRCAST_RESIZE_DIAGNOSTICS: ${{ (contains(github.event.head_commit.message, '(resize-trace)') || contains(github.event.head_commit.message, '(trace)')) && '1' || '0' }}
           VRCAST_WGC_MOTION_PRESSURE: '1'
@@ -665,20 +664,11 @@ jobs:
           # Keep the distribution helper free of instrumentation for all
           # four acceptance runs. Only then add a pair of diagnostic runs.
           $passes = @('normal')
-          if ($env:VRCAST_RESIZE_PAIR -eq '1') {
-            # Compare the same synthetic source with only the HWND style changed.
-            $passes = @('direct', 'normal')
-          }
           if ($env:VRCAST_RESIZE_DIAGNOSTICS -eq '1') {
             $passes += 'trace'
           }
           foreach ($pass in $passes) {
             $rates = @(30,60,60,30)
-            $env:VRCAST_RESIZE_DIRECT = '0'
-            if ($pass -eq 'direct') {
-              $env:VRCAST_RESIZE_DIRECT = '1'
-              $rates = @(30,60)
-            }
             $env:VRCAST_SYNTHETIC_WGC_TRACE = '0'
             if ($pass -eq 'trace') {
               cargo build --locked --release --features motion-trace --manifest-path ../capture-helper/Cargo.toml

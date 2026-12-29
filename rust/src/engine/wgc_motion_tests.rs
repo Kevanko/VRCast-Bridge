@@ -143,10 +143,6 @@ impl Renderer {
 }
 
 impl Source {
-    pub(super) fn buffered_gdi(&self) -> bool {
-        self.fence_gdi && matches!(&self.renderer, Renderer::Gdi)
-    }
-
     pub(super) unsafe fn paint(&mut self, window: RawWindow, rect: RECT) {
         let tick = (self.epoch.elapsed().as_nanos() * u128::from(self.fps) / 1_000_000_000) as u32;
         if tick > COUNT_MASK {
@@ -215,10 +211,10 @@ impl Source {
             }),
         };
         let released = dc.is_null() || unsafe { ReleaseDC(window,dc) } != 0;
-        // WS_EX_COMPOSITED publishes this window's back buffer on
-        // ReleaseDC. Waiting on the compositor with a live DC is too early.
+        // Finish the synthetic paint and return the DC before waiting
+        // for the compositor. Never fence the application being captured.
         let result = result.and_then(|timing| {
-            if self.buffered_gdi() {
+            if self.fence_gdi && matches!(&self.renderer, Renderer::Gdi) {
                 ensure!(released, "synthetic ReleaseDC failed");
                 let hr = unsafe { windows_sys::Win32::Graphics::Dwm::DwmFlush() };
                 ensure!(hr>=0, "GDI source DwmFlush failed {hr}");
