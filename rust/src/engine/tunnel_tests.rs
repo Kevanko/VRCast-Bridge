@@ -24,6 +24,7 @@ pub(crate) mod formats;
 
 const START: f64 = 2.5;
 const PIECE: usize = 32768;
+pub(super) const JITTER_PERIOD: u64 = 13;
 
 #[derive(Clone)]
 struct Shape {
@@ -56,7 +57,7 @@ async fn forward(State(link):State<Shape>,Route(name):Route<String>,RawQuery(que
     let kind = result.headers().get(header::CONTENT_TYPE).cloned();
     let clock = result.headers().get("x-vrcast-clock-ms").cloned();
     let Ok(data) = result.bytes().await else { return StatusCode::BAD_GATEWAY.into_response(); };
-    let jitter = match n.map(|v|v%13) {
+    let jitter = match n.map(|v|v%JITTER_PERIOD) {
         Some(1) => 210, Some(7) => 120, Some(i) => i*3, None => 0,
     };
     sleep(Duration::from_millis(link.delay_ms+jitter)).await;

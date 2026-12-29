@@ -171,8 +171,13 @@ fn numbered_source() -> String {
 }
 
 fn with_counter(source:&str) -> String {
-    let mut source=format!("{source},drawbox=x=0:y=0:w=288:h=24:color=black:t=fill,drawbox=x=0:y=0:w=24:h=24:color=white:t=fill");
-    for bit in 0..10 {
+    with_counter_bits(source,10)
+}
+
+fn with_counter_bits(source:&str,bits:u32) -> String {
+    let width=(bits+2)*24;
+    let mut source=format!("{source},drawbox=x=0:y=0:w={width}:h=24:color=black:t=fill,drawbox=x=0:y=0:w=24:h=24:color=white:t=fill");
+    for bit in 0..bits {
         source.push_str(&format!(",drawbox=x={}:y=0:w=24:h=24:color=white:t=fill:enable='mod(floor(n/{}),2)'",
             24*(bit+2),1<<bit));
     }
@@ -182,10 +187,14 @@ fn with_counter(source:&str) -> String {
 const COUNTER_FILTER:&str="crop=iw*288/854:ih/20:0:0,scale=12:2:flags=area,format=gray";
 
 fn source_number(pixels:&[u8]) -> Option<i32> {
-    if pixels.len()!=24 || pixels[0]<=180 || pixels[1]>=75 {return None;}
-    let n=pixels[2..12].iter().enumerate().fold(0_i32,
-        |n,(bit,v)|n | (i32::from(*v>128)<<bit));
-    (n<720).then_some(n)
+    if pixels.len()!=24 {return None;}
+    counter_row(&pixels[..12]).filter(|n|*n<720)
+}
+
+fn counter_row(row:&[u8]) -> Option<i32> {
+    if !matches!(row.len(),12|13) || row[0]<=180 || row[1]>=75 {return None;}
+    Some(row[2..].iter().enumerate().fold(0_i32,
+        |n,(bit,v)|n | (i32::from(*v>128)<<bit)))
 }
 
 /// Isolate the actual production video graph before encoding, changing

@@ -30,7 +30,7 @@ env:
   VRCAST_LINK_DAMAGED: ${{ contains(github.event.head_commit.message, '(links-damaged)') && '1' || '0' }}
 jobs:
   device-helpers:
-    if: github.event_name != 'push' || !contains(github.event.head_commit.message, '(dns-probe)')
+    if: github.event_name != 'push' || (!contains(github.event.head_commit.message, '(dns-probe)') && !contains(github.event.head_commit.message, '(resume-probe)'))
     strategy:
       fail-fast: false
       matrix:
@@ -67,7 +67,7 @@ jobs:
         if: runner.os == 'Windows' && contains(github.event.head_commit.message, '(capture)')
         run: cargo test --locked --release --manifest-path capture-helper/Cargo.toml tests::nv12_integer_path_matches_reference -- --exact --nocapture
   endurance:
-    if: contains(github.event.head_commit.message, '(soak)') || contains(github.event.head_commit.message, '(resume)') || contains(github.event.head_commit.message, '(watch-idle)') || contains(github.event.head_commit.message, '(dns-probe)') || contains(github.event.head_commit.message, '(format-probe)')
+    if: contains(github.event.head_commit.message, '(soak)') || contains(github.event.head_commit.message, '(resume)') || contains(github.event.head_commit.message, '(watch-idle)') || contains(github.event.head_commit.message, '(dns-probe)') || contains(github.event.head_commit.message, '(format-probe)') || contains(github.event.head_commit.message, '(resume-probe)')
     strategy:
       fail-fast: false
       matrix:
@@ -75,6 +75,7 @@ jobs:
         # cases against the same immutable commit. Short runs rehearse both.
         path: >-
           ${{ fromJSON(
+            contains(github.event.head_commit.message, '(resume-probe)') && '["idle-13-480","idle-13-720","idle-13-1080","idle-12-1080","formats"]' ||
             contains(github.event.head_commit.message, '(format-probe)') && '["formats"]' ||
             contains(github.event.head_commit.message, '(guest-video)') && '["dns-video"]' ||
             contains(github.event.head_commit.message, '(auto-probe)') && '["dns-auto","dns-windows"]' ||
@@ -242,6 +243,7 @@ jobs:
           IFS=- read -r _ seconds height <<< "$IDLE_CASE"
           export VRCAST_IDLE_SECONDS="$seconds"
           if [[ -n "$height" ]]; then export VRCAST_IDLE_HEIGHT="$height"; fi
+          cargo test --locked --lib engine::tests::soak::resume::viewer_drift_distinguishes_join_catchup_from_divergence -- --exact
           # A stale --exact filter also exits 0. Require the manual cut,
           # all three decoders and the completed test in the same execution.
           evidence="$RUNNER_TEMP/resume-$IDLE_CASE.txt"
@@ -252,6 +254,7 @@ jobs:
           done
           for pair in HLS-late_HLS RTSP-HLS; do
             grep -q "^VIEWERS $pair identical_frames=.* settled_ms=.* gap_change_ms=" "$evidence"
+            grep -q "^VIEWER_COVERAGE $pair early=.* settled=.* late=.* required=" "$evidence"
           done
           grep -q '^test result: ok\. 1 passed; 0 failed;' "$evidence"
       - name: Isolate decoded AAC packet boundaries from delivery
@@ -366,7 +369,7 @@ jobs:
           VRCAST_SETUP_GUEST: ${{ runner.environment }}
         run: python -X utf8 -u qa/install_trial.py
   typefaces:
-    if: github.event_name != 'push' || !contains(github.event.head_commit.message, '(dns-probe)')
+    if: github.event_name != 'push' || (!contains(github.event.head_commit.message, '(dns-probe)') && !contains(github.event.head_commit.message, '(resume-probe)'))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:

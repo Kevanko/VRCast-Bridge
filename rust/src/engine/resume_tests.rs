@@ -14,6 +14,12 @@ mod clip_audio;
 const W: usize = 72;
 const H: usize = 40;
 const RATE: usize = 8000;
+// The synthetic relay cycles its delays every 13 segments, each at most
+// one second. Compare at least a full cycle on both sides of the cut,
+// after allowing for the join and the decoder's live-edge buffer.
+const RESUME_SECONDS: u32 = tunnel::JITTER_PERIOD as u32 + 8;
+const RESUME_BITS: u32 = 11;
+const _: () = assert!(RESUME_SECONDS * 60 <= 1 << RESUME_BITS);
 
 async fn fixture(tools: &Tools, second: bool) -> Result<Value> {
     timed_clip(tools,second,12).await
@@ -22,11 +28,12 @@ async fn fixture(tools: &Tools, second: bool) -> Result<Value> {
 pub(super) async fn timed_clip(tools: &Tools, second: bool,seconds:u32) -> Result<Value> {
     let (left, right, hz) = if second { ("blue","red",883) } else { ("red","blue",617) };
     let clip = tools.data.join(format!("resume-{hz}.mp4"));
-    let image = with_counter(&format!("testsrc2=size=854x480:rate=60,\
+    let bits=if seconds==RESUME_SECONDS { RESUME_BITS } else { 10 };
+    let image = with_counter_bits(&format!("testsrc2=size=854x480:rate=60,\
         drawbox=x=0:y=48:w=128:h=96:color={left}:t=fill,\
         drawbox=x=726:y=48:w=128:h=96:color={right}:t=fill,\
         drawbox=x=350:y=48:w=154:h=96:color=black:t=fill,\
-        drawbox=x=350:y=48:w=154:h=96:color=white:t=fill:enable='between(mod(n,60),18,26)'"));
+        drawbox=x=350:y=48:w=154:h=96:color=white:t=fill:enable='between(mod(n,60),18,26)'"),bits);
     // Keep a continuous, identifiable tone (including through recovery)
     // with an amplitude marker at the exact sample of each white flash.
     let audio=format!("aevalsrc='(0.10+0.38*between(mod(n,48000),14400,21599))*sin(2*PI*{hz}*t)':s=48000");
@@ -45,7 +52,7 @@ struct Mark {
     number: i32,
 }
 
-fn identify(rgb: &[u8]) -> Option<Mark> {
+fn identify(rgb: &[u8],extended:bool) -> Option<Mark> {
     let pixel = |x:usize,y:usize| {
         let i = (y*W+x)*3;
         (rgb[i],rgb[i+1],rgb[i+2])
@@ -61,14 +68,30 @@ fn identify(rgb: &[u8]) -> Option<Mark> {
             if !red(r) || !blue(b) { return None; }
         }
     }
-    let mut bits = [0;24];
-    for (x,value) in bits[..12].iter_mut().enumerate() {
+    let mut bits = [0;13];
+    let cells=if extended {13}else{12};
+    for (x,value) in bits[..cells].iter_mut().enumerate() {
         *value = pixel(2*x+1, 0).1;
     }
-    source_number(&bits).map(|number| Mark{second,number})
+    let limit=if extended { RESUME_SECONDS as i32*60 } else { 720 };
+    counter_row(&bits[..cells]).filter(|number|*number<limit).map(|number| Mark{second,number})
 }
 
 const JOIN_FRAMES: i32 = 5 * 60; // The source counter is always 60 Hz.
+
+#[test]
+fn extended_counter_retains_the_original_guard_and_crosses_bit_ten() {
+    let mut row=[0u8;13];
+    row[0]=255;
+    for frame in 0..RESUME_SECONDS as i32*60 {
+        for (bit,pixel) in row[2..].iter_mut().enumerate() {
+            *pixel=if frame&(1<<bit)!=0 {255}else{0};
+        }
+        assert_eq!(counter_row(&row),Some(frame));
+    }
+    row[1]=255;
+    assert_eq!(counter_row(&row),None);
+}
 
 // Keep the newest observation per source number. Replaying the same first
 // title after idle replaces its earlier entries, so late joiners are compared
@@ -176,7 +199,7 @@ impl Decoded {
 // last deliberate seek through manual recovery and all later queue changes.
 pub(super) async fn relay(tools:Tools,edge:tunnel::Edge,tag:String,stop:Arc<AtomicBool>,
                          fps:usize,duration:u64)->Result<()> {
-    let seen=decode(tools.clone(),edge.playlist(),"relay",stop,false).await?;
+    let seen=decode(tools.clone(),edge.playlist(),"relay",stop,false,false).await?;
     let first=seen.frames.iter().position(Option::is_some).context("no relay source pictures")?;
     let end=seen.frames.len();
     ensure!(end-first>=(duration as usize-5)*fps,"{tag} decoded only {} source seconds",(end-first)/fps);
@@ -236,7 +259,7 @@ pub(super) async fn relay(tools:Tools,edge:tunnel::Edge,tag:String,stop:Arc<Atom
 async fn viewer(tools:Tools, url:String, label:&'static str, stop:Arc<AtomicBool>,
     fps:usize, idle:u64, late:bool, single:bool) -> Result<Arrivals> {
     let pcm=tools.data.join(format!("{label}.pcm"));
-    let seen=decode(tools,url,label,stop,single).await?;
+    let seen=decode(tools,url,label,stop,single,true).await?;
     seen.inspect(label,&pcm,fps,idle,late)?;
     let mut cues=fs::read(pcm.with_extension("video"))?;
     cues.extend(fs::read(pcm.with_extension("audio"))?);
@@ -259,14 +282,14 @@ async fn viewer(tools:Tools, url:String, label:&'static str, stop:Arc<AtomicBool
 }
 
 // One common origin for all three decoders. Use the actual frame counter
-// and the known 12-second source duration, not the arrival of the first
+// and the known source duration, not the arrival of the first
 // frame in each client. Count startup separately for the late joiner.
 fn playout(label:&str, frames:&Arrivals, play:Instant, joined:bool) -> Result<()> {
     let mut startup=Vec::new();
     let mut playing=Vec::new();
     for (&(second,number),&at) in frames {
         if at<play {continue;}
-        let media=f64::from(number)/60.+if second {12.}else{0.};
+        let media=f64::from(number)/60.+if second {f64::from(RESUME_SECONDS)}else{0.};
         let seconds=(at-play).as_secs_f64()-media;
         if joined && !second && number<JOIN_FRAMES {startup.push(seconds);}else{playing.push(seconds);}
     }
@@ -286,7 +309,7 @@ fn delivery_delta(label:&str, first:&Arrivals, other:&Arrivals, fps:u32, play:In
     let mut early=Vec::new();
     let mut settled=Vec::new();
     let mut late=Vec::new();
-    let mut timeline:[Vec<f64>;24]=Default::default();
+    let mut timeline=vec![Vec::<f64>::new();2*RESUME_SECONDS as usize];
     for (key,a) in first {
         let Some(b)=other.get(key) else { continue; };
         // A missing frame on replay can leave the same counter from before
@@ -296,7 +319,8 @@ fn delivery_delta(label:&str, first:&Arrivals, other:&Arrivals, fps:u32, play:In
         if !key.0 && (60..JOIN_FRAMES).contains(&key.1) { early.push(delta); }
         if !key.0 && key.1>=JOIN_FRAMES { settled.push(delta); }
         if key.0 { late.push(delta); }
-        if (0..720).contains(&key.1){timeline[usize::from(key.0)*12+key.1 as usize/60].push(delta);}
+        ensure!((0..RESUME_SECONDS as i32*60).contains(&key.1),"out-of-range counter");
+        timeline[usize::from(key.0)*RESUME_SECONDS as usize+key.1 as usize/60].push(delta);
         matched.push(delta.abs());
     }
     let p99=percentile(&matched,0.99);
@@ -314,7 +338,9 @@ fn delivery_delta(label:&str, first:&Arrivals, other:&Arrivals, fps:u32, play:In
         matched.len(),percentile(&matched,0.5)*1000.,p99*1000.,
         percentile(&early,0.5)*1000.,percentile(&late,0.5)*1000.,growth*1000.,
         percentile(&settled,0.5)*1000.,gap_change*1000.);
-    ensure!(matched.len()>=12*fps as usize && [early.len(),settled.len(),late.len()].into_iter().all(|n|n>=fps as usize),
+    let cycle=tunnel::JITTER_PERIOD as usize*fps as usize;
+    println!("VIEWER_COVERAGE {label} early={} settled={} late={} required={cycle}",early.len(),settled.len(),late.len());
+    ensure!(early.len()>=fps as usize && settled.len()>=cycle && late.len()>=cycle,
         "too few matching {label} pictures");
     ensure!(p99<2.5 && growth.abs()<1. && gap_change.abs()<1., "{label} viewers drifting apart");
     Ok(())
@@ -326,9 +352,14 @@ fn viewer_drift_distinguishes_join_catchup_from_divergence() {
     let compare=|offsets:[i64;19],joined:bool| {
         let mut a=Arrivals::new();
         let mut b=Arrivals::new();
-        for (second,ms) in offsets.into_iter().enumerate() {
+        // Extend the last known offset of each synthetic phase so a
+        // persistent change cannot pass just by extending the test.
+        for second in 0..(2*RESUME_SECONDS as usize-2) {
+            let next=second>=RESUME_SECONDS as usize;
+            let local=second%RESUME_SECONDS as usize;
+            let ms=offsets[if next {12+local.min(6)}else{local.min(11)}];
             for frame in 0..30 {
-                let key=(second>=12,(second%12) as i32*60+frame*2);
+                let key=(next,local as i32*60+frame*2);
                 let at=play+Duration::from_secs(4+second as u64)+Duration::from_micros(frame as u64*1_000_000/30);
                 let shift=Duration::from_millis(ms.unsigned_abs());
                 a.insert(key,at);
@@ -361,7 +392,7 @@ fn viewer_drift_distinguishes_join_catchup_from_divergence() {
     }
 }
 
-async fn decode(tools:Tools, url:String, label:&'static str, stop:Arc<AtomicBool>,single:bool) -> Result<Decoded> {
+async fn decode(tools:Tools, url:String, label:&'static str, stop:Arc<AtomicBool>,single:bool,extended:bool) -> Result<Decoded> {
     let pcm = tools.data.join(format!("{label}.pcm"));
     let mut cmd = tools.ffmpeg();
     cmd.args(["-nostdin","-hide_banner","-loglevel","error","-xerror","-threads","2","-filter_threads","1"]);
@@ -408,7 +439,7 @@ async fn decode(tools:Tools, url:String, label:&'static str, stop:Arc<AtomicBool
         let now = Instant::now();
         if !seen.frames.is_empty() { seen.worst_gap=seen.worst_gap.max((now-last).as_secs_f64()); }
         last=now;
-        let mark=identify(&picture);
+        let mark=identify(&picture,extended);
         if let Some(frame)=mark { seen.arrivals.insert((frame.second,frame.number), now); }
         seen.frames.push(mark);
     }
@@ -613,7 +644,7 @@ pub(in super::super) async fn picture_loss() -> Result<()> {
     let engine=&sandbox.engine;
     let stop=Arc::new(AtomicBool::new(false));
     let viewer=AbortOnDropHandle::new(tokio::spawn(decode(tools.clone(),
-        format!("{}/live.m3u8",sandbox.base),"fault",stop.clone(),false)));
+        format!("{}/live.m3u8",sandbox.base),"fault",stop.clone(),false,false)));
     let segments=AbortOnDropHandle::new(tokio::spawn(Observer::watch_until(sandbox.base.clone(),25,Some(stop.clone()))));
     sleep(Duration::from_secs(2)).await;
     engine.play("fault".into(),media,0.).await?;
@@ -715,9 +746,9 @@ async fn scenario(single:bool) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let tools = Tools { data:dir.path().to_path_buf(),directory:dir.path().join("tools") };
     let alternate=std::env::var("VRCAST_ALTERNATE_HEADERS").as_deref()==Ok("1");
-    let mut a = fixture(&tools,false).await?;
+    let mut a = timed_clip(&tools,false,RESUME_SECONDS).await?;
     if alternate {a["fixtureAlternateHeaders"]=json!(true);}
-    let b = fixture(&tools,true).await?;
+    let b = timed_clip(&tools,true,RESUME_SECONDS).await?;
     let mut sandbox = Sandbox::start(&tools,height,fps).await?;
     let rate=profile::Profile::from_settings(&sandbox.config,profile::Encoder::Cpu,profile::Limits::default()).bitrate;
     let link=(rate+300)*8/5;
@@ -783,8 +814,8 @@ async fn scenario(single:bool) -> Result<()> {
         recovered["performance"]["quality"]["handoffApplied"],
         recovered["performance"]["quality"]["manualRestarts"]);
     ensure!(recovered["currentId"]=="resumed" && recovered["rtsp"]["url"]==sandbox.rtsp);
-    wait_for(engine,"queued successor",18,|s|s["currentId"]=="other"
-        && s["progress"]["elapsed"].as_f64().unwrap_or(0.)>7.).await?;
+    wait_for(engine,"queued successor",u64::from(RESUME_SECONDS)*2,|s|s["currentId"]=="other"
+        && s["progress"]["elapsed"].as_f64().unwrap_or(0.)>f64::from(RESUME_SECONDS)-3.).await?;
     let status=engine.status();
     let profile=&status["performance"]["outputProfile"];
     ensure!(profile["fps"]==fps && profile["quality"]==format!("{height}p") && profile["bitrateKbps"]==rate,
