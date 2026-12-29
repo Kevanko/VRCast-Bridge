@@ -292,6 +292,30 @@ def legacy_ui(number, folder, origin):
         print("SHIP_DOWNLOAD",number,"samples",len(samples),"peak",max(samples),"legacy_exited=true",flush=True)
 
     app=Installed()
+
+    def installed_connectors():
+        # A failed trial is force-closed before its controller can run Drop.
+        # Check the exact installed binary, even after its parent disappeared.
+        # Never print command lines (a server attachment may carry credentials).
+        result=[]
+        for proc in psutil.process_iter(("name",)):
+            if (proc.info["name"] or "").lower()!="plink.exe":
+                continue
+            with suppress(psutil.NoSuchProcess):
+                if Path(proc.exe())!=app.payload.parent/"tools"/"plink.exe":
+                    continue
+                args=proc.cmdline()
+                kind="forward" if "-R" in args else "probe" if args[-1:]==["exit"] else "other"
+                result.append((proc.pid,proc.ppid(),kind))
+        return result
+
+    def check_closed(phase):
+        remaining=installed_connectors()
+        if remaining:
+            print("SHIP_CHILDREN",number,phase,"pending",remaining,flush=True)
+            wait("installed connector exit after "+phase,lambda:not installed_connectors(),2)
+        print("SHIP_CHILDREN",number,phase,"remaining=0",flush=True)
+
     try:
         install(app,shortcuts=True)
         wait("legacy launch",lambda:app.window(app.installed),100)
@@ -354,7 +378,14 @@ def legacy_ui(number, folder, origin):
                 with current.open("rb"):
                     transition(app,attempts)
                     attempts+=1
-                    wait("rollback after profile migration",lambda:state().get("appVersion")==number,100)
+                    during=set()
+                    def rolled_back():
+                        during.update(installed_connectors())
+                        return state().get("appVersion")==number
+                    wait("rollback after profile migration",rolled_back,100)
+                print("SHIP_TRIAL",number,"precommit_connectors",sorted(during),flush=True)
+                check_closed("rollback")
+                assert not during, "unconfirmed trial started a public connector"
                 assert digest(app.installed)==PREVIOUS[number]
                 assert current.read_text()==number and (data/"queue.json.migrated").is_file()
                 assert [x["id"] for x in state()["queue"]]==key
@@ -393,6 +424,7 @@ def legacy_ui(number, folder, origin):
             assert UI.PostMessageW(hwnd,0x10,0,0)
             assert process.wait(timeout=20)==0
             wait("local service shut down",lambda:not request(port,"/stream/ping"))
+            check_closed("window")
 
         persisted()
         UI.SetForegroundWindow(hwnd)
