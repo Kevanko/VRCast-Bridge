@@ -308,6 +308,9 @@ pub(crate) async fn check() -> Result<()> {
         // Recreate the observed first-use subtitle stall. The warm retry
         // and a second track edit must both fit before the same 6 s EOF.
         (Origin::Local,[0,1417,0]),
+        // A 2.5 s first open used to run into the successor's preroll
+        // deadline without ever trying a fresh cut on the local clip.
+        (Origin::Local,[0,2500,0]),
         (Origin::SlowRange,[0;3]),(Origin::RefuseRange,[0;3]),(Origin::StalledRange,[0;3]),
     ] {
         if let Err(error)=switches(&tools,&file,delays,origin).await {

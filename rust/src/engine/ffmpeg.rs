@@ -576,14 +576,31 @@ mod tests {
     #[tokio::test]
     #[ignore="Real FFmpeg on the isolated Windows guest"]
     async fn windows_subtitle_preview() -> Result<()> {
+        compare_subtitle_fonts().await
+    }
+
+    #[cfg(target_os="linux")]
+    #[tokio::test]
+    #[ignore="Real FFmpeg on the isolated Linux guest"]
+    async fn linux_subtitle_preview() -> Result<()> {
+        compare_subtitle_fonts().await
+    }
+
+    #[cfg(any(windows,target_os="linux"))]
+    async fn compare_subtitle_fonts() -> Result<()> {
         ensure!(env::var("RUNNER_ENVIRONMENT").as_deref()==Ok("github-hosted"));
         let temp=tempfile::tempdir()?;
         let sub=temp.path().join("clip.ru.srt");
         std::fs::write(&sub,"1\n00:00:00,000 --> 00:00:03,000\nCI subtitles — первый кадр\n\n")?;
         let case=json!({"subtitle":{"kind":"external","path":sub}});
-        let (system,_)=preview_subtitles(&case,"",0.);
-        ensure!(system.contains(":force_style=") && !system.contains(":fontsdir="));
+        let (configured,_)=preview_subtitles(&case,"",0.);
+        #[cfg(windows)]
         let fonts=format!("{}/Fonts",env::var("WINDIR")?);
+        #[cfg(target_os="linux")]
+        let fonts=String::from("/usr/share/fonts/truetype/dejavu");
+        ensure!(Path::new(&fonts).is_dir(),"missing guest font directory");
+        let system=configured.replace(&format!(":fontsdir={}",escaped(&fonts)), "");
+        ensure!(system.contains(":force_style=") && !system.contains(":fontsdir="));
         let original=system.replacen(":force_style=",&format!(":fontsdir={}:force_style=",escaped(&fonts)),1);
         let mut baseline:Option<Vec<u8>>=None;
         for (i,filter) in [&system,&original,&original,&system].into_iter().enumerate(){
@@ -604,7 +621,11 @@ mod tests {
             println!("PREVIEW_FONTS trial={i} directory={} elapsed_ms={ms} directwrite={directwrite} files={font_files} white={lit} changed_bytes={changed} {bench:?}",filter==&original);
             ensure!(out.status.success() && out.stdout.len()==800*450*4 && lit>100,"missing text in trial {i}");
             ensure!(changed==0,"subtitle pixels changed in trial {i}");
-            if filter==&system {ensure!(directwrite && font_files==0,"unexpected font provider");}
+            if filter==&system {
+                ensure!(font_files==0,"unexpected font directory scan");
+                if cfg!(windows) {ensure!(directwrite,"unexpected font provider");}
+                if cfg!(target_os="linux") {ensure!(log.to_lowercase().contains("fontconfig"),"missing Fontconfig");}
+            }
             baseline.get_or_insert(out.stdout);
         }
         Ok(())
