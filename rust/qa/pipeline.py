@@ -514,6 +514,32 @@ def source_packets(port,stop):
     return tracks
 
 
+def describe_screen(frames,labels,reference,diff,baseline,screen,onset):
+    """Keep the independent image observations separate from the decoded PCM."""
+    import numpy as np
+    observations=onset.result() if onset is not None else []
+    anomalies=[i for i,kind in enumerate(labels) if kind=='other']
+    within=range(int(screen[0]),int(screen[-1])+1) if len(screen) else []
+    worst=max(within,key=lambda i:diff[i],default=None)
+    print('LIVE_SCREEN samples',len(observations),'limit_mae',round(float(baseline*.62),2),
+          'unknown',len(anomalies),'worst_index',worst,
+          'worst_mae',None if worst is None else round(float(diff[worst]),2),flush=True)
+    for i in sorted(set(anomalies[:6]+([] if worst is None else [worst]))):
+        image=frames[i].astype(np.int16)
+        def distance(other):
+            return round(float(np.abs(image-other).mean()),2)
+        closest=min(((distance(sample),t) for t,sample in observations),default=None)
+        rows=np.abs(image-reference).reshape(6,9,96,3).mean(axis=(1,2,3))
+        print('LIVE_PIXELS index',i,'label',labels[i],'mae',distance(reference),
+              'closest_mae_ms',closest,
+              'prev_next_mae',[distance(frames[j]) for j in (i-1,i+1) if 0<=j<len(frames)],
+              'rgb_mean',image.mean(axis=(0,1)).round(1).tolist(),
+              'rgb_std',image.std(axis=(0,1)).round(1).tolist(),
+              'rows_mae',rows.round(1).tolist(),flush=True)
+    if onset is not None:
+        assert observations, 'missing independent desktop samples'
+
+
 def live_source_controls(app,port,observe=False):
     """Keep one local HLS decoder running through Queue > Screen > Queue."""
     import itertools
@@ -532,11 +558,11 @@ def live_source_controls(app,port,observe=False):
         # differences are printed. Never use these samples to bypass the
         # stable desktop reference or the continuous decoder checks.
         started=time.monotonic()
-        samples=[]
+        pictures=[]
         while time.monotonic()-started<1.8:
-            samples.append((round(1000*(time.monotonic()-started)),desktop_pixels()))
+            pictures.append((round(1000*(time.monotonic()-started)),desktop_pixels()))
             time.sleep(.04)
-        return samples
+        return pictures
 
     before=app.wait('playing a file before screen switch',lambda f,s:
         s['running'] and s['sourceKind']=='queue' and not s['replacing'] and s['elapsed']>2)['state']
@@ -596,7 +622,7 @@ def live_source_controls(app,port,observe=False):
                     read.result(timeout=5)
         tracks=raw_pts.result(timeout=8)
         assert client.returncode==0,(client.returncode,log[-600:])
-        samples=np.fromfile(pcm,dtype='<i2').astype(np.int32)
+        pcm_samples=np.fromfile(pcm,dtype='<i2').astype(np.int32)
         def timeline(file):
             entries=[]
             for record in file.read_text('ascii').splitlines():
@@ -607,8 +633,8 @@ def live_source_controls(app,port,observe=False):
         video,audio=timeline(vt),timeline(at)
     frames=np.frombuffer(raw,dtype=np.uint8).reshape((-1,54,96,3))
     print('LIVE_TIMELINE video',len(video),video[:1],video[-1:],'audio',len(audio),audio[:1],audio[-1:],
-          'raw_frames',len(frames),'samples',len(samples),flush=True)
-    assert len(video)==len(frames)==480 and len(audio)>=750 and len(samples)>=750*1024
+          'raw_frames',len(frames),'samples',len(pcm_samples),flush=True)
+    assert len(video)==len(frames)==480 and len(audio)>=750 and len(pcm_samples)>=750*1024
     for label,seq,tb,step in [('wire_v',tracks[256],90000,3000),('wire_a',tracks[257],90000,1920),
                               ('decode_v',video,1,1/30),('decode_a',audio,1,1024/48000)]:
         jumps=[(i,round((t-seq[0])*1000/tb),round((u-t)*1000/tb,2))
@@ -626,30 +652,12 @@ def live_source_controls(app,port,observe=False):
     print('LIVE_TIMELINE runs',runs[:15],'total_runs',len(runs),flush=True)
     screen=np.flatnonzero(diff<baseline*.62)
     if WINDOWS:
-        samples=onset.result() if onset else []
-        anomalies=[i for i,kind in enumerate(labels) if kind=='other']
-        within=range(int(screen[0]),int(screen[-1])+1) if len(screen) else []
-        worst=max(within,key=lambda i:diff[i],default=None)
-        print('LIVE_SCREEN samples',len(samples),'limit_mae',round(float(baseline*.62),2),
-              'unknown',len(anomalies),'worst_index',worst,
-              'worst_mae',None if worst is None else round(float(diff[worst]),2),flush=True)
-        for i in sorted(set(anomalies[:6]+([] if worst is None else [worst]))):
-            image=frames[i].astype(np.int16)
-            def distance(other):
-                return round(float(np.abs(image-other).mean()),2)
-            closest=min(((distance(sample),t) for t,sample in samples),default=None)
-            rows=np.abs(image-reference).reshape(6,9,96,3).mean(axis=(1,2,3))
-            print('LIVE_PIXELS index',i,'label',labels[i],'mae',distance(reference),
-                  'closest_mae_ms',closest,
-                  'prev_next_mae',[distance(frames[j]) for j in (i-1,i+1) if 0<=j<len(frames)],
-                  'rgb_mean',image.mean(axis=(0,1)).round(1).tolist(),
-                  'rgb_std',image.std(axis=(0,1)).round(1).tolist(),
-                  'rows_mae',rows.round(1).tolist(),flush=True)
         if observe:
-            assert samples, 'missing independent desktop samples'
+            assert onset is not None
+        describe_screen(frames,labels,reference,diff,baseline,screen,onset)
     assert len(screen)>30,(len(screen),float(min(diff)),baseline)
     start,end=screen[0],screen[-1]
-    blocks=np.abs(samples[:len(samples)//480*480].reshape(-1,480)).max(axis=1)
+    blocks=np.abs(pcm_samples[:len(pcm_samples)//480*480].reshape(-1,480)).max(axis=1)
     a,b=round(start/30*100),round(end/30*100)
     tone=[int((part>500).sum()) for part in (blocks[:a],blocks[a+40:b-40],blocks[b:])]
     visible=[int(movie[:start].sum()),len(screen),int(movie[end+1:].sum())]

@@ -124,7 +124,7 @@ jobs:
       matrix:
         os: [ubuntu-22.04, ubuntu-24.04]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 18
+    timeout-minutes: 24
     steps:
       - uses: actions/checkout@v7
         with:
@@ -134,7 +134,9 @@ jobs:
           name: native-linux-x64
           path: ${{ runner.temp }}/candidate
       - name: Provision X11 and multimedia dependencies for package checks
-        timeout-minutes: 6
+        # A fresh Jammy runner fetched 128 MB at ~295 kB/s. Budget that
+        # separately from launching and checking the actual packages.
+        timeout-minutes: 12
         shell: bash
         run: |
           apt_flags=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
