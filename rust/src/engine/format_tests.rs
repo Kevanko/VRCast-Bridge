@@ -165,7 +165,8 @@ async fn switches(tools:&Tools,file:&Path,delays:[u64;3],origin:Origin) -> Resul
     let mut pictures=0;
     let start=Instant::now();
     loop {
-        let bytes=timeout(Duration::from_secs(2),frames.recv()).await??;
+        let bytes=timeout(Duration::from_secs(2),frames.recv()).await
+            .with_context(||format!("no packet after {pictures} frames edits={edits} switches={switches}"))??;
         let status=engine.status();
         ensure!(status["stream"]["error"]=="","switch failed: {}",status["stream"]["error"]);
         ensure!(status["running"]==true,"unexpected end of handoff source");
@@ -183,11 +184,16 @@ async fn switches(tools:&Tools,file:&Path,delays:[u64;3],origin:Origin) -> Resul
         let perf=&status["performance"];
         let quality=&perf["quality"];
         if status["currentId"]=="tail" {
-            ensure!(perf["outputProfile"]["bitrateKbps"]==rates[expected-1],"successor lost requested profile");
+            ensure!(perf["outputProfile"]["bitrateKbps"]==rates[expected-1],
+                "successor bitrate {} expected {} at {pictures} frames, edits={edits} applied={applied:?}",
+                perf["outputProfile"]["bitrateKbps"],rates[expected-1]);
             if t>=0.65 { break; }
             continue;
         }
         if edits>switches {
+            println!("HANDOFF_SETTLED origin={origin:?} edit={edits} frames={pictures} t={t:.3} rate={} applied={} deferred={} retries={} ready_ms={}",
+                perf["outputProfile"]["bitrateKbps"],quality["handoffApplied"],quality["handoffDeferred"],
+                quality["handoffRetries"],quality["handoffReadyMs"]);
             if deferred {
                 ensure!(quality["handoffApplied"]==0 && quality["handoffDeferred"]==1
                     && perf["outputProfile"]["bitrateKbps"]==1500 && perf["pendingProfile"]==true,
@@ -206,6 +212,8 @@ async fn switches(tools:&Tools,file:&Path,delays:[u64;3],origin:Origin) -> Resul
         let start=if origin==Origin::StalledRange {3.55} else {1.55};
         if edits>=expected || t<start+edits as f64 {continue;}
         requests.push((pictures,t));
+        println!("HANDOFF_REQUEST origin={origin:?} edit={} frames={pictures} t={t:.3} rate={} delay_ms={}",
+            edits+1,rates[edits],delays[edits]);
         sandbox.config["fixtureHandoffDelayMs"]=json!(delays[edits]);
         if edits==0 {
             match origin {

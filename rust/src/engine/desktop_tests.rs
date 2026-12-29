@@ -124,6 +124,7 @@ mod win {
     pub(super) struct Pattern {
         alive: Arc<AtomicBool>,
         task: Option<thread::JoinHandle<()>>,
+        resize_on_paint: Option<std::sync::mpsc::SyncSender<(i32,i32)>>,
         pub hwnd: String,
     }
 
@@ -147,6 +148,9 @@ mod win {
             let alive = Arc::new(AtomicBool::new(true));
             let running = alive.clone();
             let (send, receive) = std::sync::mpsc::sync_channel(1);
+            let (resize, sizes) = std::sync::mpsc::sync_channel(1);
+            let resize_on_paint = (motion.is_some()
+                && std::env::var("VRCAST_WGC_RESIZE_SYNC").as_deref()==Ok("1")).then_some(resize);
             let task = thread::spawn(move || {
                 let class: Vec<_> = format!("VRCast.Test.{}\0",uuid::Uuid::new_v4()).encode_utf16().collect();
                 let title: Vec<_> = "VRCast synthetic capture\0".encode_utf16().collect();
@@ -184,6 +188,18 @@ mod win {
                             TranslateMessage(&msg);
                             DispatchMessageW(&msg);
                         }
+                        if let Ok((width,height))=sizes.try_recv() {
+                            // Only the synthetic owner changes this HWND. Put
+                            // the new client area and its first complete paint
+                            // in the same compositor interval, with no pump
+                            // or sleep between SetWindowPos and the draw.
+                            let hr=windows_sys::Win32::Graphics::Dwm::DwmFlush();
+                            if hr<0 || SetWindowPos(hwnd,ptr::null_mut(),0,0,width,height,
+                                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE)==0 {
+                                eprintln!("WGC_RESIZE failed target={width}x{height} hr={hr} err={}",std::io::Error::last_os_error());
+                                break;
+                            }
+                        }
                         let mut rect = RECT::default();
                         if GetClientRect(hwnd, &mut rect) != 0 {
                             if let Some(source) = &mut motion {
@@ -214,12 +230,16 @@ mod win {
                     DestroyWindow(hwnd);
                 }
             });
-            let mut pattern = Self { alive, task:Some(task), hwnd:String::new() };
+            let mut pattern = Self { alive, task:Some(task), resize_on_paint, hwnd:String::new() };
             pattern.hwnd = receive.recv_timeout(Duration::from_secs(5))?;
             Ok(pattern)
         }
 
         pub fn resize(&self, width: i32, height: i32) -> Result<()> {
+            if let Some(resize)=&self.resize_on_paint {
+                resize.try_send((width,height)).context("synthetic resize queue unavailable")?;
+                return Ok(());
+            }
             let hwnd = self.hwnd.parse::<usize>()? as HWND;
             // SAFETY: this is the process-local window created by Pattern.
             ensure!(unsafe { SetWindowPos(hwnd, ptr::null_mut(), 0, 0, width, height,
