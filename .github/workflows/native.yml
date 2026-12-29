@@ -660,7 +660,7 @@ jobs:
         run: |
           $env:VRCAST_CAPTURE_HELPER = (Resolve-Path -LiteralPath '../capture-helper/target/release/vrcast-window-capture.exe').Path
           $failed = @()
-          foreach ($fps in @(30,60)) {
+          foreach ($fps in @(30,60,60,30)) {
             $env:VRCAST_WGC_MOTION_HEIGHT = if ($fps -eq 30) { '480' } else { '720' }
             $env:VRCAST_WGC_MOTION_FPS = $fps.ToString()
             $env:VRCAST_WGC_MOTION_SOURCE_FPS = '30'
@@ -1015,6 +1015,16 @@ jobs:
       - name: Compare original and native browser playback after a failed manifest
         if: always() && steps.display.outcome == 'success' && steps.media.outcome == 'success' && contains(github.event.head_commit.message, '(viewer)')
         timeout-minutes: 3
+        run: cargo test --locked --lib engine::tests::soak::resume::viewer::browser_playout -- --ignored --exact --nocapture
+      - name: Follow live 1080p rate changes with two browsers and one encoder core
+        if: always() && steps.display.outcome == 'success' && steps.media.outcome == 'success' && contains(github.event.head_commit.message, '(watch-switch)')
+        timeout-minutes: 5
+        env:
+          VRCAST_WATCH_IDLE: '12'
+          VRCAST_WATCH_TITLES: '10'
+          VRCAST_WATCH_SWITCH: '1'
+          VRCAST_WATCH_TIGHT: '1'
+          VRCAST_WATCH_ADAPTIVE: '1'
         run: cargo test --locked --lib engine::tests::soak::resume::viewer::browser_playout -- --ignored --exact --nocapture
       - name: Compare native GPUI against v0.62.6 on isolated X11
         if: always() && steps.display.outcome == 'success'

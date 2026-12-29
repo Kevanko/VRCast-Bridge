@@ -34,12 +34,16 @@ assert re.fullmatch(r"http://127\.0\.0\.1:\d{1,5}", ORIGIN)
 REFERENCE = Path(__file__).resolve().parents[2] / "public" / "watch.html"
 
 TRACE = """() => {
-  const m=window.trace={events:[],segments:[],recent:[]};
+  const m=window.trace={events:[],segments:[],recent:[],firstStall:null};
   for(const name of ["loadedmetadata","seeking","seeked","waiting","playing","error","pause"]){
     document.addEventListener(name,e=>{
       const v=e.target;
       if(v.tagName!=="VIDEO" || m.events.length>=24) return;
       const b=v.buffered;
+      if(name==="waiting" && !m.firstStall && m.events.some(event=>event[0]==="playing")){
+        // Keep the surrounding segment timings even if the run continues for an hour.
+        m.firstStall={at:Math.round(performance.now()),prior:m.recent.slice(-6),next:[]};
+      }
       m.events.push([name,Math.round(performance.now()),Math.round(v.currentTime*1000),
         b.length?Math.round((b.end(b.length-1)-v.currentTime)*1000):0]);
     },true);
@@ -53,6 +57,7 @@ TRACE = """() => {
       if(m.recent.length>=160) m.recent.shift();
       const v=document.querySelector('video'), b=v?.buffered;
       m.recent.push([...sample,b?.length?Math.round((b.end(b.length-1)-v.currentTime)*1000):0]);
+      if(m.firstStall && m.firstStall.next.length<6) m.firstStall.next.push(m.recent.at(-1));
     }
   }).observe({type:"resource",buffered:true});
 }"""
@@ -251,6 +256,8 @@ def metrics(page,label,play,samples):
     print(f"WATCH start={label} events_name_ms_position_ahead={trace['events']} segments_id_start_end_bytes={trace['segments']}")
     first_play=next(event for event in trace["events"] if event[0]=="playing")
     stalled=[ms for event,ms,*_ in trace["events"] if event=="waiting" and ms>first_play[1]]
+    if trace["firstStall"]:
+        print(f"WATCH first_stall={label} id_start_end_bytes_ahead_ms={trace['firstStall']}",flush=True)
     if SWITCH or stalled:
         recent=trace['recent']
         for i in range(0,len(recent),20):
@@ -681,12 +688,14 @@ def run():
                 memory_sample(first,"final",time.monotonic()-started,plain)
             a,x=metrics(first,"recovered",play,samples[0])
             b,y=metrics(late,"late",play,samples[1])
-            delta=[abs(a[k]-b[k]) for k in a.keys() & b.keys()]
+            common=sorted(a.keys() & b.keys())
+            delta=[abs(a[k]-b[k]) for k in common]
             assert len(delta)>100, "too few common displayed pictures"
             print(f"WATCH matched={len(delta)} display_delta_ms median={statistics.median(delta)} "
-                  f"p99={sorted(delta)[int(.99*len(delta))]} max={max(delta)}")
+                  f"p99={sorted(delta)[int(.99*len(delta))]} max={max(delta)} "
+                  f"first_30={statistics.median(delta[:30])} last_30={statistics.median(delta[-30:])}")
             if CLOCK and os.environ.get("VRCAST_WATCH_PATH","tunnel")=="tunnel":
-                assert statistics.median(delta)<=250, "late viewer missed publisher clock by over 250 ms"
+                assert statistics.median(delta)<=250, "median viewer skew exceeded 250 ms on matching pictures"
             if TITLES>2:
                 minute_delta={}
                 for key in a.keys() & b.keys():

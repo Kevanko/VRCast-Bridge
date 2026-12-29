@@ -471,6 +471,44 @@ def explain_legacy_check(data, folder, env):
               "output",result.stdout[:60],"error",result.stderr[:160],flush=True)
 
 
+@contextmanager
+def shipping_directory():
+    temporary=tempfile.TemporaryDirectory(dir=TEMP,prefix="shipping-")
+    folder=Path(temporary.name).resolve()
+    assert folder.parent==TEMP and not folder.is_relative_to(RUST.parent)
+    try:
+        yield folder
+    finally:
+        # A Windows handle can outlast the successful application shutdown.
+        # Retry only the observed sharing/access error on this guest's Plink.
+        deadline=time.monotonic()+8
+        retried=False
+        while True:
+            try:
+                temporary.cleanup()
+            except PermissionError as error:
+                if error.winerror not in (5,32,33) or not error.filename:
+                    raise
+                blocked=Path(error.filename).resolve()
+                if (not blocked.is_relative_to(folder)
+                        or blocked.parts[-4:]!=("app",NUMBER,"tools","plink.exe")
+                        or time.monotonic()>=deadline):
+                    raise
+                if not retried:
+                    import psutil
+
+                    owners=[p.pid for p in psutil.process_iter(("exe",))
+                            if p.info["exe"] and Path(p.info["exe"])==blocked]
+                    print("SHIP_CLEANUP plink retry winerror",error.winerror,
+                          "matching_executable_pids",owners,flush=True)
+                    retried=True
+                time.sleep(.25)
+            else:
+                if retried:
+                    print("SHIP_CLEANUP plink released",flush=True)
+                break
+
+
 def main():
     (mode,)=sys.argv[1:]
     assert mode in ("verify","fresh","public",*PREVIOUS)
@@ -484,9 +522,7 @@ def main():
     if mode=="verify":
         return
     assert os.getenv("VRCAST_SETUP_GUEST")=="github-hosted"
-    with tempfile.TemporaryDirectory(dir=TEMP,prefix="shipping-") as directory:
-        folder=Path(directory).resolve()
-        assert folder.parent==TEMP and not folder.is_relative_to(RUST.parent)
+    with shipping_directory() as folder:
         if mode=="fresh":
             from install_trial import exercise
             exercise(folder,EXE)

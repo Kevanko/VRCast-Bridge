@@ -30,6 +30,7 @@ CHECKS = {
             "Select two newly added links during a Windows broadcast",
             "Exercise narrow logical work areas without changing the Windows display",
             "Decode moving WGC frames on one HLS client across a manual video restart",
+            "Decode every frame of a moving window through odd portrait and landscape resizes",
             "Compare Direct3D GPUI and published desktop on a Windows VM",
         ],
         "native (ubuntu-24.04)": [
@@ -38,6 +39,7 @@ CHECKS = {
             "Decode automatic overload protection and manual FPS retry at the same viewer address",
             "GPUI mouse and keyboard to real broadcast and back",
             "Select two newly added links during an X11 broadcast",
+            "Follow live 1080p rate changes with two browsers and one encoder core",
             "Compare native GPUI against v0.62.6 on isolated X11",
             "Verify automatic public delivery to two clients across 31 minutes on one URL",
         ],

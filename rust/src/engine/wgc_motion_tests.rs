@@ -15,7 +15,7 @@ use tokio_util::task::AbortOnDropHandle;
 use windows_sys::Win32::{
     Foundation::{HWND as RawWindow, RECT},
     Graphics::Gdi::{
-        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, GdiFlush, GetDC, HDC, ReleaseDC,
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, GdiFlush, GetDC, GetPixel, HDC, ReleaseDC,
         SRCCOPY, StretchDIBits,
     },
 };
@@ -122,7 +122,7 @@ pub(super) struct Source {
     fence_gdi: bool,
     epoch: Instant,
     recovered: Arc<AtomicBool>,
-    last: Option<u32>,
+    last: Option<(u32, i32, i32)>,
     paints: Arc<Paints>,
     renderer: Renderer,
     fps: u32,
@@ -157,10 +157,15 @@ impl Source {
             } else {
                 0
             };
-        if self.last == Some(code) {
+        // A WM_SIZE can arrive between two source ticks. The old client
+        // bitmap no longer describes the new area, even for the same marker.
+        let key = (code, rect.right, rect.bottom);
+        if self.last == Some(key) {
             return;
         }
-        self.last = Some(code);
+        let resized = self.last.is_some_and(|(_, w, h)| (w, h) != (rect.right, rect.bottom));
+        let same_tick = self.last.is_some_and(|(previous, ..)| previous == code);
+        self.last = Some(key);
 
         let payload = code | ((code.count_ones() & 1) << 13);
         let mut pixels = [0u32; COLS * ROWS];
@@ -186,10 +191,26 @@ impl Source {
         let result = match &mut self.renderer {
             Renderer::Dxgi(presenter) => presenter.present(window, rect, &pixels, tick).map(Some),
             Renderer::Gdi if dc.is_null() => Err(anyhow::anyhow!("Synthetic producer GetDC failed")),
-            Renderer::Gdi => Self::paint_gdi(dc, rect, &pixels, self.fence_gdi).map(|()| None),
+            Renderer::Gdi => Self::paint_gdi(dc, rect, &pixels, self.fence_gdi).and_then(|()| {
+                if resized {
+                    // Read back the source once per resize, independently of
+                    // the decoder, which still checks every transmitted frame.
+                    let marker = identify_cells(|row, col| {
+                        let x = rect.right * (2 * col + 1) as i32 / (2 * COLS) as i32;
+                        let y = rect.bottom * (2 * row + 1) as i32 / (2 * ROWS) as i32;
+                        // SAFETY: this thread still holds the client DC. COLORREF is 0x00BBGGRR.
+                        let [r, g, b, _] = unsafe { GetPixel(dc, x, y) }.to_le_bytes();
+                        [r, g, b]
+                    }).map_err(|error| anyhow::anyhow!("source readback after resize: {error}"))?;
+                    ensure!(marker == code, "source marker {marker} after resize, expected {code}");
+                    println!("WGC_RESIZE source_paint={}x{} same_tick={same_tick} marker={marker}", rect.right, rect.bottom);
+                }
+                Ok(None)
+            }),
         };
         if !dc.is_null() { unsafe { ReleaseDC(window,dc); } }
         match result {
+            Ok(_) if same_tick => {} // Preserve the original marker's presentation time.
             Ok(present_elapsed) => {
                 let timing = &self.paints.timings[code as usize];
                 if let Some(elapsed) = present_elapsed {
@@ -209,7 +230,7 @@ impl Source {
     }
 
     pub(super) fn wait(&self) {
-        let Some(last) = self.last else {
+        let Some((last, ..)) = self.last else {
             thread::sleep(Duration::from_millis(8));
             return;
         };
@@ -1327,6 +1348,7 @@ async fn windows_hls_motion_recovery() -> Result<()> {
         if let Some(onset)=onset {
             let active=engine.status()["playback"]["revision"].clone();
             timeout(Duration::from_secs(55),viewer.resize_sequence(&pattern,&case,onset)).await??;
+            ensure!(paints.failed.load(Ordering::Relaxed) == 0, "source paint or readback failed during resize");
             ensure!(engine.status()["playback"]["revision"]==active && engine.status()["localPlaybackUrl"]==url);
             return Ok(());
         }

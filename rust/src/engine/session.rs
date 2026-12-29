@@ -134,14 +134,21 @@ impl Quality {
         }
     }
 
-    fn prepare_light(&self,local:bool,profile:Profile,automatic:bool) -> bool {
-        // On a saturated CPU a late 1080p60 cut followed immediately
-        // by a second, cheaper encoder can occupy the same core for
-        // several seconds. Require repeated misses and a recent local
-        // cold open of at least 650 ms (plus the 130 ms safety margin).
-        automatic && profile.encoder==Encoder::Cpu && !profile.light
-            && profile.height>=1080 && profile.fps>=60
-            && self.handoff_lead(local)>=Duration::from_millis(780)
+    fn cpu_rate_doubling(active:Option<Profile>,requested:Profile) -> bool {
+        requested.encoder==Encoder::Cpu && requested.height>=1080 && requested.fps>=60
+            && active.is_some_and(|p|p.encoder==Encoder::Cpu && p.height>=1080 && p.fps<=30)
+    }
+
+    fn prepare_light(&self,local:bool,profile:Profile,automatic:bool,active:Option<Profile>) -> bool {
+        if !automatic || profile.encoder!=Encoder::Cpu || profile.light
+            || profile.height<1080 || profile.fps<60 {return false;}
+        let lead=self.handoff_lead(local);
+        // A single slow seek is capped at 650 ms. With repeated local
+        // misses, doubling 1080p frame rate can drain the viewer buffer
+        // even when the new IDR arrived on time. Avoid a second cold
+        // encoder on the same busy CPU. Keep the requested FPS and rate.
+        lead>=Duration::from_millis(780)
+            || (lead>Duration::from_millis(650) && Self::cpu_rate_doubling(active,profile))
     }
 
     fn transition_lead(&self,local:bool,active:Option<Profile>,requested:Profile)->Duration {
@@ -150,10 +157,8 @@ impl Quality {
         // low-resolution samples. While a busy CPU is still serving 1080p30,
         // a missed 60 Hz cut would repeat the expensive seek on that same
         // core. Only extend a cut with recent evidence of local contention.
-        if local && lead>=Duration::from_millis(650)
-            && requested.encoder==Encoder::Cpu && requested.light
-            && requested.height>=1080 && requested.fps>=60
-            && active.is_some_and(|p|p.encoder==Encoder::Cpu && p.height>=1080 && p.fps<=30)
+        if local && lead>=Duration::from_millis(650) && requested.light
+            && Self::cpu_rate_doubling(active,requested)
         {
             return lead.max(Duration::from_millis(1300));
         }
@@ -570,10 +575,14 @@ impl Session {
             // subsequent edit. Reuse the measured preparation time for
             // this session only, and never lengthen a near-end cut.
             let local=source.local_clip();
-            if self.quality.prepare_light(local,self.profile(),self.settings["autoQuality"]!=false) {
+            let active=self.playing.as_ref().map(|p|p.profile);
+            if self.quality.prepare_light(local,self.profile(),self.settings["autoQuality"]!=false,active) {
+                #[cfg(test)]
+                println!("ENCODER_PREPARE_LIGHT lead_ms={} fps={} height={} kbps={}",
+                    self.quality.handoff_lead(local).as_millis(),self.profile().fps,self.profile().height,self.profile().bitrate);
                 self.reduce_encoder_effort();
             }
-            let lead=self.quality.transition_lead(local,self.playing.as_ref().map(|p|p.profile),self.profile());
+            let lead=self.quality.transition_lead(local,active,self.profile());
             #[cfg(test)]
             let lead=if self.settings["fixtureLegacyDownshift"]==true {self.quality.handoff_lead(local)}else{lead};
             let lead=if source.duration().is_some_and(|end|
@@ -712,7 +721,8 @@ impl Session {
             // Reuse the fresh measurement for the retry that already needs
             // a new process. Waiting for in-flight pressure would require
             // another encoder to overlap the expensive rendition.
-            if plan.attempt<2 && self.quality.prepare_light(true,pending.profile,self.settings["autoQuality"]!=false) {
+            let active=self.playing.as_ref().map(|p|p.profile);
+            if plan.attempt<2 && self.quality.prepare_light(true,pending.profile,self.settings["autoQuality"]!=false,active) {
                 self.reduce_encoder_effort();
             }
         }
@@ -1823,6 +1833,31 @@ impl Session {
 fn abort_on_drop(task: JoinHandle<()>) -> Worker { AbortOnDropHandle::new(task) }
 
 #[test]
+fn repeated_missed_cuts_protect_1080p_rate_doubling_before_a_viewer_drains() {
+    let high=Profile{height:1080,fps:60,encoder:Encoder::Cpu,remote:false,bitrate:4200,light:false};
+    let hd30=Profile{fps:30,bitrate:3600,..high};
+    let mut q=Quality::default();
+    // Recorded 720p60 then 1080p30 misses, including the 130 ms guard.
+    q.remember_local_miss(Duration::from_millis(377+130));
+    assert!(!q.prepare_light(true,high,true,Some(hd30)));
+    q.remember_local_miss(Duration::from_millis(563+130));
+    assert!(q.prepare_light(true,high,true,Some(hd30)));
+    assert!(!q.prepare_light(true,high,true,None));
+    assert!(!q.prepare_light(false,high,true,Some(hd30)));
+    assert!(!q.prepare_light(true,high,false,Some(hd30)));
+    for source in [high,Profile{height:720,..hd30},Profile{encoder:Encoder::Nvenc,..hd30}] {
+        assert!(!q.prepare_light(true,high,true,Some(source)));
+    }
+    for target in [hd30,Profile{height:720,..high},Profile{light:true,..high},Profile{encoder:Encoder::Qsv,..high}] {
+        assert!(!q.prepare_light(true,target,true,Some(hd30)));
+    }
+    q.local_lead=Some((Instant::now()-Duration::from_secs(46),Duration::from_millis(693)));
+    assert!(!q.prepare_light(true,high,true,Some(hd30)));
+    q.remember_local_miss(Duration::from_secs(2));
+    assert!(!q.prepare_light(true,high,true,Some(hd30)));
+}
+
+#[test]
 fn warmed_local_lead_excludes_slow_origins_and_expires() {
     let path=std::env::temp_dir().join("clip.mp4");
     let clip=|v| Source::from_media("film".into(),v,0.).unwrap().local_clip();
@@ -1840,14 +1875,14 @@ fn warmed_local_lead_excludes_slow_origins_and_expires() {
     q.remember_local_miss(Duration::from_secs(3));
     assert_eq!(q.handoff_lead(true).as_millis(),650);
     let high=Profile{height:1080,fps:60,encoder:Encoder::Cpu,remote:false,bitrate:4200,light:false};
-    assert!(!q.prepare_light(true,high,true));
+    assert!(!q.prepare_light(true,high,true,None));
     q.remember_local_miss(Duration::from_secs(3));
-    assert!(q.prepare_light(true,high,true));
+    assert!(q.prepare_light(true,high,true,None));
     assert_eq!(q.handoff_lead(true).as_millis(),950);
-    assert!(!q.prepare_light(true,high,false));
-    assert!(!q.prepare_light(false,high,true));
-    assert!(!q.prepare_light(true,Profile{fps:30,..high},true));
-    assert!(!q.prepare_light(true,Profile{encoder:Encoder::Nvenc,..high},true));
+    assert!(!q.prepare_light(true,high,false,None));
+    assert!(!q.prepare_light(false,high,true,None));
+    assert!(!q.prepare_light(true,Profile{fps:30,..high},true,None));
+    assert!(!q.prepare_light(true,Profile{encoder:Encoder::Nvenc,..high},true,None));
     let active=Profile{light:true,..high};
     let low=Profile{height:480,fps:30,..active};
     let fresh=Quality::default();
@@ -1874,15 +1909,15 @@ fn warmed_local_lead_excludes_slow_origins_and_expires() {
     let mut retry=Quality::default();
     retry.remember_local_miss(Duration::from_millis(650));
     retry.remember_local_miss(Duration::from_millis(613+130));
-    assert!(!retry.prepare_light(true,high,true));
+    assert!(!retry.prepare_light(true,high,true,None));
     retry.remember_local_miss(Duration::from_millis(781+130));
-    assert!(retry.prepare_light(true,high,true));
-    assert!(!retry.prepare_light(true,high,false));
+    assert!(retry.prepare_light(true,high,true,None));
+    assert!(!retry.prepare_light(true,high,false,None));
 
     q.local_lead=Some((Instant::now()-Duration::from_secs(46),Duration::from_secs(3)));
     assert_eq!(q.handoff_lead(true).as_millis(),300);
-    assert!(!q.prepare_light(true,high,true));
+    assert!(!q.prepare_light(true,high,true,None));
     q.remember_local_miss(Duration::from_secs(3));
     assert_eq!(q.handoff_lead(true).as_millis(),650);
-    assert!(!q.prepare_light(true,high,true));
+    assert!(!q.prepare_light(true,high,true,None));
 }

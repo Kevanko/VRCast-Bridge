@@ -688,15 +688,26 @@ def check_native_settings(hwnd):
     pad = 14 if width / scale <= 1140 else 20
     target = w.POINT(x + width - round((pad + 18) * scale),
                      y + round((26 if height / scale <= 760 else 30) * scale))
-    center = (x + width // 2, y + height // 2)
-    crop = (center[0] - 340, center[1] - 228, center[0] + 340, center[1] + 228)
+    cx, cy = width // 2, height // 2
+    center_crop = (cx - 340, cy - 228, cx + 340, cy + 228)
+    # Settings dialog's own close icon, separate from the gear and workspace.
+    dialog_w = min(width * 0.94, 920 * scale)
+    dialog_h = min(height * 0.90, 800 * scale)
+    close_x = round((width + dialog_w) / 2 - 35 * scale)
+    close_y = round((height - dialog_h) / 2 + 43 * scale)
+    r = round(9 * scale)
+    close_crop = (close_x - r, close_y - r, close_x + r, close_y + r)
 
     def pixels():
-        return ImageGrab.grab(crop, all_screens=True).convert("RGB")
+        frame = ImageGrab.grab((x, y, x + width, y + height), all_screens=True).convert("RGB")
+        return frame.crop(center_crop), frame.crop(close_crop)
 
-    def changed(before):
-        counts = ImageChops.difference(before, pixels()).convert("L").histogram()
+    def changed(before, after):
+        counts = ImageChops.difference(before, after).convert("L").histogram()
         return round(100 * sum(counts[18:]) / sum(counts))
+
+    def differences(before, after):
+        return tuple(changed(a, b) for a, b in zip(before, after))
 
     def gear_visible():
         r = round(12 * scale)
@@ -707,19 +718,52 @@ def check_native_settings(hwnd):
     wait("settings icon was never painted", gear_visible)
     assert UI.GetAncestor(UI.WindowFromPoint(target), 2) == hwnd.value, "native settings target is obscured"
     assert UI.SetCursorPos(target.x, target.y)
-    time.sleep(0.25)
-    cold = pixels()
+
+    def settled_workspace():
+        before = pixels()
+        time.sleep(0.55)
+        after = pixels()
+        if max(differences(before, after)) <= 2 and gear_visible():
+            return after
+
+    cold = wait("native workspace did not settle", settled_workspace, seconds=8)
+    assert UI.GetForegroundWindow() == hwnd.value, "native workspace lost focus before click"
     UI.mouse_event(2, 0, 0, 0, 0)
     time.sleep(.06)
     UI.mouse_event(4, 0, 0, 0, 0)
-    time.sleep(.4)
-    opened = changed(cold)
-    record("native-open", {"changed_percent": opened})
-    assert opened >= 6, "native settings did not open on first launch"
-    UI.keybd_event(0x1B, 0, 0, 0)  # Escape
-    UI.keybd_event(0x1B, 0, 2, 0)
-    wait("native settings did not close", lambda: changed(cold) <= 3, seconds=4)
-    record("native-settings", {"opened_changed_percent": opened, "closed_changed_percent": changed(cold)})
+
+    def settings_open():
+        center, close = differences(cold, pixels())
+        if center >= 6 and close >= 6:
+            return center, close
+
+    def evidence():
+        center, close = differences(cold, pixels())
+        return {"changed_percent": center, "close_region_changed_percent": close,
+                "foreground": UI.GetForegroundWindow() == hwnd.value}
+
+    # Settings animates for 180 ms. Wait for its own close region as well as
+    # the center so a repaint of the startup workspace cannot pass by itself.
+    time.sleep(.2)
+    try:
+        opened, opened_close = wait("native settings did not open on first launch", settings_open, seconds=4)
+    finally:
+        record("native-open", evidence())
+    assert UI.GetForegroundWindow() == hwnd.value, "native settings lost focus before Escape"
+    scan = UI.MapVirtualKeyW(0x1B, 0)
+    assert scan
+    UI.keybd_event(0x1B, scan, 0, 0)  # Escape
+    time.sleep(.06)
+    UI.keybd_event(0x1B, scan, 2, 0)
+    try:
+        wait("native settings did not close", lambda: max(differences(cold, pixels())) <= 3, seconds=4)
+    finally:
+        result = evidence()
+        record("native-settings", {"opened_changed_percent": opened,
+                                   "opened_close_region_changed_percent": opened_close,
+                                   "closed_changed_percent": result["changed_percent"],
+                                   "closed_close_region_changed_percent": result["close_region_changed_percent"],
+                                   "foreground": result["foreground"]})
 
 
 def native(path):
