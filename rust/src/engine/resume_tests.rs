@@ -52,7 +52,12 @@ struct Mark {
     number: i32,
 }
 
-fn identify(rgb: &[u8],extended:bool) -> Option<Mark> {
+// Adaptive handoff tests use fixture() with its original 12-second counter.
+fn identify(rgb: &[u8]) -> Option<Mark> {
+    identify_counter(rgb, false)
+}
+
+fn identify_counter(rgb: &[u8], extended: bool) -> Option<Mark> {
     let pixel = |x:usize,y:usize| {
         let i = (y*W+x)*3;
         (rgb[i],rgb[i+1],rgb[i+2])
@@ -439,7 +444,7 @@ async fn decode(tools:Tools, url:String, label:&'static str, stop:Arc<AtomicBool
         let now = Instant::now();
         if !seen.frames.is_empty() { seen.worst_gap=seen.worst_gap.max((now-last).as_secs_f64()); }
         last=now;
-        let mark=identify(&picture,extended);
+        let mark=identify_counter(&picture,extended);
         if let Some(frame)=mark { seen.arrivals.insert((frame.second,frame.number), now); }
         seen.frames.push(mark);
     }
