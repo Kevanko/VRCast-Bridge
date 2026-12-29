@@ -22,6 +22,12 @@ CHECKS = {
         "endurance (dns-windows)": [
             "Verify the bundled Windows SSH helper with two public marker clients",
         ],
+        "endurance (dns-video)": [
+            "Check public tunnel registration and delivery on a disposable Linux guest",
+        ],
+        "endurance (formats)": [
+            "Repeat media format and handoff checks on an independent VM",
+        ],
         "device-helpers (windows-2025)": [], "device-helpers (ubuntu-24.04)": [],
         "native (windows-2025)": [
             "Native tests",
@@ -50,7 +56,19 @@ CHECKS = {
             "Validate publisher rejection and recovery from interrupted staging",
             "Rehearse native install, failed activation, retry and double-click with a disposable test identity",
         ],
-        **{f"endurance ({case})": [] for case in ("rtsp", "relay", "watch", "aac")},
+        "endurance (rtsp)": [
+            "Stall recovery",
+            "Two RTSP viewers and HLS across all profiles",
+        ],
+        "endurance (relay)": [
+            "Simulate independent delayed links and check the decoded stream",
+        ],
+        "endurance (watch)": [
+            "Monitor displayed frames and decoded browser audio over a paced link",
+        ],
+        "endurance (aac)": [
+            "Isolate decoded AAC packet boundaries from delivery",
+        ],
         **{f"endurance ({case})": [
             "Stable link and decoded A/V across idle, resume and next item",
         ] for case in (
