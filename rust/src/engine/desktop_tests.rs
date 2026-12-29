@@ -166,8 +166,12 @@ mod win {
                     // Finish the GDI marker offscreen before WGC can see
                     // any of its rows. Leave the DXGI and basic HWND cases alone.
                     let mut extended = WS_EX_APPWINDOW;
-                    if motion.as_ref().is_some_and(|source| source.buffered_gdi()) {
+                    if motion.as_ref().is_some_and(|source| source.buffered_gdi())
+                        && std::env::var("VRCAST_RESIZE_DIRECT").as_deref()!=Ok("1") {
                         extended |= WS_EX_COMPOSITED;
+                    }
+                    if std::env::var("VRCAST_WGC_RESIZE").as_deref()==Ok("1") {
+                        println!("WGC_RESIZE composited={}", extended & WS_EX_COMPOSITED != 0);
                     }
                     let hwnd = CreateWindowExW(extended,
                         class.0.as_ptr(), title.as_ptr(), WS_VISIBLE | style, 10, 10, 640, 360,

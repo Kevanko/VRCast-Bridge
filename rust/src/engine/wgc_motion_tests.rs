@@ -167,6 +167,7 @@ impl Source {
         if self.last == Some(key) {
             return;
         }
+        let initial = self.last.is_none();
         let resized = self.last.is_some_and(|(_, w, h)| (w, h) != (rect.right, rect.bottom));
         let same_tick = self.last.is_some_and(|(previous, ..)| previous == code);
         self.last = Some(key);
@@ -196,8 +197,8 @@ impl Source {
             Renderer::Dxgi(presenter) => presenter.present(window, rect, &pixels, tick).map(Some),
             Renderer::Gdi if dc.is_null() => Err(anyhow::anyhow!("Synthetic producer GetDC failed")),
             Renderer::Gdi => Self::paint_gdi(dc, rect, &pixels, self.fence_gdi).and_then(|()| {
-                if resized {
-                    // Read back the source once per resize, independently of
+                if resized || (initial && self.fence_gdi) {
+                    // Read back the first paint and each resize independently of
                     // the decoder, which still checks every transmitted frame.
                     let marker = identify_cells(|row, col| {
                         let x = rect.right * (2 * col + 1) as i32 / (2 * COLS) as i32;
@@ -207,7 +208,8 @@ impl Source {
                         [r, g, b]
                     }).map_err(|error| anyhow::anyhow!("source readback after resize: {error}"))?;
                     ensure!(marker == code, "source marker {marker} after resize, expected {code}");
-                    println!("WGC_RESIZE source_paint={}x{} same_tick={same_tick} marker={marker}", rect.right, rect.bottom);
+                    let stage=if initial {"initial_paint"}else{"source_paint"};
+                    println!("WGC_RESIZE {stage}={}x{} same_tick={same_tick} marker={marker}", rect.right, rect.bottom);
                 }
                 Ok(None)
             }),
@@ -706,10 +708,19 @@ impl Viewer {
             if target!=size {pattern.resize(target.0,target.1)?;}
             let mut in_view=0;
             let mut unique=0;
+            let mut observed=0;
             let before=self.decoded;
             while in_view<case.stream_fps/2 || unique<5 {
-                let pts=self.timestamps.recv().await.context("missing resize PTS")?;
-                self.pipe.read_exact(&mut self.pixels).await?;
+                let pts=timeout(Duration::from_secs(6),async {
+                    let pts=self.timestamps.recv().await.context("missing resize PTS")?;
+                    self.pipe.read_exact(&mut self.pixels).await?;
+                    Ok::<f64,anyhow::Error>(pts)
+                }).await.with_context(||format!("no resize packet for {target:?} after {observed} frames"))??;
+                observed+=1;
+                // A stream of blank frames used to consume the entire job's
+                // timeout and hide which source/geometry stopped progressing.
+                ensure!(observed<=case.stream_fps*6,
+                    "no resize progress target={target:?} received={observed} matching={in_view} unique={unique} invalid={invalid} prior={prior:?} pts={pts:.4}");
                 if first.is_some(){
                     ensure!((pts-last-1./f64::from(case.stream_fps)).abs()<0.0001,"resize PTS {last}->{pts}");
                 }
@@ -717,7 +728,12 @@ impl Viewer {
                 let expected=self.resized_code(target);
                 let (code,new)=match expected {
                     Ok(code)=>(code,true),
-                    Err(_) if first.is_none()=>continue,
+                    Err(error) if first.is_none()=>{
+                        if observed==1 || observed==case.stream_fps {
+                            println!("WGC_RESIZE waiting={error} target={target:?} received={observed} pts={pts:.4}");
+                        }
+                        continue;
+                    }
                     Err(error)=>match self.resized_code(size){
                         Ok(code) if size!=target=>(code,false),
                         previous=>{
