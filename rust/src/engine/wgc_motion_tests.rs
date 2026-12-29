@@ -461,10 +461,18 @@ mod dxgi {
             // thread. Device, factory and swap chain are used on this thread.
             let waitable = std::env::var("VRCAST_WGC_WAITABLE_SOURCE").as_deref()==Ok("1");
             let sync_interval = if waitable && std::env::var("VRCAST_WGC_LATEST_SOURCE").as_deref()==Ok("1") {0} else {1};
-            let blt = std::env::var("VRCAST_WGC_SWAP").as_deref()==Ok("blt");
             let stretch = std::env::var("VRCAST_WGC_RESIZE").as_deref()==Ok("1");
-            let triple = std::env::var("VRCAST_WGC_SWAP").as_deref()==Ok("triple");
-            let sequential = std::env::var("VRCAST_WGC_SWAP").as_deref()==Ok("sequential");
+            let swap = std::env::var("VRCAST_WGC_SWAP").unwrap_or_default();
+            let blt = swap == "blt";
+            // Hold the queue at two presents while varying only the time
+            // before a draw target can be reused by our WARP test source.
+            let buffers = match swap.as_str() {
+                "blt" => 1,
+                "triple" => 3,
+                "spare" => 5,
+                _ => 2,
+            };
+            let sequential = swap == "sequential";
             let verify_pixels=std::env::var("VRCAST_WGC_SOURCE_PIXELS").as_deref()==Ok("1");
             let primary=std::env::var("VRCAST_WGC_PRIMARY_SOURCE").as_deref()==Ok("1");
             ensure!(!blt || !waitable, "a waitable swap chain requires flip presentation");
@@ -493,7 +501,7 @@ mod dxgi {
                     Format: DXGI_FORMAT_B8G8R8A8_UNORM,
                     SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                     BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                    BufferCount: if blt {1} else if triple {3} else {2},
+                    BufferCount: buffers,
                     Scaling: if blt || stretch {DXGI_SCALING_STRETCH} else {DXGI_SCALING_NONE},
                     SwapEffect: if blt {DXGI_SWAP_EFFECT_DISCARD} else if sequential {DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL}
                         else {DXGI_SWAP_EFFECT_FLIP_DISCARD},
@@ -510,7 +518,9 @@ mod dxgi {
                     "unexpected DXGI swap chain: {actual:?}");
                 let frame_ready = if waitable {
                     let chain2: IDXGISwapChain2 = chain.cast()?;
-                    chain2.SetMaximumFrameLatency(if triple {2} else {1})?;
+                    let latency = if buffers >= 3 {2} else {1};
+                    chain2.SetMaximumFrameLatency(latency)?;
+                    ensure!(chain2.GetMaximumFrameLatency()? == latency, "unexpected DXGI frame latency");
                     let wait = chain2.GetFrameLatencyWaitableObject();
                     ensure!(!wait.is_invalid(), "missing frame latency handle");
                     // This is a new handle owned and closed by this presenter.

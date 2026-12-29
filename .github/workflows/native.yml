@@ -962,6 +962,16 @@ jobs:
             $env:VRCAST_WGC_MOTION_PRESSURE='1'
             $env:VRCAST_WGC_MOTION_SECONDS='15'
           }
+          $compareReuse = $env:VRCAST_SYNTHETIC_WGC_TRACE -eq '1' -and '${{ contains(github.event.head_commit.message, '(capture-reuse)') }}' -eq 'true'
+          if ($compareReuse) {
+            # Repeat the same failures and pressure on both swap chains.
+            # WGC, encoder, present interval and queued work stay identical.
+            $rates = @('60-60')
+            $env:VRCAST_WGC_MOTION_PRESSURE='1'
+            $env:VRCAST_WGC_MOTION_SECONDS='10'
+            $trials=@('closed-again','closed-again-spare','cadence-spare','cadence','closed','closed-spare')
+            $trials=$trials + $trials[5..0]
+          }
           $failed = @()
           foreach ($ratesPair in $rates) {
             $env:VRCAST_WGC_MOTION_SOURCE_FPS, $env:VRCAST_WGC_MOTION_FPS = $ratesPair -split '-'
@@ -974,7 +984,8 @@ jobs:
               $env:VRCAST_WGC_MOTION_HEIGHT = if ($trial -eq 'cadence-fullhd') { '1080' } elseif ($trial -eq 'cadence-hd') { '720' } else { '480' }
               $env:VRCAST_WGC_MOTION_EDIT = if ($trial -match '^cadence-(rate|fps|height|all)$') { $Matches[1] } else { '' }
               $env:VRCAST_SYNTHETIC_WGC_DRAIN = if ($trial -eq 'drain') { '1' } else { '0' }
-              $env:VRCAST_SYNTHETIC_WGC_LOSS = if ($trial -eq 'closed') { '1' } elseif ($trial -eq 'closed-again') { '2' } elseif ($trial -in @('closed-limit','closed-hard')) { '3' } else { '0' }
+              $lossCase = $trial -replace '-spare$',''
+              $env:VRCAST_SYNTHETIC_WGC_LOSS = if ($lossCase -eq 'closed') { '1' } elseif ($lossCase -eq 'closed-again') { '2' } elseif ($lossCase -in @('closed-limit','closed-hard')) { '3' } else { '0' }
               $env:VRCAST_SYNTHETIC_WGC_HARD_STOP = if ($trial -eq 'closed-hard') { '1' } else { '0' }
               $env:VRCAST_SYNTHETIC_WGC_INTERVAL = if ($trial -match 'interval') { '1' } elseif ($trial -match 'paced') { '12' } elseif ($trial -match '^near') { '15' } elseif ($trial -match '^(cadence|closed|drain)') { 'production' } else { 'default' }
               $env:VRCAST_WGC_SWAP = if ($trial -match 'blt') { 'blt' } elseif ($trial -match 'triple') { 'triple' } elseif ($trial -match '-seq') { 'sequential' } else { 'flip' }
@@ -992,7 +1003,7 @@ jobs:
               if ('${{ contains(github.event.head_commit.message, '(capture-bounded)') }}' -eq 'true') {
                 # The WARP producer owns two queued presentations and one
                 # distinct upload buffer. Audit every marker before Present.
-                $env:VRCAST_WGC_SWAP='triple'
+                $env:VRCAST_WGC_SWAP=if ($compareReuse -and $trial -match '-spare$') { 'spare' } else { 'triple' }
                 $env:VRCAST_WGC_SOURCE_PIXELS='1'
                 $env:VRCAST_WGC_WAITABLE_SOURCE='1'
               }
