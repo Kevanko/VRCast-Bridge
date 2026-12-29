@@ -14,7 +14,7 @@ use super::{
     ffmpeg::{self, Features, Tools},
     profile::{Encoder, Profile, number},
     screen::{self, Audio, Visibility},
-    transport::{AUDIO_TICKS, Frame, Parser},
+    transport::{AUDIO_TICKS, Frame, Mux, Parser},
 };
 
 #[derive(Clone)]
@@ -592,6 +592,11 @@ impl Still {
         let gop_len = (LOOP_TICKS / 4 / p.frame_ticks()) as usize;
         let video: Vec<_> = units.into_iter().skip_while(|f|!f.key).filter(|f|f.video).take(gop_len).collect();
         ensure!(video.len() == gop_len && video[0].key, "Неполная заставка.");
+        Self::from_gop(p, &video, silence)
+    }
+
+    fn from_gop(p: Profile, video: &[Frame], silence: Frame) -> Result<Self> {
+        let gop_len = video.len();
         let mut frames = Vec::with_capacity(video.len()*4 + 75);
         for i in 0..gop_len*4 {
             frames.push((i as i64 * p.frame_ticks(),video[i % gop_len].clone()));
@@ -634,7 +639,19 @@ impl Loop {
         self.offset + self.still.frames[self.index].0
     }
 
-    pub fn next_is_video(&self) -> bool { self.still.frames[self.index].1.video }
+    /// A live IDR can arrive between any two batches. Only spend its
+    /// nearest AAC slot on silence if the same batch will also commit
+    /// the corresponding poster picture.
+    pub fn take_due(&mut self, mux: &Mux, limit: i64, last: bool) -> Option<(i64, Frame)> {
+        let time = self.time();
+        if time > limit { return None; }
+        if !self.still.frames[self.index].1.video
+            && mux.silence_needs_picture(time, self.profile().frame_ticks())
+                .is_some_and(|picture| picture > limit || last) {
+            return None;
+        }
+        Some((time, self.take()))
+    }
 
     pub fn take(&mut self) -> Frame {
         let unit = self.still.frames[self.index].1.clone();
@@ -707,6 +724,48 @@ impl Failures {
 mod tests {
     use serde_json::json;
     use super::*;
+
+    #[test]
+    fn every_standby_batch_leaves_room_for_real_audio_even_across_loop_wraps() {
+        for fps in [30, 60] {
+            let p = Profile { fps, height: 720, bitrate: 2500, encoder: Encoder::Cpu,
+                remote: false, light: false };
+            let period = p.frame_ticks();
+            let silence = Frame::emitted_audio(0, Bytes::new());
+            let mut video = vec![silence.clone(); (LOOP_TICKS / 4 / period) as usize];
+            for frame in &mut video { frame.video = true; }
+            video[0].key = true;
+            let poster = Still::from_gop(p, &video, silence).unwrap();
+            for phase in [-959, -1, 0, 1, 959, 960] {
+                let mut mux = Mux::default();
+                mux.audio = Some(phase - AUDIO_TICKS);
+                let mut playback = poster.start(0);
+                for wake in 0..120 {
+                    let start = playback.time();
+                    // Resolve normal wakeups and the eight-unit cap when late.
+                    let limit = start + 3600 + if wake % 9 == 0 { 9000 } else { 0 };
+                    for i in 0..8 {
+                        let Some((at, unit)) = playback.take_due(&mux, limit, i == 7) else { break; };
+                        assert!(at <= limit);
+                        let pts = if unit.video {
+                            assert_eq!(at, mux.video.map_or(0, |v| v + period));
+                            at
+                        } else {
+                            let slot = mux.audio_slot(at).unwrap();
+                            assert_eq!(slot, mux.audio.unwrap() + AUDIO_TICKS);
+                            slot
+                        };
+                        mux.emit(unit, pts);
+                    }
+                    assert!(playback.time() > start, "standby timer cannot spin");
+                    let cut = mux.next(period);
+                    let first = mux.audio_slot(cut).expect("standby consumed the live onset");
+                    assert!(first.abs_diff(cut) <= (AUDIO_TICKS / 2) as u64);
+                }
+                assert!(playback.time() > 2 * LOOP_TICKS);
+            }
+        }
+    }
 
     #[tokio::test]
     async fn stale_rendition_errors_are_bounded_and_do_not_echo_the_signed_url() {

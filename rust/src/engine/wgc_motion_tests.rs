@@ -758,7 +758,13 @@ impl Viewer {
                 };
                 first.get_or_insert(pts);
                 if new {in_view+=1;} else if in_view>0 {out_of_order+=1;}
-                if prior.is_some_and(|p|code<p) {backwards+=1;}
+                if prior.is_some_and(|p|code<p) {
+                    backwards+=1;
+                    if backwards<=6 {
+                        println!("WGC_RESIZE reversal prior={prior:?} code={code} frame={} old={size:?} target={target:?} new={new} in_view={in_view} pts={pts:.4}",
+                            self.decoded);
+                    }
+                }
                 if prior.is_some(){peak_hold=peak_hold.max(pts-last_change);}
                 if prior!=Some(code){
                     last_change=pts;

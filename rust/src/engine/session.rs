@@ -1037,7 +1037,11 @@ impl Session {
                     // period starts at the incoming IDR, including 60 -> 30.
                     let continuous=self.advanced && self.still.is_none() && incoming.source.duration().is_some()
                         && self.last_emit.is_some_and(|t|t.elapsed()<Duration::from_millis(300));
-                    let next=self.target(same_capture.unwrap_or(incoming.profile),continuous);
+                    // A change from a 30 Hz poster to a 60 Hz live source
+                    // must not cut the last still short and reuse an AAC
+                    // slot that was already sent as silence.
+                    let outgoing=self.still.as_ref().map(Loop::profile).or(same_capture);
+                    let next=self.target(outgoing.unwrap_or(incoming.profile),continuous);
                     #[cfg(test)]
                     if continuous && self.clock()-next>TICKS/10 {
                         println!("ENCODER_JOIN lag_ms={} video_step={} audio_phase={}",
@@ -1510,18 +1514,7 @@ impl Session {
         let limit = self.clock() + 3600;
         for i in 0..8 {
             let Some(still) = &mut self.still else { return; };
-            let time = still.time();
-            if time > limit { break; }
-            // A live IDR can arrive between any two batches. Do not spend
-            // its nearest AAC slot on silence unless this same batch also
-            // commits the corresponding poster picture. Keep the 40 ms
-            // lookahead and the original PTS of both tracks.
-            if !still.next_is_video()
-                && self.mux.silence_needs_picture(time,still.profile().frame_ticks())
-                    .is_some_and(|picture|picture>limit || i==7) {
-                break;
-            }
-            let frame = still.take();
+            let Some((time, frame)) = still.take_due(&self.mux, limit, i == 7) else { break; };
             self.write(time, frame);
         }
     }

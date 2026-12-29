@@ -662,6 +662,10 @@ jobs:
         env:
           VRCAST_NO_GPU: '0'
           VRCAST_WGC_MOTION_SOURCE: 'dxgi'
+          # Match the bounded WARP source in the restart matrix. Retain
+          # a separate upload buffer for the two queued presentations.
+          VRCAST_WGC_SWAP: 'triple'
+          VRCAST_WGC_WAITABLE_SOURCE: '1'
           VRCAST_WGC_SOURCE_PIXELS: '1'
           VRCAST_WGC_RESIZE: '1'
           VRCAST_RESIZE_COMPARE: ${{ contains(github.event.head_commit.message, '(resize-compare)') && '1' || '0' }}
@@ -683,7 +687,6 @@ jobs:
           if ($env:VRCAST_RESIZE_COMPARE -eq '1') {
             # Compare scheduling only, tracing the raw surface in both arms.
             $passes = @('async', 'sync')
-            $env:VRCAST_WGC_MOTION_SOURCE = 'gdi'
           }
           foreach ($pass in $passes) {
             $rates = @(30,60,60,30)
