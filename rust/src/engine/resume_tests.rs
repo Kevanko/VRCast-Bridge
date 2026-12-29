@@ -357,12 +357,20 @@ fn viewer_drift_distinguishes_join_catchup_from_divergence() {
     let compare=|offsets:[i64;19],joined:bool| {
         let mut a=Arrivals::new();
         let mut b=Arrivals::new();
-        // Extend the last known offset of each synthetic phase so a
-        // persistent change cannot pass just by extending the test.
+        // Repeat the full connected part of the baseline. Its final
+        // sample alone can already be in the next segment's burst.
+        // Hold the final post-cut value to model recovery or drift.
         for second in 0..(2*RESUME_SECONDS as usize-2) {
             let next=second>=RESUME_SECONDS as usize;
             let local=second%RESUME_SECONDS as usize;
-            let ms=offsets[if next {12+local.min(6)}else{local.min(11)}];
+            let ms = offsets[if next {
+                12 + local.min(6)
+            } else if local < 12 {
+                local
+            } else {
+                let join = (JOIN_FRAMES / 60) as usize;
+                join + (local - join) % (12 - join)
+            }];
             for frame in 0..30 {
                 let key=(next,local as i32*60+frame*2);
                 let at=play+Duration::from_secs(4+second as u64)+Duration::from_micros(frame as u64*1_000_000/30);

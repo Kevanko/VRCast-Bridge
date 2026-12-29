@@ -76,7 +76,7 @@ jobs:
         path: >-
           ${{ fromJSON(
             contains(github.event.head_commit.message, '(resume-probe)') &&
-              (contains(github.event.head_commit.message, '(resume)') && '["idle-600-480","idle-1860-720","formats","dns-video"]' ||
+              (contains(github.event.head_commit.message, '(resume)') && '["idle-600-480","idle-1860-720"]' ||
                '["idle-13-480","idle-13-720","idle-13-1080","idle-12-1080","formats"]') ||
             contains(github.event.head_commit.message, '(format-probe)') && '["formats"]' ||
             contains(github.event.head_commit.message, '(guest-video)') && '["dns-video"]' ||
