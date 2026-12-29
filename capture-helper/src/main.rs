@@ -2,7 +2,7 @@ mod scaler;
 #[cfg(feature="motion-trace")]
 mod motion_trace;
 #[cfg(feature="motion-trace")]
-use motion_trace::{motion_marker,motion_marker_bgra,synthetic_motion_trace};
+use motion_trace::{motion_marker_bgra,synthetic_motion_trace};
 
 use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -773,9 +773,7 @@ fn run() -> Result<()> {
             if written.is_err() { break; }
             #[cfg(feature="motion-trace")]
             if let Some(trace) = &mut motion_trace {
-                let width = output_width as usize;
-                let rows = motion_marker(width, output_height as usize, |x, y| latest[y * width + x]);
-                trace.pipe(rows, capture_started.elapsed());
+                trace.pipe(&latest, output_width, output_height, capture_started.elapsed());
             }
         }
         // Пока нет первого кадра, также соблюдаем частоту эфира.

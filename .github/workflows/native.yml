@@ -653,11 +653,16 @@ jobs:
           VRCAST_WGC_MOTION_SOURCE: 'gdi'
           VRCAST_WGC_RESIZE: '1'
           VRCAST_WGC_GDI_FENCE: ${{ contains(github.event.head_commit.message, '(resize-fence)') && '1' || '0' }}
+          VRCAST_SYNTHETIC_WGC_TRACE: ${{ contains(github.event.head_commit.message, '(resize-trace)') && '1' || '0' }}
           VRCAST_WGC_MOTION_PRESSURE: '1'
           VRCAST_CAPTURE_STATS: '1'
           VRCAST_WGC_TIMED_PCM: '1'
         shell: pwsh
         run: |
+          if ($env:VRCAST_SYNTHETIC_WGC_TRACE -eq '1') {
+            cargo build --locked --release --features motion-trace --manifest-path ../capture-helper/Cargo.toml
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
           $env:VRCAST_CAPTURE_HELPER = (Resolve-Path -LiteralPath '../capture-helper/target/release/vrcast-window-capture.exe').Path
           $failed = @()
           foreach ($fps in @(30,60,60,30)) {

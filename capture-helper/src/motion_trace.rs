@@ -153,6 +153,7 @@ pub(super) fn close_requested(hwnd: HWND) -> Result<bool> {
 #[derive(Clone, Copy)]
 pub(super) struct TraceFrame {
     number: u64,
+    size: Option<(u32, u32)>,
     timestamp: Option<i64>,
     dequeue_us: u128,
     age_us: Option<i64>,
@@ -224,6 +225,10 @@ impl MotionMarkers {
     {
         let Some(rows) = rows else {
             self.invalid += 1;
+            if let Some(frame) = frame.filter(|_| self.invalid <= 8) {
+                eprintln!("capture_motion missing_marker stage={stage} frame={} size={:?} dirty={} qpc_us={:?} dequeue_us={}",
+                    frame.number,frame.size,frame.dirty,frame.timestamp.map(|t|t/10),frame.dequeue_us);
+            }
             return None;
         };
         let first = rows[0];
@@ -311,16 +316,17 @@ impl MotionTrace {
         // Only on synthetic test windows. Compare region metadata and age
         // before conversion to see if bad frames can be identified without
         // ever examining a marker in production.
+        let content=frame.ContentSize().ok();
+        let size=content.filter(|r|r.Width>0 && r.Height>0).map(|r|(r.Width as u32,r.Height as u32));
         let dirty=(|| -> Result<usize> {
             let areas=frame.DirtyRegions()?;
             if areas.Size()?==0 {return Ok(1);}
             let rect=areas.GetAt(0)?;
-            let size=frame.ContentSize()?;
-            Ok(if rect.X==0 && rect.Y==0 && rect.Width==size.Width && rect.Height==size.Height {3}else{2})
+            Ok(if rect.X==0 && rect.Y==0 && size==Some((rect.Width as u32,rect.Height as u32)) {3}else{2})
         })().unwrap_or(0);
         self.dirty[dirty]+=1;
         let age_us=now.zip(timestamp).map(|(n,t)|n.saturating_sub(t)/10);
-        TraceFrame { number: self.frame_count, timestamp, dequeue_us: dequeued.as_micros(),age_us,dirty }
+        TraceFrame { number: self.frame_count, size, timestamp, dequeue_us: dequeued.as_micros(),age_us,dirty }
     }
 
     pub(super) fn dropped(&mut self, cadence: &FrameCadence, first: Option<i64>, now: Option<i64>, forced: bool) {
@@ -338,6 +344,10 @@ impl MotionTrace {
     }
 
     pub(super) fn chosen(&mut self, rows: Option<[u16; 4]>, frame: TraceFrame) {
+        if self.output_frame.and_then(|sample|sample.size)!=frame.size {
+            eprintln!("capture_motion first_size frame={} size={:?} dirty={} marker={rows:?} dequeue_us={}",
+                frame.number,frame.size,frame.dirty,frame.dequeue_us);
+        }
         let earlier = self.chosen.timeline.reversals;
         if let Some((phase, point)) = self.chosen.observe("wgc_cpu", rows, Some(frame), frame.dequeue_us) {
             self.wgc_timeline.record(phase, "wgc_dequeued", point);
@@ -369,7 +379,13 @@ impl MotionTrace {
         self.output_frame = frame;
     }
 
-    pub(super) fn pipe(&mut self, rows: Option<[u16; 4]>, written: Duration) {
+    pub(super) fn pipe(&mut self, nv12: &[u8], width:u32, height:u32, written: Duration) {
+        // Inspect the previously selected content rectangle on repeats as
+        // well. Black letterboxing around a portrait source is not a guard.
+        let (w,h)=self.output_frame.and_then(|sample|sample.size).unwrap_or((width,height));
+        let area=scaler::destination(w,h,width,height);
+        let rows=motion_marker((area.right-area.left) as usize,(area.bottom-area.top) as usize,
+            |x,y| nv12[(area.top as usize+y)*width as usize+area.left as usize+x]);
         let _ = self.pipe.observe("pipe", rows, self.output_frame, written.as_micros());
     }
 

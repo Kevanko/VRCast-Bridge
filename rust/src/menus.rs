@@ -108,6 +108,33 @@ mod tests{
     use super::*;
 
     #[test]
+    fn reduced_motion_opens_real_panels_on_the_first_frame_and_returns_to_the_parent(){
+        let mut ui=crate::model::Ui::default();
+        for panel in [Panel::Quality,Panel::Delivery,Panel::Settings,Panel::Update] {
+            ui.open(panel);
+            assert!(!ui.advance_panel(true));
+            assert_eq!(panel_progress(panel.dialog(),ui.panel_elapsed(),ui.closing),1.);
+            assert_eq!(backdrop_progress(&ui),if panel.dialog(){1.}else{0.});
+            assert!(!ui.advance_panel(false));
+            ui.close();
+            assert!(!ui.advance_panel(true));
+            assert_eq!(ui.panel,Panel::None);
+            assert_eq!(backdrop_progress(&ui),0.);
+        }
+        ui.open(Panel::Settings);
+        ui.advance_panel(true);
+        ui.open(Panel::Update);
+        ui.advance_panel(true);
+        ui.close();
+        assert!(!ui.advance_panel(true));
+        assert_eq!(ui.panel,Panel::Settings);
+        assert_eq!(backdrop_progress(&ui),1.);
+        ui.animation_ms=Some(17.);
+        ui.advance_panel(true);
+        assert_eq!(backdrop_progress(&ui),ease(17./180.));
+    }
+
+    #[test]
     fn backdrop_follows_the_dialog_and_remains_while_a_child_closes(){
         let mut ui=crate::model::Ui::default();
         ui.open(Panel::Quality);

@@ -342,6 +342,22 @@ impl Ui {
     pub fn panel_elapsed(&self)->f32{
         self.animation_ms.unwrap_or_else(||self.panel_since.map(|i|i.elapsed().as_secs_f32()*1000.).unwrap_or(1000.))
     }
+    pub fn advance_panel(&mut self,reduced:bool)->bool{
+        // Reduced motion suppresses the next animation frame. Render the
+        // finished popup immediately, not a transparent first frame with
+        // active hit targets. Explicit reference samples keep their clock.
+        if reduced && self.animation_ms.is_none(){
+            if self.closing{self.finish_close();}
+            self.panel_since=None;
+            return false;
+        }
+        let ms=self.panel_elapsed();
+        if self.closing && ms>=140.{
+            self.finish_close();
+            return false;
+        }
+        self.panel!=Panel::None && ms<if self.panel.dialog() && !self.closing{180.}else{140.}
+    }
 }
 
 fn queue_issue(state:&Value)->Option<&'static str>{

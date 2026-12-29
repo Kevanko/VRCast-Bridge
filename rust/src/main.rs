@@ -32,7 +32,7 @@ use gpui::{
 };
 use std::{collections::BTreeMap, sync::Arc, time::Instant};
 use serde_json::json;
-use vrcast_bridge::model::{self,Panel,Ui};
+use vrcast_bridge::model::{self,Ui};
 use painting::{Hit,Role};
 
 fn software_renderer(specs:Option<gpui::GpuSpecs>)->bool{
@@ -123,9 +123,8 @@ impl Render for Bridge {
         if self.queue_drag.as_ref().is_some_and(|drag|!window.is_window_active() || !self.queue_drag_valid(drag)){
             self.cancel_queue_drag();
         }
-        let ms=self.ui.panel_elapsed();
-        if self.ui.closing && (ms>=140. || cx.reduce_motion()){self.ui.finish_close();}
-        let animate=self.ui.panel!=Panel::None && ms<if self.ui.closing{140.}else if self.ui.panel.dialog(){180.}else{140.};
+        let reduced=cx.reduce_motion();
+        let animate=self.ui.advance_panel(reduced);
         let waiting=self.desktop.is_some() && self.ui.shared_queue.is_none();
         let starting=waiting && self.ui.data["startupError"].is_null();
         let is_button=|id:&str|self.ui.animation_ms.is_some() || (!id.is_empty() && self.hits.iter().any(|hit|
@@ -135,15 +134,15 @@ impl Render for Bridge {
         let frame_time=self.ui.animation_ms;
         #[cfg(feature="qa")]
         let frame_time=self.probe.as_ref().and_then(|p|p.pointer_time).or(frame_time);
-        let buttons=self.controls.tick(hover,press,Instant::now(),cx.reduce_motion(),frame_time);
-        if window.is_visible() && self.ui.animation_ms.is_none() && !cx.reduce_motion() && (animate || starting || buttons) {
+        let buttons=self.controls.tick(hover,press,Instant::now(),reduced,frame_time);
+        if window.is_visible() && self.ui.animation_ms.is_none() && !reduced && (animate || starting || buttons) {
             window.request_animation_frame();
         }
         self.push_view(window,cx);
         self.update_ambient(window,cx);
         self.watch_tracks();
         let mut frame=if self.setup.is_some(){self.setup_frame(window)}
-            else if waiting{self.startup_frame(window,cx.reduce_motion())}
+            else if waiting{self.startup_frame(window,reduced)}
             else{self.compose(window,cx)};
         self.visible_pictures(std::mem::take(&mut frame.pictures),cx);
         if window.is_visible() && self.queue_drag.is_none(){
