@@ -75,7 +75,9 @@ jobs:
         # cases against the same immutable commit. Short runs rehearse both.
         path: >-
           ${{ fromJSON(
-            contains(github.event.head_commit.message, '(resume-probe)') && '["idle-13-480","idle-13-720","idle-13-1080","idle-12-1080","formats"]' ||
+            contains(github.event.head_commit.message, '(resume-probe)') &&
+              (contains(github.event.head_commit.message, '(resume)') && '["idle-600-480","idle-1860-720","formats","dns-video"]' ||
+               '["idle-13-480","idle-13-720","idle-13-1080","idle-12-1080","formats"]') ||
             contains(github.event.head_commit.message, '(format-probe)') && '["formats"]' ||
             contains(github.event.head_commit.message, '(guest-video)') && '["dns-video"]' ||
             contains(github.event.head_commit.message, '(auto-probe)') && '["dns-auto","dns-windows"]' ||
@@ -132,11 +134,16 @@ jobs:
       - name: Repeat media format and handoff checks on an independent VM
         if: matrix.path == 'formats'
         working-directory: rust
+        shell: bash
         run: |
           failed=0
           for trial in 1 2 3; do
             echo "FORMAT_TRIAL $trial"
-            cargo test --locked --lib engine::tests::format_pipeline -- --ignored --exact --nocapture || failed=1
+            evidence="$RUNNER_TEMP/formats-$trial.txt"
+            cargo test --locked --lib engine::tests::format_pipeline -- --ignored --exact --nocapture | tee "$evidence" || failed=1
+            grep -q '^test result: ok\. 1 passed; 0 failed;' "$evidence" || failed=1
+            [[ $(grep -c '^FORMAT .* peak_ms=' "$evidence") -ge 11 ]] || failed=1
+            [[ $(grep -c '^HANDOFF frames=.* mismatches=0 ' "$evidence") -ge 7 ]] || failed=1
           done
           exit "$failed"
       - name: Verify the bundled Windows SSH helper with two public marker clients
@@ -156,6 +163,7 @@ jobs:
       - name: Check public tunnel registration and delivery on a disposable Linux guest
         if: runner.os == 'Linux' && startsWith(matrix.path, 'dns-') && github.event_name == 'push' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
         working-directory: rust
+        shell: bash
         timeout-minutes: ${{ matrix.path == 'dns-video' && 48 || 15 }}
         env:
           VRCAST_OFFLINE: '0'
@@ -173,7 +181,15 @@ jobs:
           chmod 700 "$connector"
           if [[ "$VRCAST_QA_DNS_MODE" == dns-video ]]; then
             cargo test --locked --lib delivery::tunnel::markers::guest_video::exact_segment_name_only -- --exact
-            cargo test --locked --lib delivery::tunnel::markers::guest_video::paired_video -- --exact --ignored --nocapture
+            evidence="$RUNNER_TEMP/guest-video.txt"
+            cargo test --locked --lib delivery::tunnel::markers::guest_video::paired_video -- --exact --ignored --nocapture | tee "$evidence"
+            grep -q "^GUEST-IDLE seconds=$VRCAST_QA_SYNTHETIC_IDLE " "$evidence"
+            grep -q '^GUEST-RESUME .* same_url=true' "$evidence"
+            for profile in 480p30 480p60 720p30 720p60 1080p30 1080p60; do
+              grep -q "^GUEST-DECODE $profile pictures=" "$evidence"
+            done
+            grep -q '^GUEST-END .* stopped=true' "$evidence"
+            grep -q '^test result: ok\. 1 passed; 0 failed;' "$evidence"
           elif [[ "$VRCAST_QA_DNS_MODE" == dns-auto ]]; then
             VRCAST_OFFLINE=1 cargo test --locked --lib delivery::tunnel::tests:: -- --nocapture
             cargo test --locked --lib delivery::tunnel::markers::auto_two_viewers -- --exact --ignored --nocapture
@@ -243,7 +259,10 @@ jobs:
           IFS=- read -r _ seconds height <<< "$IDLE_CASE"
           export VRCAST_IDLE_SECONDS="$seconds"
           if [[ -n "$height" ]]; then export VRCAST_IDLE_HEIGHT="$height"; fi
-          cargo test --locked --lib engine::tests::soak::resume::viewer_drift_distinguishes_join_catchup_from_divergence -- --exact
+          for case in viewer_drift_distinguishes_join_catchup_from_divergence extended_counter_retains_the_original_guard_and_crosses_bit_ten; do
+            cargo test --locked --lib "engine::tests::soak::resume::$case" -- --exact | tee "$RUNNER_TEMP/$case.txt"
+            grep -q '^test result: ok\. 1 passed; 0 failed;' "$RUNNER_TEMP/$case.txt"
+          done
           # A stale --exact filter also exits 0. Require the manual cut,
           # all three decoders and the completed test in the same execution.
           evidence="$RUNNER_TEMP/resume-$IDLE_CASE.txt"

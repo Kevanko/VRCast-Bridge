@@ -383,6 +383,16 @@ fn viewer_drift_distinguishes_join_catchup_from_divergence() {
     // caught up, then led by ~295 ms before the cut and ~245 ms after it.
     let observed=[897,786,783,291,-291,-295,-296,-295,-298,-294,-293,-291,459,854,280,-251,-246,-249,-247];
     compare(observed,true).unwrap();
+    // Both 10 min/480p and 31 min/720p bounced back before the old
+    // 5.7 s observation ended. Extend only the final measured second.
+    let ten_minutes=[945,664,663,662,58,-502,-503,-602,-605,-603,-605,283,560,559,558,559,-6,-519,-519];
+    let thirty_one=[600,413,410,412,-108,-63,-257,-258,-258,-257,-257,548,842,842,841,-33,-293,-295,-295];
+    for transient in [ten_minutes,thirty_one] {
+        compare(transient,true).unwrap();
+        let mut persistent=transient;
+        persistent[12..].fill(transient[12]);
+        assert!(compare(persistent,true).is_err());
+    }
     for sign in [-1,1] {
         let mut drift=[650*sign;19];
         drift[12..].fill(-650*sign);
